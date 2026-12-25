@@ -194,6 +194,14 @@ impl Buffer {
         self.last_op = 0;
     }
 
+    pub fn move_to(&mut self, pos: u64, extend: bool) {
+        if self.preview.len() > 0 { return; }
+        at := ui_type::edit_stop(self.text(), pos.min(self.bytes.len()));
+        self.head = at;
+        if !extend { self.fixed = at; }
+        self.last_op = 0;
+    }
+
     pub fn set_text(&mut self, bytes: &[u8]) -> bool {
         self.clear();
         if bytes.len() == 0 { return true; }

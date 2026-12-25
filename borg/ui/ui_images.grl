@@ -17,6 +17,10 @@ const RANGE_LEN: u64 = 262144;
 const STALL_MS: u64 = 12000;
 const RETRY_COOLDOWN_MS: u64 = 2000;
 
+pub const ZOOM_MIN: f64 = 1.0;
+pub const ZOOM_MAX: f64 = 16.0;
+pub const LOCAL_PREVIEW_ID: u64 = u64::MAX;
+
 fn request_range(id: &[u8], blob: &[u8], offset: u64, max_len: u64) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     r := borg_proto::RequestBlobBuilder::init_root(&mut b)?;
@@ -53,17 +57,87 @@ fn save_disk(blob: [32]u8, data: &[u8]) {
     }
 }
 
-// A phone's hold on the open image: how much it is magnified over its fitted size and where its
-// middle is from the window's, each on its way to a goal.
-$copy struct Lens {
-    zoom: f64 = 1.0, x: f64 = 0.0, y: f64 = 0.0,
-    to_zoom: f64 = 1.0, to_x: f64 = 0.0, to_y: f64 = 0.0,
-    gliding: bool = false, dragging: bool = false,
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    sb := s.bytes();
+    tb := suffix.bytes();
+    if sb.len() < tb.len() { return false; }
+    off := sb.len() - tb.len();
+    for i in tb.len() {
+        if ascii_lower_byte(sb[off + i]) != ascii_lower_byte(tb[i]) { return false; }
+    }
+    true
+}
+
+pub fn is_image_path(path: &str) -> bool {
+    ends_with_ci(path, ".png") || ends_with_ci(path, ".jpg") || ends_with_ci(path, ".jpeg")
+        || ends_with_ci(path, ".webp") || ends_with_ci(path, ".gif")
+}
+
+fn path_basename(path: &str) -> string {
+    b := path.bytes();
+    mut end := b.len();
+    while end > 0 && (b[end - 1] == 47 || b[end - 1] == 92) { end -= 1; }
+    mut start := end;
+    while start > 0 && b[start - 1] != 47 && b[start - 1] != 92 { start -= 1; }
+    b[start..end].to_text_lossy()
+}
+
+// Clamps pan offset (x, y) so an image at `zoom` leaves no void border when it can fill the window.
+pub fn lens_held_in(zoom: f64, x: f64, y: f64, win_w: f64, win_h: f64, fit_w: f64, fit_h: f64) -> (f64, f64) {
+    max_x := ((fit_w * zoom - win_w) / 2.0).max(0.0);
+    max_y := ((fit_h * zoom - win_h) / 2.0).max(0.0);
+    (x.clamp(-max_x, max_x), y.clamp(-max_y, max_y))
+}
+
+// Computes new pan offset when changing zoom from `cur_zoom` to `to_zoom` so screen point `(px, py)`
+// stays anchored over the exact same image pixel.
+pub fn lens_about(cur_zoom: f64, cur_x: f64, cur_y: f64, win_w: f64, win_h: f64, to_zoom: f64, px: f64, py: f64) -> (f64, f64) {
+    if cur_zoom <= 0.0001 { return (0.0, 0.0); }
+    cx := px - win_w / 2.0;
+    cy := py - win_h / 2.0;
+    (cx - (cx - cur_x) * to_zoom / cur_zoom, cy - (cy - cur_y) * to_zoom / cur_zoom)
+}
+
+// Zoom factor that displays the decoded image at 1:1 physical display pixels.
+// Returns 1.0 when the image's pixel dimensions do not exceed its fitted display size.
+pub fn actual_pixel_zoom(img_w: u32, img_h: u32, fit_w: f64, fit_h: f64, scale: f64) -> f64 {
+    if img_w == 0 || img_h == 0 || fit_w <= 0.0 || fit_h <= 0.0 || scale <= 0.0 { return ZOOM_MIN; }
+    zw := img_w.f64() / (fit_w * scale);
+    zh := img_h.f64() / (fit_h * scale);
+    zw.max(zh).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+// Smooth exponential zoom target for desktop mouse wheel / trackpad scroll deltas.
+// Positive notches zoom in; negative notches zoom out and snap cleanly to 1.0x near fit.
+pub fn wheel_zoom_target(cur_zoom: f64, notches: f64) -> f64 {
+    if notches == 0.0 { return cur_zoom.clamp(ZOOM_MIN, ZOOM_MAX); }
+    mut to := (cur_zoom.max(ZOOM_MIN) * (notches * 0.18).exp()).clamp(ZOOM_MIN, ZOOM_MAX);
+    if notches < 0.0 && to < 1.03 { to = ZOOM_MIN; }
+    to
+}
+
+// Logical screen bounding rectangle of the image at `(zoom, x, y)`.
+pub fn image_screen_rect(win_w: f64, win_h: f64, fit_w: f64, fit_h: f64, zoom: f64, x: f64, y: f64) -> ui_geometry::Rect {
+    iw := fit_w * zoom;
+    ih := fit_h * zoom;
+    left := (win_w / 2.0 + x - iw / 2.0).floor().i64();
+    top := (win_h / 2.0 + y - ih / 2.0).floor().i64();
+    ui_geometry::Rect { x: left, y: top, w: iw.ceil().i64().max(0), h: ih.ceil().i64().max(0) }
+}
+
+// Spring-gliding viewport hold on the open image: how much it is magnified over its fitted size
+// and where its middle sits relative to the window's center.
+$copy pub struct Lens {
+    pub zoom: f64 = 1.0, pub x: f64 = 0.0, pub y: f64 = 0.0,
+    pub to_zoom: f64 = 1.0, pub to_x: f64 = 0.0, pub to_y: f64 = 0.0,
+    pub gliding: bool = false, dragging: bool = false,
     ticks: u64 = 0, tap_ms: u64 = 0, tap_x: f64 = 0.0, tap_y: f64 = 0.0,
     pinch_x: f64 = 0.0, pinch_y: f64 = 0.0
 }
-
-const ZOOM_MAX: f64 = 8.0;
 
 impl Lens {
     fn glide(&mut self, zoom: f64, x: f64, y: f64) {
@@ -76,16 +150,12 @@ impl Lens {
 
     // The nearest place that leaves no gap beside an image that could fill it.
     fn held_in(&self, zoom: f64, x: f64, y: f64, w: &ui_window::Window, size: (f64, f64)) -> (f64, f64) {
-        max_x := ((size.0 * zoom - w.width.f64()) / 2.0).max(0.0);
-        max_y := ((size.1 * zoom - w.height.f64()) / 2.0).max(0.0);
-        (x.clamp(-max_x, max_x), y.clamp(-max_y, max_y))
+        lens_held_in(zoom, x, y, w.width.f64(), w.height.f64(), size.0, size.1)
     }
 
     // Magnifies by `to / zoom` about a point of the window, which stays where it is.
     fn about(&self, w: &ui_window::Window, to: f64, px: f64, py: f64) -> (f64, f64) {
-        cx := px - w.width.f64() / 2.0;
-        cy := py - w.height.f64() / 2.0;
-        (cx - (cx - self.x) * to / self.zoom, cy - (cy - self.y) * to / self.zoom)
+        lens_about(self.zoom, self.x, self.y, w.width.f64(), w.height.f64(), to, px, py)
     }
 }
 
@@ -93,22 +163,34 @@ struct Entry { blob: [32]u8, image: ui_window::Image }
 struct RetryWait { blob: [32]u8, until_ms: u64 }
 
 // Ranged 256 KiB image fetcher with renderer-generation invalidation, progress-based
-// stall timeouts, retryable misses, and a hash-keyed disk cache shared with fullscreen.
+// stall timeouts, retryable misses, a hash-keyed disk cache, and smooth Lens zoom/pan.
 pub struct Cache {
     entries: []Entry,
     retries: []RetryWait,
     vk_gen: u32 = 0,
     pub preview: u64 = 0,
     large: ui_window::Image? = None,
-    actual: bool = false,
-    lens: Lens = Lens { .. },
+    pub lens: Lens = Lens { .. },
     size: (f64, f64) = (0.0, 0.0),
-    can_pan_x: bool = false,
-    dx: i64 = 0,
-    dy: i64 = 0,
+    img_px: (u32, u32) = (0, 0),
+    ptr_down: bool = false,
+    ptr_moved: bool = false,
+    ptr_down_x: f64 = 0.0,
+    ptr_down_y: f64 = 0.0,
+    ptr_last_x: f64 = 0.0,
+    ptr_last_y: f64 = 0.0,
+    click_ms: u64 = 0,
+    click_x: f64 = 0.0,
+    click_y: f64 = 0.0,
+    local_caption: string = "".to_string(),
+    local_path: string = "".to_string(),
+    pub hdr_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub back_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub prev_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub next_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub zoom_out_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub zoom_pct_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub zoom_in_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub zoom_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     client_handle: u64 = 0,
     id: []u8,
@@ -145,16 +227,37 @@ impl Cache {
         if Some(image) := self.large { image.release(); }
         self.large = None;
         self.preview = 0;
-        self.can_pan_x = false;
+        self.size = (0.0, 0.0);
+        self.img_px = (0, 0);
+        self.ptr_down = false;
+        self.ptr_moved = false;
+        self.click_ms = 0;
+        self.local_caption = "".to_string();
+        self.local_path = "".to_string();
+        self.hdr_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.back_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.next_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.zoom_out_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.zoom_pct_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.zoom_in_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.retries.clear();
         self.clear_request();
     }
 
-    pub fn navigates_x(&self) -> bool { !self.actual || !self.can_pan_x }
+    pub fn is_dragging(&self) -> bool { self.ptr_down }
+
+    pub fn cancel_drag(&mut self) {
+        self.ptr_down = false;
+        self.ptr_moved = false;
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.lens.zoom > 1.01 || (self.lens.gliding && self.lens.to_zoom > 1.01)
+    }
+
+    pub fn navigates_x(&self) -> bool { !self.is_zoomed() }
 
     fn clear_request(&mut self) {
         self.id.clear();
@@ -309,13 +412,39 @@ impl Cache {
     // Only the selected, published ImageRef may use this larger texture.
     pub fn open(&mut self, client: u64, m: &ui_transcript::Message) {
         self.reset();
-        self.actual = false;
-        self.dx = 0;
-        self.dy = 0;
         self.preview = m.block_id;
         self.blob = m.blob;
         self.fetch(client, m.blob);
         if self.id.len() == 0 { self.large = Some(ui_window::Image::missing()); }
+    }
+
+    // Opens a local image file directly into the zoomable lightbox (desktop only).
+    pub fn open_local(&mut self, w: &ui_window::Window, path: &str) -> bool {
+        mut opened := false;
+        @if target.env == .host {
+            if Ok(data) := fs::read(path.bytes()) {
+                if data.len() > 0 && data.len() <= ui_transcript::IMAGE_LIMIT {
+                    self.sync_renderer(w);
+                    img := w.decode(&data, true);
+                    if w.drawable(img) {
+                        self.reset();
+                        self.preview = LOCAL_PREVIEW_ID;
+                        self.large = Some(img);
+                        self.img_px = (img.width, img.height);
+                        self.size = w.fitted(img);
+                        self.local_path = path.to_string();
+                        name := path_basename(path);
+                        self.local_caption = if name.len() > 0 { name } else { path.to_string() };
+                        opened = true;
+                    }
+                }
+            }
+        }
+        @if target.env != .host {
+            _ := w;
+            _ := path;
+        }
+        opened
     }
 
     pub fn gliding(&self) -> bool { self.lens.gliding }
@@ -338,7 +467,172 @@ impl Cache {
         true
     }
 
-    // Two fingers: the image spreads with them and follows them.
+    fn actual_zoom(&self, w: &ui_window::Window) -> f64 {
+        actual_pixel_zoom(self.img_px.0, self.img_px.1, self.size.0, self.size.1, w.scale)
+    }
+
+    // Smooth cursor-anchored zoom transition that composes cleanly across rapid wheel/key inputs.
+    pub fn zoom_to(&mut self, w: &ui_window::Window, to: f64, px: f64, py: f64) {
+        clamped := to.clamp(ZOOM_MIN, ZOOM_MAX);
+        if clamped <= 1.005 {
+            self.lens.glide(ZOOM_MIN, 0.0, 0.0);
+            return;
+        }
+        base_z := if self.lens.gliding { self.lens.to_zoom } else { self.lens.zoom };
+        base_x := if self.lens.gliding { self.lens.to_x } else { self.lens.x };
+        base_y := if self.lens.gliding { self.lens.to_y } else { self.lens.y };
+        (ax, ay) := lens_about(base_z, base_x, base_y, w.width.f64(), w.height.f64(), clamped, px, py);
+        (tx, ty) := lens_held_in(clamped, ax, ay, w.width.f64(), w.height.f64(), self.size.0, self.size.1);
+        self.lens.glide(clamped, tx, ty);
+    }
+
+    pub fn wheel(&mut self, w: &ui_window::Window, notches: f64, px: f64, py: f64) {
+        if self.size.0 <= 0.0 || notches == 0.0 { return; }
+        base := if self.lens.gliding { self.lens.to_zoom } else { self.lens.zoom };
+        to := wheel_zoom_target(base, notches);
+        self.zoom_to(w, to, px, py);
+    }
+
+    pub fn zoom_step(&mut self, w: &ui_window::Window, zoom_in: bool) {
+        if self.size.0 <= 0.0 { return; }
+        base := if self.lens.gliding { self.lens.to_zoom } else { self.lens.zoom };
+        mut to := if zoom_in { (base * 1.35).min(ZOOM_MAX) } else { base / 1.35 };
+        if !zoom_in && to < 1.06 { to = ZOOM_MIN; }
+        self.zoom_to(w, to, w.width.f64() / 2.0, w.height.f64() / 2.0);
+    }
+
+    pub fn zoom_reset(&mut self) {
+        self.lens.glide(ZOOM_MIN, 0.0, 0.0);
+    }
+
+    pub fn zoom_toggle_actual(&mut self, w: &ui_window::Window, px: f64, py: f64, allow_fallback: bool) {
+        if self.size.0 <= 0.0 { return; }
+        az := self.actual_zoom(w);
+        cur := if self.lens.gliding { self.lens.to_zoom } else { self.lens.zoom };
+        if az > 1.02 {
+            if (cur - az).abs() < 0.05 { self.zoom_reset(); }
+            else { self.zoom_to(w, az, px, py); }
+        } else if cur > 1.02 {
+            self.zoom_reset();
+        } else if allow_fallback {
+            self.zoom_to(w, 2.5, px, py);
+        }
+    }
+
+    pub fn pan_by(&mut self, w: &ui_window::Window, dx: f64, dy: f64) {
+        if !self.is_zoomed() { return; }
+        base_z := if self.lens.gliding { self.lens.to_zoom } else { self.lens.zoom };
+        base_x := if self.lens.gliding { self.lens.to_x } else { self.lens.x };
+        base_y := if self.lens.gliding { self.lens.to_y } else { self.lens.y };
+        (tx, ty) := lens_held_in(base_z, base_x + dx, base_y + dy, w.width.f64(), w.height.f64(), self.size.0, self.size.1);
+        self.lens.glide(base_z, tx, ty);
+    }
+
+    // Desktop hover cursor & repaint key.
+    pub fn hover(&self, x: i64, y: i64) -> (ui_window::Pointer, u64) {
+        if ui_geometry::contains(self.back_rect, x, y) { return (.Hand, 1); }
+        if ui_geometry::contains(self.prev_rect, x, y) { return (.Hand, 4); }
+        if ui_geometry::contains(self.next_rect, x, y) { return (.Hand, 5); }
+        if ui_geometry::contains(self.zoom_out_rect, x, y) { return (.Hand, 6); }
+        if ui_geometry::contains(self.zoom_pct_rect, x, y) { return (.Hand, 7); }
+        if ui_geometry::contains(self.zoom_in_rect, x, y) { return (.Hand, 8); }
+        if ui_geometry::contains(self.zoom_rect, x, y) { return (.Hand, 2); }
+        if ui_geometry::contains(self.hdr_rect, x, y) { return (.Default, 9); }
+        if self.is_zoomed() { return (.Hand, 3); }
+        (.Default, 0)
+    }
+
+    // Desktop left mouse press: handles chrome buttons immediately or arms drag/click/double-click.
+    // Returns neighbour step (-1 prev, +1 next, 0 none).
+    pub fn pointer_down(&mut self, w: &ui_window::Window, x: f64, y: f64) -> i64 {
+        cx := x.i64();
+        cy := y.i64();
+        if ui_geometry::contains(self.back_rect, cx, cy) { self.reset(); return 0; }
+        if ui_geometry::contains(self.prev_rect, cx, cy) { return -1; }
+        if ui_geometry::contains(self.next_rect, cx, cy) { return 1; }
+        if ui_geometry::contains(self.zoom_out_rect, cx, cy) { self.zoom_step(w, false); return 0; }
+        if ui_geometry::contains(self.zoom_in_rect, cx, cy) { self.zoom_step(w, true); return 0; }
+        if ui_geometry::contains(self.zoom_pct_rect, cx, cy) {
+            if self.is_zoomed() { self.zoom_reset(); }
+            else { self.zoom_to(w, 2.0, w.width.f64() / 2.0, w.height.f64() / 2.0); }
+            return 0;
+        }
+        if ui_geometry::contains(self.zoom_rect, cx, cy) {
+            if self.is_zoomed() { self.zoom_reset(); }
+            else { self.zoom_toggle_actual(w, w.width.f64() / 2.0, w.height.f64() / 2.0, true); }
+            return 0;
+        }
+        if ui_geometry::contains(self.hdr_rect, cx, cy) { return 0; }
+        self.ptr_down = true;
+        self.ptr_moved = false;
+        self.ptr_down_x = x;
+        self.ptr_down_y = y;
+        self.ptr_last_x = x;
+        self.ptr_last_y = y;
+        if self.lens.zoom > 1.01 {
+            self.lens.gliding = false;
+            self.lens.to_zoom = self.lens.zoom;
+            self.lens.to_x = self.lens.x;
+            self.lens.to_y = self.lens.y;
+        }
+        0
+    }
+
+    pub fn pointer_move(&mut self, w: &ui_window::Window, x: f64, y: f64, buttons: u32) -> bool {
+        if !self.ptr_down { return false; }
+        if (buttons & 1) == 0 {
+            self.cancel_drag();
+            return false;
+        }
+        if !self.ptr_moved && ((x - self.ptr_down_x).abs() > 4.0 || (y - self.ptr_down_y).abs() > 4.0) {
+            self.ptr_moved = true;
+        }
+        if self.ptr_moved && self.lens.zoom > 1.01 {
+            self.lens.gliding = false;
+            (nx, ny) := self.lens.held_in(self.lens.zoom, self.lens.x + (x - self.ptr_last_x), self.lens.y + (y - self.ptr_last_y), w, self.size);
+            self.lens.x = nx;
+            self.lens.y = ny;
+            self.lens.to_x = nx;
+            self.lens.to_y = ny;
+        }
+        self.ptr_last_x = x;
+        self.ptr_last_y = y;
+        true
+    }
+
+    pub fn pointer_up(&mut self, w: &ui_window::Window, x: f64, y: f64) -> bool {
+        if !self.ptr_down { return false; }
+        moved := self.ptr_moved;
+        self.ptr_down = false;
+        self.ptr_moved = false;
+        if moved { return true; }
+        if ui_geometry::contains(self.hdr_rect, x.i64(), y.i64()) { return true; }
+        if self.size.0 > 0.0 {
+            img_r := image_screen_rect(w.width.f64(), w.height.f64(), self.size.0, self.size.1, self.lens.zoom, self.lens.x, self.lens.y);
+            if !ui_geometry::contains(img_r, x.i64(), y.i64()) {
+                self.reset();
+                return true;
+            }
+        }
+        now := net_tunnel::now_ms();
+        if self.click_ms != 0 && now <= self.click_ms + 350 && (x - self.click_x).abs() <= 10.0 && (y - self.click_y).abs() <= 10.0 {
+            self.click_ms = 0;
+            if self.is_zoomed() {
+                self.zoom_reset();
+            } else {
+                az := self.actual_zoom(w);
+                to := if az > 1.25 { az } else { 2.5 };
+                self.zoom_to(w, to, x, y);
+            }
+        } else {
+            self.click_ms = now;
+            self.click_x = x;
+            self.click_y = y;
+        }
+        true
+    }
+
+    // Two fingers: the image spreads with them and follows them (mobile touch).
     pub fn pinch(&mut self, w: &ui_window::Window, e: &ui_window::Event) {
         px := e.x.f64();
         py := e.y.f64();
@@ -399,7 +693,7 @@ impl Cache {
         0
     }
 
-    // A second tap in the same place magnifies there, or goes back to the whole image.
+    // A second tap in the same place magnifies there, or goes back to the whole image (mobile touch).
     pub fn tap(&mut self, w: &ui_window::Window, x: f64, y: f64) {
         now := net_tunnel::now_ms();
         size := self.size;
@@ -417,74 +711,101 @@ impl Cache {
         l.glide(2.5, tx, ty);
     }
 
-    pub fn key(&mut self, code: u32) {
+    pub fn key(&mut self, w: &ui_window::Window, code: u32, mods: u32) {
         if code == 41 { self.reset(); return; }
-        if code == 44 { self.actual = !self.actual; }
-        if self.actual {
-            if code == 79 { self.dx += 96; }
-            if code == 80 { self.dx -= 96; }
-            if code == 81 { self.dy += 96; }
-            if code == 82 { self.dy -= 96; }
+        if code == 46 || code == 87 { self.zoom_step(w, true); return; }
+        if code == 45 || code == 86 { self.zoom_step(w, false); return; }
+        if code == 39 || code == 98 { self.zoom_reset(); return; }
+        if code == 30 || code == 89 {
+            self.zoom_toggle_actual(w, w.width.f64() / 2.0, w.height.f64() / 2.0, false);
+            return;
+        }
+        if code == 44 {
+            self.zoom_toggle_actual(w, w.width.f64() / 2.0, w.height.f64() / 2.0, true);
+            return;
+        }
+        if self.is_zoomed() {
+            step := if (mods & 3) != 0 { 240.0 } else { 120.0 };
+            if code == 79 { self.pan_by(w, -step, 0.0); }
+            else if code == 80 { self.pan_by(w, step, 0.0); }
+            else if code == 81 { self.pan_by(w, 0.0, -step); }
+            else if code == 82 { self.pan_by(w, 0.0, step); }
         }
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript) {
         self.prepare(w);
-        i := t.locate(self.preview);
-        if i >= t.len() || t.view(i).block_id != self.preview || t.view(i).blob != self.blob {
-            self.reset();
-            return;
-        }
-        mut total: u64 = 0;
+        is_local := self.preview == LOCAL_PREVIEW_ID;
+        mut total: u64 = 1;
         mut pos: u64 = 0;
-        for k in t.len() {
-            if t.view(k).image_rows > 1 {
-                if k == i { pos = total; }
-                total += 1;
+        mut caption := self.local_caption.to_string();
+        if !is_local {
+            i := t.locate(self.preview);
+            if i >= t.len() || t.view(i).block_id != self.preview || t.view(i).blob != self.blob {
+                self.reset();
+                return;
             }
+            total = 0;
+            for k in t.len() {
+                if t.view(k).image_rows > 1 {
+                    if k == i { pos = total; }
+                    total += 1;
+                }
+            }
+            msg := t.view(i);
+            caption = if msg.text.len() == 0 { "Image".to_string() } else { msg.text.to_string() };
         }
-        has_prev := total > 1 && pos > 0;
-        has_next := total > 1 && pos + 1 < total;
+        if caption.len() == 0 { caption = "Image".to_string(); }
+        has_prev := !is_local && total > 1 && pos > 0;
+        has_next := !is_local && total > 1 && pos + 1 < total;
 
-        msg := t.view(i);
-        caption := if msg.text.len() == 0 { "Image" } else { &msg.text };
         w.begin("Borg image");
         w.set_layer(0);
-        w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, if ui_window::phone() { 1.0 } else { 0.72 });
+        w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, if ui_window::phone() { 1.0 } else { 0.84 });
 
-        self.can_pan_x = false;
         mut hint := if total > 1 { "Loading image…   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Loading image…   ·   Esc Back" };
+        shown := if self.large.is_some() { self.large } else { self.find(self.blob) };
         if ui_window::phone() {
-            shown := if self.large.is_some() { self.large } else { self.find(self.blob) };
             hint = if self.large.is_none() { "Loading image…" } else { "" };
             if Some(image) := shown {
                 if w.drawable(image) {
                     self.size = w.fitted(image);
+                    self.img_px = (image.width, image.height);
                     w.zoomed(image, self.lens.zoom, self.lens.x, self.lens.y);
                 } else { hint = "Image unavailable"; }
             }
-        } else if Some(image) := self.large {
-            self.can_pan_x = w.inspect_can_pan_x(image);
-            hint = if !w.inspect(image, self.actual, &mut self.dx, &mut self.dy) {
-                if total > 1 { "Image unavailable   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Image unavailable   ·   Esc Back" }
-            } else if self.actual {
-                if self.can_pan_x { "Click or Space Fit   ·   Arrows Pan   ·   Esc Back" }
-                else if total > 1 { "←/→ Prev/Next   ·   Click or Space Fit   ·   Esc Back" }
-                else { "Click or Space Fit   ·   Esc Back" }
-            } else if total > 1 {
-                "←/→ Prev/Next   ·   Click or Space 1:1   ·   Esc Back"
+        } else if Some(image) := shown {
+            if w.drawable(image) {
+                self.size = w.fitted(image);
+                self.img_px = (image.width, image.height);
+                // Keep pan clamped cleanly on window resize when not actively dragging.
+                if !self.ptr_down && !self.lens.gliding {
+                    (hx, hy) := lens_held_in(self.lens.zoom, self.lens.x, self.lens.y, w.width.f64(), w.height.f64(), self.size.0, self.size.1);
+                    self.lens.x = hx;
+                    self.lens.y = hy;
+                }
+                w.zoomed(image, self.lens.zoom, self.lens.x, self.lens.y);
+                hint = if self.large.is_none() {
+                    if total > 1 { "Loading full resolution…   ·   ←/→ Prev/Next   ·   Esc Back" }
+                    else { "Loading full resolution…   ·   Esc Back" }
+                } else if self.is_zoomed() {
+                    "Drag or Arrows Pan   ·   Scroll / +/- Zoom   ·   0 Fit   ·   1 1:1   ·   Esc Back"
+                } else if total > 1 {
+                    "Scroll / +/- Zoom   ·   Double-click Zoom   ·   ←/→ Prev/Next   ·   Esc Back"
+                } else {
+                    "Scroll / +/- Zoom   ·   Double-click Zoom   ·   1 1:1   ·   Esc Back"
+                };
             } else {
-                "Click or Space 1:1 Pixel view   ·   Esc Back"
-            };
-        } else if Some(thumb) := self.find(self.blob) {
-            if w.inspect(thumb, false, &mut self.dx, &mut self.dy) {
-                hint = if total > 1 { "Loading full resolution…   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Loading full resolution…   ·   Esc Back" };
+                self.size = (0.0, 0.0);
+                self.img_px = (0, 0);
+                hint = if total > 1 { "Image unavailable   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Image unavailable   ·   Esc Back" };
             }
         }
 
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
         hdr_r := ui_geometry::Rect { x: 16, y: 10, w: (w.width - 32).max(200), h: 46 };
+        self.hdr_rect = hdr_r;
         hover_hdr := has_ptr && py <= 72.0;
         w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if hover_hdr { 0.30 } else { 0.0 });
 
@@ -495,23 +816,65 @@ impl Cache {
         w.label(34, 38, 68, "‹  Back", if hov_back { 0xffffff } else { 0xffdec0 }, 14.0, 560.0);
         w.describe(.Button, "Back", "", false, self.back_rect.x, self.back_rect.y, self.back_rect.w, self.back_rect.h);
 
-        z_lbl := if self.actual { "Fit" } else { "1:1" };
-        zw := (w.label_width(z_lbl, 13.0, 540.0) ?? 28) + 22;
-        self.zoom_rect = ui_geometry::Rect { x: hdr_r.x + hdr_r.w - zw - 9, y: 18, w: zw, h: 30 };
-        hov_z := has_ptr && ui_geometry::contains(self.zoom_rect, px.i64(), py.i64());
-        if hov_z || self.actual {
-            w.pill(self.zoom_rect, 0xffffff, if hov_z { 0.14 } else { 0.08 }, 0xffffff, if hov_z { 0.09 } else { 0.05 }, 0xffffff, if hov_z { 0.28 } else { 0.16 });
-        }
-        if ui_window::phone() { self.zoom_rect = ui_geometry::Rect { x: hdr_r.x + hdr_r.w - 6, y: 18, w: 0, h: 30 }; }
-        else { w.label(self.zoom_rect.x + 11, 38, zw - 12, z_lbl, if hov_z || self.actual { 0xfaf4f1 } else { 0xcac0c4 }, 13.0, 540.0);
-            w.describe(.Button, z_lbl, "", self.actual, self.zoom_rect.x, self.zoom_rect.y, self.zoom_rect.w, self.zoom_rect.h);
+        self.zoom_out_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.zoom_pct_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.zoom_in_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.zoom_rect = ui_geometry::Rect { x: hdr_r.x + hdr_r.w - 6, y: 18, w: 0, h: 30 };
+        mut right_edge := self.zoom_rect.x;
+        if !ui_window::phone() {
+            zoomed_now := self.is_zoomed();
+            z_lbl := if zoomed_now { "Fit" } else { "1:1" };
+            zw := (w.label_width(z_lbl, 13.0, 540.0) ?? 28) + 20;
+            self.zoom_rect = ui_geometry::Rect { x: hdr_r.x + hdr_r.w - zw - 9, y: 18, w: zw, h: 30 };
+            hov_z := has_ptr && ui_geometry::contains(self.zoom_rect, px.i64(), py.i64());
+            w.pill(self.zoom_rect, 0xffffff, if hov_z { 0.16 } else if zoomed_now { 0.10 } else { 0.05 },
+                0xffffff, if hov_z { 0.10 } else if zoomed_now { 0.06 } else { 0.03 },
+                0xffffff, if hov_z { 0.32 } else if zoomed_now { 0.22 } else { 0.14 });
+            zlw := w.label_width(z_lbl, 13.0, 540.0) ?? 24;
+            w.label(self.zoom_rect.x + (zw - zlw) / 2, 38, zw - 8, z_lbl, if hov_z || zoomed_now { 0xfaf4f1 } else { 0xcac0c4 }, 13.0, 540.0);
+            w.describe(.Button, z_lbl, "", zoomed_now, self.zoom_rect.x, self.zoom_rect.y, self.zoom_rect.w, self.zoom_rect.h);
+
+            // Compact glass zoom pill cluster: [ − ] [ 100% ] [ + ]
+            zin_r := ui_geometry::Rect { x: self.zoom_rect.x - 34, y: 18, w: 28, h: 30 };
+            pct := (self.lens.zoom * 100.0).round().i64().max(100);
+            pct_str := f"{pct}%";
+            pct_w: i64 = 56;
+            zpct_r := ui_geometry::Rect { x: zin_r.x - pct_w - 2, y: 18, w: pct_w, h: 30 };
+            zout_r := ui_geometry::Rect { x: zpct_r.x - 30, y: 18, w: 28, h: 30 };
+            self.zoom_in_rect = zin_r;
+            self.zoom_pct_rect = zpct_r;
+            self.zoom_out_rect = zout_r;
+
+            hov_out := has_ptr && ui_geometry::contains(zout_r, px.i64(), py.i64());
+            hov_pct := has_ptr && ui_geometry::contains(zpct_r, px.i64(), py.i64());
+            hov_in := has_ptr && ui_geometry::contains(zin_r, px.i64(), py.i64());
+            can_out := self.lens.zoom > 1.01;
+            can_in := self.lens.zoom < ZOOM_MAX - 0.01;
+
+            // Subtle unified capsule background behind - / % / +
+            cap_r := ui_geometry::Rect { x: zout_r.x, y: 18, w: (zin_r.x + zin_r.w) - zout_r.x, h: 30 };
+            w.pill(cap_r, 0xffffff, 0.06, 0xffffff, 0.03, 0xffffff, if zoomed_now { 0.24 } else { 0.14 });
+            if hov_out && can_out { w.pill(zout_r, 0xffffff, 0.14, 0xffffff, 0.08, 0xffffff, 0.24); }
+            if hov_pct { w.pill(zpct_r, 0xffffff, 0.14, 0xffffff, 0.08, 0xffffff, 0.24); }
+            if hov_in && can_in { w.pill(zin_r, 0xffffff, 0.14, 0xffffff, 0.08, 0xffffff, 0.24); }
+
+            mw := w.label_width("−", 15.0, 540.0) ?? 9;
+            pw := w.label_width("+", 15.0, 540.0) ?? 9;
+            tw := w.label_width_tabular(&pct_str, 12.5, 540.0) ?? 34;
+            w.label(zout_r.x + (zout_r.w - mw) / 2, 38, zout_r.w, "−", if !can_out { 0x62585d } else if hov_out { 0xffffff } else { 0xd8ced2 }, 15.0, 540.0);
+            w.label_tabular(zpct_r.x + (zpct_r.w - tw) / 2, 37, zpct_r.w, &pct_str, if zoomed_now || hov_pct { 0xffd7b0 } else { 0xcac0c4 }, 12.5, 540.0);
+            w.label(zin_r.x + (zin_r.w - pw) / 2, 38, zin_r.w, "+", if !can_in { 0x62585d } else if hov_in { 0xffffff } else { 0xd8ced2 }, 15.0, 540.0);
+            w.describe(.Button, "Zoom out", "", false, zout_r.x, zout_r.y, zout_r.w, zout_r.h);
+            w.describe(.Button, &f"Zoom {pct_str}", "", zoomed_now, zpct_r.x, zpct_r.y, zpct_r.w, zpct_r.h);
+            w.describe(.Button, "Zoom in", "", false, zin_r.x, zin_r.y, zin_r.w, zin_r.h);
+
+            right_edge = zout_r.x - 4;
         }
 
         self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.next_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
-        mut right_edge := self.zoom_rect.x;
         if total > 1 {
-            nr := ui_geometry::Rect { x: self.zoom_rect.x - 38, y: 18, w: 30, h: 30 };
+            nr := ui_geometry::Rect { x: right_edge - 34, y: 18, w: 30, h: 30 };
             ctr := f"{pos + 1} / {total}";
             cw := (w.label_width(&ctr, 12.5, 500.0) ?? 30) + 14;
             cx_lbl := nr.x - cw;
@@ -542,14 +905,21 @@ impl Cache {
 
         cap_x := self.back_rect.x + self.back_rect.w + 16;
         cap_w := (right_edge - cap_x - 16).max(60);
-        w.label(cap_x, 38, cap_w, caption, 0xf2e9e7, 14.5, 540.0);
-        w.describe(.Heading, caption, "", false, cap_x, 18, cap_w, 28);
+        cap_el := ui_window::ellipsis(w, &caption, cap_w, 14.5, 540.0);
+        w.label(cap_x, 38, cap_w, &cap_el, 0xf2e9e7, 14.5, 540.0);
+        w.describe(.Heading, &caption, "", false, cap_x, 18, cap_w, 28);
 
         if hint.len() == 0 { w.present(); return; }
         hw := w.label_width(hint, 12.5, 440.0) ?? 260;
-        hx := ((w.width - hw) / 2).max(24);
-        w.describe(.Status, hint, "", true, hx, w.height - 34, hw + 8, 22);
-        w.label(hx, w.height - 16, (w.width - 48).max(80), hint, 0x9b9095, 12.5, 440.0);
+        max_hw := (w.width - 64).max(80);
+        draw_hw := hw.min(max_hw);
+        hx := ((w.width - draw_hw) / 2).max(32);
+        if !ui_window::phone() {
+            scrim := ui_geometry::Rect { x: hx - 14, y: w.height - 34, w: draw_hw + 28, h: 24 };
+            w.pill(scrim, 0x0b090b, 0.76, 0x0b090b, 0.76, 0xffffff, 0.14);
+        }
+        w.describe(.Status, hint, "", true, hx, w.height - 34, draw_hw + 8, 22);
+        w.label(hx, w.height - 18, max_hw, hint, 0xc4b9be, 12.5, 440.0);
         w.present();
     }
 

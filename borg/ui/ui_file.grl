@@ -1,0 +1,1093 @@
+module ui_file;
+@if target.env == .host {
+    use ffi_client::cstring;
+    use ffi_sys;
+    use fs;
+}
+use net_tunnel;
+use sha256;
+use ui_buffer;
+use ui_geometry;
+use ui_glass;
+use ui_sessions;
+use ui_sheet;
+use ui_window;
+
+pub const MAX_TEXT_BYTES: u64 = 4_194_304;
+pub const LINE_H: i64 = 20;
+const HDR_H: i64 = 46;
+const BAR_H: i64 = 36;
+const FOOT_H: i64 = 28;
+const MAX_MATCHES: u64 = 10_000;
+
+pub const ACT_NONE: u8 = 0;
+pub const ACT_CLOSED: u8 = 1;
+pub const ACT_OPEN_SHEET: u8 = 2;
+pub const ACT_OPEN_EXTERNAL: u8 = 3;
+
+$copy pub struct MatchSpan {
+    pub line: u64,
+    pub col_byte: u64,
+    pub end_byte: u64,
+    pub abs_start: u64,
+    pub abs_end: u64
+}
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+fn fold(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn path_basename(path: &str) -> string {
+    b := path.bytes();
+    mut end := b.len();
+    while end > 1 && (b[end - 1] == 47 || b[end - 1] == 92) { end -= 1; }
+    mut start := end;
+    while start > 0 && b[start - 1] != 47 && b[start - 1] != 92 { start -= 1; }
+    b[start..end].to_text_lossy()
+}
+
+fn path_dirname(path: &str) -> string {
+    b := path.bytes();
+    mut end := b.len();
+    while end > 1 && (b[end - 1] == 47 || b[end - 1] == 92) { end -= 1; }
+    mut start := end;
+    while start > 0 && b[start - 1] != 47 && b[start - 1] != 92 { start -= 1; }
+    if start == 0 { return "".to_string(); }
+    mut dir_end := start;
+    if dir_end > 1 { dir_end -= 1; }
+    b[0..dir_end].to_text_lossy()
+}
+
+// Compute virtualized line start byte offsets for UTF-8 LF-normalized text.
+pub fn index_lines(text: &[u8]) -> []u64 {
+    mut starts := []u64();
+    starts.push(0);
+    for i in text.len() {
+        if text[i] == 10 {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+// Pure scroll target that places 1-based `line_1based` roughly one-third down the viewport.
+pub fn jump_scroll_y(line_1based: u64, total_lines: u64, vis_rows: u64, line_h: i64) -> i64 {
+    if total_lines == 0 || line_1based == 0 { return 0; }
+    idx := (line_1based - 1).min(total_lines - 1);
+    top_row := idx.saturating_sub(vis_rows / 3);
+    max_top := total_lines.saturating_sub(vis_rows.max(1));
+    top_row.min(max_top).i64() * line_h
+}
+
+// Case-insensitive ASCII substring search returning line + byte-offset matches.
+pub fn find_matches(text: &[u8], line_starts: &[u64], query: &[u8]) -> []MatchSpan {
+    mut out := []MatchSpan();
+    if query.len() == 0 || text.len() < query.len() { return out; }
+    qlen := query.len();
+    first_q := fold(query[0]);
+    mut line: u64 = 0;
+    mut i: u64 = 0;
+    limit := text.len() - qlen + 1;
+    while i < limit && out.len() < MAX_MATCHES {
+        while line + 1 < line_starts.len() && line_starts[line + 1] <= i { line += 1; }
+        if fold(text[i]) == first_q {
+            mut ok := true;
+            for j in 1..qlen {
+                if fold(text[i + j]) != fold(query[j]) { ok = false; break; }
+            }
+            if ok {
+                ls := line_starts[line];
+                out.push(MatchSpan { line, col_byte: i - ls, end_byte: (i + qlen) - ls, abs_start: i, abs_end: i + qlen });
+                i += qlen;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn expand_tabs(bytes: &[u8]) -> string {
+    mut has_tab := false;
+    for b in bytes { if b == 9 { has_tab = true; break; } }
+    if !has_tab { return bytes.to_text_lossy(); }
+    mut out := []u8::with_capacity(bytes.len() + 16);
+    for b in bytes {
+        if b == 9 { out.append(b"    "); }
+        else { out.push(b); }
+    }
+    out.to_text_lossy()
+}
+
+fn looks_binary(data: &[u8]) -> bool {
+    scan := data.len().min(8192);
+    for i in scan {
+        if data[i] == 0 { return true; }
+    }
+    !data.is_utf8()
+}
+
+fn detect_crlf(data: &[u8]) -> bool {
+    for i in data.len().min(8192) {
+        if data[i] == 13 && i + 1 < data.len() && data[i + 1] == 10 { return true; }
+    }
+    false
+}
+
+fn detect_tabs(data: &[u8]) -> bool {
+    mut at_start := true;
+    for i in data.len().min(8192) {
+        b := data[i];
+        if at_start && b == 9 { return true; }
+        at_start = b == 10;
+    }
+    false
+}
+
+fn to_crlf(lf: &[u8]) -> []u8 {
+    mut out := []u8::with_capacity(lf.len() + lf.len() / 32);
+    for b in lf {
+        if b == 10 { out.push(13); out.push(10); }
+        else { out.push(b); }
+    }
+    out
+}
+
+fn utf8_boundary(bytes: &[u8], i: u64) -> bool {
+    i == bytes.len() || (i < bytes.len() && (bytes[i] < 128 || bytes[i] >= 192))
+}
+
+pub struct FileViewer {
+    pub open: bool = false,
+    pub path: string = "".to_string(),
+    pub name: string = "".to_string(),
+    pub dir: string = "".to_string(),
+    pub buf: ui_buffer::Buffer,
+    pub line_starts: []u64,
+    saved_hash: []u8,
+    saved_len: u64 = 0,
+    pub dirty: bool = false,
+    crlf: bool = false,
+    uses_tabs: bool = false,
+    pub editing: bool = false,
+    pub hl_start: u64 = 0,
+    pub hl_end: u64 = 0,
+    pending_jump_line: u64 = 0,
+    pub scroll_y: i64 = 0,
+    pub scroll_x: i64 = 0,
+    max_scroll_y: i64 = 0,
+    max_scroll_x: i64 = 0,
+    vis_rows: u64 = 24,
+    viewport_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    gutter_w: i64 = 56,
+    text_x: i64 = 80,
+    mono_w: f64 = 8.4,
+    dragging_sel: bool = false,
+    goal_col_byte: i64 = -1,
+    pub find_open: bool = false,
+    pub find_buf: ui_buffer::Buffer,
+    pub matches: []MatchSpan,
+    pub match_idx: u64 = 0,
+    pub confirm_close: bool = false,
+    confirm_action: u8 = 0,
+    status_msg: string = "".to_string(),
+    status_until_ms: u64 = 0,
+    // Hit rects
+    back_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    sheet_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    find_btn_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    edit_btn_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    save_btn_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    ext_btn_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    find_box_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    find_prev_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    find_next_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    find_close_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    cfm_save_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    cfm_discard_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    cfm_cancel_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+pub fn new() -> FileViewer {
+    mut b := ui_buffer::multiline(MAX_TEXT_BYTES);
+    b.history(true);
+    FileViewer {
+        buf: b,
+        line_starts: [0u64],
+        find_buf: ui_buffer::singleline(256),
+        matches: [],
+        saved_hash: [],
+        ..
+    }
+}
+
+impl FileViewer {
+    pub fn typing_active(&self) -> bool {
+        self.open && (self.find_open || self.editing)
+    }
+
+    pub fn is_dragging(&self) -> bool { self.dragging_sel }
+
+    pub fn cancel_drag(&mut self) { self.dragging_sel = false; }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.editing = false;
+        self.find_open = false;
+        self.confirm_close = false;
+        self.confirm_action = 0;
+        self.dragging_sel = false;
+        self.dirty = false;
+        self.matches.clear();
+        self.buf.clear();
+        self.line_starts = [0u64];
+    }
+
+    fn set_status(&mut self, msg: &str) {
+        self.status_msg = msg.to_string();
+        self.status_until_ms = net_tunnel::now_ms() + 2600;
+    }
+
+    fn sync_after_edit(&mut self) {
+        self.line_starts = index_lines(self.buf.text());
+        t := self.buf.text();
+        self.dirty = t.len() != self.saved_len || t.sha256_digest() != self.saved_hash;
+        if self.find_open && self.find_buf.text().len() > 0 {
+            self.matches = find_matches(self.buf.text(), &self.line_starts, self.find_buf.text());
+            if self.matches.len() == 0 { self.match_idx = 0; }
+            else if self.match_idx >= self.matches.len() { self.match_idx = self.matches.len() - 1; }
+        }
+    }
+
+    // Load raw text bytes directly (used by both open_file and unit tests).
+    pub fn load_bytes(&mut self, path: &str, data: &[u8], line_start: u64, line_end: u64) -> bool {
+        if data.len() > MAX_TEXT_BYTES || looks_binary(data) { return false; }
+        self.close();
+        self.path = path.to_string();
+        self.name = path_basename(path);
+        if self.name.len() == 0 { self.name = path.to_string(); }
+        self.dir = path_dirname(path);
+        self.crlf = detect_crlf(data);
+        self.uses_tabs = detect_tabs(data);
+        self.buf.history(false);
+        if !self.buf.set_text(data) { return false; }
+        self.buf.history(true);
+        self.line_starts = index_lines(self.buf.text());
+        self.saved_len = self.buf.text().len();
+        self.saved_hash = self.buf.text().sha256_digest();
+        self.dirty = false;
+        self.hl_start = line_start;
+        self.hl_end = if line_end >= line_start { line_end } else { line_start };
+        self.pending_jump_line = line_start;
+        self.scroll_y = 0;
+        self.scroll_x = 0;
+        self.goal_col_byte = -1;
+        if line_start > 0 {
+            idx := (line_start - 1).min(self.line_starts.len().saturating_sub(1));
+            self.buf.set_caret(self.line_starts[idx]);
+        } else {
+            self.buf.set_caret(0);
+        }
+        self.open = true;
+        true
+    }
+
+    pub fn open_file(&mut self, path: &str, line_start: u64, line_end: u64) -> bool {
+        mut ok := false;
+        @if target.env == .host {
+            if Ok(data) := fs::read(path.bytes()) {
+                ok = self.load_bytes(path, &data, line_start, line_end);
+            }
+        }
+        @if target.env != .host {
+            _ := path; _ := line_start; _ := line_end;
+        }
+        ok
+    }
+
+    pub fn line_count(&self) -> u64 { self.line_starts.len().max(1) }
+
+    pub fn line_range(&self, row: u64) -> (u64, u64) {
+        if row >= self.line_starts.len() { return (self.buf.text().len(), self.buf.text().len()); }
+        start := self.line_starts[row];
+        mut end := if row + 1 < self.line_starts.len() { self.line_starts[row + 1] } else { self.buf.text().len() };
+        if end > start && self.buf.text()[end - 1] == 10 { end -= 1; }
+        (start, end)
+    }
+
+    // Returns 0-based (line, col_byte) for byte offset `pos`.
+    pub fn pos_to_line_col(&self, pos: u64) -> (u64, u64) {
+        n := self.line_starts.len();
+        if n == 0 { return (0, 0); }
+        mut lo: u64 = 0;
+        mut hi: u64 = n;
+        while lo + 1 < hi {
+            mid := lo + (hi - lo) / 2;
+            if self.line_starts[mid] <= pos { lo = mid; }
+            else { hi = mid; }
+        }
+        (lo, pos.saturating_sub(self.line_starts[lo]))
+    }
+
+    pub fn ensure_line_visible(&mut self, row: u64) {
+        y := row.i64() * LINE_H;
+        vp_h := (self.vis_rows.i64() * LINE_H).max(LINE_H);
+        margin := LINE_H.min(vp_h / 2);
+        if y < self.scroll_y {
+            self.scroll_y = y;
+        } else if y + LINE_H + margin > self.scroll_y + vp_h {
+            self.scroll_y = (y + LINE_H + margin - vp_h).max(0);
+        }
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y.max(self.scroll_y));
+    }
+
+    pub fn save(&mut self) -> bool {
+        if !self.open || self.path.len() == 0 { return false; }
+        mut saved := false;
+        @if target.env == .host {
+            raw := self.buf.text();
+            out := if self.crlf { to_crlf(raw) } else { raw.to_vec() };
+            rc := unsafe { ffi_sys::borg_fs_write_atomic(cstring(self.path.bytes()).cstr(), &out, 0o644) };
+            if rc == 0 {
+                self.saved_len = raw.len();
+                self.saved_hash = raw.sha256_digest();
+                self.dirty = false;
+                self.set_status("Saved");
+                saved = true;
+            } else {
+                self.set_status("Save failed");
+            }
+        }
+        saved
+    }
+
+    fn request_exit(&mut self, action: u8) -> u8 {
+        if self.dirty {
+            self.confirm_close = true;
+            self.confirm_action = action;
+            return ACT_NONE;
+        }
+        if action == ACT_OPEN_SHEET { return ACT_OPEN_SHEET; }
+        self.close();
+        ACT_CLOSED
+    }
+
+    pub fn open_find(&mut self) {
+        self.find_open = true;
+        self.confirm_close = false;
+        if self.find_buf.text().len() > 0 { self.find_buf.select_all(); }
+        self.recompute_find(false);
+    }
+
+    pub fn recompute_find(&mut self, jump: bool) {
+        q := self.find_buf.text();
+        self.matches = find_matches(self.buf.text(), &self.line_starts, q);
+        if self.matches.len() == 0 {
+            self.match_idx = 0;
+            return;
+        }
+        if self.match_idx >= self.matches.len() { self.match_idx = 0; }
+        if jump { self.jump_to_match(self.match_idx); }
+    }
+
+    pub fn find_step(&mut self, back: bool) {
+        if self.matches.len() == 0 { return; }
+        if back {
+            self.match_idx = if self.match_idx == 0 { self.matches.len() - 1 } else { self.match_idx - 1 };
+        } else {
+            self.match_idx = (self.match_idx + 1) % self.matches.len();
+        }
+        self.jump_to_match(self.match_idx);
+    }
+
+    fn jump_to_match(&mut self, idx: u64) {
+        if idx >= self.matches.len() { return; }
+        m := self.matches[idx];
+        self.scroll_y = jump_scroll_y(m.line + 1, self.line_count(), self.vis_rows, LINE_H);
+        if self.editing {
+            self.buf.set_caret(m.abs_start);
+            self.buf.move_to(m.abs_end, true);
+        }
+    }
+
+    fn move_vertical(&mut self, down: bool, extend: bool) {
+        (row, col) := self.pos_to_line_col(self.buf.caret());
+        if self.goal_col_byte < 0 { self.goal_col_byte = col.i64(); }
+        target_row := if down {
+            if row + 1 < self.line_count() { row + 1 } else { row }
+        } else {
+            row.saturating_sub(1)
+        };
+        (ls, le) := self.line_range(target_row);
+        mut off := (ls + self.goal_col_byte.max(0).u64()).min(le);
+        while off > ls && !utf8_boundary(self.buf.text(), off) { off -= 1; }
+        self.buf.move_to(off, extend);
+        self.ensure_line_visible(target_row);
+    }
+
+    fn byte_offset_at_xy(&self, w: &mut ui_window::Window, x: i64, y: i64) -> u64 {
+        rel_y := (y - self.viewport_r.y + self.scroll_y).max(0);
+        row := (rel_y / LINE_H).u64().min(self.line_count().saturating_sub(1));
+        (ls, le) := self.line_range(row);
+        if ls >= le { return ls; }
+        rel_x := (x - self.text_x + self.scroll_x).max(0);
+        line_b := self.buf.text()[ls..le];
+        // Collect UTF-8 char boundary offsets in this line (bounded for huge lines).
+        mut stops := []u64();
+        stops.push(0);
+        mut p: u64 = 0;
+        while p < line_b.len() && stops.len() < 4096 {
+            p += 1;
+            while p < line_b.len() && !utf8_boundary(line_b, p) { p += 1; }
+            stops.push(p);
+        }
+        mut lo: u64 = 0;
+        mut hi: u64 = stops.len() - 1;
+        while lo < hi {
+            mid := lo + (hi - lo + 1) / 2;
+            prefix := expand_tabs(line_b[0..stops[mid]]);
+            pw := w.code_width(&prefix) ?? (prefix.len().f64() * self.mono_w).round().i64();
+            if pw <= rel_x { lo = mid; }
+            else { hi = mid - 1; }
+        }
+        if lo + 1 < stops.len() {
+            p0 := expand_tabs(line_b[0..stops[lo]]);
+            p1 := expand_tabs(line_b[0..stops[lo + 1]]);
+            w0 := w.code_width(&p0) ?? 0;
+            w1 := w.code_width(&p1) ?? w0;
+            if rel_x - w0 > (w1 - w0) / 2 { lo += 1; }
+        }
+        ls + stops[lo]
+    }
+
+    pub fn wheel(&mut self, dy_notches: f64, dx_px: f64, shift: bool) -> bool {
+        if !self.open { return false; }
+        mut changed := false;
+        if shift && dy_notches != 0.0 {
+            next_x := (self.scroll_x + (dy_notches * 48.0).round().i64()).clamp(0, self.max_scroll_x);
+            if next_x != self.scroll_x { self.scroll_x = next_x; changed = true; }
+        } else if dy_notches != 0.0 {
+            next_y := (self.scroll_y + (dy_notches * 60.0).round().i64()).clamp(0, self.max_scroll_y);
+            if next_y != self.scroll_y { self.scroll_y = next_y; changed = true; }
+        }
+        if dx_px != 0.0 {
+            next_x := (self.scroll_x + dx_px.round().i64()).clamp(0, self.max_scroll_x);
+            if next_x != self.scroll_x { self.scroll_x = next_x; changed = true; }
+        }
+        changed
+    }
+
+    pub fn hover(&self, x: i64, y: i64) -> (ui_window::Pointer, u64) {
+        if ui_geometry::contains(self.back_r, x, y) { return (.Hand, 101); }
+        if self.sheet_r.w > 0 && ui_geometry::contains(self.sheet_r, x, y) { return (.Hand, 102); }
+        if ui_geometry::contains(self.find_btn_r, x, y) { return (.Hand, 103); }
+        if ui_geometry::contains(self.edit_btn_r, x, y) { return (.Hand, 104); }
+        if ui_geometry::contains(self.save_btn_r, x, y) { return (.Hand, 105); }
+        if ui_geometry::contains(self.ext_btn_r, x, y) { return (.Hand, 106); }
+        if self.find_open {
+            if ui_geometry::contains(self.find_prev_r, x, y) { return (.Hand, 107); }
+            if ui_geometry::contains(self.find_next_r, x, y) { return (.Hand, 108); }
+            if ui_geometry::contains(self.find_close_r, x, y) { return (.Hand, 109); }
+            if ui_geometry::contains(self.find_box_r, x, y) { return (.Text, 110); }
+        }
+        if self.confirm_close {
+            if ui_geometry::contains(self.cfm_save_r, x, y) { return (.Hand, 111); }
+            if ui_geometry::contains(self.cfm_discard_r, x, y) { return (.Hand, 112); }
+            if ui_geometry::contains(self.cfm_cancel_r, x, y) { return (.Hand, 113); }
+        }
+        if self.editing && ui_geometry::contains(self.viewport_r, x, y) && x >= self.text_x - 8 {
+            return (.Text, 114);
+        }
+        (.Default, 100)
+    }
+
+    pub fn click(&mut self, w: &mut ui_window::Window, x: i64, y: i64, shift: bool) -> u8 {
+        if !self.open { return ACT_NONE; }
+        if ui_geometry::contains(self.back_r, x, y) { return self.request_exit(ACT_CLOSED); }
+        if self.sheet_r.w > 0 && ui_geometry::contains(self.sheet_r, x, y) { return self.request_exit(ACT_OPEN_SHEET); }
+        if ui_geometry::contains(self.find_btn_r, x, y) {
+            if self.find_open { self.find_open = false; } else { self.open_find(); }
+            return ACT_NONE;
+        }
+        if ui_geometry::contains(self.edit_btn_r, x, y) {
+            self.editing = !self.editing;
+            self.find_open = false;
+            self.goal_col_byte = -1;
+            return ACT_NONE;
+        }
+        if ui_geometry::contains(self.save_btn_r, x, y) {
+            _ := self.save();
+            return ACT_NONE;
+        }
+        if ui_geometry::contains(self.ext_btn_r, x, y) {
+            ui_sessions::open_external_file(&self.path);
+            self.set_status("Opened externally");
+            return ACT_OPEN_EXTERNAL;
+        }
+        if self.confirm_close {
+            if ui_geometry::contains(self.cfm_save_r, x, y) {
+                if self.save() {
+                    act := self.confirm_action;
+                    self.confirm_close = false;
+                    if act == ACT_OPEN_SHEET { return ACT_OPEN_SHEET; }
+                    self.close();
+                    return ACT_CLOSED;
+                }
+                return ACT_NONE;
+            }
+            if ui_geometry::contains(self.cfm_discard_r, x, y) {
+                act := self.confirm_action;
+                self.confirm_close = false;
+                if act == ACT_OPEN_SHEET { return ACT_OPEN_SHEET; }
+                self.close();
+                return ACT_CLOSED;
+            }
+            if ui_geometry::contains(self.cfm_cancel_r, x, y) {
+                self.confirm_close = false;
+                return ACT_NONE;
+            }
+        }
+        if self.find_open {
+            if ui_geometry::contains(self.find_prev_r, x, y) { self.find_step(true); return ACT_NONE; }
+            if ui_geometry::contains(self.find_next_r, x, y) { self.find_step(false); return ACT_NONE; }
+            if ui_geometry::contains(self.find_close_r, x, y) { self.find_open = false; return ACT_NONE; }
+            if ui_geometry::contains(self.find_box_r, x, y) { return ACT_NONE; }
+        }
+        if ui_geometry::contains(self.viewport_r, x, y) {
+            if self.editing {
+                self.find_open = false;
+                off := self.byte_offset_at_xy(w, x, y);
+                self.buf.move_to(off, shift);
+                self.goal_col_byte = -1;
+                self.dragging_sel = true;
+            }
+        }
+        ACT_NONE
+    }
+
+    pub fn pointer_move(&mut self, w: &mut ui_window::Window, x: i64, y: i64, buttons: u32) -> bool {
+        if !self.dragging_sel { return false; }
+        if (buttons & 1) == 0 { self.dragging_sel = false; return false; }
+        off := self.byte_offset_at_xy(w, x, y);
+        self.buf.move_to(off, true);
+        true
+    }
+
+    pub fn pointer_up(&mut self) -> bool {
+        if !self.dragging_sel { return false; }
+        self.dragging_sel = false;
+        true
+    }
+
+    pub fn text_input(&mut self, bytes: &[u8]) -> bool {
+        if !self.open || bytes.len() == 0 { return false; }
+        if self.find_open {
+            if self.find_buf.insert(bytes) {
+                self.recompute_find(true);
+                return true;
+            }
+            return false;
+        }
+        if self.editing {
+            self.confirm_close = false;
+            if self.buf.insert(bytes) {
+                self.goal_col_byte = -1;
+                self.sync_after_edit();
+                (r, _) := self.pos_to_line_col(self.buf.caret());
+                self.ensure_line_visible(r);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn key(&mut self, code: u32, mods: u32) -> u8 {
+        if !self.open { return ACT_NONE; }
+        ctrl := (mods & 0xc0) != 0;
+        alt := (mods & 0x300) != 0;
+        shift := (mods & 3) != 0;
+
+        // Global viewer shortcuts
+        if ctrl && !alt && code == 9 { // Ctrl+F
+            self.open_find();
+            return ACT_NONE;
+        }
+        if ctrl && !alt && code == 22 { // Ctrl+S
+            _ := self.save();
+            return ACT_NONE;
+        }
+        if ctrl && !alt && code == 8 { // Ctrl+E toggles edit mode
+            self.editing = !self.editing;
+            self.find_open = false;
+            self.goal_col_byte = -1;
+            return ACT_NONE;
+        }
+        if code == 60 { // F3 / Shift+F3 find next/prev
+            if self.matches.len() > 0 { self.find_step(shift); }
+            return ACT_NONE;
+        }
+
+        if self.confirm_close {
+            if code == 41 { self.confirm_close = false; return ACT_NONE; }
+            if code == 40 {
+                if self.save() {
+                    act := self.confirm_action;
+                    self.confirm_close = false;
+                    if act == ACT_OPEN_SHEET { return ACT_OPEN_SHEET; }
+                    self.close();
+                    return ACT_CLOSED;
+                }
+                return ACT_NONE;
+            }
+            return ACT_NONE;
+        }
+
+        // Find input key handling
+        if self.find_open {
+            if code == 41 { self.find_open = false; return ACT_NONE; }
+            if code == 40 { self.find_step(shift); return ACT_NONE; }
+            if code == 42 || code == 76 {
+                if ctrl || alt { self.find_buf.delete_word(code == 76); }
+                else { self.find_buf.delete(&[], code == 76); }
+                self.recompute_find(true);
+                return ACT_NONE;
+            }
+            if code == 79 || code == 80 {
+                if ctrl || alt { self.find_buf.step_word(code == 79, shift); }
+                else { self.find_buf.step(&[], code == 79, shift); }
+                return ACT_NONE;
+            }
+            if code == 74 || code == 77 { self.find_buf.move_edge(code == 77, shift); return ACT_NONE; }
+            if ctrl && code == 4 { self.find_buf.select_all(); return ACT_NONE; }
+            if ctrl && code == 6 { _ := ui_window::clone(self.find_buf.selected()); return ACT_NONE; }
+            if ctrl && code == 25 {
+                clip := ui_window::copied();
+                if clip.len() > 0 && self.find_buf.insert(&clip) { self.recompute_find(true); }
+                return ACT_NONE;
+            }
+            return ACT_NONE;
+        }
+
+        if code == 41 { // Esc
+            if self.editing && !self.dirty {
+                self.editing = false;
+                return ACT_NONE;
+            }
+            return self.request_exit(ACT_CLOSED);
+        }
+
+        // Edit mode key handling
+        if self.editing {
+            if code == 40 {
+                if self.buf.insert(b"\n") {
+                    self.goal_col_byte = -1;
+                    self.sync_after_edit();
+                    (r, _) := self.pos_to_line_col(self.buf.caret());
+                    self.ensure_line_visible(r);
+                }
+                return ACT_NONE;
+            }
+            if code == 43 { // Tab
+                ins := if self.uses_tabs { b"\t" } else { b"    " };
+                if self.buf.insert(ins) {
+                    self.goal_col_byte = -1;
+                    self.sync_after_edit();
+                }
+                return ACT_NONE;
+            }
+            if code == 81 || code == 82 {
+                self.move_vertical(code == 81, shift);
+                return ACT_NONE;
+            }
+            if code == 79 || code == 80 {
+                self.goal_col_byte = -1;
+                if ctrl || alt { self.buf.step_word(code == 79, shift); }
+                else { self.buf.step(&[], code == 79, shift); }
+                (r, _) := self.pos_to_line_col(self.buf.caret());
+                self.ensure_line_visible(r);
+                return ACT_NONE;
+            }
+            if code == 74 || code == 77 {
+                self.goal_col_byte = -1;
+                if ctrl {
+                    self.buf.move_edge(code == 77, shift);
+                } else {
+                    (row, _) := self.pos_to_line_col(self.buf.caret());
+                    (ls, le) := self.line_range(row);
+                    self.buf.move_to(if code == 77 { le } else { ls }, shift);
+                }
+                (r, _) := self.pos_to_line_col(self.buf.caret());
+                self.ensure_line_visible(r);
+                return ACT_NONE;
+            }
+            if code == 75 || code == 78 { // PgUp / PgDn
+                step := self.vis_rows.saturating_sub(2).max(1);
+                (row, col) := self.pos_to_line_col(self.buf.caret());
+                target := if code == 78 { (row + step).min(self.line_count().saturating_sub(1)) } else { row.saturating_sub(step) };
+                (ls, le) := self.line_range(target);
+                mut off := (ls + col).min(le);
+                while off > ls && !utf8_boundary(self.buf.text(), off) { off -= 1; }
+                self.buf.move_to(off, shift);
+                self.ensure_line_visible(target);
+                return ACT_NONE;
+            }
+            if code == 42 || code == 76 {
+                self.goal_col_byte = -1;
+                if ctrl || alt { self.buf.delete_word(code == 76); }
+                else { self.buf.delete(&[], code == 76); }
+                self.sync_after_edit();
+                (r, _) := self.pos_to_line_col(self.buf.caret());
+                self.ensure_line_visible(r);
+                return ACT_NONE;
+            }
+            if ctrl && !alt {
+                if code == 29 && !shift {
+                    if self.buf.undo() { self.sync_after_edit(); }
+                    return ACT_NONE;
+                }
+                if code == 28 || (code == 29 && shift) {
+                    if self.buf.redo() { self.sync_after_edit(); }
+                    return ACT_NONE;
+                }
+                if code == 4 { self.buf.select_all(); return ACT_NONE; }
+                if code == 6 || code == 27 {
+                    sel := self.buf.selected();
+                    if sel.len() > 0 && ui_window::clone(sel) && code == 27 {
+                        self.buf.delete(&[], true);
+                        self.sync_after_edit();
+                    }
+                    return ACT_NONE;
+                }
+                if code == 25 {
+                    clip := ui_window::copied();
+                    if clip.len() > 0 && self.buf.insert(&clip) {
+                        self.sync_after_edit();
+                        (r, _) := self.pos_to_line_col(self.buf.caret());
+                        self.ensure_line_visible(r);
+                    }
+                    return ACT_NONE;
+                }
+            }
+            return ACT_NONE;
+        }
+
+        // View mode navigation keys
+        if ctrl && code == 6 {
+            if self.hl_start > 0 {
+                r0 := (self.hl_start - 1).min(self.line_count().saturating_sub(1));
+                r1 := (self.hl_end.max(self.hl_start) - 1).min(self.line_count().saturating_sub(1));
+                (s0, _) := self.line_range(r0);
+                (_, e1) := self.line_range(r1);
+                if ui_window::clone(self.buf.text()[s0..e1]) { self.set_status("Copied highlighted lines"); }
+            } else if ui_window::clone(self.buf.text()) {
+                self.set_status("Copied file");
+            }
+            return ACT_NONE;
+        }
+        if code == 81 || code == 13 { self.scroll_y = (self.scroll_y + LINE_H * 3).clamp(0, self.max_scroll_y); }
+        else if code == 82 || code == 14 { self.scroll_y = (self.scroll_y - LINE_H * 3).clamp(0, self.max_scroll_y); }
+        else if code == 78 || code == 44 { self.scroll_y = (self.scroll_y + (self.vis_rows.i64() - 2).max(1) * LINE_H).clamp(0, self.max_scroll_y); }
+        else if code == 75 { self.scroll_y = (self.scroll_y - (self.vis_rows.i64() - 2).max(1) * LINE_H).clamp(0, self.max_scroll_y); }
+        else if code == 74 { self.scroll_y = 0; self.scroll_x = 0; }
+        else if code == 77 { self.scroll_y = self.max_scroll_y; }
+        else if code == 79 { self.scroll_x = (self.scroll_x + 64).clamp(0, self.max_scroll_x); }
+        else if code == 80 { self.scroll_x = (self.scroll_x - 64).clamp(0, self.max_scroll_x); }
+        ACT_NONE
+    }
+
+    fn draw_pill(&self, w: &mut ui_window::Window, r: ui_geometry::Rect, label: &str, accent: bool, active: bool, px: f64, py: f64) {
+        hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+        if accent {
+            w.pill(r, 0xf27d24, if hov { 0.34 } else { 0.22 }, 0xdc6418, if hov { 0.22 } else { 0.14 }, 0xffb870, if hov { 0.72 } else { 0.48 });
+        } else {
+            w.pill(r, 0xffffff, if hov { 0.16 } else if active { 0.11 } else { 0.05 },
+                0xffffff, if hov { 0.10 } else if active { 0.07 } else { 0.03 },
+                0xffffff, if hov { 0.32 } else if active { 0.24 } else { 0.14 });
+        }
+        lw := w.label_width(label, 13.0, 540.0) ?? 36;
+        col: u32 = if accent { if hov { 0xffffff } else { 0xffdec0 } } else if hov || active { 0xfaf4f1 } else { 0xcac0c4 };
+        w.label(r.x + (r.w - lw) / 2, r.y + 20, r.w - 8, label, col, 13.0, 540.0);
+        w.describe(.Button, label, "", active, r.x, r.y, r.w, r.h);
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window) {
+        if !self.open { return; }
+        w.begin(&f"Borg — {self.name}");
+        w.set_layer(0);
+        w.fill(rect(0, 0, w.width + 1, w.height + 1), 0x110e10);
+
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        hdr_r := rect(16, 10, (w.width - 32).max(260), HDR_H);
+        w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if has_ptr && py <= 68.0 { 0.28 } else { 0.0 });
+
+        w.set_layer(1);
+        self.back_r = rect(24, 18, 78, 30);
+        self.draw_pill(w, self.back_r, "‹  Back", true, false, px, py);
+
+        // Right-side header action pills
+        mut rx := hdr_r.x + hdr_r.w - 9;
+        ext_w: i64 = 34;
+        rx -= ext_w;
+        self.ext_btn_r = rect(rx, 18, ext_w, 30);
+        self.draw_pill(w, self.ext_btn_r, "↗", false, false, px, py);
+
+        save_lbl := "Save";
+        save_w := (w.label_width(save_lbl, 13.0, 540.0) ?? 32) + 22;
+        rx -= save_w + 6;
+        self.save_btn_r = rect(rx, 18, save_w, 30);
+        self.draw_pill(w, self.save_btn_r, save_lbl, self.dirty, false, px, py);
+
+        edit_lbl := if self.editing { "Editing" } else { "Edit" };
+        edit_w := (w.label_width(edit_lbl, 13.0, 540.0) ?? 34) + 22;
+        rx -= edit_w + 6;
+        self.edit_btn_r = rect(rx, 18, edit_w, 30);
+        self.draw_pill(w, self.edit_btn_r, edit_lbl, false, self.editing, px, py);
+
+        find_lbl := "Find";
+        find_w := (w.label_width(find_lbl, 13.0, 540.0) ?? 30) + 22;
+        rx -= find_w + 6;
+        self.find_btn_r = rect(rx, 18, find_w, 30);
+        self.draw_pill(w, self.find_btn_r, find_lbl, false, self.find_open, px, py);
+
+        self.sheet_r = rect(0, 0, 0, 0);
+        if ui_sheet::is_sheet_path(&self.path) {
+            sw := (w.label_width("Table", 13.0, 540.0) ?? 36) + 22;
+            rx -= sw + 6;
+            self.sheet_r = rect(rx, 18, sw, 30);
+            self.draw_pill(w, self.sheet_r, "Table", false, false, px, py);
+        }
+
+        // Title + dirty dot + parent dir
+        title_x := self.back_r.x + self.back_r.w + 14;
+        title_avail := (rx - title_x - 14).max(60);
+        title_txt := if self.dirty { f"• {self.name}" } else { self.name.to_string() };
+        tw := w.label_width(&title_txt, 14.5, 580.0) ?? 80;
+        title_el := ui_window::ellipsis(w, &title_txt, title_avail, 14.5, 580.0);
+        w.label(title_x, 38, title_avail, &title_el, if self.dirty { 0xffd0a0 } else { 0xf2e9e7 }, 14.5, 580.0);
+        if self.dir.len() > 0 && tw + 24 < title_avail {
+            dir_x := title_x + tw + 12;
+            dir_w := title_avail - tw - 12;
+            dir_el := ui_window::ellipsis(w, &self.dir, dir_w, 12.5, 420.0);
+            w.label(dir_x, 38, dir_w, &dir_el, 0x8f8388, 12.5, 420.0);
+        }
+
+        // Optional sub-bar: Unsaved-changes confirm OR Find bar
+        mut body_top: i64 = 64;
+        self.cfm_save_r = rect(0, 0, 0, 0);
+        self.cfm_discard_r = rect(0, 0, 0, 0);
+        self.cfm_cancel_r = rect(0, 0, 0, 0);
+        self.find_box_r = rect(0, 0, 0, 0);
+        self.find_prev_r = rect(0, 0, 0, 0);
+        self.find_next_r = rect(0, 0, 0, 0);
+        self.find_close_r = rect(0, 0, 0, 0);
+
+        if self.confirm_close {
+            bar := rect(16, body_top, (w.width - 32).max(260), BAR_H);
+            w.card(bar, 12.0, 2.0, 1.0, 0x2b1d15, 0.96, 0x221610, 0.96, 0xf0ad32, 0.55);
+            w.label(bar.x + 14, bar.y + 23, (bar.w - 300).max(80), "Unsaved changes — save before leaving?", 0xf7d08a, 13.5, 540.0);
+            mut bx := bar.x + bar.w - 8;
+            cw: i64 = 68; bx -= cw; self.cfm_cancel_r = rect(bx, bar.y + 3, cw, 30);
+            self.draw_pill(w, self.cfm_cancel_r, "Cancel", false, false, px, py);
+            dw: i64 = 74; bx -= dw + 6; self.cfm_discard_r = rect(bx, bar.y + 3, dw, 30);
+            hov_d := has_ptr && ui_geometry::contains(self.cfm_discard_r, px.i64(), py.i64());
+            w.pill(self.cfm_discard_r, 0xe5384f, if hov_d { 0.34 } else { 0.22 }, 0xb8243a, if hov_d { 0.22 } else { 0.14 }, 0xff7b88, if hov_d { 0.72 } else { 0.45 });
+            dlw := w.label_width("Discard", 13.0, 540.0) ?? 46;
+            w.label(self.cfm_discard_r.x + (dw - dlw) / 2, self.cfm_discard_r.y + 20, dw, "Discard", 0xffdce0, 13.0, 540.0);
+            sw: i64 = 104; bx -= sw + 6; self.cfm_save_r = rect(bx, bar.y + 3, sw, 30);
+            self.draw_pill(w, self.cfm_save_r, "Save & Close", true, false, px, py);
+            body_top += BAR_H + 8;
+        } else if self.find_open {
+            bar := rect(16, body_top, (w.width - 32).max(260), BAR_H);
+            w.card(bar, 12.0, 2.0, 1.0, 0x1b1518, 0.96, 0x161114, 0.96, 0x45353c, 0.75);
+            mut bx := bar.x + bar.w - 8;
+            bx -= 28; self.find_close_r = rect(bx, bar.y + 3, 28, 30);
+            self.draw_pill(w, self.find_close_r, "×", false, false, px, py);
+            bx -= 32; self.find_next_r = rect(bx, bar.y + 3, 28, 30);
+            self.draw_pill(w, self.find_next_r, "›", false, false, px, py);
+            bx -= 32; self.find_prev_r = rect(bx, bar.y + 3, 28, 30);
+            self.draw_pill(w, self.find_prev_r, "‹", false, false, px, py);
+            cnt_txt := if self.find_buf.text().len() == 0 { "".to_string() }
+                else if self.matches.len() == 0 { "No matches".to_string() }
+                else { f"{self.match_idx + 1} / {self.matches.len()}" };
+            cnt_w := if cnt_txt.len() == 0 { 0.i64() } else { (w.label_width_tabular(&cnt_txt, 12.5, 500.0) ?? 64) + 16 };
+            if cnt_w > 0 {
+                bx -= cnt_w;
+                w.label_tabular(bx + 6, bar.y + 22, cnt_w, &cnt_txt, if self.matches.len() == 0 { 0xe58690 } else { 0xb8aeb2 }, 12.5, 500.0);
+            }
+            box_w := (bx - bar.x - 16).max(120);
+            self.find_box_r = rect(bar.x + 8, bar.y + 4, box_w, 28);
+            w.card(self.find_box_r, 8.0, 2.0, 1.0, 0x120e10, 0.98, 0x120e10, 0.98, 0xf27d24, 0.55);
+            q_str := self.find_buf.text().to_text_lossy();
+            if q_str.len() == 0 {
+                w.label(self.find_box_r.x + 10, self.find_box_r.y + 19, box_w - 20, "Find in file… (Enter next, Shift+Enter prev)", 0x766a70, 13.0, 420.0);
+                w.fill(rect(self.find_box_r.x + 10, self.find_box_r.y + 6, 2, 16), 0xf27d24);
+                w.input_area(self.find_box_r.x + 10, self.find_box_r.y + 6, box_w - 20, 0);
+            } else {
+                w.clip_rect(rect(self.find_box_r.x + 6, self.find_box_r.y + 2, box_w - 12, 24));
+                w.label(self.find_box_r.x + 10, self.find_box_r.y + 19, box_w - 16, &q_str, 0xf2e9e7, 13.0, 460.0);
+                prefix := self.find_buf.text()[0..self.find_buf.caret()].to_text_lossy();
+                cx := w.label_width(&prefix, 13.0, 460.0) ?? 0;
+                w.fill(rect(self.find_box_r.x + 10 + cx, self.find_box_r.y + 6, 2, 16), 0xf27d24);
+                w.unclip();
+                w.input_area(self.find_box_r.x + 10, self.find_box_r.y + 6, box_w - 20, cx);
+            }
+            body_top += BAR_H + 8;
+        }
+
+        // Main code viewport
+        vp := rect(16, body_top, (w.width - 32).max(260), (w.height - body_top - FOOT_H - 6).max(80));
+        self.viewport_r = vp;
+        w.card(vp, 12.0, 2.0, 1.0, 0x161215, 1.0, 0x131013, 1.0, 0x33272d, 0.85);
+
+        self.mono_w = (w.code_width("MMMMMMMMMM") ?? 84).f64() / 10.0;
+        total := self.line_count();
+        digits := f"{total}".len().i64().max(3);
+        self.gutter_w = (digits * self.mono_w.ceil().i64() + 24).max(48);
+        self.text_x = vp.x + self.gutter_w + 14;
+        self.vis_rows = ((vp.h - 12).max(LINE_H) / LINE_H).u64().max(1);
+        content_h := total.i64() * LINE_H + 16;
+        self.max_scroll_y = (content_h - vp.h).max(0);
+
+        if self.pending_jump_line > 0 {
+            self.scroll_y = jump_scroll_y(self.pending_jump_line, total, self.vis_rows, LINE_H).clamp(0, self.max_scroll_y);
+            self.pending_jump_line = 0;
+        }
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y);
+
+        // Gutter background + divider
+        w.clip_rect(rect(vp.x + 1, vp.y + 1, vp.w - 2, vp.h - 2));
+        w.fill(rect(vp.x + 1, vp.y + 1, self.gutter_w, vp.h - 2), 0x1a1518);
+        w.fill(rect(vp.x + self.gutter_w, vp.y + 1, 1, vp.h - 2), 0x2c2227);
+
+        first_row := (self.scroll_y / LINE_H).max(0).u64();
+        last_row := (first_row + self.vis_rows + 2).min(total);
+        sel_lo := self.buf.anchor().min(self.buf.caret());
+        sel_hi := self.buf.anchor().max(self.buf.caret());
+        (caret_row, caret_col) := self.pos_to_line_col(self.buf.caret());
+
+        mut max_line_px: i64 = 0;
+        text_clip_w := (vp.x + vp.w - 10 - self.text_x).max(40);
+
+        // Pre-locate first match index >= first_row (only highlighted while Find bar is open)
+        mut m_scan: u64 = 0;
+        if self.find_open && self.matches.len() > 0 {
+            mut lo: u64 = 0;
+            mut hi: u64 = self.matches.len();
+            while lo < hi {
+                mid := lo + (hi - lo) / 2;
+                if self.matches[mid].line < first_row { lo = mid + 1; } else { hi = mid; }
+            }
+            m_scan = lo;
+        }
+
+        for row in first_row..last_row {
+            ry := vp.y + 6 + row.i64() * LINE_H - self.scroll_y;
+            lnum := row + 1;
+
+            // Highlight anchor line range (#L123-L145) or active caret line in edit mode
+            is_hl := self.hl_start > 0 && lnum >= self.hl_start && lnum <= self.hl_end;
+            is_cur := self.editing && row == caret_row;
+            if is_hl {
+                w.fill_alpha(rect(vp.x + 1, ry, vp.w - 2, LINE_H), 0xf27d24, 0.14);
+                w.fill(rect(vp.x + 1, ry, 3, LINE_H), 0xf27d24);
+            } else if is_cur {
+                w.fill_alpha(rect(vp.x + self.gutter_w + 1, ry, vp.w - self.gutter_w - 2, LINE_H), 0xffffff, 0.045);
+            }
+
+            // Right-aligned gutter line number
+            ln_str := f"{lnum}";
+            ln_w := w.label_width_tabular(&ln_str, 12.5, 450.0) ?? 24;
+            ln_col: u32 = if is_hl { 0xffb870 } else if is_cur { 0xd8ced2 } else { 0x6f6369 };
+            w.label_tabular(vp.x + self.gutter_w - ln_w - 10, ry + 15, self.gutter_w - 10, &ln_str, ln_col, 12.5, 450.0);
+
+            (ls, le) := self.line_range(row);
+            line_b := self.buf.text()[ls..le];
+            vis_str := expand_tabs(line_b);
+            est_w := (vis_str.len().f64() * self.mono_w).ceil().i64();
+            if est_w > max_line_px { max_line_px = est_w; }
+
+            w.clip_rect(rect(self.text_x - 2, vp.y + 1, text_clip_w + 4, vp.h - 2));
+
+            // Selection highlight on this line (edit mode)
+            if self.editing && sel_hi > sel_lo && sel_hi > ls && sel_lo <= le {
+                s_start := if sel_lo > ls { sel_lo - ls } else { 0 };
+                s_end := if sel_hi < le { sel_hi - ls } else { le - ls };
+                x0 := if s_start == 0 { 0.i64() } else { w.code_width(&expand_tabs(line_b[0..s_start])) ?? 0 };
+                x1 := if s_end == 0 { 0.i64() } else { w.code_width(&expand_tabs(line_b[0..s_end])) ?? x0 };
+                sw := (x1 - x0).max(if sel_hi > le { 8 } else { 2 });
+                w.fill_alpha(rect(self.text_x - self.scroll_x + x0, ry + 1, sw, LINE_H - 2), 0xf27d24, 0.32);
+            }
+
+            // Search match highlights on this line
+            while self.find_open && m_scan < self.matches.len() && self.matches[m_scan].line == row {
+                m := self.matches[m_scan];
+                c0 := m.col_byte.min(line_b.len());
+                c1 := m.end_byte.min(line_b.len());
+                mx0 := if c0 == 0 { 0.i64() } else { w.code_width(&expand_tabs(line_b[0..c0])) ?? 0 };
+                mx1 := if c1 == 0 { 0.i64() } else { w.code_width(&expand_tabs(line_b[0..c1])) ?? mx0 };
+                active_m := m_scan == self.match_idx;
+                w.fill_alpha(rect(self.text_x - self.scroll_x + mx0, ry + 1, (mx1 - mx0).max(6), LINE_H - 2),
+                    if active_m { 0xf27d24 } else { 0xf0ad32 }, if active_m { 0.48 } else { 0.22 });
+                m_scan += 1;
+            }
+
+            // Code line text (slice safely for ultra-long single lines)
+            if vis_str.len() > 0 {
+                draw_txt := if vis_str.len() > 2048 {
+                    mut cut: u64 = 2048;
+                    while cut > 0 && !utf8_boundary(vis_str.bytes(), cut) { cut -= 1; }
+                    vis_str.bytes()[0..cut].to_text_lossy()
+                } else { vis_str };
+                _ := w.code(self.text_x - self.scroll_x, ry + 15, text_clip_w + self.scroll_x + 256, &draw_txt, 0xe8e0df);
+            }
+
+            // Caret in edit mode
+            if self.editing && !self.find_open && row == caret_row {
+                c_b := caret_col.min(line_b.len());
+                cx := if c_b == 0 { 0.i64() } else { w.code_width(&expand_tabs(line_b[0..c_b])) ?? 0 };
+                w.fill(rect(self.text_x - self.scroll_x + cx, ry + 2, 2, LINE_H - 4), 0xf27d24);
+                w.input_area(self.text_x - self.scroll_x, ry + 2, text_clip_w, cx);
+            }
+
+            w.clip_rect(rect(vp.x + 1, vp.y + 1, vp.w - 2, vp.h - 2));
+        }
+
+        self.max_scroll_x = (max_line_px + 64 - text_clip_w).max(0);
+        self.scroll_x = self.scroll_x.clamp(0, self.max_scroll_x);
+
+        // Minimal vertical scrollbar
+        if self.max_scroll_y > 0 {
+            track_h := (vp.h - 12).max(24);
+            thumb_h := ((vp.h.f64() / content_h.f64()) * track_h.f64()).round().i64().clamp(28, track_h);
+            frac := self.scroll_y.f64() / self.max_scroll_y.f64();
+            ty := vp.y + 6 + (frac * (track_h - thumb_h).f64()).round().i64();
+            w.pill(rect(vp.x + vp.w - 8, ty, 5, thumb_h), 0xffffff, 0.22, 0xffffff, 0.18, 0xffffff, 0.0);
+        }
+        w.unclip();
+
+        // Bottom status strip
+        fy := w.height - 10;
+        eol := if self.crlf { "CRLF" } else { "LF" };
+        mode_s := if self.editing { "EDIT" } else { "VIEW" };
+        left_st := f"Ln {caret_row + 1}, Col {caret_col + 1}   ·   {total} lines   ·   UTF-8   ·   {eol}   ·   {mode_s}";
+        w.label_tabular(20, fy, (w.width / 2).max(200), &left_st, 0x9b9095, 12.0, 460.0);
+
+        now := net_tunnel::now_ms();
+        right_st := if self.status_msg.len() > 0 && now < self.status_until_ms {
+            self.status_msg.to_string()
+        } else if self.editing {
+            "Ctrl+S Save   ·   Ctrl+Z Undo   ·   Ctrl+F Find   ·   Ctrl+E View   ·   Esc Back".to_string()
+        } else {
+            "Ctrl+F Find   ·   Ctrl+E Edit   ·   Ctrl+C Copy   ·   Esc Back".to_string()
+        };
+        rw := w.label_width(&right_st, 12.0, 460.0) ?? 260;
+        rcol: u32 = if self.status_msg.len() > 0 && now < self.status_until_ms { 0x9fcb67 } else { 0x867b80 };
+        w.label((w.width - rw - 20).max(220), fy, rw + 8, &right_st, rcol, 12.0, 460.0);
+        w.present();
+    }
+}

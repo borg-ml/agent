@@ -15,6 +15,9 @@ use ui_geometry;
 use ui_goal;
 use ui_team;
 use ui_accounts;
+use ui_file;
+use ui_sheet;
+use fs;
 
 fn assert_true(cond: bool, msg: &str) {
     if !cond {
@@ -445,6 +448,9 @@ fn main() {
     test_alert_policy_and_suppression();
     test_ui_alert_state_and_global_prefs();
     test_status_strip_spacing_layout();
+    test_image_viewer_zoom_pan_and_1to1();
+    test_file_viewer_url_jump_search_edit_and_save();
+    test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit();
     println("ui_regressions_test: all passed");
 }
 
@@ -595,4 +601,229 @@ fn test_markdown_link_parsing_and_file_url_decode() {
     assert_true(ui_sessions::decode_file_url("file://localhost/tmp/my%20file.txt?x=1") == "/tmp/my file.txt", "decode_file_url strips localhost, query, and decodes %20");
     assert_true(ui_sessions::decode_file_url("https://example.com") == "", "decode_file_url rejects non-file URLs");
     println("  ok test_markdown_link_parsing_and_file_url_decode");
+}
+
+
+fn test_image_viewer_zoom_pan_and_1to1() {
+    // 1. Cursor-anchored zoom invariant: image point under (px, py) stays fixed across zoom transitions.
+    win_w := 1200.0;
+    win_h := 800.0;
+    fit_w := 900.0;
+    fit_h := 600.0;
+    px := 360.0;
+    py := 260.0;
+    (x1, y1) := ui_images::lens_about(1.0, 0.0, 0.0, win_w, win_h, 2.5, px, py);
+    // Relative image coordinates before & after zoom must match.
+    u_before := (px - win_w / 2.0 - 0.0) / 1.0;
+    v_before := (py - win_h / 2.0 - 0.0) / 1.0;
+    u_after := (px - win_w / 2.0 - x1) / 2.5;
+    v_after := (py - win_h / 2.0 - y1) / 2.5;
+    assert_true((u_before - u_after).abs() < 0.0001 && (v_before - v_after).abs() < 0.0001, "lens_about preserves cursor-anchored image point on 1x->2.5x");
+
+    (x2, y2) := ui_images::lens_about(2.5, x1, y1, win_w, win_h, 6.0, px, py);
+    u_after2 := (px - win_w / 2.0 - x2) / 6.0;
+    v_after2 := (py - win_h / 2.0 - y2) / 6.0;
+    assert_true((u_before - u_after2).abs() < 0.0001 && (v_before - v_after2).abs() < 0.0001, "lens_about composes cleanly on 2.5x->6x");
+
+    // 2. Pan clamping leaves zero void border.
+    (hx0, hy0) := ui_images::lens_held_in(1.0, 150.0, -90.0, win_w, win_h, fit_w, fit_h);
+    assert_true(hx0 == 0.0 && hy0 == 0.0, "at 1x fit smaller than window, pan clamps to origin");
+    // At 2.0x: fit_w*2 = 1800 -> max_x = (1800-1200)/2 = 300; fit_h*2 = 1200 -> max_y = (1200-800)/2 = 200.
+    (hx1, hy1) := ui_images::lens_held_in(2.0, 999.0, -999.0, win_w, win_h, fit_w, fit_h);
+    assert_true((hx1 - 300.0).abs() < 0.001 && (hy1 + 200.0).abs() < 0.001, "pan clamps cleanly to edge without void border");
+
+    // 3. 1:1 actual-pixel zoom calculation (scale 1.0, HiDPI 2.0, small image, huge image cap).
+    z_1x := ui_images::actual_pixel_zoom(2400, 1600, 1200.0, 800.0, 1.0);
+    assert_true((z_1x - 2.0).abs() < 0.001, "2400x1600 fitted at 1200x800 @1x -> 1:1 zoom = 2.0");
+    z_2x := ui_images::actual_pixel_zoom(2400, 1600, 600.0, 400.0, 2.0);
+    assert_true((z_2x - 2.0).abs() < 0.001, "2400x1600 fitted at 600x400 @2x HiDPI -> 1:1 zoom = 2.0");
+    z_small := ui_images::actual_pixel_zoom(400, 300, 800.0, 600.0, 1.0);
+    assert_true(z_small == 1.0, "small image <= fitted dims returns 1.0");
+    z_huge := ui_images::actual_pixel_zoom(40000, 30000, 800.0, 600.0, 1.0);
+    assert_true(z_huge == ui_images::ZOOM_MAX, "huge image clamps to ZOOM_MAX");
+
+    // 4. Wheel zoom target monotonicity, snap-to-fit, and bounds.
+    w_up := ui_images::wheel_zoom_target(1.0, 1.0);
+    assert_true(w_up > 1.15 && w_up < 1.25, "1 notch scroll up zooms in smoothly");
+    w_down := ui_images::wheel_zoom_target(1.04, -1.0);
+    assert_true(w_down == 1.0, "scroll down near 1.0x snaps cleanly to fit");
+    w_cap := ui_images::wheel_zoom_target(15.5, 5.0);
+    assert_true(w_cap == ui_images::ZOOM_MAX, "scroll up clamps to ZOOM_MAX");
+
+    // 5. Screen rect & image extension classifier.
+    sr := ui_images::image_screen_rect(1200.0, 800.0, 900.0, 600.0, 1.0, 0.0, 0.0);
+    assert_true(sr.x == 150 && sr.y == 100 && sr.w == 900 && sr.h == 600, "fitted image screen rect centered accurately");
+    assert_true(ui_images::is_image_path("/tmp/foo.PNG") && ui_images::is_image_path("a.webp") && !ui_images::is_image_path("a.csv"), "image extension classifier works");
+    println("  ok test_image_viewer_zoom_pan_and_1to1");
+}
+
+fn test_file_viewer_url_jump_search_edit_and_save() {
+    // 1. parse_file_url anchor parsing (#L123, #L123-L145, #L123-145, %20)
+    (p1, s1, e1) := ui_sessions::parse_file_url("file:///tmp/my%20code.grl#L42-L58");
+    assert_true(p1 == "/tmp/my code.grl" && s1 == 42 && e1 == 58, "parse_file_url extracts path and #L42-L58");
+    (p2, s2, e2) := ui_sessions::parse_file_url("file:///tmp/a.rs#L17");
+    assert_true(p2 == "/tmp/a.rs" && s2 == 17 && e2 == 17, "parse_file_url extracts single #L17");
+    (p3, s3, e3) := ui_sessions::parse_file_url("file:///tmp/a.rs#L10-20");
+    assert_true(p3 == "/tmp/a.rs" && s3 == 10 && e3 == 20, "parse_file_url extracts #L10-20");
+    (p4, s4, e4) := ui_sessions::parse_file_url("https://example.com/#L10");
+    assert_true(p4 == "" && s4 == 0 && e4 == 0, "parse_file_url rejects non-file URLs");
+
+    // 2. Binary rejection + CRLF text load + line indexing + jump scroll
+    mut fv := ui_file::new();
+    assert_true(!fv.load_bytes("/tmp/bin.dat", b"abc\x00def", 0, 0), "binary NUL file rejected by text viewer");
+
+    mut sample := []u8();
+    for i in 1..101 {
+        sample.append(f"line {i}: alpha beta\r\n".bytes());
+    }
+    tmp_path := "/tmp/borg_ui_file_regression_test.txt";
+    assert_true(fv.load_bytes(tmp_path, &sample, 50, 55), "CRLF file loads cleanly");
+    assert_true(fv.open && !fv.dirty && fv.hl_start == 50 && fv.hl_end == 55, "line anchor preserved and initial state clean");
+    assert_true(fv.line_count() == 101, "100 lines plus trailing newline indexed as 101 lines");
+
+    // Jump scroll puts line 50 near top-third of 30-row viewport -> top row = 49 - 10 = 39
+    jy := ui_file::jump_scroll_y(50, 101, 30, ui_file::LINE_H);
+    assert_true(jy == 39 * ui_file::LINE_H, "jump_scroll_y centers target line ~1/3 down viewport");
+
+    // 3. In-file find (Ctrl+F, case-insensitive, next/prev wraparound)
+    fv.open_find();
+    assert_true(fv.text_input(b"LINE 5"), "find input accepted");
+    // Matches: "line 5:", "line 50:" .. "line 59:" = 11 matches
+    assert_true(fv.matches.len() == 11, "case-insensitive find located all 11 matches");
+    assert_true(fv.match_idx == 0, "starts at match 0");
+    fv.find_step(true);
+    assert_true(fv.match_idx == 10, "prev match wraps to last match");
+    fv.find_step(false);
+    assert_true(fv.match_idx == 0, "next match wraps back to first match");
+    _ := fv.key(41, 0); // Esc closes find bar
+    assert_true(!fv.find_open && fv.open, "Esc closes find bar without closing file");
+
+    // 4. Edit mode, dirty tracking, Undo back to clean, unsaved guard, atomic save preserving CRLF
+    _ := fv.key(8, 0x40); // Ctrl+E toggles edit mode
+    assert_true(fv.editing, "Ctrl+E enables edit mode");
+    fv.buf.set_caret(0);
+    assert_true(fv.text_input(b"// header\n"), "edit insert succeeds");
+    assert_true(fv.dirty, "edit marks file dirty");
+    assert_true(fv.line_count() == 102, "line index updates after insert");
+
+    _ := fv.key(29, 0x40); // Ctrl+Z undo
+    assert_true(!fv.dirty, "undo back to saved content clears dirty flag via hash check");
+
+    assert_true(fv.text_input(b"// saved\n"), "re-edit succeeds");
+    assert_true(fv.dirty, "re-edit marks dirty");
+    act_esc := fv.key(41, 0); // Esc while dirty triggers unsaved-changes guard
+    assert_true(act_esc == ui_file::ACT_NONE && fv.confirm_close && fv.open, "unsaved guard prevents silent discard");
+    _ := fv.key(41, 0); // Esc cancels confirm
+    assert_true(!fv.confirm_close, "Esc cancels unsaved confirmation");
+
+    assert_true(fv.save(), "atomic save succeeds");
+    assert_true(!fv.dirty, "save clears dirty flag");
+    disk := fs::read(tmp_path.bytes()) ?? [];
+    assert_true(disk.starts_with(b"// saved\r\nline 1: alpha beta\r\n"), "saved file preserves CRLF and new header atomically");
+    fs::remove_file(tmp_path.bytes()).ignore();
+    println("  ok test_file_viewer_url_jump_search_edit_and_save");
+}
+
+fn test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit() {
+    // 1. RFC 4180 CSV parse & serialize round-trip (BOM, quotes, doubled quotes, embedded comma & newline, CRLF, ragged rows)
+    csv_in := b"\xef\xbb\xbfname,score,note\r\nAlice,10,\"hello, \"\"world\"\"\"\r\nBob,2,\"line1\nline2\"\r\nCara,100\r\n";
+    (ch, cr) := ui_sheet::parse_csv(csv_in);
+    assert_true(ch.len() == 3 && ch[0] == "name" && ch[1] == "score" && ch[2] == "note", "CSV strips BOM and parses headers");
+    assert_true(cr.len() == 3, "CSV parses 3 data rows without trailing blank row");
+    assert_true(cr[0][2] == "hello, \"world\"", "CSV unescapes doubled quotes and embedded commas");
+    assert_true(cr[1][2] == "line1\nline2", "CSV preserves embedded newlines inside quotes");
+    assert_true(cr[2].len() == 3 && cr[2][2] == "", "CSV pads ragged rows cleanly");
+    csv_rt := ui_sheet::serialize_csv(&ch, &cr, true);
+    (ch2, cr2) := ui_sheet::parse_csv(&csv_rt);
+    assert_true(ch2 == ch && cr2.len() == 3 && cr2[0][2] == "hello, \"world\"" && cr2[1][2] == "line1\nline2", "CSV serialize -> parse round-trip is lossless");
+
+    // 2. TSV parse & serialize round-trip
+    tsv_in := b"k\tv\nalpha\t42\nbeta\t7\n";
+    (th, tr) := ui_sheet::parse_tsv(tsv_in);
+    assert_true(th.len() == 2 && tr.len() == 2 && tr[0][1] == "42" && tr[1][0] == "beta", "TSV parses tab-delimited columns");
+    tsv_rt := ui_sheet::serialize_tsv(&th, &tr, false);
+    assert_true(tsv_rt == tsv_in, "TSV round-trip matches exact bytes");
+
+    // 3. JSONL parse, type preservation, inline edit, and lossless round-trip
+    jsonl_in := b"{\"id\":1,\"code\":\"007\",\"ok\":true}\n{\"id\":2,\"code\":\"008\",\"tags\":[\"a\",\"b\"],\"note\":null}\n";
+    mut jsv := ui_sheet::new();
+    tmp_jsonl := "/tmp/borg_ui_sheet_test.jsonl";
+    assert_true(jsv.load_bytes(tmp_jsonl, jsonl_in), "JSONL loads cleanly");
+    assert_true(jsv.headers.len() == 5 && jsv.headers[0] == "id" && jsv.headers[3] == "tags" && jsv.headers[4] == "note", "JSONL unions keys in first-seen order");
+    assert_true(jsv.rows[0][1] == "007" && jsv.jsonl_kinds[0][1] == ui_sheet::JKIND_STR, "JSONL preserves string kind for numeric-looking string");
+    assert_true(jsv.rows[0][3] == "" && jsv.jsonl_kinds[0][3] == ui_sheet::JKIND_MISSING, "JSONL tracks missing fields cleanly");
+    assert_true(jsv.rows[1][3] == "[\"a\",\"b\"]" && jsv.jsonl_kinds[1][3] == ui_sheet::JKIND_RAW, "JSONL preserves nested array as raw JSON");
+
+    // Edit string cell "007" -> "009" (must stay JSON string, NOT become integer 9!)
+    jsv.sel_row = 0;
+    jsv.sel_col = 1;
+    jsv.start_cell_edit();
+    jsv.edit_buf.select_all();
+    assert_true(jsv.text_input(b"009"), "inline edit types 009");
+    assert_true(jsv.commit_cell_edit(), "inline edit commits");
+    assert_true(jsv.dirty, "inline edit marks sheet dirty");
+    assert_true(jsv.save(), "JSONL atomic save succeeds");
+    assert_true(!jsv.dirty, "save clears dirty");
+    j_disk := fs::read(tmp_jsonl.bytes()) ?? [];
+    // Parse every line of saved JSONL and check exact JSON types
+    (jh2, jr2, jk2) := ui_sheet::parse_jsonl(&j_disk);
+    assert_true(jh2.len() == 5 && jr2[0][1] == "009" && jk2[0][1] == ui_sheet::JKIND_STR, "saved JSONL keeps '009' as JSON string");
+    assert_true(jk2[0][3] == ui_sheet::JKIND_MISSING, "saved JSONL omits missing fields from row 0");
+    assert_true(jr2[1][3] == "[\"a\",\"b\"]" && jk2[1][3] == ui_sheet::JKIND_RAW, "saved JSONL preserves nested array on row 1");
+    fs::remove_file(tmp_jsonl.bytes()).ignore();
+
+    // 4. Numeric-aware sorting (asc -> desc -> original) + live substring filter + unsaved guard
+    mut sv := ui_sheet::new();
+    tmp_csv := "/tmp/borg_ui_sheet_test.csv";
+    assert_true(sv.load_bytes(tmp_csv, csv_in), "CSV loads into SheetViewer");
+    sv.toggle_sort(1); // score asc: Bob (2), Alice (10), Cara (100)
+    assert_true(sv.rows[sv.view_rows[0]][0] == "Bob" && sv.rows[sv.view_rows[1]][0] == "Alice" && sv.rows[sv.view_rows[2]][0] == "Cara", "numeric sort asc orders 2 < 10 < 100");
+    sv.toggle_sort(1); // score desc: Cara (100), Alice (10), Bob (2)
+    assert_true(sv.rows[sv.view_rows[0]][0] == "Cara" && sv.rows[sv.view_rows[2]][0] == "Bob", "numeric sort desc orders 100 > 10 > 2");
+    sv.toggle_sort(1); // back to original: Alice, Bob, Cara
+    assert_true(sv.sort_dir == ui_sheet::SORT_NONE && sv.rows[sv.view_rows[0]][0] == "Alice", "3rd click restores original order");
+
+    // Live filter + sort combined
+    _ := sv.key(9, 0x40); // Ctrl+F focuses filter
+    assert_true(sv.filter_focused, "Ctrl+F focuses sheet filter");
+    assert_true(sv.text_input(b"line2"), "filter text narrows view");
+    assert_true(sv.view_rows.len() == 1 && sv.rows[sv.view_rows[0]][0] == "Bob", "live filter finds matching row");
+    _ := sv.key(41, 0); // Esc clears filter
+    assert_true(sv.view_rows.len() == 3, "Esc clears active filter");
+
+    // Inline cell edit + unsaved guard + atomic CSV save
+    sv.filter_focused = false;
+    sv.sel_row = 0;
+    sv.sel_col = 2;
+    _ := sv.key(40, 0); // Enter starts inline edit
+    assert_true(sv.editing_cell, "Enter starts inline cell edit");
+    sv.edit_buf.select_all();
+    assert_true(sv.text_input(b"edited, \"quoted\""), "edited value with comma and quotes");
+    _ := sv.key(40, 0); // Enter commits
+    assert_true(!sv.editing_cell && sv.dirty, "Enter commits inline edit and marks dirty");
+    act := sv.key(41, 0); // Esc triggers unsaved guard
+    assert_true(act == ui_sheet::ACT_NONE && sv.confirm_close, "unsaved guard triggers on Esc when sheet is dirty");
+    assert_true(sv.save(), "CSV atomic save succeeds");
+    saved_csv := fs::read(tmp_csv.bytes()) ?? [];
+    (_, sr_chk) := ui_sheet::parse_csv(&saved_csv);
+    assert_true(sr_chk[0][2] == "edited, \"quoted\"", "saved CSV round-trips edited commas & quotes accurately");
+    fs::remove_file(tmp_csv.bytes()).ignore();
+
+    // 5. Large-table scale sanity check (10,000 rows sort & filter without stack overflow)
+    mut big := []u8::with_capacity(262144);
+    big.append(b"idx,val,tag\n");
+    for i in 0..10_000 {
+        v := ((i * 7919) % 10_000);
+        tag := if (i % 100) == 0 { "needle" } else { "row" };
+        big.append(f"{i},{v},{tag}\n".bytes());
+    }
+    mut big_sv := ui_sheet::new();
+    assert_true(big_sv.load_bytes("/tmp/big.csv", &big), "10,000-row CSV loads smoothly");
+    assert_true(big_sv.rows.len() == 10_000, "10,000 rows parsed");
+    big_sv.toggle_sort(1); // iterative merge sort on 10,000 numeric rows
+    assert_true(big_sv.rows[big_sv.view_rows[0]][1] == "0" && big_sv.rows[big_sv.view_rows[9999]][1] == "9999", "10,000-row numeric merge sort exact");
+    big_sv.filter_focused = true;
+    assert_true(big_sv.text_input(b"needle"), "10,000-row substring filter succeeds");
+    assert_true(big_sv.view_rows.len() == 100, "10,000-row filter returns exact 100 matching rows");
+    println("  ok test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit");
 }

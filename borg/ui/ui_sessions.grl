@@ -62,6 +62,43 @@ pub fn decode_file_url(url: &str) -> string {
     out.to_text_lossy()
 }
 
+fn parse_line_digits(b: &[u8], start: u64) -> (u64, u64) {
+    mut i := start;
+    mut val: u64 = 0;
+    mut saw := false;
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        saw = true;
+        if val < 100_000_000 { val = val * 10 + (b[i] - 48).u64(); }
+        i += 1;
+    }
+    (if saw { val } else { 0 }, i)
+}
+
+// Parse a file:// URI into (local_path, line_start, line_end) where line numbers are 1-based (0 = none).
+// Supports #L123, #L123-L145, #L123-145, and #123 anchors.
+pub fn parse_file_url(url: &str) -> (string, u64, u64) {
+    path := decode_file_url(url);
+    if path.len() == 0 { return ("".to_string(), 0, 0); }
+    b := url.bytes();
+    mut hash := b.len();
+    for i in b.len() {
+        if b[i] == 35 { hash = i; break; }
+    }
+    if hash + 1 >= b.len() { return (path, 0, 0); }
+    mut p := hash + 1;
+    if b[p] == 76 || b[p] == 108 { p += 1; } // 'L' or 'l'
+    (l1, next) := parse_line_digits(b, p);
+    if l1 == 0 { return (path, 0, 0); }
+    mut l2 := l1;
+    if next < b.len() && b[next] == 45 { // '-'
+        mut p2 := next + 1;
+        if p2 < b.len() && (b[p2] == 76 || b[p2] == 108) { p2 += 1; }
+        (v2, _) := parse_line_digits(b, p2);
+        if v2 >= l1 { l2 = v2; }
+    }
+    (path, l1, l2)
+}
+
 fn path_basename(path: &str) -> string {
     b := path.bytes();
     mut end := b.len();
@@ -80,8 +117,14 @@ fn path_basename(path: &str) -> string {
     fn open_external_target(target: &str) {
         open_external(target);
     }
+    pub fn open_external_file(path: &str) {
+        _ := path;
+    }
 }
 @if target.env == .host {
+pub fn open_external_file(path: &str) {
+    open_external_target(path);
+}
 fn open_external_target(target: &str) {
     if target.len() == 0 { return; }
     argv := if borg_paths::windows() {

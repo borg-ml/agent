@@ -348,6 +348,10 @@ fn translate_event(raw: &WlEvent) -> Event {
             e.finger = if (raw.flags & 8) != 0 { ui_motion::FINGER_END } else if (raw.flags & 16) != 0 { ui_motion::FINGER_DRAG } else { ui_motion::FINGER_FLING };
             e.finger_x = raw.x;
             e.finger_y = raw.y;
+        } else {
+            e.code = raw.mods;
+            e.finger_x = raw.x;
+            e.finger_y = raw.y;
         }
     } else if raw.kind == 12 {
         // Two fingers: between them at x, y; `finger_x` is what they spread by.
@@ -414,7 +418,7 @@ pub fn clone(text: &[u8]) -> bool {
     }
 }
 
-$copy pub struct Image { vk: u64 = 0, texture: u32 = 0, width: u32 = 0, height: u32 = 0 }
+$copy pub struct Image { vk: u64 = 0, texture: u32 = 0, pub width: u32 = 0, pub height: u32 = 0 }
 
 impl Image {
     pub fn missing() -> Image { Image { .. } }
@@ -1678,7 +1682,7 @@ impl Window {
         mut rows := ffi_media::U32Out { val: 0 };
         unsafe {
             if ffi_media::borg_img_decode(bytes, &mut src) != 0 { return Image { .. }; }
-            rc := ffi_media::borg_img_fit(src, if !large { 1024 } else if phone() { 3072 } else { 2560 }, if !large { 480 } else if phone() { 3072 } else { 1600 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
+            rc := ffi_media::borg_img_fit(src, if !large { 1024 } else if phone() { 3072 } else { 4096 }, if !large { 480 } else if phone() { 3072 } else { 4096 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
             ffi_media::borg_img_free(&mut src);
             if rc != 0 { return Image { .. }; }
             width := fit.width;
@@ -1691,49 +1695,12 @@ impl Window {
         }
     }
 
-    pub fn inspect_can_pan_x(&self, image: Image) -> bool {
-        if image.texture == 0 { return false; }
-        width := (self.width - 32).max(1);
-        image.width.i64() > (width.f64() * self.scale).i64()
-    }
-
-    pub fn inspect(&self, image: Image, actual: bool, dx: &mut i64, dy: &mut i64) -> bool {
-        if image.texture == 0 { return false; }
-        width := (self.width - 32).max(1);
-        height := (self.height - 108).max(1);
-        if !actual {
-            s := (width.f64() / image.width.f64()).min(height.f64() / image.height.f64()).min(1.0);
-            self.picture(image, (self.width - (image.width.f64()*s).round().i64())/2,
-                64 + (height - (image.height.f64()*s).round().i64())/2, width, height, 64 + height);
-            return true;
-        }
-        s := self.scale;
-        cols := (width.f64()*s).i64().min(image.width.i64());
-        rows := (height.f64()*s).i64().min(image.height.i64());
-        max_x := image.width.i64() - cols;
-        max_y := image.height.i64() - rows;
-        x := (max_x/2 + dx.*).clamp(0, max_x);
-        y := (max_y/2 + dy.*).clamp(0, max_y);
-        dx.* = x - max_x/2;
-        dy.* = y - max_y/2;
-        left := ((self.width.f64()*s - cols.f64())/2.0).round();
-        top := (64.0*s + (height.f64()*s - rows.f64())/2.0).round();
-        u0 := x.f32() / image.width.f32();
-        v0 := y.f32() / image.height.f32();
-        u1 := (x + cols).f32() / image.width.f32();
-        v1 := (y + rows).f32() / image.height.f32();
-        (cx, cy, cw, ch) := self.active_clip();
-        unsafe {
-            gui_vk_push_glyph(self.vk, self.layer,
-                left.f32(), top.f32(), cols.f32(), rows.f32(),
-                cx, cy, cw, ch, u0, v0, u1, v1, image.texture, 0xffffff, 1.0, 1, 1);
-        }
-        true
-    }
-
-    // An image at `zoom` times its fitted size, its middle (dx, dy) from the window's. Edge to edge.
+    // Fitted logical size of an image in the lightbox: edge-to-edge on phone,
+    // framed cleanly between the top glass bar and bottom hint on desktop.
     pub fn fitted(&self, image: Image) -> (f64, f64) {
-        s := (self.width.f64() / image.width.f64().max(1.0)).min((self.height - 108).f64() / image.height.f64().max(1.0));
+        avail_w := if phone() { self.width.f64().max(1.0) } else { (self.width - 32).max(1).f64() };
+        avail_h := if phone() { (self.height - 108).max(1).f64() } else { (self.height - 124).max(1).f64() };
+        s := (avail_w / image.width.f64().max(1.0)).min(avail_h / image.height.f64().max(1.0));
         (image.width.f64() * s, image.height.f64() * s)
     }
 
@@ -1753,10 +1720,12 @@ impl Window {
         x1 := (x + iw).min((self.width.f64() + 64.0) * s);
         y1 := (y + ih).min((self.height.f64() + 96.0) * s);
         if x1 <= x0 || y1 <= y0 { return; }
+        // Crisp point sampling when magnified >= 2x native pixels for pixel inspection.
+        nearest: i32 = if !phone() && image.width > 0 && iw >= image.width.f64() * 2.0 { 1 } else { 0 };
         unsafe {
             gui_vk_push_glyph(self.vk, self.layer, x0.f32(), y0.f32(), (x1 - x0).f32(), (y1 - y0).f32(),
                 (-64.0 * s).f32(), (-96.0 * s).f32(), ((self.width.f64() + 128.0) * s).f32(), ((self.height.f64() + 192.0) * s).f32(),
-                ((x0 - x) / iw).f32(), ((y0 - y) / ih).f32(), ((x1 - x) / iw).f32(), ((y1 - y) / ih).f32(), image.texture, 0xffffff, 1.0, 1, 0);
+                ((x0 - x) / iw).f32(), ((y0 - y) / ih).f32(), ((x1 - x) / iw).f32(), ((y1 - y) / ih).f32(), image.texture, 0xffffff, 1.0, 1, nearest);
         }
     }
 

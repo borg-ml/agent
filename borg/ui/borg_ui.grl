@@ -29,6 +29,11 @@ use ui_composer;
 use ui_picker;
 use ui_settings;
 use ui_review;
+@if target.env == .host {
+    use ui_images;
+}
+use ui_file;
+use ui_sheet;
 use borg_types;
 use borg_proto;
 use client_html;
@@ -711,7 +716,93 @@ fn activate_team_row(
     app.dirty = true;
 }
 
-fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store, terminal: &mut ui_terminal::Terminal) -> bool {
+fn parse_open_spec(spec: &str) -> (string, u64, u64) {
+    if spec.starts_with("file://") {
+        return ui_sessions::parse_file_url(spec);
+    }
+    b := spec.bytes();
+    mut sep := b.len();
+    mut i := b.len();
+    while i > 0 {
+        i -= 1;
+        if b[i] == 58 { // ':'
+            sep = i;
+            break;
+        }
+        if b[i] == 47 || b[i] == 92 { break; }
+    }
+    if sep < b.len() && sep + 1 < b.len() {
+        mut p := sep + 1;
+        if b[p] == 76 || b[p] == 108 { p += 1; }
+        mut l1: u64 = 0;
+        mut saw := false;
+        while p < b.len() && b[p] >= 48 && b[p] <= 57 {
+            saw = true;
+            if l1 < 100_000_000 { l1 = l1 * 10 + (b[p] - 48).u64(); }
+            p += 1;
+        }
+        if saw && l1 > 0 {
+            mut l2 := l1;
+            if p < b.len() && b[p] == 45 {
+                p += 1;
+                if p < b.len() && (b[p] == 76 || b[p] == 108) { p += 1; }
+                mut v2: u64 = 0;
+                while p < b.len() && b[p] >= 48 && b[p] <= 57 {
+                    if v2 < 100_000_000 { v2 = v2 * 10 + (b[p] - 48).u64(); }
+                    p += 1;
+                }
+                if v2 >= l1 { l2 = v2; }
+            }
+            if p == b.len() {
+                return (b[0..sep].to_text_lossy(), l1, l2);
+            }
+        }
+    }
+    (spec.to_string(), 0, 0)
+}
+
+@if target.env != .host {
+fn open_local_viewer(path: &str, line_start: u64, line_end: u64, w: &ui_window::Window, app: &mut ui_sessions::Browser, file_view: &mut ui_file::FileViewer, sheet_view: &mut ui_sheet::SheetViewer) -> bool {
+    _ := path; _ := line_start; _ := line_end; _ := w; _ := app; _ := file_view; _ := sheet_view;
+    false
+}
+}
+@if target.env == .host {
+fn open_local_viewer(path: &str, line_start: u64, line_end: u64, w: &ui_window::Window, app: &mut ui_sessions::Browser, file_view: &mut ui_file::FileViewer, sheet_view: &mut ui_sheet::SheetViewer) -> bool {
+    if path.len() == 0 || !fs::exists(path.bytes()) { return false; }
+    if ui_images::is_image_path(path) {
+        if app.images.open_local(w, path) {
+            file_view.close();
+            sheet_view.close();
+            return true;
+        }
+    } else if ui_sheet::is_sheet_path(path) && line_start == 0 {
+        if sheet_view.open_file(path) {
+            file_view.close();
+            return true;
+        }
+    }
+    if file_view.open_file(path, line_start, line_end) {
+        sheet_view.close();
+        return true;
+    }
+    false
+}
+}
+
+fn open_ui_link(url: &str, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, file_view: &mut ui_file::FileViewer, sheet_view: &mut ui_sheet::SheetViewer) {
+    if url.starts_with("file://") {
+        (path, l1, l2) := ui_sessions::parse_file_url(url);
+        if path.len() > 0 && open_local_viewer(&path, l1, l2, w, app, file_view, sheet_view) {
+            w.typing(file_view.typing_active() || sheet_view.typing_active());
+            app.dirty = true;
+            return;
+        }
+    }
+    app.open_link(url);
+}
+
+fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store, terminal: &mut ui_terminal::Terminal, startup_open: &str) -> bool {
     w.resize();
     mut team_pop := ui_team::Popover { .. };
     mut team_eat_text := false;
@@ -720,6 +811,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut plan_pop := ui_plan::new();
     mut bg_pop := ui_bg::new();
     mut settings := ui_settings::new();
+    mut file_view := ui_file::new();
+    mut sheet_view := ui_sheet::new();
+    mut pick_for_open := false;
+    mut shift_held := false;
+    if startup_open.len() > 0 {
+        (sp, sl1, sl2) := parse_open_spec(startup_open);
+        if open_local_viewer(&sp, sl1, sl2, w, app, &mut file_view, &mut sheet_view) {
+            w.typing(file_view.typing_active() || sheet_view.typing_active());
+            app.dirty = true;
+        }
+    }
     mut last_hover_key: u64 = 0;
     mut pending_link := "".to_string();
     mut pending_link_x: i64 = 0;
@@ -870,8 +972,21 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if reading && !app.pending { drafts[draft].follow_up(app); }
         if Some(path) := w.chosen() {
+            for_open := pick_for_open;
+            pick_for_open = false;
             if path.len() == 0 {
-                app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".to_string();
+                if !for_open {
+                    app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".to_string();
+                }
+                app.dirty = true;
+            } else if for_open {
+                pstr := path.to_text_lossy();
+                if open_local_viewer(&pstr, 0, 0, w, app, &mut file_view, &mut sheet_view) {
+                    w.typing(file_view.typing_active() || sheet_view.typing_active());
+                } else {
+                    ui_sessions::open_external_file(&pstr);
+                    app.toast("Opened externally");
+                }
                 app.dirty = true;
             } else if reading && !editing { drafts[draft].attach(app, &path); }
         }
@@ -913,6 +1028,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if app.accounts.open {
             want_typing := app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code();
             if w.is_typing() != want_typing { w.typing(want_typing); }
+        } else if file_view.open {
+            want_typing := file_view.typing_active();
+            if w.is_typing() != want_typing { w.typing(want_typing); }
+        } else if sheet_view.open {
+            want_typing := sheet_view.typing_active();
+            if w.is_typing() != want_typing { w.typing(want_typing); }
         }
         if app.dirty && app.accounts.open {
             w.begin("Borg accounts");
@@ -922,6 +1043,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         } else if app.dirty && app.images.preview != 0 {
             app.images.paint(w, &app.transcript);
             app.dirty = app.images.preview == 0;
+        } else if app.dirty && file_view.open {
+            file_view.paint(w);
+            app.dirty = false;
+        } else if app.dirty && sheet_view.open {
+            sheet_view.paint(w);
+            app.dirty = false;
         } else if app.dirty && terminal.visible {
             terminal.paint(w);
             app.dirty = false;
@@ -1184,7 +1311,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             return true;
         }
-        if e.kind == 0x20e || e.kind == 0x20f { if e.kind == 0x20f { last_hover_key = 0; pending_link = "".to_string(); } app.dirty = true; }
+        if (e.kind == 0x300 || e.kind == 0x301) && (e.code == 225 || e.code == 229) {
+            shift_held = e.kind == 0x300;
+        }
+        if e.kind == 0x20e || e.kind == 0x20f { if e.kind == 0x20f { last_hover_key = 0; pending_link = "".to_string(); shift_held = false; app.images.cancel_drag(); file_view.cancel_drag(); } app.dirty = true; }
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
             reader.touching = false;
@@ -1229,7 +1359,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 { w.cursor(.Default); }
         if terminal.visible && e.kind == 0x400 && (e.code & 1) == 0 { terminal.select(w, &mut e); }
-        if e.kind == 0x400 && (e.code & 1) == 0 && !selecting && !reader.dragging && !reader.sb_dragging {
+        if e.kind == 0x400 && (e.code & 1) == 0 && !selecting && !reader.dragging && !reader.sb_dragging && !app.images.is_dragging() && !file_view.is_dragging() {
             if e.device == u32::MAX || !w.coordinates(&mut e) { continue; }
             x := e.x.i64();
             y := e.y.i64();
@@ -1243,11 +1373,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 sk := settings.hover_key(x, y);
                 if sk != 0 { hkey = 4000 + sk; }
             } else if app.images.preview != 0 {
-                if ui_geometry::contains(app.images.back_rect, x, y) { shape = .Hand; hkey = 1; }
-                else if ui_geometry::contains(app.images.prev_rect, x, y) { shape = .Hand; hkey = 4; }
-                else if ui_geometry::contains(app.images.next_rect, x, y) { shape = .Hand; hkey = 5; }
-                else if ui_geometry::contains(app.images.zoom_rect, x, y) { shape = .Hand; hkey = 2; }
-                else if y >= 64 { shape = .Hand; hkey = 3; }
+                (ish, ik) := app.images.hover(x, y);
+                shape = ish;
+                hkey = ik;
+            } else if file_view.open {
+                (fsh, fk) := file_view.hover(x, y);
+                shape = fsh;
+                hkey = fk;
+            } else if sheet_view.open {
+                (ssh, sk) := sheet_view.hover(x, y);
+                shape = ssh;
+                hkey = sk;
             } else if terminal.visible {
                 shape = terminal.pointer(x, y, w.width);
             } else if consent.serial != 0 {
@@ -1350,7 +1486,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         // Restart UI comes before whatever is open below it, so one click is always enough.
         if e.kind == 0x401 && (e.code & 255) == 1 && hdr_reload_rect.w > 0 && !app.accounts.open && !settings.open && !search.open
-            && !terminal.visible && app.images.preview == 0 && consent.serial == 0 {
+            && !terminal.visible && app.images.preview == 0 && !file_view.open && !sheet_view.open && consent.serial == 0 {
             (px, py) := w.pointer_pos();
             if ui_geometry::contains(hdr_reload_rect, px.i64(), py.i64()) {
                 mut rpath := "".to_string();
@@ -1389,20 +1525,117 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
                 continue;
             }
+            if e.kind == 0x403 && !ui_window::phone() {
+                (mx, my) := w.pointer_pos();
+                notches := if e.y.to_bits() == 1 { -e.x.f64() } else { e.x.f64() };
+                if notches != 0.0 { app.images.wheel(w, notches, mx, my); }
+                else if e.finger_x != 0.0 && app.images.is_zoomed() { app.images.pan_by(w, -e.finger_x.f64() * 2.0, 0.0); }
+                app.dirty = true;
+                continue;
+            }
+            if e.kind == 0x400 && !ui_window::phone() && w.coordinates(&mut e) {
+                if app.images.pointer_move(w, e.x.f64(), e.y.f64(), e.code) { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x402 && (e.code & 255) == 1 && !ui_window::phone() && w.coordinates(&mut e) {
+                if app.images.pointer_up(w, e.x.f64(), e.y.f64()) { app.dirty = true; }
+                continue;
+            }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                 cx := e.x.i64();
                 cy := e.y.i64();
-                if ui_geometry::contains(app.images.back_rect, cx, cy) { app.images.reset(); }
-                else if ui_geometry::contains(app.images.prev_rect, cx, cy) { app.step_image(-1); }
-                else if ui_geometry::contains(app.images.next_rect, cx, cy) { app.step_image(1); }
-                else if ui_window::phone() { app.images.tap(w, e.x.f64(), e.y.f64()); }
-                else if ui_geometry::contains(app.images.zoom_rect, cx, cy) || cy >= 64 { app.images.key(44); }
+                if ui_window::phone() {
+                    if ui_geometry::contains(app.images.back_rect, cx, cy) { app.images.reset(); }
+                    else if ui_geometry::contains(app.images.prev_rect, cx, cy) { app.step_image(-1); }
+                    else if ui_geometry::contains(app.images.next_rect, cx, cy) { app.step_image(1); }
+                    else { app.images.tap(w, e.x.f64(), e.y.f64()); }
+                } else {
+                    step := app.images.pointer_down(w, e.x.f64(), e.y.f64());
+                    if step != 0 { app.step_image(step); }
+                }
+                app.dirty = true;
+                continue;
+            }
+            if e.kind == 0x300 {
+                mods := e.y.to_bits();
+                allow_rep := (e.code >= 79 && e.code <= 82) || e.code == 45 || e.code == 46 || e.code == 86 || e.code == 87;
+                if e.repeat == 0 || allow_rep {
+                    if e.code == 80 && app.images.navigates_x() { app.step_image(-1); }
+                    else if e.code == 79 && app.images.navigates_x() { app.step_image(1); }
+                    else { app.images.key(w, e.code, mods); }
+                    app.dirty = true;
+                }
+            }
+            continue;
+        }
+        if file_view.open {
+            mut act: u8 = ui_file::ACT_NONE;
+            if e.kind == 0x403 {
+                dy := w.scrolled(&e, 24.0, false);
+                dx := if e.finger == 0 { e.finger_x.f64() * 2.0 } else { e.finger_x.f64() };
+                if file_view.wheel(dy, dx, shift_held || (e.code & 3) != 0) { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x400 && w.coordinates(&mut e) {
+                if file_view.pointer_move(w, e.x.i64(), e.y.i64(), e.code) { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x402 && (e.code & 255) == 1 {
+                if file_view.pointer_up() { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                act = file_view.click(w, e.x.i64(), e.y.i64(), shift_held);
+                app.dirty = true;
+            } else if e.kind == 0x303 {
+                data := ui_window::input(e);
+                if file_view.text_input(&data.bytes) { app.dirty = true; }
+            } else if e.kind == 0x300 {
+                act = file_view.key(e.code, e.y.to_bits());
                 app.dirty = true;
             }
-            if e.kind == 0x300 && (e.repeat == 0 || (e.code >= 79 && e.code <= 82)) {
-                if e.code == 80 && app.images.navigates_x() { app.step_image(-1); }
-                else if e.code == 79 && app.images.navigates_x() { app.step_image(1); }
-                else { app.images.key(e.code); }
+            if act == ui_file::ACT_OPEN_SHEET {
+                p := file_view.path.to_string();
+                file_view.close();
+                if !sheet_view.open_file(&p) { _ := file_view.open_file(&p, 0, 0); }
+                w.typing(file_view.typing_active() || sheet_view.typing_active());
+                last_hover_key = 0;
+                app.dirty = true;
+            } else if act == ui_file::ACT_CLOSED {
+                w.typing(reading && !search.open);
+                last_hover_key = 0;
+                app.dirty = true;
+            }
+            continue;
+        }
+        if sheet_view.open {
+            mut act: u8 = ui_sheet::ACT_NONE;
+            if e.kind == 0x403 {
+                dy := w.scrolled(&e, 24.0, false);
+                dx := if e.finger == 0 { e.finger_x.f64() * 2.0 } else { e.finger_x.f64() };
+                if sheet_view.wheel(dy, dx, shift_held || (e.code & 3) != 0) { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                act = sheet_view.click(e.x.i64(), e.y.i64());
+                app.dirty = true;
+            } else if e.kind == 0x303 {
+                data := ui_window::input(e);
+                if sheet_view.text_input(&data.bytes) { app.dirty = true; }
+            } else if e.kind == 0x300 {
+                act = sheet_view.key(e.code, e.y.to_bits());
+                app.dirty = true;
+            }
+            if act == ui_sheet::ACT_OPEN_RAW {
+                p := sheet_view.path.to_string();
+                sheet_view.close();
+                if !file_view.open_file(&p, 0, 0) { _ := sheet_view.open_file(&p); }
+                w.typing(file_view.typing_active() || sheet_view.typing_active());
+                last_hover_key = 0;
+                app.dirty = true;
+            } else if act == ui_sheet::ACT_CLOSED {
+                w.typing(reading && !search.open);
+                last_hover_key = 0;
                 app.dirty = true;
             }
             continue;
@@ -1516,6 +1749,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 last_hover_key = 0;
                 app.dirty = true;
             }
+            continue;
+        }
+        // Ctrl+O opens a local file in the built-in viewer/sheet/image viewer (desktop only)
+        if e.kind == 0x300 && e.repeat == 0 && e.code == 18 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0x303) == 0 && !ui_window::phone() && !app.accounts.open && !terminal.visible && !editing && consent.serial == 0 {
+            picker.close();
+            goal_pop.close();
+            plan_pop.close();
+            search = ui_switch::new();
+            pick_for_open = true;
+            w.choose_file();
+            app.dirty = true;
             continue;
         }
         // Ctrl+, opens Settings from anywhere (Resume menu or Chat)
@@ -1743,10 +1987,18 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 search.begin(app);
                 if !reading { w.typing(true); }
             }
+            if action == Action::OpenFile {
+                if !ui_window::phone() {
+                    pick_for_open = true;
+                    w.choose_file();
+                }
+                continue;
+            }
             if action == Action::Attach && reading {
                 reader.target = 0;
                 reader.clear_selection();
-                        w.choose_file();
+                pick_for_open = false;
+                w.choose_file();
                 continue;
             }
             if action == Action::Contrast { w.toggle_contrast(); continue; }
@@ -1946,7 +2198,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     editing = activate(block, &mut reader, app, &mut cell, &mut viewer);
                 } else if e.kind == 0x402 && !drafts[draft].composing() {
                     tlink := reader.take_tapped_link();
-                    if tlink.len() > 0 { app.open_link(&tlink); }
+                    if tlink.len() > 0 { open_ui_link(&tlink, w, app, &mut file_view, &mut sheet_view); }
                 }
                 app.dirty = true;
                 continue;
@@ -1981,7 +2233,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if fire {
                         reader.dragging = false;
                         reader.clear_selection();
-                        app.open_link(&url);
+                        open_ui_link(&url, w, app, &mut file_view, &mut sheet_view);
                         app.dirty = true;
                         continue;
                     }
@@ -2524,12 +2776,12 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> Con
     ConnSheetHits { card, close: close_r, retry: retry_r, copy: copy_r, pair: pair_r, unpair: unpair_r, hosts: host_hits }
 }
 
-fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut ui_terminal::Terminal) -> bool {
+fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut ui_terminal::Terminal, startup_open: &str) -> bool {
     mut store := ui_drafts::new(false);
-    if !ui_drafts::enabled() { return browse(w, app, &mut store, terminal); }
-    mut lease := ui_drafts::lock() ?? return browse(w, app, &mut store, terminal);
+    if !ui_drafts::enabled() { return browse(w, app, &mut store, terminal, startup_open); }
+    mut lease := ui_drafts::lock() ?? return browse(w, app, &mut store, terminal, startup_open);
     store.enabled = lease.lock(true, true) ?? false;
-    ok := browse(w, app, &mut store, terminal);
+    ok := browse(w, app, &mut store, terminal, startup_open);
     store.flush();
     lease.close().ignore();
     ok
@@ -2550,7 +2802,7 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
             link = [];
             why = "".to_string();
             Some(mut b) := app else { break; };
-            ok := run(&mut w, &mut b, &mut terminal);
+            ok := run(&mut w, &mut b, &mut terminal, "");
             link = b.opened_link.clone();
             switched := b.switch_requested;
             want_pair := b.pair_requested;
@@ -2580,9 +2832,12 @@ fn main() -> u64 {
         println(f"borg-ui {VERSION}");
         return 0;
     }
-    if args.len() != 1 {
+    mut startup_open := "".to_string();
+    if args.len() == 3 && args[1] == "--open" {
+        startup_open = args[2].to_string();
+    } else if args.len() != 1 {
         keys := ui_switch::bindings();
-        println(f"borg-ui {VERSION} - Borg GUI (native Vulkan Liquid Glass)\nUsage: borg-ui (or `borg` on desktop)\nCtrl+Shift+P for commands, {ui_switch::hint(keys.find)} to find, Ctrl+N for a new session, Ctrl+, for Settings, Esc to interrupt.");
+        println(f"borg-ui {VERSION} - Borg GUI (native Vulkan Liquid Glass)\nUsage: borg-ui [--open PATH[:LINE]] (or `borg` on desktop)\nCtrl+Shift+P for commands, Ctrl+O to open a file, {ui_switch::hint(keys.find)} to find, Ctrl+N for a new session, Ctrl+, for Settings, Esc to interrupt.");
         return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
     }
     Some(browser) := ui_sessions::Browser::open() else {
@@ -2597,7 +2852,7 @@ fn main() -> u64 {
     };
     mut w := window;
     mut terminal := ui_terminal::new();
-    ok := run(&mut w, &mut app, &mut terminal);
+    ok := run(&mut w, &mut app, &mut terminal, &startup_open);
     terminal.close();
     app.close();
     w.close();

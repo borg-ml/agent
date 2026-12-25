@@ -1,0 +1,1503 @@
+module ui_sheet;
+@if target.env == .host {
+    use ffi_client::cstring;
+    use ffi_sys;
+    use fs;
+}
+use json;
+use net_tunnel;
+use sha256;
+use ui_buffer;
+use ui_geometry;
+use ui_glass;
+use ui_sessions;
+use ui_window;
+
+pub const MAX_SHEET_BYTES: u64 = 16_777_216;
+pub const FMT_CSV: u8 = 1;
+pub const FMT_TSV: u8 = 2;
+pub const FMT_JSONL: u8 = 3;
+
+pub const JKIND_MISSING: u8 = 0;
+pub const JKIND_STR: u8 = 1;
+pub const JKIND_RAW: u8 = 2;
+
+pub const SORT_NONE: u8 = 0;
+pub const SORT_ASC: u8 = 1;
+pub const SORT_DESC: u8 = 2;
+
+pub const ACT_NONE: u8 = 0;
+pub const ACT_CLOSED: u8 = 1;
+pub const ACT_OPEN_RAW: u8 = 2;
+pub const ACT_OPEN_EXTERNAL: u8 = 3;
+
+const HDR_H: i64 = 46;
+const BAR_H: i64 = 36;
+const COL_HDR_H: i64 = 30;
+const ROW_H: i64 = 26;
+const FOOT_H: i64 = 28;
+const GUTTER_W: i64 = 58;
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+fn fold(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    sb := s.bytes();
+    tb := suffix.bytes();
+    if sb.len() < tb.len() { return false; }
+    off := sb.len() - tb.len();
+    for i in tb.len() {
+        if fold(sb[off + i]) != fold(tb[i]) { return false; }
+    }
+    true
+}
+
+pub fn detect_format(path: &str) -> u8 {
+    if ends_with_ci(path, ".csv") { return FMT_CSV; }
+    if ends_with_ci(path, ".tsv") { return FMT_TSV; }
+    if ends_with_ci(path, ".jsonl") || ends_with_ci(path, ".ndjson") { return FMT_JSONL; }
+    0
+}
+
+pub fn is_sheet_path(path: &str) -> bool { detect_format(path) != 0 }
+
+fn format_badge(fmt: u8) -> &static str {
+    if fmt == FMT_CSV { "CSV" }
+    else if fmt == FMT_TSV { "TSV" }
+    else if fmt == FMT_JSONL { "JSONL" }
+    else { "DATA" }
+}
+
+fn path_basename(path: &str) -> string {
+    b := path.bytes();
+    mut end := b.len();
+    while end > 1 && (b[end - 1] == 47 || b[end - 1] == 92) { end -= 1; }
+    mut start := end;
+    while start > 0 && b[start - 1] != 47 && b[start - 1] != 92 { start -= 1; }
+    b[start..end].to_text_lossy()
+}
+
+fn strip_bom(data: &[u8]) -> &[u8] {
+    if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+        return data[3..data.len()];
+    }
+    data
+}
+
+fn detect_crlf(data: &[u8]) -> bool {
+    for i in data.len().min(8192) {
+        if data[i] == 13 && i + 1 < data.len() && data[i + 1] == 10 { return true; }
+    }
+    false
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 { return true; }
+    if needle.len() > hay.len() { return false; }
+    first := fold(needle[0]);
+    limit := hay.len() - needle.len() + 1;
+    for i in limit {
+        if fold(hay[i]) == first {
+            mut ok := true;
+            for j in 1..needle.len() {
+                if fold(hay[i + j]) != fold(needle[j]) { ok = false; break; }
+            }
+            if ok { return true; }
+        }
+    }
+    false
+}
+
+fn trim_ascii(s: &str) -> &str {
+    b := s.bytes();
+    mut lo: u64 = 0;
+    mut hi := b.len();
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 13 || b[lo] == 10) { lo += 1; }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 13 || b[hi - 1] == 10) { hi -= 1; }
+    s[lo..hi]
+}
+
+// Parse RFC 4180 CSV into (headers, rows) with uniform column counts across all rows.
+pub fn parse_csv(raw: &[u8]) -> ([]string, [][]string) {
+    data := strip_bom(raw);
+    mut records := [][]string();
+    mut rec := []string();
+    mut field := []u8();
+    mut in_quotes := false;
+    mut field_started := false;
+    mut i: u64 = 0;
+    n := data.len();
+
+    while i < n {
+        b := data[i];
+        if in_quotes {
+            if b == 34 {
+                if i + 1 < n && data[i + 1] == 34 {
+                    field.push(34);
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+                i += 1;
+                continue;
+            }
+            field.push(b);
+            i += 1;
+            continue;
+        }
+        if b == 34 && !field_started {
+            in_quotes = true;
+            field_started = true;
+            i += 1;
+            continue;
+        }
+        if b == 44 { // ','
+            rec.push(field.to_text_lossy());
+            field.clear();
+            field_started = false;
+            i += 1;
+            continue;
+        }
+        if b == 13 || b == 10 {
+            rec.push(field.to_text_lossy());
+            field.clear();
+            field_started = false;
+            records.push(rec);
+            rec = []string();
+            if b == 13 && i + 1 < n && data[i + 1] == 10 { i += 2; }
+            else { i += 1; }
+            continue;
+        }
+        field.push(b);
+        field_started = true;
+        i += 1;
+    }
+    if field_started || rec.len() > 0 {
+        rec.push(field.to_text_lossy());
+        records.push(rec);
+    }
+
+    if records.len() == 0 {
+        return (["col_1".to_string()], [][]string());
+    }
+    mut max_cols := records[0].len().max(1);
+    for r in 1..records.len() {
+        if records[r].len() > max_cols { max_cols = records[r].len(); }
+    }
+    mut headers := records.remove(0);
+    while headers.len() < max_cols {
+        headers.push(f"col_{headers.len() + 1}");
+    }
+    for r in records.len() {
+        while records[r].len() < max_cols { records[r].push("".to_string()); }
+    }
+    (headers, records)
+}
+
+fn push_csv_field(out: &mut []u8, s: &str) {
+    b := s.bytes();
+    mut quote := false;
+    for ch in b {
+        if ch == 44 || ch == 34 || ch == 10 || ch == 13 { quote = true; break; }
+    }
+    if !quote {
+        out.append(b);
+        return;
+    }
+    out.push(34);
+    for ch in b {
+        if ch == 34 { out.push(34); out.push(34); }
+        else { out.push(ch); }
+    }
+    out.push(34);
+}
+
+pub fn serialize_csv(headers: &[string], rows: &[[]string], crlf: bool) -> []u8 {
+    mut out := []u8();
+    for c in headers.len() {
+        if c > 0 { out.push(44); }
+        push_csv_field(&mut out, &headers[c]);
+    }
+    if crlf { out.push(13); }
+    out.push(10);
+    for r in rows.len() {
+        row := &rows[r];
+        for c in headers.len() {
+            if c > 0 { out.push(44); }
+            val := if c < row.len() { &row[c] } else { "" };
+            push_csv_field(&mut out, val);
+        }
+        if crlf { out.push(13); }
+        out.push(10);
+    }
+    out
+}
+
+pub fn parse_tsv(raw: &[u8]) -> ([]string, [][]string) {
+    data := strip_bom(raw);
+    mut records := [][]string();
+    mut i: u64 = 0;
+    n := data.len();
+    while i < n {
+        mut end := i;
+        while end < n && data[end] != 10 { end += 1; }
+        line_end := if end > i && data[end - 1] == 13 { end - 1 } else { end };
+        line := data[i..line_end];
+        if !(end == n && line.len() == 0) {
+            mut rec := []string();
+            mut fstart: u64 = 0;
+            for k in line.len() {
+                if line[k] == 9 {
+                    rec.push(line[fstart..k].to_text_lossy());
+                    fstart = k + 1;
+                }
+            }
+            rec.push(line[fstart..line.len()].to_text_lossy());
+            records.push(rec);
+        }
+        i = if end < n { end + 1 } else { n };
+    }
+    if records.len() == 0 {
+        return (["col_1".to_string()], [][]string());
+    }
+    mut max_cols := records[0].len().max(1);
+    for r in 1..records.len() {
+        if records[r].len() > max_cols { max_cols = records[r].len(); }
+    }
+    mut headers := records.remove(0);
+    while headers.len() < max_cols {
+        headers.push(f"col_{headers.len() + 1}");
+    }
+    for r in records.len() {
+        while records[r].len() < max_cols { records[r].push("".to_string()); }
+    }
+    (headers, records)
+}
+
+fn push_tsv_field(out: &mut []u8, s: &str) {
+    for b in s.bytes() {
+        if b == 9 || b == 10 || b == 13 { out.push(32); }
+        else { out.push(b); }
+    }
+}
+
+pub fn serialize_tsv(headers: &[string], rows: &[[]string], crlf: bool) -> []u8 {
+    mut out := []u8();
+    for c in headers.len() {
+        if c > 0 { out.push(9); }
+        push_tsv_field(&mut out, &headers[c]);
+    }
+    if crlf { out.push(13); }
+    out.push(10);
+    for r in rows.len() {
+        row := &rows[r];
+        for c in headers.len() {
+            if c > 0 { out.push(9); }
+            val := if c < row.len() { &row[c] } else { "" };
+            push_tsv_field(&mut out, val);
+        }
+        if crlf { out.push(13); }
+        out.push(10);
+    }
+    out
+}
+
+fn find_or_add_col(headers: &mut []string, key: &str) -> u64 {
+    for i in headers.len() {
+        if headers[i] == key { return i; }
+    }
+    idx := headers.len();
+    headers.push(key.to_string());
+    idx
+}
+
+fn json_cell_display(v: &json::Value) -> (string, u8) {
+    match v {
+        .Str(s) => (s.to_string(), JKIND_STR),
+        .Null => ("null".to_string(), JKIND_RAW),
+        .Bool(b) => (if b { "true".to_string() } else { "false".to_string() }, JKIND_RAW),
+        .Int(n) => (f"{n}", JKIND_RAW),
+        _ => (json::to_text(v), JKIND_RAW)
+    }
+}
+
+pub fn parse_jsonl(raw: &[u8]) -> ([]string, [][]string, [][]u8) {
+    data := strip_bom(raw);
+    mut headers := []string();
+    mut rows := [][]string();
+    mut kinds := [][]u8();
+
+    mut i: u64 = 0;
+    n := data.len();
+    while i < n {
+        mut end := i;
+        while end < n && data[end] != 10 { end += 1; }
+        mut lo := i;
+        mut hi := if end > i && data[end - 1] == 13 { end - 1 } else { end };
+        while lo < hi && (data[lo] == 32 || data[lo] == 9) { lo += 1; }
+        while hi > lo && (data[hi - 1] == 32 || data[hi - 1] == 9) { hi -= 1; }
+        if hi > lo {
+            line := data[lo..hi];
+            mut row := []string();
+            mut krow := []u8();
+            for _ in headers.len() {
+                row.push("".to_string());
+                krow.push(JKIND_MISSING);
+            }
+            match json::parse(line) {
+                Ok(doc) => {
+                    match &doc {
+                        .Object(members) => {
+                            for m in members {
+                                col := find_or_add_col(&mut headers, &m.key);
+                                while row.len() <= col {
+                                    row.push("".to_string());
+                                    krow.push(JKIND_MISSING);
+                                }
+                                (txt, kd) := json_cell_display(&m.value);
+                                row[col] = txt;
+                                krow[col] = kd;
+                            }
+                        },
+                        _ => {
+                            col := find_or_add_col(&mut headers, "value");
+                            while row.len() <= col {
+                                row.push("".to_string());
+                                krow.push(JKIND_MISSING);
+                            }
+                            (txt, kd) := json_cell_display(&doc);
+                            row[col] = txt;
+                            krow[col] = kd;
+                        }
+                    }
+                },
+                Err(_) => {
+                    col := find_or_add_col(&mut headers, "_raw");
+                    while row.len() <= col {
+                        row.push("".to_string());
+                        krow.push(JKIND_MISSING);
+                    }
+                    row[col] = line.to_text_lossy();
+                    krow[col] = JKIND_STR;
+                }
+            }
+            rows.push(row);
+            kinds.push(krow);
+        }
+        i = if end < n { end + 1 } else { n };
+    }
+
+    if headers.len() == 0 {
+        headers.push("value".to_string());
+    }
+    cols := headers.len();
+    for r in rows.len() {
+        while rows[r].len() < cols { rows[r].push("".to_string()); }
+        while kinds[r].len() < cols { kinds[r].push(JKIND_MISSING); }
+    }
+    (headers, rows, kinds)
+}
+
+fn push_json_str(out: &mut []u8, s: &str) {
+    encoded := json::to_text(&json::Value::Str(s.to_string()));
+    out.append(encoded.bytes());
+}
+
+pub fn serialize_jsonl(headers: &[string], rows: &[[]string], kinds: &[[]u8]) -> []u8 {
+    mut out := []u8();
+    for r in rows.len() {
+        out.push(123); // '{'
+        mut wrote: u64 = 0;
+        row := &rows[r];
+        has_k := r < kinds.len();
+        for c in headers.len() {
+            kd := if has_k && c < kinds[r].len() { kinds[r][c] } else { JKIND_STR };
+            if kd == JKIND_MISSING { continue; }
+            if wrote > 0 { out.push(44); }
+            push_json_str(&mut out, &headers[c]);
+            out.push(58); // ':'
+            val := if c < row.len() { &row[c] } else { "" };
+            if kd == JKIND_RAW {
+                t := trim_ascii(val);
+                mut is_valid := false;
+                if t.len() > 0 {
+                    if Ok(_) := json::parse(t.bytes()) { is_valid = true; }
+                }
+                if is_valid {
+                    out.append(t.bytes());
+                } else {
+                    push_json_str(&mut out, val);
+                }
+            } else {
+                push_json_str(&mut out, val);
+            }
+            wrote += 1;
+        }
+        out.push(125); // '}'
+        out.push(10);
+    }
+    out
+}
+
+// Numeric-aware, case-insensitive cell comparison (empty cells always sort last).
+pub fn cmp_cells(a: &str, b: &str, desc: bool) -> i32 {
+    ta := trim_ascii(a);
+    tb := trim_ascii(b);
+    if ta.len() == 0 && tb.len() == 0 { return 0; }
+    if ta.len() == 0 { return 1; }
+    if tb.len() == 0 { return -1; }
+
+    mut ord: i32 = 0;
+    if Some(fa) := ta.parse_f64() {
+        if Some(fb) := tb.parse_f64() {
+            if fa == fa && fb == fb {
+                if fa < fb { ord = -1; }
+                else if fa > fb { ord = 1; }
+                return if desc { -ord } else { ord };
+            }
+        }
+    }
+    ab := ta.bytes();
+    bb := tb.bytes();
+    n := ab.len().min(bb.len());
+    for i in n {
+        ca := fold(ab[i]);
+        cb := fold(bb[i]);
+        if ca < cb { ord = -1; break; }
+        if ca > cb { ord = 1; break; }
+    }
+    if ord == 0 {
+        if ab.len() < bb.len() { ord = -1; }
+        else if ab.len() > bb.len() { ord = 1; }
+    }
+    if ord == 0 {
+        for i in n {
+            if ab[i] < bb[i] { ord = -1; break; }
+            if ab[i] > bb[i] { ord = 1; break; }
+        }
+    }
+    if desc { -ord } else { ord }
+}
+
+// Iterative bottom-up stable merge sort on row indices (O(N log N), zero recursion).
+fn sort_row_indices(indices: &mut []u64, rows: &[[]string], col: u64, desc: bool) {
+    n := indices.len();
+    if n < 2 { return; }
+    mut aux := []u64[0; n];
+    mut width: u64 = 1;
+    while width < n {
+        mut left: u64 = 0;
+        while left < n {
+            mid := (left + width).min(n);
+            right := (left + width * 2).min(n);
+            mut i := left;
+            mut j := mid;
+            mut k := left;
+            while i < mid && j < right {
+                ri := indices[i];
+                rj := indices[j];
+                va := if col < rows[ri].len() { &rows[ri][col] } else { "" };
+                vb := if col < rows[rj].len() { &rows[rj][col] } else { "" };
+                if cmp_cells(va, vb, desc) <= 0 {
+                    aux[k] = ri;
+                    i += 1;
+                } else {
+                    aux[k] = rj;
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid { aux[k] = indices[i]; i += 1; k += 1; }
+            while j < right { aux[k] = indices[j]; j += 1; k += 1; }
+            for p in left..right { indices[p] = aux[p]; }
+            left += width * 2;
+        }
+        width *= 2;
+    }
+}
+
+fn cell_preview(s: &str) -> string {
+    b := s.bytes();
+    mut has_nl := false;
+    for ch in b { if ch == 10 || ch == 13 || ch == 9 { has_nl = true; break; } }
+    if !has_nl { return s.to_string(); }
+    mut out := []u8::with_capacity(b.len());
+    mut i: u64 = 0;
+    while i < b.len() {
+        if b[i] == 13 {
+            if i + 1 < b.len() && b[i + 1] == 10 { i += 1; }
+            out.append("↵".bytes());
+        } else if b[i] == 10 {
+            out.append("↵".bytes());
+        } else if b[i] == 9 {
+            out.push(32);
+        } else {
+            out.push(b[i]);
+        }
+        i += 1;
+    }
+    out.to_text_lossy()
+}
+
+pub struct SheetViewer {
+    pub open: bool = false,
+    pub path: string = "".to_string(),
+    pub name: string = "".to_string(),
+    pub format: u8 = FMT_CSV,
+    crlf: bool = false,
+    pub headers: []string,
+    pub rows: [][]string,
+    pub jsonl_kinds: [][]u8,
+    pub view_rows: []u64,
+    col_widths: []i64,
+    total_cols_w: i64 = 0,
+    pub sort_col: i64 = -1,
+    pub sort_dir: u8 = SORT_NONE,
+    pub filter_buf: ui_buffer::Buffer,
+    pub filter_focused: bool = false,
+    pub sel_row: u64 = 0,
+    pub sel_col: u64 = 0,
+    pub editing_cell: bool = false,
+    edit_data_row: u64 = 0,
+    edit_col: u64 = 0,
+    pub edit_buf: ui_buffer::Buffer,
+    pub dirty: bool = false,
+    saved_hash: []u8,
+    pub confirm_close: bool = false,
+    confirm_action: u8 = 0,
+    pub scroll_y: i64 = 0,
+    pub scroll_x: i64 = 0,
+    max_scroll_y: i64 = 0,
+    max_scroll_x: i64 = 0,
+    vis_rows: u64 = 20,
+    grid_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    last_click_ms: u64 = 0,
+    last_click_row: u64 = u64::MAX,
+    last_click_col: u64 = u64::MAX,
+    status_msg: string = "".to_string(),
+    status_until_ms: u64 = 0,
+    // Hit rects
+    back_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    raw_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    save_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    ext_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    filter_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    filter_clear_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    sort_clear_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    cfm_save_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    cfm_discard_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    cfm_cancel_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+pub fn new() -> SheetViewer {
+    mut eb := ui_buffer::singleline(ui_buffer::CELL_MAX_BYTES);
+    eb.history(true);
+    SheetViewer {
+        headers: [],
+        rows: [],
+        jsonl_kinds: [],
+        view_rows: [],
+        col_widths: [],
+        filter_buf: ui_buffer::singleline(256),
+        edit_buf: eb,
+        saved_hash: [],
+        ..
+    }
+}
+
+impl SheetViewer {
+    pub fn typing_active(&self) -> bool {
+        self.open && (self.filter_focused || self.editing_cell)
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.editing_cell = false;
+        self.filter_focused = false;
+        self.confirm_close = false;
+        self.confirm_action = 0;
+        self.dirty = false;
+        self.headers.clear();
+        self.rows.clear();
+        self.jsonl_kinds.clear();
+        self.view_rows.clear();
+        self.col_widths.clear();
+        self.filter_buf.clear();
+        self.edit_buf.clear();
+    }
+
+    fn set_status(&mut self, msg: &str) {
+        self.status_msg = msg.to_string();
+        self.status_until_ms = net_tunnel::now_ms() + 2600;
+    }
+
+    fn compute_col_widths(&mut self) {
+        self.col_widths.clear();
+        self.total_cols_w = 0;
+        sample := self.rows.len().min(200);
+        for c in self.headers.len() {
+            mut max_ch := self.headers[c].len().max(6) + 3;
+            for r in sample {
+                if c < self.rows[r].len() {
+                    l := self.rows[r][c].len().min(42);
+                    if l > max_ch { max_ch = l; }
+                }
+            }
+            w := (max_ch.i64() * 8 + 24).clamp(88, 300);
+            self.col_widths.push(w);
+            self.total_cols_w += w;
+        }
+    }
+
+    pub fn serialize_bytes(&self) -> []u8 {
+        if self.format == FMT_CSV { return serialize_csv(&self.headers, &self.rows, self.crlf); }
+        if self.format == FMT_TSV { return serialize_tsv(&self.headers, &self.rows, self.crlf); }
+        serialize_jsonl(&self.headers, &self.rows, &self.jsonl_kinds)
+    }
+
+    pub fn load_bytes(&mut self, path: &str, data: &[u8]) -> bool {
+        fmt := detect_format(path);
+        if fmt == 0 || data.len() > MAX_SHEET_BYTES { return false; }
+        self.close();
+        self.path = path.to_string();
+        self.name = path_basename(path);
+        if self.name.len() == 0 { self.name = path.to_string(); }
+        self.format = fmt;
+        self.crlf = detect_crlf(data);
+        if fmt == FMT_CSV {
+            (h, r) := parse_csv(data);
+            self.headers = h;
+            self.rows = r;
+        } else if fmt == FMT_TSV {
+            (h, r) := parse_tsv(data);
+            self.headers = h;
+            self.rows = r;
+        } else {
+            (h, r, k) := parse_jsonl(data);
+            self.headers = h;
+            self.rows = r;
+            self.jsonl_kinds = k;
+        }
+        self.sort_col = -1;
+        self.sort_dir = SORT_NONE;
+        self.sel_row = 0;
+        self.sel_col = 0;
+        self.scroll_y = 0;
+        self.scroll_x = 0;
+        self.compute_col_widths();
+        self.rebuild_view();
+        self.saved_hash = self.serialize_bytes().sha256_digest();
+        self.dirty = false;
+        self.open = true;
+        true
+    }
+
+    pub fn open_file(&mut self, path: &str) -> bool {
+        mut ok := false;
+        @if target.env == .host {
+            if Ok(data) := fs::read(path.bytes()) {
+                ok = self.load_bytes(path, &data);
+            }
+        }
+        @if target.env != .host {
+            _ := path;
+        }
+        ok
+    }
+
+    pub fn rebuild_view(&mut self) {
+        self.view_rows.clear();
+        q := self.filter_buf.text();
+        if q.len() == 0 {
+            for r in self.rows.len() { self.view_rows.push(r); }
+        } else {
+            for r in self.rows.len() {
+                mut matched := false;
+                for c in self.rows[r].len() {
+                    if contains_ci(self.rows[r][c].bytes(), q) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched { self.view_rows.push(r); }
+            }
+        }
+        if self.sort_col >= 0 && self.sort_col.u64() < self.headers.len() && self.sort_dir != SORT_NONE {
+            sort_row_indices(&mut self.view_rows, &self.rows, self.sort_col.u64(), self.sort_dir == SORT_DESC);
+        }
+        if self.view_rows.len() == 0 {
+            self.sel_row = 0;
+        } else if self.sel_row >= self.view_rows.len() {
+            self.sel_row = self.view_rows.len() - 1;
+        }
+        if self.headers.len() > 0 && self.sel_col >= self.headers.len() {
+            self.sel_col = self.headers.len() - 1;
+        }
+    }
+
+    pub fn toggle_sort(&mut self, col: u64) {
+        if col >= self.headers.len() { return; }
+        if self.sort_col == col.i64() {
+            if self.sort_dir == SORT_ASC { self.sort_dir = SORT_DESC; }
+            else if self.sort_dir == SORT_DESC { self.sort_dir = SORT_NONE; self.sort_col = -1; }
+            else { self.sort_dir = SORT_ASC; }
+        } else {
+            self.sort_col = col.i64();
+            self.sort_dir = SORT_ASC;
+        }
+        self.scroll_y = 0;
+        self.rebuild_view();
+    }
+
+    pub fn selected_value(&self) -> &str {
+        if self.view_rows.len() == 0 || self.sel_row >= self.view_rows.len() { return ""; }
+        dr := self.view_rows[self.sel_row];
+        if dr >= self.rows.len() || self.sel_col >= self.rows[dr].len() { return ""; }
+        &self.rows[dr][self.sel_col]
+    }
+
+    pub fn start_cell_edit(&mut self) {
+        if self.view_rows.len() == 0 || self.sel_row >= self.view_rows.len() || self.sel_col >= self.headers.len() { return; }
+        dr := self.view_rows[self.sel_row];
+        val := if self.sel_col < self.rows[dr].len() { self.rows[dr][self.sel_col].to_string() } else { "".to_string() };
+        self.filter_focused = false;
+        self.confirm_close = false;
+        self.edit_data_row = dr;
+        self.edit_col = self.sel_col;
+        self.edit_buf.history(false);
+        _ := self.edit_buf.set_text(cell_preview(&val).bytes());
+        self.edit_buf.history(true);
+        end_pos := self.edit_buf.text().len();
+        self.edit_buf.set_caret(end_pos);
+        self.editing_cell = true;
+    }
+
+    pub fn commit_cell_edit(&mut self) -> bool {
+        if !self.editing_cell { return false; }
+        self.editing_cell = false;
+        dr := self.edit_data_row;
+        col := self.edit_col;
+        if dr >= self.rows.len() || col >= self.headers.len() { return false; }
+        while self.rows[dr].len() <= col { self.rows[dr].push("".to_string()); }
+        new_val := self.edit_buf.text().to_text_lossy();
+        changed := self.rows[dr][col] != new_val;
+        if changed {
+            self.rows[dr][col] = new_val.to_string();
+            if self.format == FMT_JSONL && dr < self.jsonl_kinds.len() {
+                while self.jsonl_kinds[dr].len() <= col { self.jsonl_kinds[dr].push(JKIND_MISSING); }
+                prev_k := self.jsonl_kinds[dr][col];
+                t := trim_ascii(&new_val);
+                if prev_k == JKIND_STR {
+                    self.jsonl_kinds[dr][col] = JKIND_STR;
+                } else if t.len() == 0 {
+                    self.jsonl_kinds[dr][col] = JKIND_MISSING;
+                } else {
+                    match json::parse(t.bytes()) {
+                        Ok(v) => {
+                            self.jsonl_kinds[dr][col] = match v { .Str(_) => JKIND_STR, _ => JKIND_RAW };
+                        },
+                        Err(_) => { self.jsonl_kinds[dr][col] = JKIND_STR; }
+                    }
+                }
+            }
+            cur_h := self.serialize_bytes().sha256_digest();
+            self.dirty = cur_h != self.saved_hash;
+            if self.sort_dir != SORT_NONE || self.filter_buf.text().len() > 0 {
+                self.rebuild_view();
+            }
+        }
+        changed
+    }
+
+    pub fn cancel_cell_edit(&mut self) {
+        self.editing_cell = false;
+    }
+
+    pub fn save(&mut self) -> bool {
+        if !self.open || self.path.len() == 0 { return false; }
+        if self.editing_cell { _ := self.commit_cell_edit(); }
+        mut saved := false;
+        @if target.env == .host {
+            out := self.serialize_bytes();
+            rc := unsafe { ffi_sys::borg_fs_write_atomic(cstring(self.path.bytes()).cstr(), &out, 0o644) };
+            if rc == 0 {
+                self.saved_hash = out.sha256_digest();
+                self.dirty = false;
+                self.set_status("Saved");
+                saved = true;
+            } else {
+                self.set_status("Save failed");
+            }
+        }
+        saved
+    }
+
+    fn request_exit(&mut self, action: u8) -> u8 {
+        if self.editing_cell { _ := self.commit_cell_edit(); }
+        if self.dirty {
+            self.confirm_close = true;
+            self.confirm_action = action;
+            return ACT_NONE;
+        }
+        if action == ACT_OPEN_RAW { return ACT_OPEN_RAW; }
+        self.close();
+        ACT_CLOSED
+    }
+
+    fn col_x(&self, col: u64) -> i64 {
+        mut x: i64 = 0;
+        for i in col.min(self.col_widths.len()) { x += self.col_widths[i]; }
+        x
+    }
+
+    fn ensure_cell_visible(&mut self) {
+        y := self.sel_row.i64() * ROW_H;
+        vp_h := (self.vis_rows.i64() * ROW_H).max(ROW_H);
+        if y < self.scroll_y { self.scroll_y = y; }
+        else if y + ROW_H > self.scroll_y + vp_h { self.scroll_y = (y + ROW_H - vp_h).max(0); }
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y.max(self.scroll_y));
+
+        if self.sel_col < self.col_widths.len() {
+            cx := self.col_x(self.sel_col);
+            cw := self.col_widths[self.sel_col];
+            vp_w := (self.grid_r.w - GUTTER_W - 10).max(80);
+            if cx < self.scroll_x { self.scroll_x = cx; }
+            else if cx + cw > self.scroll_x + vp_w { self.scroll_x = (cx + cw - vp_w).max(0); }
+            self.scroll_x = self.scroll_x.clamp(0, self.max_scroll_x.max(self.scroll_x));
+        }
+    }
+
+    fn col_at_x(&self, x: i64) -> u64? {
+        rel := x - (self.grid_r.x + GUTTER_W) + self.scroll_x;
+        if rel < 0 { return None; }
+        mut cur: i64 = 0;
+        for c in self.col_widths.len() {
+            if rel >= cur && rel < cur + self.col_widths[c] { return Some(c); }
+            cur += self.col_widths[c];
+        }
+        None
+    }
+
+    pub fn wheel(&mut self, dy_notches: f64, dx_px: f64, shift: bool) -> bool {
+        if !self.open { return false; }
+        mut changed := false;
+        if shift && dy_notches != 0.0 {
+            nx := (self.scroll_x + (dy_notches * 64.0).round().i64()).clamp(0, self.max_scroll_x);
+            if nx != self.scroll_x { self.scroll_x = nx; changed = true; }
+        } else if dy_notches != 0.0 {
+            ny := (self.scroll_y + (dy_notches * 78.0).round().i64()).clamp(0, self.max_scroll_y);
+            if ny != self.scroll_y { self.scroll_y = ny; changed = true; }
+        }
+        if dx_px != 0.0 {
+            nx := (self.scroll_x + dx_px.round().i64()).clamp(0, self.max_scroll_x);
+            if nx != self.scroll_x { self.scroll_x = nx; changed = true; }
+        }
+        changed
+    }
+
+    pub fn hover(&self, x: i64, y: i64) -> (ui_window::Pointer, u64) {
+        if ui_geometry::contains(self.back_r, x, y) { return (.Hand, 201); }
+        if ui_geometry::contains(self.raw_r, x, y) { return (.Hand, 202); }
+        if ui_geometry::contains(self.save_r, x, y) { return (.Hand, 203); }
+        if ui_geometry::contains(self.ext_r, x, y) { return (.Hand, 204); }
+        if self.confirm_close {
+            if ui_geometry::contains(self.cfm_save_r, x, y) { return (.Hand, 211); }
+            if ui_geometry::contains(self.cfm_discard_r, x, y) { return (.Hand, 212); }
+            if ui_geometry::contains(self.cfm_cancel_r, x, y) { return (.Hand, 213); }
+        }
+        if self.filter_clear_r.w > 0 && ui_geometry::contains(self.filter_clear_r, x, y) { return (.Hand, 205); }
+        if self.sort_clear_r.w > 0 && ui_geometry::contains(self.sort_clear_r, x, y) { return (.Hand, 206); }
+        if ui_geometry::contains(self.filter_r, x, y) { return (.Text, 207); }
+        if ui_geometry::contains(self.grid_r, x, y) && y < self.grid_r.y + COL_HDR_H && x >= self.grid_r.x + GUTTER_W {
+            if Some(c) := self.col_at_x(x) { return (.Hand, 300 + c); }
+        }
+        (.Default, 200)
+    }
+
+    pub fn click(&mut self, x: i64, y: i64) -> u8 {
+        if !self.open { return ACT_NONE; }
+        if ui_geometry::contains(self.back_r, x, y) { return self.request_exit(ACT_CLOSED); }
+        if ui_geometry::contains(self.raw_r, x, y) { return self.request_exit(ACT_OPEN_RAW); }
+        if ui_geometry::contains(self.save_r, x, y) { _ := self.save(); return ACT_NONE; }
+        if ui_geometry::contains(self.ext_r, x, y) {
+            ui_sessions::open_external_file(&self.path);
+            self.set_status("Opened externally");
+            return ACT_OPEN_EXTERNAL;
+        }
+        if self.confirm_close {
+            if ui_geometry::contains(self.cfm_save_r, x, y) {
+                if self.save() {
+                    act := self.confirm_action;
+                    self.confirm_close = false;
+                    if act == ACT_OPEN_RAW { return ACT_OPEN_RAW; }
+                    self.close();
+                    return ACT_CLOSED;
+                }
+                return ACT_NONE;
+            }
+            if ui_geometry::contains(self.cfm_discard_r, x, y) {
+                act := self.confirm_action;
+                self.confirm_close = false;
+                if act == ACT_OPEN_RAW { return ACT_OPEN_RAW; }
+                self.close();
+                return ACT_CLOSED;
+            }
+            if ui_geometry::contains(self.cfm_cancel_r, x, y) {
+                self.confirm_close = false;
+                return ACT_NONE;
+            }
+        }
+        if self.filter_clear_r.w > 0 && ui_geometry::contains(self.filter_clear_r, x, y) {
+            self.filter_buf.clear();
+            self.scroll_y = 0;
+            self.rebuild_view();
+            return ACT_NONE;
+        }
+        if self.sort_clear_r.w > 0 && ui_geometry::contains(self.sort_clear_r, x, y) {
+            self.sort_col = -1;
+            self.sort_dir = SORT_NONE;
+            self.rebuild_view();
+            return ACT_NONE;
+        }
+        if ui_geometry::contains(self.filter_r, x, y) {
+            if self.editing_cell { _ := self.commit_cell_edit(); }
+            self.filter_focused = true;
+            return ACT_NONE;
+        }
+        self.filter_focused = false;
+
+        if ui_geometry::contains(self.grid_r, x, y) {
+            if y < self.grid_r.y + COL_HDR_H {
+                if self.editing_cell { _ := self.commit_cell_edit(); }
+                if Some(c) := self.col_at_x(x) {
+                    self.toggle_sort(c);
+                }
+                return ACT_NONE;
+            }
+            rel_y := (y - (self.grid_r.y + COL_HDR_H) + self.scroll_y).max(0);
+            vr := (rel_y / ROW_H).u64();
+            if vr < self.view_rows.len() {
+                if Some(c) := self.col_at_x(x) {
+                    if self.editing_cell && (vr != self.sel_row || c != self.sel_col) {
+                        _ := self.commit_cell_edit();
+                    }
+                    now := net_tunnel::now_ms();
+                    dbl := now <= self.last_click_ms + 360 && vr == self.last_click_row && c == self.last_click_col;
+                    self.sel_row = vr;
+                    self.sel_col = c;
+                    if dbl {
+                        self.last_click_ms = 0;
+                        self.start_cell_edit();
+                    } else {
+                        self.last_click_ms = now;
+                        self.last_click_row = vr;
+                        self.last_click_col = c;
+                    }
+                }
+            }
+        }
+        ACT_NONE
+    }
+
+    pub fn text_input(&mut self, bytes: &[u8]) -> bool {
+        if !self.open || bytes.len() == 0 { return false; }
+        if self.filter_focused {
+            if self.filter_buf.insert(bytes) {
+                self.scroll_y = 0;
+                self.rebuild_view();
+                return true;
+            }
+            return false;
+        }
+        if self.editing_cell {
+            return self.edit_buf.insert(bytes);
+        }
+        false
+    }
+
+    pub fn key(&mut self, code: u32, mods: u32) -> u8 {
+        if !self.open { return ACT_NONE; }
+        ctrl := (mods & 0xc0) != 0;
+        alt := (mods & 0x300) != 0;
+        shift := (mods & 3) != 0;
+
+        if ctrl && !alt && code == 22 { // Ctrl+S
+            _ := self.save();
+            return ACT_NONE;
+        }
+        if ctrl && !alt && code == 9 { // Ctrl+F focuses filter
+            if self.editing_cell { _ := self.commit_cell_edit(); }
+            self.filter_focused = true;
+            if self.filter_buf.text().len() > 0 { self.filter_buf.select_all(); }
+            return ACT_NONE;
+        }
+
+        if self.confirm_close {
+            if code == 41 { self.confirm_close = false; return ACT_NONE; }
+            if code == 40 {
+                if self.save() {
+                    act := self.confirm_action;
+                    self.confirm_close = false;
+                    if act == ACT_OPEN_RAW { return ACT_OPEN_RAW; }
+                    self.close();
+                    return ACT_CLOSED;
+                }
+                return ACT_NONE;
+            }
+            return ACT_NONE;
+        }
+
+        // Filter bar key handling
+        if self.filter_focused {
+            if code == 41 {
+                if self.filter_buf.text().len() > 0 {
+                    self.filter_buf.clear();
+                    self.scroll_y = 0;
+                    self.rebuild_view();
+                } else {
+                    self.filter_focused = false;
+                }
+                return ACT_NONE;
+            }
+            if code == 40 || code == 81 { self.filter_focused = false; return ACT_NONE; }
+            if code == 42 || code == 76 {
+                if ctrl || alt { self.filter_buf.delete_word(code == 76); }
+                else { self.filter_buf.delete(&[], code == 76); }
+                self.scroll_y = 0;
+                self.rebuild_view();
+                return ACT_NONE;
+            }
+            if code == 79 || code == 80 {
+                if ctrl || alt { self.filter_buf.step_word(code == 79, shift); }
+                else { self.filter_buf.step(&[], code == 79, shift); }
+                return ACT_NONE;
+            }
+            if code == 74 || code == 77 { self.filter_buf.move_edge(code == 77, shift); return ACT_NONE; }
+            if ctrl && code == 4 { self.filter_buf.select_all(); return ACT_NONE; }
+            if ctrl && code == 6 { _ := ui_window::clone(self.filter_buf.selected()); return ACT_NONE; }
+            if ctrl && code == 25 {
+                clip := ui_window::copied();
+                if clip.len() > 0 && self.filter_buf.insert(&clip) {
+                    self.scroll_y = 0;
+                    self.rebuild_view();
+                }
+                return ACT_NONE;
+            }
+            return ACT_NONE;
+        }
+
+        // Inline cell editor key handling
+        if self.editing_cell {
+            if code == 41 { self.cancel_cell_edit(); return ACT_NONE; }
+            if code == 40 { _ := self.commit_cell_edit(); return ACT_NONE; }
+            if code == 43 { // Tab commits & moves col
+                _ := self.commit_cell_edit();
+                if shift {
+                    if self.sel_col > 0 { self.sel_col -= 1; }
+                } else if self.sel_col + 1 < self.headers.len() {
+                    self.sel_col += 1;
+                }
+                self.ensure_cell_visible();
+                return ACT_NONE;
+            }
+            if code == 42 || code == 76 {
+                if ctrl || alt { self.edit_buf.delete_word(code == 76); }
+                else { self.edit_buf.delete(&[], code == 76); }
+                return ACT_NONE;
+            }
+            if code == 79 || code == 80 {
+                if ctrl || alt { self.edit_buf.step_word(code == 79, shift); }
+                else { self.edit_buf.step(&[], code == 79, shift); }
+                return ACT_NONE;
+            }
+            if code == 74 || code == 77 { self.edit_buf.move_edge(code == 77, shift); return ACT_NONE; }
+            if ctrl && !alt {
+                if code == 29 && !shift { _ := self.edit_buf.undo(); return ACT_NONE; }
+                if code == 28 || (code == 29 && shift) { _ := self.edit_buf.redo(); return ACT_NONE; }
+                if code == 4 { self.edit_buf.select_all(); return ACT_NONE; }
+                if code == 6 || code == 27 {
+                    sel := self.edit_buf.selected();
+                    if sel.len() > 0 && ui_window::clone(sel) && code == 27 {
+                        self.edit_buf.delete(&[], true);
+                    }
+                    return ACT_NONE;
+                }
+                if code == 25 {
+                    clip := ui_window::copied();
+                    if clip.len() > 0 { _ := self.edit_buf.insert(&clip); }
+                    return ACT_NONE;
+                }
+            }
+            return ACT_NONE;
+        }
+
+        // Grid navigation & actions
+        if code == 41 { return self.request_exit(ACT_CLOSED); }
+        if ctrl && !alt && code == 6 { // Ctrl+C copies active cell
+            val := self.selected_value();
+            if ui_window::clone(val.bytes()) { self.set_status("Copied cell"); }
+            return ACT_NONE;
+        }
+        if code == 40 || code == 59 { // Enter or F2 -> inline edit
+            self.start_cell_edit();
+            return ACT_NONE;
+        }
+        max_r := self.view_rows.len().saturating_sub(1);
+        max_c := self.headers.len().saturating_sub(1);
+        if code == 81 && self.sel_row < max_r { self.sel_row += 1; self.ensure_cell_visible(); }
+        else if code == 82 && self.sel_row > 0 { self.sel_row -= 1; self.ensure_cell_visible(); }
+        else if (code == 79 || (code == 43 && !shift)) && self.sel_col < max_c { self.sel_col += 1; self.ensure_cell_visible(); }
+        else if (code == 80 || (code == 43 && shift)) && self.sel_col > 0 { self.sel_col -= 1; self.ensure_cell_visible(); }
+        else if code == 78 && self.view_rows.len() > 0 {
+            self.sel_row = (self.sel_row + self.vis_rows.saturating_sub(1).max(1)).min(max_r);
+            self.ensure_cell_visible();
+        } else if code == 75 {
+            self.sel_row = self.sel_row.saturating_sub(self.vis_rows.saturating_sub(1).max(1));
+            self.ensure_cell_visible();
+        } else if code == 74 {
+            if ctrl { self.sel_row = 0; }
+            self.sel_col = 0;
+            self.ensure_cell_visible();
+        } else if code == 77 {
+            if ctrl { self.sel_row = max_r; }
+            self.sel_col = max_c;
+            self.ensure_cell_visible();
+        }
+        ACT_NONE
+    }
+
+    fn draw_pill(&self, w: &mut ui_window::Window, r: ui_geometry::Rect, label: &str, accent: bool, active: bool, px: f64, py: f64) {
+        hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+        if accent {
+            w.pill(r, 0xf27d24, if hov { 0.34 } else { 0.22 }, 0xdc6418, if hov { 0.22 } else { 0.14 }, 0xffb870, if hov { 0.72 } else { 0.48 });
+        } else {
+            w.pill(r, 0xffffff, if hov { 0.16 } else if active { 0.11 } else { 0.05 },
+                0xffffff, if hov { 0.10 } else if active { 0.07 } else { 0.03 },
+                0xffffff, if hov { 0.32 } else if active { 0.24 } else { 0.14 });
+        }
+        lw := w.label_width(label, 13.0, 540.0) ?? 34;
+        col: u32 = if accent { if hov { 0xffffff } else { 0xffdec0 } } else if hov || active { 0xfaf4f1 } else { 0xcac0c4 };
+        w.label(r.x + (r.w - lw) / 2, r.y + 20, r.w - 8, label, col, 13.0, 540.0);
+        w.describe(.Button, label, "", active, r.x, r.y, r.w, r.h);
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window) {
+        if !self.open { return; }
+        w.begin(&f"Borg — {self.name}");
+        w.set_layer(0);
+        w.fill(rect(0, 0, w.width + 1, w.height + 1), 0x110e10);
+
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        hdr_r := rect(16, 10, (w.width - 32).max(260), HDR_H);
+        w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if has_ptr && py <= 68.0 { 0.28 } else { 0.0 });
+
+        w.set_layer(1);
+        self.back_r = rect(24, 18, 78, 30);
+        self.draw_pill(w, self.back_r, "‹  Back", true, false, px, py);
+
+        // Right-side header pills: [Raw] [Save] [↗]
+        mut rx := hdr_r.x + hdr_r.w - 9;
+        rx -= 34; self.ext_r = rect(rx, 18, 34, 30);
+        self.draw_pill(w, self.ext_r, "↗", false, false, px, py);
+
+        save_w := (w.label_width("Save", 13.0, 540.0) ?? 32) + 22;
+        rx -= save_w + 6; self.save_r = rect(rx, 18, save_w, 30);
+        self.draw_pill(w, self.save_r, "Save", self.dirty, false, px, py);
+
+        raw_w := (w.label_width("Raw", 13.0, 540.0) ?? 28) + 22;
+        rx -= raw_w + 6; self.raw_r = rect(rx, 18, raw_w, 30);
+        self.draw_pill(w, self.raw_r, "Raw", false, false, px, py);
+
+        // Title + format badge + dimensions
+        tx := self.back_r.x + self.back_r.w + 14;
+        t_avail := (rx - tx - 14).max(60);
+        title_s := if self.dirty { f"• {self.name}" } else { self.name.to_string() };
+        tw := w.label_width(&title_s, 14.5, 580.0) ?? 80;
+        t_el := ui_window::ellipsis(w, &title_s, t_avail, 14.5, 580.0);
+        w.label(tx, 38, t_avail, &t_el, if self.dirty { 0xffd0a0 } else { 0xf2e9e7 }, 14.5, 580.0);
+
+        badge := format_badge(self.format);
+        bw := (w.label_width(badge, 11.0, 620.0) ?? 30) + 14;
+        if tw + bw + 16 < t_avail {
+            br := rect(tx + tw + 10, 22, bw, 22);
+            w.pill(br, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb870, 0.32);
+            blw := w.label_width(badge, 11.0, 620.0) ?? 24;
+            w.label(br.x + (bw - blw) / 2, 37, bw, badge, 0xffd2a6, 11.0, 620.0);
+            dim_x := br.x + br.w + 12;
+            dim_w := (rx - dim_x - 10).max(0);
+            if dim_w > 60 {
+                dims := f"{self.rows.len()} rows × {self.headers.len()} cols";
+                w.label_tabular(dim_x, 38, dim_w, &dims, 0x94888d, 12.5, 460.0);
+            }
+        }
+
+        // Toolbar / Filter bar OR Unsaved-changes confirmation bar
+        bar_y: i64 = 64;
+        bar := rect(16, bar_y, (w.width - 32).max(260), BAR_H);
+        self.cfm_save_r = rect(0, 0, 0, 0);
+        self.cfm_discard_r = rect(0, 0, 0, 0);
+        self.cfm_cancel_r = rect(0, 0, 0, 0);
+        self.filter_r = rect(0, 0, 0, 0);
+        self.filter_clear_r = rect(0, 0, 0, 0);
+        self.sort_clear_r = rect(0, 0, 0, 0);
+
+        if self.confirm_close {
+            w.card(bar, 12.0, 2.0, 1.0, 0x2b1d15, 0.96, 0x221610, 0.96, 0xf0ad32, 0.55);
+            w.label(bar.x + 14, bar.y + 23, (bar.w - 300).max(80), "Unsaved changes — save before leaving?", 0xf7d08a, 13.5, 540.0);
+            mut bx := bar.x + bar.w - 8;
+            bx -= 68; self.cfm_cancel_r = rect(bx, bar.y + 3, 68, 30);
+            self.draw_pill(w, self.cfm_cancel_r, "Cancel", false, false, px, py);
+            bx -= 80; self.cfm_discard_r = rect(bx, bar.y + 3, 74, 30);
+            hov_d := has_ptr && ui_geometry::contains(self.cfm_discard_r, px.i64(), py.i64());
+            w.pill(self.cfm_discard_r, 0xe5384f, if hov_d { 0.34 } else { 0.22 }, 0xb8243a, if hov_d { 0.22 } else { 0.14 }, 0xff7b88, if hov_d { 0.72 } else { 0.45 });
+            dlw := w.label_width("Discard", 13.0, 540.0) ?? 46;
+            w.label(self.cfm_discard_r.x + (74 - dlw) / 2, self.cfm_discard_r.y + 20, 74, "Discard", 0xffdce0, 13.0, 540.0);
+            bx -= 110; self.cfm_save_r = rect(bx, bar.y + 3, 104, 30);
+            self.draw_pill(w, self.cfm_save_r, "Save & Close", true, false, px, py);
+        } else {
+            w.card(bar, 12.0, 2.0, 1.0, 0x1a1417, 0.96, 0x161114, 0.96, 0x3b2d33, 0.75);
+            mut bx := bar.x + bar.w - 10;
+
+            // Right-aligned row count & active sort pill
+            cnt_txt := if self.filter_buf.text().len() > 0 {
+                f"Showing {self.view_rows.len()} / {self.rows.len()}"
+            } else {
+                f"{self.view_rows.len()} rows"
+            };
+            cnt_w := (w.label_width_tabular(&cnt_txt, 12.5, 500.0) ?? 72) + 8;
+            bx -= cnt_w;
+            w.label_tabular(bx, bar.y + 22, cnt_w, &cnt_txt, 0xa89ea3, 12.5, 500.0);
+
+            if self.sort_col >= 0 && self.sort_col.u64() < self.headers.len() && self.sort_dir != SORT_NONE {
+                arrow := if self.sort_dir == SORT_ASC { "▲" } else { "▼" };
+                sc_lbl := f"Sort: {self.headers[self.sort_col.u64()]} {arrow} ×";
+                sc_el := ui_window::ellipsis(w, &sc_lbl, 210, 12.0, 520.0);
+                sw := (w.label_width(&sc_el, 12.0, 520.0) ?? 90) + 18;
+                bx -= sw + 10;
+                self.sort_clear_r = rect(bx, bar.y + 5, sw, 26);
+                hov_s := has_ptr && ui_geometry::contains(self.sort_clear_r, px.i64(), py.i64());
+                w.pill(self.sort_clear_r, 0xf27d24, if hov_s { 0.24 } else { 0.14 }, 0xdc6418, if hov_s { 0.16 } else { 0.08 }, 0xffb870, if hov_s { 0.52 } else { 0.30 });
+                slw := w.label_width(&sc_el, 12.0, 520.0) ?? 72;
+                w.label(self.sort_clear_r.x + (sw - slw) / 2, self.sort_clear_r.y + 18, sw - 8, &sc_el, 0xffd7b0, 12.0, 520.0);
+            }
+
+            f_w := (bx - bar.x - 20).clamp(140, 420);
+            self.filter_r = rect(bar.x + 8, bar.y + 4, f_w, 28);
+            brd_col: u32 = if self.filter_focused { 0xf27d24 } else { 0x3f3138 };
+            brd_a := if self.filter_focused { 0.65 } else { 0.55 };
+            w.card(self.filter_r, 8.0, 2.0, 1.0, 0x120e10, 0.98, 0x120e10, 0.98, brd_col, brd_a);
+
+            q_str := self.filter_buf.text().to_text_lossy();
+            mut text_w := f_w - 20;
+            if q_str.len() > 0 {
+                self.filter_clear_r = rect(self.filter_r.x + f_w - 24, self.filter_r.y + 4, 20, 20);
+                hov_c := has_ptr && ui_geometry::contains(self.filter_clear_r, px.i64(), py.i64());
+                if hov_c { w.pill(self.filter_clear_r, 0xffffff, 0.14, 0xffffff, 0.08, 0xffffff, 0.22); }
+                cw_x := w.label_width("×", 14.0, 520.0) ?? 8;
+                w.label(self.filter_clear_r.x + (20 - cw_x) / 2, self.filter_clear_r.y + 15, 16, "×", if hov_c { 0xffffff } else { 0x9b9095 }, 14.0, 520.0);
+                text_w -= 24;
+            }
+            if q_str.len() == 0 {
+                w.label(self.filter_r.x + 10, self.filter_r.y + 19, text_w, "Filter rows… (Ctrl+F)", 0x766a70, 13.0, 420.0);
+                if self.filter_focused {
+                    w.fill(rect(self.filter_r.x + 10, self.filter_r.y + 6, 2, 16), 0xf27d24);
+                    w.input_area(self.filter_r.x + 10, self.filter_r.y + 6, text_w, 0);
+                }
+            } else {
+                w.clip_rect(rect(self.filter_r.x + 6, self.filter_r.y + 2, text_w + 4, 24));
+                w.label(self.filter_r.x + 10, self.filter_r.y + 19, text_w, &q_str, 0xf2e9e7, 13.0, 460.0);
+                if self.filter_focused {
+                    prefix := self.filter_buf.text()[0..self.filter_buf.caret()].to_text_lossy();
+                    cx := w.label_width(&prefix, 13.0, 460.0) ?? 0;
+                    w.fill(rect(self.filter_r.x + 10 + cx, self.filter_r.y + 6, 2, 16), 0xf27d24);
+                    w.input_area(self.filter_r.x + 10, self.filter_r.y + 6, text_w, cx);
+                }
+                w.unclip();
+            }
+        }
+
+        // Virtualized 2D Grid
+        grid_top := bar_y + BAR_H + 8;
+        grid := rect(16, grid_top, (w.width - 32).max(260), (w.height - grid_top - FOOT_H - 6).max(100));
+        self.grid_r = grid;
+        w.card(grid, 12.0, 2.0, 1.0, 0x151114, 1.0, 0x130f12, 1.0, 0x33272d, 0.85);
+
+        data_h := (grid.h - COL_HDR_H - 2).max(ROW_H);
+        data_w := (grid.w - GUTTER_W - 2).max(60);
+        self.vis_rows = (data_h / ROW_H).u64().max(1);
+        content_h := self.view_rows.len().i64() * ROW_H + 10;
+        self.max_scroll_y = (content_h - data_h).max(0);
+        self.max_scroll_x = (self.total_cols_w + 16 - data_w).max(0);
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y);
+        self.scroll_x = self.scroll_x.clamp(0, self.max_scroll_x);
+
+        // Clip inside rounded grid border
+        w.clip_rect(rect(grid.x + 1, grid.y + 1, grid.w - 2, grid.h - 2));
+
+        // Sticky Header Row background
+        w.fill(rect(grid.x + 1, grid.y + 1, grid.w - 2, COL_HDR_H), 0x1e181c);
+        w.fill(rect(grid.x + 1, grid.y + COL_HDR_H, grid.w - 2, 1), 0x382c32);
+        // Corner '#' cell
+        w.fill(rect(grid.x + 1, grid.y + 1, GUTTER_W, COL_HDR_H - 1), 0x221b1f);
+        w.fill(rect(grid.x + GUTTER_W, grid.y + 1, 1, grid.h - 2), 0x34282e);
+        w.label(grid.x + GUTTER_W - 20, grid.y + 20, 20, "#", 0x8f8388, 12.0, 560.0);
+
+        // Column headers (horizontally scrolled, clipped right of gutter)
+        w.clip_rect(rect(grid.x + GUTTER_W + 1, grid.y + 1, data_w, COL_HDR_H));
+        mut col_x := grid.x + GUTTER_W - self.scroll_x;
+        for c in self.headers.len() {
+            cw := self.col_widths[c];
+            if col_x + cw >= grid.x + GUTTER_W && col_x <= grid.x + grid.w {
+                is_sorted := self.sort_col == c.i64() && self.sort_dir != SORT_NONE;
+                is_sel_col := c == self.sel_col;
+                hov_col := has_ptr && py.i64() >= grid.y && py.i64() < grid.y + COL_HDR_H && px.i64() >= col_x && px.i64() < col_x + cw && px.i64() >= grid.x + GUTTER_W;
+                if hov_col {
+                    w.fill_alpha(rect(col_x, grid.y + 1, cw, COL_HDR_H - 1), 0xffffff, 0.08);
+                } else if is_sorted {
+                    w.fill_alpha(rect(col_x, grid.y + 1, cw, COL_HDR_H - 1), 0xf27d24, 0.12);
+                } else if is_sel_col {
+                    w.fill_alpha(rect(col_x, grid.y + 1, cw, COL_HDR_H - 1), 0xffffff, 0.035);
+                }
+                w.fill(rect(col_x + cw - 1, grid.y + 1, 1, COL_HDR_H - 1), 0x2e2329);
+
+                lbl_max := if is_sorted { cw - 28 } else { cw - 16 };
+                h_el := ui_window::ellipsis(w, &self.headers[c], lbl_max.max(20), 12.5, 600.0);
+                w.label(col_x + 9, grid.y + 20, lbl_max.max(20), &h_el, if is_sorted { 0xffd2a6 } else { 0xe5dce0 }, 12.5, 600.0);
+                if is_sorted {
+                    tri := if self.sort_dir == SORT_ASC { "▲" } else { "▼" };
+                    w.label(col_x + cw - 18, grid.y + 19, 14, tri, 0xf27d24, 10.5, 600.0);
+                }
+            }
+            col_x += cw;
+        }
+
+        // Virtualized Data Rows
+        body_y0 := grid.y + COL_HDR_H + 1;
+        first_vr := (self.scroll_y / ROW_H).max(0).u64();
+        last_vr := (first_vr + self.vis_rows + 2).min(self.view_rows.len());
+
+        if self.view_rows.len() == 0 {
+            w.clip_rect(rect(grid.x + 1, body_y0, grid.w - 2, data_h));
+            empty_msg := if self.rows.len() == 0 { "Empty table" } else { "No rows match filter" };
+            ew := w.label_width(empty_msg, 14.0, 480.0) ?? 140;
+            w.label(grid.x + (grid.w - ew) / 2, body_y0 + 52, ew + 16, empty_msg, 0x8f8388, 14.0, 480.0);
+        }
+
+        for vr in first_vr..last_vr {
+            ry := body_y0 + vr.i64() * ROW_H - self.scroll_y;
+            dr := self.view_rows[vr];
+            is_sel_row := vr == self.sel_row;
+
+            // Row background + sticky row-number gutter
+            w.clip_rect(rect(grid.x + 1, body_y0, grid.w - 2, data_h));
+            row_bg: u32 = if is_sel_row { 0x221a1e } else if (vr & 1) == 1 { 0x181316 } else { 0x141013 };
+            w.fill(rect(grid.x + 1, ry, grid.w - 2, ROW_H), row_bg);
+            w.fill(rect(grid.x + 1, ry + ROW_H - 1, grid.w - 2, 1), 0x231b1f);
+
+            // Sticky gutter cell (1-based original row index)
+            w.fill(rect(grid.x + 1, ry, GUTTER_W - 1, ROW_H - 1), if is_sel_row { 0x261c20 } else { 0x1a1518 });
+            w.fill(rect(grid.x + GUTTER_W, ry, 1, ROW_H), 0x2e2329);
+            rnum := f"{dr + 1}";
+            rnw := w.label_width_tabular(&rnum, 12.0, 460.0) ?? 20;
+            w.label_tabular(grid.x + GUTTER_W - rnw - 10, ry + 18, GUTTER_W - 12, &rnum, if is_sel_row { 0xffc694 } else { 0x766970 }, 12.0, 460.0);
+
+            // Visible columns in this row
+            mut cx := grid.x + GUTTER_W - self.scroll_x;
+            for c in self.headers.len() {
+                cw := self.col_widths[c];
+                if cx + cw >= grid.x + GUTTER_W && cx <= grid.x + grid.w {
+                    is_sel_cell := is_sel_row && c == self.sel_col;
+                    // Intersect cell rect with visible data area
+                    vx0 := cx.max(grid.x + GUTTER_W + 1);
+                    vx1 := (cx + cw).min(grid.x + grid.w - 1);
+                    if vx1 > vx0 {
+                        w.clip_rect(rect(vx0, body_y0.max(ry), vx1 - vx0, (ry + ROW_H).min(grid.y + grid.h - 1) - body_y0.max(ry)));
+                        w.fill(rect(cx + cw - 1, ry, 1, ROW_H), 0x241c20);
+
+                        if is_sel_cell && self.editing_cell {
+                            w.fill(rect(cx + 1, ry + 1, cw - 2, ROW_H - 2), 0x120d10);
+                            ed_txt := self.edit_buf.text().to_text_lossy();
+                            w.label_tabular(cx + 8, ry + 18, (cw - 14).max(16), &ed_txt, 0xffffff, 13.0, 480.0);
+                            pref := self.edit_buf.text()[0..self.edit_buf.caret()].to_text_lossy();
+                            car_x := w.label_width_tabular(&pref, 13.0, 480.0) ?? 0;
+                            w.fill(rect(cx + 8 + car_x, ry + 4, 2, ROW_H - 8), 0xf27d24);
+                            w.input_area(cx + 8, ry + 4, (cw - 14).max(16), car_x);
+                            // Bright editing frame
+                            w.fill(rect(cx, ry, cw, 2), 0xf27d24);
+                            w.fill(rect(cx, ry + ROW_H - 2, cw, 2), 0xf27d24);
+                            w.fill(rect(cx, ry, 2, ROW_H), 0xf27d24);
+                            w.fill(rect(cx + cw - 2, ry, 2, ROW_H), 0xf27d24);
+                        } else {
+                            if is_sel_cell {
+                                w.fill_alpha(rect(cx, ry, cw, ROW_H), 0xf27d24, 0.14);
+                            }
+                            raw_v := if dr < self.rows.len() && c < self.rows[dr].len() { &self.rows[dr][c] } else { "" };
+                            if raw_v.len() > 0 {
+                                prev_v := cell_preview(raw_v);
+                                disp := ui_window::ellipsis(w, &prev_v, (cw - 16).max(16), 13.0, 440.0);
+                                is_null := self.format == FMT_JSONL && prev_v == "null";
+                                col_rgb: u32 = if is_null { 0x867a80 } else if is_sel_cell { 0xffffff } else { 0xe5dddc };
+                                w.label_tabular(cx + 8, ry + 18, (cw - 14).max(16), &disp, col_rgb, 13.0, 440.0);
+                            }
+                            if is_sel_cell {
+                                w.fill(rect(cx, ry, cw, 2), 0xf27d24);
+                                w.fill(rect(cx, ry + ROW_H - 2, cw, 2), 0xf27d24);
+                                w.fill(rect(cx, ry, 2, ROW_H), 0xf27d24);
+                                w.fill(rect(cx + cw - 2, ry, 2, ROW_H), 0xf27d24);
+                            }
+                        }
+                    }
+                }
+                cx += cw;
+            }
+        }
+
+        // Scrollbars (vertical & horizontal)
+        w.clip_rect(rect(grid.x + 1, grid.y + 1, grid.w - 2, grid.h - 2));
+        if self.max_scroll_y > 0 {
+            track_h := (data_h - 14).max(24);
+            thumb_h := ((data_h.f64() / content_h.f64()) * track_h.f64()).round().i64().clamp(28, track_h);
+            frac := self.scroll_y.f64() / self.max_scroll_y.f64();
+            ty := body_y0 + 4 + (frac * (track_h - thumb_h).f64()).round().i64();
+            w.pill(rect(grid.x + grid.w - 8, ty, 5, thumb_h), 0xffffff, 0.22, 0xffffff, 0.18, 0xffffff, 0.0);
+        }
+        if self.max_scroll_x > 0 {
+            track_w := (data_w - 16).max(24);
+            thumb_w := ((data_w.f64() / (self.total_cols_w + 16).f64()) * track_w.f64()).round().i64().clamp(32, track_w);
+            frac := self.scroll_x.f64() / self.max_scroll_x.f64();
+            tx_sb := grid.x + GUTTER_W + 6 + (frac * (track_w - thumb_w).f64()).round().i64();
+            w.pill(rect(tx_sb, grid.y + grid.h - 8, thumb_w, 5), 0xffffff, 0.22, 0xffffff, 0.18, 0xffffff, 0.0);
+        }
+        w.unclip();
+
+        // Bottom status strip: active cell preview + shortcuts / toast
+        fy := w.height - 10;
+        now := net_tunnel::now_ms();
+        right_st := if self.status_msg.len() > 0 && now < self.status_until_ms {
+            self.status_msg.to_string()
+        } else if self.editing_cell {
+            "Enter Commit   ·   Tab Next Cell   ·   Esc Cancel".to_string()
+        } else {
+            "Enter Edit   ·   Ctrl+C Copy   ·   Ctrl+S Save   ·   Ctrl+F Filter   ·   Esc Back".to_string()
+        };
+        rw := w.label_width(&right_st, 12.0, 460.0) ?? 280;
+        rcol: u32 = if self.status_msg.len() > 0 && now < self.status_until_ms { 0x9fcb67 } else { 0x867b80 };
+        w.label((w.width - rw - 20).max(220), fy, rw + 8, &right_st, rcol, 12.0, 460.0);
+
+        left_avail := (w.width - rw - 52).max(120);
+        if self.view_rows.len() > 0 && self.sel_row < self.view_rows.len() && self.sel_col < self.headers.len() {
+            dr := self.view_rows[self.sel_row];
+            val_prev := cell_preview(self.selected_value());
+            cell_st := f"R{dr + 1} · {self.headers[self.sel_col]}: {val_prev}";
+            cell_el := ui_window::ellipsis(w, &cell_st, left_avail, 12.0, 460.0);
+            w.label_tabular(20, fy, left_avail, &cell_el, 0xb8aeb2, 12.0, 460.0);
+        }
+        w.present();
+    }
+}
