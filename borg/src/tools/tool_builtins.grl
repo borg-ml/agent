@@ -11,6 +11,7 @@ use borg_paths;
 use ffi_sys;
 use ffi_media;
 use tool_registry;
+use tool_regex;
 use net_http;
 use json;
 use fs;
@@ -717,7 +718,7 @@ fn search_files(
         },
         Err(e) => { _ := e; }
     }
-    native_search(ctx, pattern, &abs, cap, stop)
+    native_search(ctx, pattern, literal, &abs, cap, stop)
 }
 
 fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
@@ -753,22 +754,40 @@ fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
     res
 }
 
-// Deterministic literal fallback when `rg` is unavailable: sorted walk, `.git` skipped, binary
-// files skipped.
-fn native_search(ctx: &ToolContext, pattern: &[u8], abs: &string, cap: u64, stop: &SearchStop) -> SearchResult {
+// How the fallback looks at a row.
+enum RowTest {
+    Literal([]u8),
+    Regex(tool_regex::Regex)
+}
+
+// Deterministic fallback when `rg` is unavailable: sorted walk, `.git` skipped, binary files
+// skipped.
+fn native_search(ctx: &ToolContext, pattern: &[u8], literal: bool, abs: &string, cap: u64, stop: &SearchStop) -> ToolError!SearchResult {
+    test := if literal {
+        RowTest::Literal(pattern.to_vec())
+    } else {
+        match tool_regex::compile(pattern) {
+            Ok(r) => RowTest::Regex(r),
+            Err(e) => {
+                match e { .Invalid(why) => { return ToolError::Invalid(f"search failed: {why}"); } }
+            }
+        }
+    };
+    mut matcher := tool_regex::matcher();
     mut res := SearchResult {
         matches: []SearchMatch(),
         truncated: false,
         timed_out: false,
         engine: "native".to_string(),
     };
-    search_walk(ctx, pattern, abs, cap, stop, &mut res, 0);
+    search_walk(ctx, &test, &mut matcher, abs, cap, stop, &mut res, 0);
     res
 }
 
 fn search_walk(
     ctx: &ToolContext,
-    pattern: &[u8],
+    test: &RowTest,
+    matcher: &mut tool_regex::Matcher,
     path: &string,
     cap: u64,
     stop: &SearchStop,
@@ -790,7 +809,7 @@ fn search_walk(
             if name == ".git" {
                 continue;
             }
-            search_walk(ctx, pattern, &(path + "/" + name.to_text_lossy()), cap, stop, res, depth + 1);
+            search_walk(ctx, test, matcher, &(path + "/" + name.to_text_lossy()), cap, stop, res, depth + 1);
             if res.truncated {
                 return;
             }
@@ -812,7 +831,11 @@ fn search_walk(
             res.timed_out = true;
             return;
         }
-        if row.find(pattern).is_some() {
+        hit := match test {
+            .Literal(p) => row.find(p).is_some(),
+            .Regex(r) => r.matches(row, matcher)
+        };
+        if hit {
             if res.matches.len() >= cap {
                 res.truncated = true;
                 return;
