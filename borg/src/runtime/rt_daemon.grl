@@ -8208,7 +8208,6 @@ impl Daemon {
         self.sessions[si].turn.active = true;
         self.sessions[si].turn.id = id;
         self.sessions[si].turn.user_direct = user_direct;
-        self.sessions[si].turn.meta = self.assistant_meta(si);
         self.sessions[si].turn.meta_stamped = false;
         self.sessions[si].turn.last_user_visible_ms = mono_ms();
         self.sessions[si].interrupted_by_parent = false;
@@ -8266,6 +8265,7 @@ impl Daemon {
         }
         effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), effort.bytes());
         self.sessions[si].turn.effort = effort;
+        self.sessions[si].turn.meta = self.assistant_meta(si);
         mut parts := []rt_context::ContextPart();
         bg_notes := self.drain_bg_notes(si);
         if bg_notes.len() > 0 {
@@ -9322,7 +9322,7 @@ impl Daemon {
                 return budget.soft_limit();
             }
         }
-        proactive := budget.context_window * 48 / 100;
+        proactive := budget.context_window * 45 / 100;
         soft := budget.soft_limit();
         if (proactive > 0) && (proactive < soft) { proactive } else { soft }
     }
