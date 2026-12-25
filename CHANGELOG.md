@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.29.1)
 
+- Replaced the missing Unicode waiting glyph (`◔`) across `borg-ui` (status strip, subagents indicator, Sessions list, and Team popover) with a crisp GPU SDF vector hourglass icon.
 - Updated `CONTRIBUTING.md`, `README.md`, `NOTICE.md`, `borg/ui/README.md`, `borg/phone/README.md`, `packages/borg-client-ts/README.md`, and remote/release docs to match the current Grail/`grail-ui` workflow, native phone app, and Remote v2 capabilities; removed the stale `mobile/` call from `just client-test`.
 - Made markdown links (`[label](url)`), angle-bracket autolinks, and bare `http(s)://` URLs clickable in `borg-ui` (regular click, Ctrl+click, and mobile tap, with hover underline and hand cursor, without blocking drag-to-select). Normalized `file://` links (stripping `file://`, `#L...` fragments, and `%XX` escapes) in both `borg-ui` and the TUI so local file links open cleanly in the system editor.
 - Auto-resumed interrupted root turns across `borgd` restarts and handoffs (up to 2 consecutive resumes for crash-loop safety, still pausing whenever a recovery approval is pending), and added Up/Down arrow prompt history cycling to `borg-ui`'s composer (shared with TUI's `prompt_history.txt` and current session prompts).

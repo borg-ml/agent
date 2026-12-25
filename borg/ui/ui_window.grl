@@ -1126,6 +1126,19 @@ impl Window {
         }
     }
 
+    // Crisp anti-aliased SDF hourglass icon (waiting state; aligns with spinner's 10x10 box).
+    pub fn hourglass_icon(&self, x: i64, y: i64, rgb: u32, alpha: f64) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        cx := (x.f32() + 4.5) * s;
+        cy := (y.f32() + 4.5) * s;
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 11, cx, cy, 5.4 * s, 1.25 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
     pub fn glow(&self, rect: ui_geometry::Rect, state: ui_glass::GlowState, focus_x: f64) {
         if state.intensity <= 0.005 || state.height_frac <= 0.001 { return; }
         s := self.scale.f32();

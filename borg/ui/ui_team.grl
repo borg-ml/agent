@@ -673,7 +673,7 @@ impl Popover {
                     w.label(ix, rr.y + 20, 14, "✓", 0x9fcb67, 13.0, 680.0);
                 } else {
                     if r.is_waiting {
-                        w.label(ix - 1, rr.y + 20, 14, "◔", 0x6ebed2, 13.0, 500.0);
+                        w.hourglass_icon(ix, rr.y + 11, 0x6ebed2, 0.96 * ease);
                     } else {
                         dcol: u32 = if r.is_approval { 0xf0ad32 }
                             else if r.is_failed { 0xff7b88 }
