@@ -141,6 +141,8 @@ pub struct Browser {
     pub live: bool = false,
     pub auth_blocked: bool = false,
     pub unpair_requested: bool = false,
+    pub switch_requested: bool = false,
+    pub pair_requested: bool = false,
     last_push_token: string = "".to_string(),
     pub link_state: u32 = 0,
     pub running: bool = false,
@@ -2647,7 +2649,10 @@ impl Browser {
                         self.accounts.login_ended(false, "Connection lost. Sign-in cancelled.");
                     }
                     self.link.close();
-                    if self.pending { return self.uncertain(); }
+                    // On mobile, normal durable commands stay queued in libborg_client's SQLite
+                    // outbox and replay automatically on reconnect instead of aborting as uncertain.
+                    durable_outbox := ui_window::phone() && !self.cell && self.upload.is_none() && self.review_target.is_nil();
+                    if self.pending && !durable_outbox { return self.uncertain(); }
                     self.cancel_review();
                     self.know_turn = false;
                     self.running = false;
@@ -2669,6 +2674,7 @@ impl Browser {
                     client_host::remember_route(&self.link.active_route_label);
                     self.approvals.clear();
                     self.online = true;
+                    if self.pending { self.deadline = net_tunnel::now_ms() + 20000; }
                     self.last_push_token = "".to_string();
                     self.sync_push_token();
                     self.list_loaded = false;
@@ -2807,7 +2813,7 @@ impl Browser {
             }
             self.request_status();
             if self.images.expire() { self.dirty = true; }
-            if self.pending && net_tunnel::now_ms() >= self.deadline { return self.uncertain(); }
+            if self.pending && self.online && net_tunnel::now_ms() >= self.deadline { return self.uncertain(); }
             if self.token.len() != 0 && !self.reviewing() {
                 self.cancel_review();
                 self.fail("Cell review expired");

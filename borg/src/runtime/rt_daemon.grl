@@ -3341,11 +3341,15 @@ fn new_compaction(cfg: &borg_config::CompactionConfig) -> rt_context::Compaction
     rt_context::CompactionManager::new(rt_context::TokenBudget::new(cfg, 200000, 16000), 20000)
 }
 
+const EPOCH_BASE_SEC: u64 = 1735689600; // 2025-01-01T00:00:00Z
+
 fn read_epoch(data_dir: &[u8]) -> u64 {
     p := path_join(data_dir, b"epoch");
     raw := read_file(&p) ?? []u8();
     prev := net_tunnel::parse_dec(raw.trim()) ?? 0;
-    next := prev + 1;
+    now_sec := wall_ms() / 1000;
+    floor_epoch := if now_sec > EPOCH_BASE_SEC { now_sec - EPOCH_BASE_SEC } else { 1 };
+    next := (prev + 1).max(floor_epoch);
     write_mode(&p, dec(next).bytes(), MODE_PUBLIC);
     next
 }
@@ -4005,9 +4009,14 @@ impl Daemon {
             public = d.public;
         }
         fs::remove_file(&psk_path(self.cfg.config_dir.bytes(), &id)) ?? ();
-        // Live links of the revoked device end now.
+        // Send an authenticated fatal ProtocolError(UNAUTHORIZED) so live peers immediately
+        // transition to AUTH_BLOCKED instead of looping in reconnect backoff.
         for i in self.conns.len() {
             if (self.conns[i].device_id.len() == 16) && net_tunnel::ct_eq(&self.conns[i].device_id, &id) {
+                if self.conns[i].welcomed {
+                    self.send(i, .ProtocolError, enc_protocol_error(borg_proto::ERROR_CODE_UNAUTHORIZED, true, b"device revoked", 0) ?? []u8());
+                    self.flush_peer(i);
+                }
                 self.conns[i].closed = true;
             }
         }
@@ -6898,6 +6907,25 @@ impl Daemon {
         }
     }
 
+    fn peer_role_rank(&self, i: u64) -> u64 {
+        if self.conns[i].wire == Wire::Local { return 4; }
+        if self.conns[i].device_id.len() != 16 { return 0; }
+        di := self.find_device(&self.conns[i].device_id) ?? return 0;
+        r := self.devices[di].role.bytes();
+        if r == b"view" { return 1; }
+        if r == b"approve" { return 2; }
+        if r == b"operate" { return 3; }
+        4 // "owner", "peer", or legacy unset role
+    }
+
+    fn require_role(&mut self, i: u64, min_rank: u64, cmd_id: &[u8]) -> bool {
+        if self.peer_role_rank(i) >= min_rank { return true; }
+        if cmd_id.len() > 0 {
+            self.ack(i, cmd_id, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_UNAUTHORIZED, b"device role does not permit this action");
+        }
+        false
+    }
+
     fn on_frame(&mut self, i: u64, f: &net_tunnel::Inbound) {
         k := f.kind.u64();
         lane := f.lane.u64();
@@ -6980,14 +7008,31 @@ impl Daemon {
                 }
             }
         } else if k == kind_u(.CreateSession) {
+            if self.peer_role_rank(i) < 3 {
+                if Ok(m) := borg_proto::CreateSession::decode(lane, p) { _ := self.require_role(i, 3, m.client_cmd_id()); }
+                return;
+            }
             self.on_create_session(i, lane, p);
         } else if k == kind_u(.ConfigureSession) {
+            if self.peer_role_rank(i) < 3 {
+                if Ok(m) := borg_proto::ConfigureSession::decode(lane, p) { _ := self.require_role(i, 3, m.client_cmd_id()); }
+                return;
+            }
             self.on_configure_session(i, lane, p);
         } else if (k == kind_u(.SendPrompt)) || (k == kind_u(.SteerTurn)) {
+            if self.peer_role_rank(i) < 3 {
+                if k == kind_u(.SendPrompt) {
+                    if Ok(m) := borg_proto::SendPrompt::decode(lane, p) { _ := self.require_role(i, 3, m.client_cmd_id()); }
+                } else {
+                    if Ok(m) := borg_proto::SteerTurn::decode(lane, p) { _ := self.require_role(i, 3, m.client_cmd_id()); }
+                }
+                return;
+            }
             self.on_prompt(i, k, lane, p);
         } else if k == kind_u(.CancelTurn) {
             m := borg_proto::CancelTurn::decode(lane, p) ?? return;
             cmd := own(m.client_cmd_id());
+            if !self.require_role(i, 3, &cmd) { return; }
             si := match self.find_session(m.session_id()) {
                 Some(x) => x,
                 None => {
@@ -7012,10 +7057,15 @@ impl Daemon {
                 self.flush_peer(ci);
             }
         } else if k == kind_u(.ApproveAction) {
+            if self.peer_role_rank(i) < 2 {
+                if Ok(m) := borg_proto::ApproveAction::decode(lane, p) { _ := self.require_role(i, 2, m.client_cmd_id()); }
+                return;
+            }
             self.on_approve(i, lane, p);
         } else if k == kind_u(.ProvideSecret) {
             m := borg_proto::ProvideSecret::decode(lane, p) ?? return;
             cmd := own(m.client_cmd_id());
+            if !self.require_role(i, 2, &cmd) { return; }
             si := match self.find_session(m.session_id()) {
                 Some(x) => x,
                 None => {
@@ -7030,6 +7080,14 @@ impl Daemon {
             }
             self.ack(i, &cmd, if r.duplicate { borg_proto::ACK_STATUS_DUPLICATE } else { borg_proto::ACK_STATUS_ACCEPTED }, r.seq.u64(), b"", 0, b"");
         } else if (k == kind_u(.UndoTo)) || (k == kind_u(.RedoTo)) {
+            if self.peer_role_rank(i) < 3 {
+                if k == kind_u(.UndoTo) {
+                    if Ok(m) := borg_proto::UndoTo::decode(lane, p) { _ := self.require_role(i, 3, m.client_cmd_id()); }
+                } else {
+                    if Ok(m) := borg_proto::RedoTo::decode(lane, p) { _ := self.require_role(i, 3, m.client_cmd_id()); }
+                }
+                return;
+            }
             self.on_undo(i, k, lane, p);
         } else if k == kind_u(.RegisterPushToken) {
             m := borg_proto::RegisterPushToken::decode(lane, p) ?? return;
@@ -22450,6 +22508,20 @@ impl Daemon {
         if method == b"device.revoke" {
             self.revoke_device(jget_str(params, b"device_id").bytes())?;
             return jobj([]json::Member[jm("ok", jbool(true))]);
+        }
+        if method == b"device.set_role" {
+            dev_hex := jget_str(params, b"device_id");
+            id := net_tunnel::unhex(dev_hex.bytes()) ?? return derr(b"bad device id");
+            di := self.find_device(&id) ?? return derr(b"unknown device");
+            role := jget_str(params, b"role");
+            if (role != "view") && (role != "approve") && (role != "operate") && (role != "owner") {
+                return derr(b"role must be view, approve, operate, or owner");
+            }
+            name := jget_str(params, b"name");
+            self.devices[di].role = role.to_string();
+            if name.len() > 0 { self.devices[di].name = name.to_string(); }
+            match self.store.upsert_device(&device_record(&self.devices[di], &self.keys.root_pub)) { Err(e) => { return berr("upsert_device", &e); }, _ => {} }
+            return jobj([]json::Member[jm("ok", jbool(true)), jm("device_id", jstr(dev_hex.bytes())), jm("role", jstr(self.devices[di].role.bytes())), jm("name", jstr(self.devices[di].name.bytes()))]);
         }
         if method == b"agent_mcp.tools" {
             // Compact Code Mode MCP surface matching legacy Borg v1: prevents Antigravity ACP

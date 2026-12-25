@@ -727,7 +727,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut hdr_reload_rect := rect(0, 0, 0, 0);
     mut hdr_conn_rect := rect(0, 0, 0, 0);
     mut conn_sheet := false;
-    mut conn_hits := ConnSheetHits { card: rect(0, 0, 0, 0), close: rect(0, 0, 0, 0), retry: rect(0, 0, 0, 0), copy: rect(0, 0, 0, 0), unpair: rect(0, 0, 0, 0) };
+    mut conn_hits := ConnSheetHits { card: rect(0, 0, 0, 0), close: rect(0, 0, 0, 0), retry: rect(0, 0, 0, 0), copy: rect(0, 0, 0, 0), pair: rect(0, 0, 0, 0), unpair: rect(0, 0, 0, 0), hosts: []ConnHostHit() };
     boot_stamp := ui_window::exe_stamp();
     boot_ns := ui_window::ticks();
     mut last_stamp_ns := boot_ns;
@@ -1197,9 +1197,24 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 } else if ui_geometry::contains(conn_hits.copy, cx, cy) {
                     diag := app.diagnostics_text();
                     if ui_window::clone(diag.bytes()) { app.toast("Copied link log"); }
+                } else if conn_hits.pair.w > 0 && ui_geometry::contains(conn_hits.pair, cx, cy) {
+                    conn_sheet = false;
+                    app.pair_requested = true;
+                    return false;
                 } else if conn_hits.unpair.w > 0 && ui_geometry::contains(conn_hits.unpair, cx, cy) {
                     conn_sheet = false;
                     app.unpair();
+                } else {
+                    for hh in &conn_hits.hosts {
+                        if ui_geometry::contains(hh.box, cx, cy) {
+                            if client_host::switch_host(&hh.id) {
+                                conn_sheet = false;
+                                app.switch_requested = true;
+                                return false;
+                            }
+                            break;
+                        }
+                    }
                 }
                 app.dirty = true;
             }
@@ -2344,12 +2359,19 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
 }
 
 
+struct ConnHostHit {
+    id: string,
+    box: ui_geometry::Rect
+}
+
 struct ConnSheetHits {
     card: ui_geometry::Rect,
     close: ui_geometry::Rect,
     retry: ui_geometry::Rect,
     copy: ui_geometry::Rect,
-    unpair: ui_geometry::Rect
+    pair: ui_geometry::Rect,
+    unpair: ui_geometry::Rect,
+    hosts: []ConnHostHit
 }
 
 fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> ConnSheetHits {
@@ -2384,6 +2406,27 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> Con
         y += 20;
     }
 
+    // Paired hosts switcher on phone (when 1+ hosts are paired)
+    mut host_hits := []ConnHostHit();
+    if ui_window::phone() {
+        hosts := client_host::list_hosts();
+        if hosts.len() > 1 {
+            w.label(cx + 18, y + 4, cw - 36, "Paired hosts", 0xc8bfc3, 12.0, 560.0);
+            y += 22;
+            for h in &hosts {
+                row_r := rect(cx + 18, y - 14, cw - 36, 26);
+                if h.active {
+                    w.glass_pill(row_r, 0xf27d24, 0.55);
+                }
+                prefix := if h.active { "● " } else { "○ " };
+                hlbl := f"{prefix}{h.label}";
+                w.label(cx + 26, y + 3, cw - 52, &hlbl, if h.active { 0xf6ede8 } else { MUTED }, 12.0, if h.active { 560.0 } else { 450.0 });
+                if !h.active { host_hits.push(ConnHostHit { id: h.id.to_string(), box: row_r }); }
+                y += 28;
+            }
+        }
+    }
+
     // Configured routes
     w.label(cx + 18, y + 4, cw - 36, "Routes", 0xc8bfc3, 12.0, 560.0);
     y += 22;
@@ -2410,19 +2453,23 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> Con
     }
 
     // Action buttons
-    retry_r := rect(cx + 18, btn_y, 94, 32);
-    copy_r := rect(retry_r.x + retry_r.w + 10, btn_y, 92, 32);
+    retry_r := rect(cx + 18, btn_y, 84, 32);
+    copy_r := rect(retry_r.x + retry_r.w + 8, btn_y, 78, 32);
     w.glass_pill(retry_r, 0xf2a94b, 0.95);
-    w.label(retry_r.x + 15, retry_r.y + 21, 70, "Retry now", 0xf6ede8, 12.0, 560.0);
+    w.label(retry_r.x + 11, retry_r.y + 21, 68, "Retry now", 0xf6ede8, 11.5, 560.0);
     w.glass_pill(copy_r, 0x8c8288, 0.92);
-    w.label(copy_r.x + 17, copy_r.y + 21, 66, "Copy log", 0xf6ede8, 12.0, 540.0);
+    w.label(copy_r.x + 12, copy_r.y + 21, 60, "Copy log", 0xf6ede8, 11.5, 540.0);
+    mut pair_r := rect(0, 0, 0, 0);
     mut unpair_r := rect(0, 0, 0, 0);
     if ui_window::phone() {
-        unpair_r = rect(cx + cw - 92, btn_y, 74, 32);
+        pair_r = rect(copy_r.x + copy_r.w + 8, btn_y, 74, 32);
+        w.glass_pill(pair_r, 0xf27d24, 0.92);
+        w.label(pair_r.x + 10, pair_r.y + 21, 60, "+ Host", 0xf6ede8, 11.5, 560.0);
+        unpair_r = rect(cx + cw - 82, btn_y, 66, 32);
         w.glass_pill(unpair_r, 0xff5a6e, 0.92);
-        w.label(unpair_r.x + 15, unpair_r.y + 21, 52, "Unpair", 0xf6ede8, 12.0, 560.0);
+        w.label(unpair_r.x + 11, unpair_r.y + 21, 48, "Unpair", 0xf6ede8, 11.5, 560.0);
     }
-    ConnSheetHits { card, close: close_r, retry: retry_r, copy: copy_r, unpair: unpair_r }
+    ConnSheetHits { card, close: close_r, retry: retry_r, copy: copy_r, pair: pair_r, unpair: unpair_r, hosts: host_hits }
 }
 
 fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut ui_terminal::Terminal) -> bool {
@@ -2443,19 +2490,26 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
         mut terminal := ui_terminal::new();
         mut link := ui_window::take_link();
         mut why := "".to_string();
+        mut force_pair := false;
         loop {
-            mut app := if link.len() == 0 && why.len() == 0 && client_host::paired() { ui_sessions::Browser::open() } else { None };
+            mut app := if !force_pair && link.len() == 0 && why.len() == 0 && client_host::paired() { ui_sessions::Browser::open() } else { None };
+            force_pair = false;
             if app.is_none() { app = ui_pair::screen(&mut w, &link, &why); }
             link = [];
             why = "".to_string();
             Some(mut b) := app else { break; };
             ok := run(&mut w, &mut b, &mut terminal);
             link = b.opened_link.clone();
-            b.close();
+            switched := b.switch_requested;
+            want_pair := b.pair_requested;
             auth_blocked := b.auth_blocked;
             unpaired := b.unpair_requested;
+            b.close();
+            if switched { continue; }
+            if want_pair { force_pair = true; continue; }
             if link.len() == 0 {
                 if ok || (!auth_blocked && !unpaired) { break; }
+                if unpaired && client_host::paired() { continue; }
                 why = if auth_blocked {
                     "This phone is no longer paired. Pair it again".to_string()
                 } else {

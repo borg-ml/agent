@@ -11,9 +11,10 @@ use fs;
 use net_tunnel;
 @if target.env != .host { use ui_window; }
 
-// The host a graphical client is attached to: this computer's daemon, or, on a phone, a computer
-// paired by its `borg-pair://` code. A pairing is one directory: `device.key` (this device),
-// `host.pub` and `psk` (the host), `routes` (one URL per line, best first) and `label`.
+// The host a graphical client is attached to: this computer's daemon, or, on a phone, one or more
+// computers paired by their `borg-pair://` codes. Each paired host lives under `hosts/<host_hex>/`
+// (`host.pub`, `routes`, `label`, `last_route`, `cache.db`, plus `psk` in Keychain/Keystore on
+// mobile or file on desktop), with `active_host` and `hosts.list` tracking the active selection.
 
 @if target.env == .android { const PLATFORM: u16 = borg_proto::PLATFORM_ANDROID; }
 @if target.env == .ios { const PLATFORM: u16 = borg_proto::PLATFORM_IOS; }
@@ -27,50 +28,232 @@ pub struct Attached {
     pub pending: Pending?
 }
 
-pub struct Pending { device: []u8, psk: []u8, routes: [][]u8 }
+pub struct Pending { device: []u8, psk: []u8, routes: [][]u8, host_hex: []u8 }
+
+pub struct HostEntry {
+    pub id: string,
+    pub label: string,
+    pub active: bool
+}
 
 fn wipe(b: &mut []u8) { for i in b.len() { b[i] = 0; } }
 
-fn file(name: &[u8]) -> []u8 { fs::join(&borg_paths::config_dir(), name).bytes }
+fn root_file(name: &[u8]) -> []u8 { fs::join(&borg_paths::config_dir(), name).bytes }
 
-fn is_secret(name: &[u8]) -> bool { name == b"device.key" || name == b"psk" }
+fn host_dir(hex: &[u8]) -> []u8 {
+    hosts := fs::join(&borg_paths::config_dir(), b"hosts").bytes;
+    fs::join(&hosts, hex).bytes
+}
 
-fn read(name: &[u8]) -> []u8 {
+fn host_file(hex: &[u8], name: &[u8]) -> []u8 {
+    fs::join(&host_dir(hex), name).bytes
+}
+
+fn psk_secret_key(hex: &[u8]) -> []u8 {
+    mut k := b"psk_".to_vec();
+    k.append(hex);
+    k
+}
+
+fn read_root(name: &[u8]) -> []u8 {
     @if target.env != .host {
-        if is_secret(name) {
+        if name == b"device.key" || name == b"psk" {
             if Some(v) := ui_window::secret_get(name) {
                 if v.len() > 0 { return v; }
             }
-            // One-time seamless migration from legacy plaintext file into iOS Keychain / Android Keystore.
-            legacy := fs::read(&file(name)) ?? [];
+            legacy := fs::read(&root_file(name)) ?? [];
             if legacy.len() > 0 {
                 if ui_window::secret_set(name, &legacy) {
-                    fs::remove_file(&file(name)).ignore();
+                    fs::remove_file(&root_file(name)).ignore();
                 }
                 return legacy;
             }
             return [];
         }
     }
-    fs::read(&file(name)) ?? []
+    fs::read(&root_file(name)) ?? []
 }
 
-fn write(name: &[u8], data: &[u8]) -> bool {
+fn write_root(name: &[u8], data: &[u8]) -> bool {
     @if target.env != .host {
-        if is_secret(name) {
+        if name == b"device.key" || name == b"psk" {
             if ui_window::secret_set(name, data) {
-                fs::remove_file(&file(name)).ignore();
+                fs::remove_file(&root_file(name)).ignore();
                 return true;
             }
         }
     }
     unsafe {
         ffi_sys::borg_fs_mkdir_p(cstring(&borg_paths::config_dir()).cstr(), 0o700);
-        ffi_sys::borg_fs_write_atomic(cstring(&file(name)).cstr(), data, 0o600) == 0
+        ffi_sys::borg_fs_write_atomic(cstring(&root_file(name)).cstr(), data, 0o600) == 0
     }
 }
 
-pub fn paired() -> bool { read(b"host.pub").len() != 0 && read(b"psk").len() == 32 }
+fn read_host(hex: &[u8], name: &[u8]) -> []u8 {
+    if hex.len() == 0 { return read_root(name); }
+    @if target.env != .host {
+        if name == b"psk" {
+            sk := psk_secret_key(hex);
+            if Some(v) := ui_window::secret_get(&sk) {
+                if v.len() > 0 { return v; }
+            }
+            legacy := fs::read(&host_file(hex, name)) ?? [];
+            if legacy.len() > 0 {
+                if ui_window::secret_set(&sk, &legacy) {
+                    fs::remove_file(&host_file(hex, name)).ignore();
+                }
+                return legacy;
+            }
+            return [];
+        }
+    }
+    fs::read(&host_file(hex, name)) ?? []
+}
+
+fn write_host(hex: &[u8], name: &[u8], data: &[u8]) -> bool {
+    if hex.len() == 0 { return write_root(name, data); }
+    @if target.env != .host {
+        if name == b"psk" {
+            sk := psk_secret_key(hex);
+            if ui_window::secret_set(&sk, data) {
+                fs::remove_file(&host_file(hex, name)).ignore();
+                return true;
+            }
+        }
+    }
+    dir := host_dir(hex);
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
+        ffi_sys::borg_fs_write_atomic(cstring(&host_file(hex, name)).cstr(), data, 0o600) == 0
+    }
+}
+
+fn host_id_of(host: &[u8]) -> []u8 {
+    key := net_tunnel::identity_from_public(host);
+    if key == 0 { return []; }
+    id := net_tunnel::identity_device_id(key);
+    unsafe { ffi_crypto::borg_identity_free(key); }
+    id
+}
+
+fn read_host_list() -> [][]u8 {
+    mut out := [][]u8();
+    for line in read_root(b"hosts.list").split(b"\n") {
+        t := line.trim().to_vec();
+        if t.len() == 0 { continue; }
+        mut dup := false;
+        for e in &out { if e[..] == t[..] { dup = true; break; } }
+        if !dup { out.push(t); }
+    }
+    out
+}
+
+fn write_host_list(ids: &[[]u8]) {
+    mut raw := []u8();
+    for id in ids {
+        if id.len() == 0 { continue; }
+        raw.append(id);
+        raw.push(b'\n');
+    }
+    _ := write_root(b"hosts.list", &raw);
+}
+
+fn add_host_to_list(hex: &[u8]) {
+    mut ids := read_host_list();
+    for e in &ids { if e[..] == hex { return; } }
+    ids.push(hex.to_vec());
+    write_host_list(&ids);
+}
+
+// One-time seamless migration from legacy single-host top-level files into `hosts/<hex>/`.
+fn migrate_legacy() {
+    @if target.env != .host {
+        if read_root(b"active_host").trim().len() > 0 { return; }
+        host := read_root(b"host.pub");
+        mut psk := read_root(b"psk");
+        if host.len() == 0 || psk.len() != 32 {
+            wipe(&mut psk);
+            return;
+        }
+        hid := host_id_of(&host);
+        if hid.len() != 16 {
+            wipe(&mut psk);
+            return;
+        }
+        hex := net_tunnel::hex(&hid);
+        routes := read_root(b"routes");
+        label := read_root(b"label");
+        last_r := read_root(b"last_route");
+        ok := write_host(&hex, b"host.pub", &host) &&
+            write_host(&hex, b"routes", &routes) &&
+            write_host(&hex, b"label", &label) &&
+            write_host(&hex, b"psk", &psk);
+        wipe(&mut psk);
+        if !ok { return; }
+        if last_r.len() > 0 { _ := write_host(&hex, b"last_route", &last_r); }
+        add_host_to_list(&hex);
+        _ := write_root(b"active_host", &hex);
+        // Clean up migrated legacy files (keep device.key at root since it identifies this phone).
+        ui_window::secret_del(b"psk");
+        for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] {
+            fs::remove_file(&root_file(&name)).ignore();
+        }
+    }
+}
+
+fn active_hex() -> []u8 {
+    @if target.env != .host {
+        migrate_legacy();
+        cur := read_root(b"active_host").trim().to_vec();
+        if cur.len() > 0 { return cur; }
+        ids := read_host_list();
+        if ids.len() > 0 {
+            _ := write_root(b"active_host", &ids[0]);
+            return ids[0].clone();
+        }
+        return [];
+    } else {
+        return [];
+    }
+}
+
+pub fn list_hosts() -> []HostEntry {
+    @if target.env != .host {
+        migrate_legacy();
+        act := active_hex();
+        ids := read_host_list();
+        mut out := []HostEntry();
+        for hex in &ids {
+            if read_host(hex, b"host.pub").len() == 0 { continue; }
+            lbl := read_host(hex, b"label").trim().to_text_lossy();
+            id_str := hex.to_text_lossy();
+            out.push(HostEntry {
+                id: id_str.to_string(),
+                label: if lbl.len() > 0 { lbl } else { id_str },
+                active: hex[..] == act[..]
+            });
+        }
+        return out;
+    } else {
+        return [];
+    }
+}
+
+pub fn switch_host(id: &str) -> bool {
+    @if target.env != .host {
+        hex := id.bytes();
+        if read_host(hex, b"host.pub").len() == 0 || read_host(hex, b"psk").len() != 32 { return false; }
+        return write_root(b"active_host", hex);
+    } else {
+        _ := id;
+        return false;
+    }
+}
+
+pub fn paired() -> bool {
+    hex := active_hex();
+    read_host(&hex, b"host.pub").len() != 0 && read_host(&hex, b"psk").len() == 32
+}
 
 fn new_device_key() -> []u8 {
     mut id := ffi_crypto::PtrOut { val: 0 };
@@ -84,14 +267,6 @@ fn new_device_key() -> []u8 {
         if rc != 0 { return []; }
     }
     raw[..n.val].to_vec()
-}
-
-fn host_id_of(host: &[u8]) -> []u8 {
-    key := net_tunnel::identity_from_public(host);
-    if key == 0 { return []; }
-    id := net_tunnel::identity_device_id(key);
-    unsafe { ffi_crypto::borg_identity_free(key); }
-    id
 }
 
 // Tailscale first: it works at home and away, and a stale LAN address costs a timeout.
@@ -119,28 +294,47 @@ fn arm(client: u64, targets: &[client_link::ConnectTarget]) -> bool {
     }
 }
 
-// Where a phone keeps what it has seen of its host. A computer's daemon is always at hand, and its
-// shell has a cache of its own whose outbox is not ours to replay.
-@if target.env != .host { fn cache() -> []u8 { file(b"cache.db") } }
-@if target.env == .host { fn cache() -> []u8 { b":memory:".to_vec() } }
+// Where a phone keeps what it has seen of a host (including its durable SQLite outbox).
+// Desktop uses an in-memory cache so the local TUI/CLI shell owns disk state.
+@if target.env != .host {
+    fn cache_for(hex: &[u8]) -> []u8 {
+        if hex.len() > 0 {
+            dir := host_dir(hex);
+            unsafe { ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700); }
+            return host_file(hex, b"cache.db");
+        }
+        root_file(b"cache.db")
+    }
+}
+@if target.env == .host { fn cache_for(_hex: &[u8]) -> []u8 { b":memory:".to_vec() } }
 
-fn drop_cache() {
-    @if target.env != .host { for name in [b"cache.db".to_vec(), b"cache.db-wal".to_vec(), b"cache.db-shm".to_vec()] { fs::remove_file(&file(&name)).ignore(); } }
+fn drop_cache_for(hex: &[u8]) {
+    @if target.env != .host {
+        for name in [b"cache.db".to_vec(), b"cache.db-wal".to_vec(), b"cache.db-shm".to_vec()] {
+            if hex.len() > 0 { fs::remove_file(&host_file(hex, &name)).ignore(); }
+            else { fs::remove_file(&root_file(&name)).ignore(); }
+        }
+    }
 }
 
-// Opens the paired host, or this computer's daemon where one can run.
+// Opens the active paired host, or this computer's daemon where one can run.
 pub fn open() -> Attached? {
-    mut device := read(b"device.key");
-    host := read(b"host.pub");
-    mut psk := read(b"psk");
-    if device.len() == 0 || host.len() == 0 || psk.len() != 32 { return None; }
+    hex := active_hex();
+    mut device := read_root(b"device.key");
+    host := read_host(&hex, b"host.pub");
+    mut psk := read_host(&hex, b"psk");
+    if device.len() == 0 || host.len() == 0 || psk.len() != 32 {
+        wipe(&mut device);
+        wipe(&mut psk);
+        return None;
+    }
     host_id := host_id_of(&host);
     mut targets := []client_link::ConnectTarget();
     @if target.env != .host {
         mut routes := [][]u8();
-        for line in read(b"routes").split(b"\n") { if line.len() != 0 { routes.push(line.to_vec()); } }
+        for line in read_host(&hex, b"routes").split(b"\n") { if line.len() != 0 { routes.push(line.to_vec()); } }
         targets = targets_of(&routes, &host_id);
-        last := read(b"last_route").trim().to_vec();
+        last := read_host(&hex, b"last_route").trim().to_vec();
         if last.len() > 0 {
             for ti in 1..targets.len() {
                 if client_link::Link::route_label(&targets[ti]).bytes() == last[..] {
@@ -152,12 +346,16 @@ pub fn open() -> Attached? {
     } else {
         targets.push(client_link::local_target(&borg_paths::socket_path()));
     }
-    if targets.len() == 0 { return None; }
+    if targets.len() == 0 {
+        wipe(&mut device);
+        wipe(&mut psk);
+        return None;
+    }
     mut out := ffi_client::PtrOut { val: 0 };
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
     cfg.identity_private_len = device.len();
     cfg.server_identity_public_len = host.len();
-    db := cstring(&cache());
+    db := cstring(&cache_for(&hex));
     rc := unsafe {
         cfg.db_path = db.cptr();
         cfg.client_version = b"borg-ui\0".cptr();
@@ -170,13 +368,14 @@ pub fn open() -> Attached? {
     wipe(&mut device);
     wipe(&mut psk);
     if rc != 0 { return None; }
-    // Sessions and transcripts are kept for the next start; what was on its way out is not.
-    unsafe { ffi_client::borg_client_forget_intent(out.val); }
+    // On desktop, forget in-memory intent on open; on mobile, preserve the durable SQLite outbox
+    // so queued offline prompts and approvals replay automatically on reconnect.
+    @if target.env == .host { unsafe { ffi_client::borg_client_forget_intent(out.val); } }
     if !arm(out.val, &targets) {
         unsafe { ffi_client::borg_client_free(out.val); }
         return None;
     }
-    Some(Attached { client: out.val, targets, label: read(b"label").to_text_lossy(), pending: None })
+    Some(Attached { client: out.val, targets, label: read_host(&hex, b"label").to_text_lossy(), pending: None })
 }
 
 fn text(field: &[u8]) -> []u8 {
@@ -198,6 +397,7 @@ pub fn pair(uri: &[u8]) -> string!Attached {
         return "This code has expired. Run `borg pair` again".to_string();
     }
     host_id := info.host_id[..].to_vec();
+    host_hex := net_tunnel::hex(&host_id);
     root := info.root_pubkey_sha256[..].to_vec();
     psk := info.psk[..].to_vec();
     label := text(&info.host_label).to_text_lossy();
@@ -211,14 +411,14 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
     targets := targets_of(&routes, &host_id);
     if targets.len() == 0 { return "This code has no address a phone can reach. Run `borg up`, then `borg pair`".to_string(); }
-    mut device := read(b"device.key");
+    mut device := read_root(b"device.key");
     if device.len() == 0 { device = new_device_key(); }
     if device.len() == 0 { return "Could not create this device's key".to_string(); }
     mut out := ffi_client::PtrOut { val: 0 };
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
     cfg.identity_private_len = device.len();
-    drop_cache();
-    db := cstring(&cache());
+    drop_cache_for(&host_hex);
+    db := cstring(&cache_for(&host_hex));
     rc := unsafe {
         cfg.db_path = db.cptr();
         cfg.client_version = b"borg-ui\0".cptr();
@@ -232,7 +432,7 @@ pub fn pair(uri: &[u8]) -> string!Attached {
         unsafe { ffi_client::borg_client_free(out.val); }
         return "Could not start pairing".to_string();
     }
-    Attached { client: out.val, targets, label, pending: Some(Pending { device, psk, routes }) }
+    Attached { client: out.val, targets, label, pending: Some(Pending { device, psk, routes, host_hex }) }
 }
 
 // Keeps a pairing once its host has proved itself. True when there is nothing left to save.
@@ -243,19 +443,44 @@ pub fn save(client: u64, label: &str, pending: &mut (Pending?)) -> bool {
     if unsafe { ffi_client::borg_client_server_identity(client, &mut host, &mut n) } != 0 { return false; }
     mut lines := []u8();
     for r in &p.routes { lines.append(r); lines.push(b'\n'); }
+    hex := p.host_hex.clone();
     // `psk` last: `paired` needs it, so an interrupted save is not a pairing.
-    if !(write(b"device.key", &p.device) && write(b"host.pub", host[..n.val]) && write(b"routes", &lines) &&
-        write(b"label", label.bytes()) && write(b"psk", &p.psk)) { return false; }
+    if !(write_root(b"device.key", &p.device) &&
+        write_host(&hex, b"host.pub", host[..n.val]) &&
+        write_host(&hex, b"routes", &lines) &&
+        write_host(&hex, b"label", label.bytes()) &&
+        write_host(&hex, b"psk", &p.psk)) { return false; }
+    add_host_to_list(&hex);
+    _ := write_root(b"active_host", &hex);
     pending.* = None;
     true
 }
 
 pub fn remember_route(label: &str) {
-    if label.len() > 0 { _ := write(b"last_route", label.bytes()); }
+    if label.len() > 0 {
+        hex := active_hex();
+        _ := write_host(&hex, b"last_route", label.bytes());
+    }
 }
 
 pub fn forget() {
-    drop_cache();
-    @if target.env != .host { ui_window::secret_del(b"psk"); }
-    for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] { fs::remove_file(&file(&name)).ignore(); }
+    hex := active_hex();
+    drop_cache_for(&hex);
+    @if target.env != .host {
+        if hex.len() > 0 { ui_window::secret_del(&psk_secret_key(&hex)); }
+        ui_window::secret_del(b"psk");
+    }
+    for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] {
+        if hex.len() > 0 { fs::remove_file(&host_file(&hex, &name)).ignore(); }
+        fs::remove_file(&root_file(&name)).ignore();
+    }
+    if hex.len() > 0 {
+        mut kept := [][]u8();
+        for id in read_host_list() {
+            if id[..] != hex[..] { kept.push(id); }
+        }
+        write_host_list(&kept);
+        if kept.len() > 0 { _ := write_root(b"active_host", &kept[0]); }
+        else { fs::remove_file(&root_file(b"active_host")).ignore(); }
+    }
 }

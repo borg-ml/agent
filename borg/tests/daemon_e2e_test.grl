@@ -2039,6 +2039,19 @@ fn test_relay_pairing(t: &mut Tally) {
         ffi_client::borg_client_approve_action(p2.c, sid.cptr(), aid2.cptr(), 1, &token2, CPtr::null(), wclock(), cmd.cptr_mut());
     }
     check(t, ack_status(spin3_until_ack(&mut p2, &mut d, &mut relay, &cmd, 10000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "relay: pending approval re-sent on Hello and approved");
+    // M6: backup-safe epoch floor (>= 1 year past 2025-01-01 when clock is >= 2026) and role enforcement.
+    check(t, d.epoch > 1000, f"m6: daemon epoch seeded from wall-clock floor ({d.epoch})");
+    if d.devices.len() >= 2 {
+        d.devices[1].role = "view".to_string();
+        mut vcmd := []u8[0; 16];
+        vwd := ffi_client::cstring(f"{root}/ws".bytes());
+        vtitle := ffi_client::cstring(b"blocked-by-view-role");
+        vprov := ffi_client::cstring(b"claude");
+        vmod := ffi_client::cstring(b"claude-opus-5-6");
+        unsafe { ffi_client::borg_client_create_session(p2.c, vwd.cptr(), vtitle.cptr(), vprov.cptr(), vmod.cptr(), CPtr::null(), wclock(), vcmd.cptr_mut()); }
+        check(t, ack_status(spin3_until_ack(&mut p2, &mut d, &mut relay, &vcmd, 10000)) == borg_proto::ACK_STATUS_REJECTED.u32(), "m6: view-only device rejected on CreateSession");
+        d.devices[1].role = "owner".to_string();
+    }
     p2.free();
     d.shutdown();
     deadline = now() + 5000;
