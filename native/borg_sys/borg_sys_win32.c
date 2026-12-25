@@ -912,12 +912,18 @@ static wchar_t *pipe_name(const char *path) {
     return n;
 }
 
+/* A client's waiting read counts against WriteQuotaAvailable. With a 64 KB
+ * buffer, a 64 KB read leaves 0, so borg_libc_win32 saw a full pipe and never
+ * wrote the reply. Stay well above the read sizes clients use: this is a limit,
+ * Windows takes the memory only for bytes that wait. */
+#define IPC_OUT_BUFFER (64 * 1024 * 1024)
+
 static HANDLE listener_pipe(Listener *l, int first) {
     SECURITY_ATTRIBUTES sa = {sizeof sa, l->sd, FALSE};
     return CreateNamedPipeW(l->name,
                             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, &sa);
+                            PIPE_UNLIMITED_INSTANCES, IPC_OUT_BUFFER, 65536, 0, &sa);
 }
 
 static int listener_instance(Listener *l, int first) {
