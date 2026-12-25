@@ -6,8 +6,6 @@ Git comparison.
 ## Unreleased (since 0.29.2)
 
 - Fixed a mobile (`Android`/`iOS`) Grail compile error in `ui_sessions::open_link` (`unreachable statement after transfer` across `@if target.env` blocks) and included the full `0.29.2` changeset in the published release.
-## 0.29.2 (2026-12-25)
-
 - Replaced the missing Unicode waiting glyph (`◔`) across `borg-ui` (status strip, subagents indicator, Sessions list, and Team popover) with a crisp GPU SDF vector hourglass icon.
 - Updated `CONTRIBUTING.md`, `README.md`, `NOTICE.md`, `borg/ui/README.md`, `borg/phone/README.md`, `packages/borg-client-ts/README.md`, and remote/release docs to match the current Grail/`grail-ui` workflow, native phone app, and Remote v2 capabilities; removed the stale `mobile/` call from `just client-test`.
 - Made markdown links (`[label](url)`), angle-bracket autolinks, and bare `http(s)://` URLs clickable in `borg-ui` (regular click, Ctrl+click, and mobile tap, with hover underline and hand cursor, without blocking drag-to-select). Normalized `file://` links (stripping `file://`, `#L...` fragments, and `%XX` escapes) in both `borg-ui` and the TUI so local file links open cleanly in the system editor.
@@ -23,8 +21,12 @@ Git comparison.
 - Hardened remote reconnection on phone and desktop: monotonic timers in `borg_client` (eliminating wall-clock jump drops while keeping real wall-clock DPoP tokens), `recv`-before-`tick` and wake/network-change hooks (`APP_CMD_RESUME`, Android `ConnectivityManager.NetworkCallback`, iOS `NWPathMonitor`), probe-over-liveness after screen-off wake, instant first redial on online drop, TLS-completion direct route racing without duplicate timeouts, safe pairing-exit handling, iOS backup exclusion, and an in-app Connection Details sheet with a 64-entry Link Log, Retry, Copy log, and Unpair.
 - Fixed `0% context left` and `0% → 52% → 0%` flicker on ACP (Gemini/Antigravity) sessions by stopping `projected_usage` from falling back to the uncompacted lifetime projector when `context_used == 0` and preserving `acp_silent_compactor` across temporary ACP restarts.
 - Aligned default context/compaction budgets with first-party harnesses: Claude 1M models default to Claude Code's 400k working window (~367k compaction limit) with opt-in to 1M in Settings, and Codex 272k models use Codex's ~95% (~258k) auto-compact threshold (matching effective code capacity across tokenizers).
-
 - Replaced the missing Unicode watcher glyph (`◎`) in `borg-ui`'s status strip and Watchers popover with a vector concentric ring icon, and drew vector pause bars (`||`) for both `goal paused` and `goal blocked` to match TUI.
+
+## 0.29.2 (2026-12-25)
+
+- Unpublished tag superseded by 0.29.3 (fixed Android/iOS compile in `ui_sessions::open_link`).
+
 ## 0.29.1 (2026-12-25)
 
 - `borg-ui` (desktop and phone) now supports attaching and pasting up to 16 images per message (matching TUI and `SendPrompt`), with individual removable chips above the composer and sequential pipelined blob uploads.
