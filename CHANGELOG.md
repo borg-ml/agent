@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.10)
+- Restart UI in `borg-ui` takes one click with a popover open, and an attached image comes back with the draft. It used to only close the popover, or refuse until the image was removed.
 - Signing in to Gemini works while a Google account is already signed in, which `agy` used to refuse; the new account replaces it. Accounts shows the Google account with its limits, where it said "not connected".
 - After a session moves from Gemini to another model, that model sees Borg's tools by their own names. It used to copy Gemini's `call_mcp_tool` wrapper, which is now also understood.
 - Goal and Subagent popovers (and their statusline/header controls) now match the rest of `borg-ui`'s frosted dark glass style; long goals wrap completely and can be scrolled or clicked to expand.

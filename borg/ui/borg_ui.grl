@@ -532,6 +532,7 @@ struct HotRestore {
     subagent: bool = false,
     agent_name: string = "".to_string(),
     draft: string = "".to_string(),
+    image: []u8 = [],
     caret: u64 = 0,
     settings_open: bool = false,
     team_pinned: bool = false
@@ -559,6 +560,8 @@ fn load_hot_restore() -> HotRestore {
     clear_restore_env();
     bytes := fs::read(&path) ?? return out;
     fs::remove_file(&path) ?? ();
+    img := f"{path.to_text_lossy()}.image";
+    if Ok(kept) := fs::read(img.bytes()) { out.image = kept; fs::remove_file(img.bytes()) ?? (); }
     Ok(doc) := json::parse(&bytes) else { return out; };
     out.pending = true;
     out.deadline_ns = ui_window::ticks() + 8_000_000_000;
@@ -725,6 +728,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if restore.draft.len() > 0 {
                         drafts[draft].restore_at(restore.draft.bytes(), restore.caret);
                     }
+                    if restore.image.len() > 0 { _ := drafts[draft].attach_bytes(app, &restore.image); }
                     if restore.team_pinned { team_pop.open_pinned(); }
                     if restore.settings_open { settings.show(app); }
                     w.typing(true);
@@ -1197,6 +1201,22 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 || e.kind == 0x403 || e.kind == 0x703 {
             reader.touching = false;
+        }
+        // Restart UI comes before whatever is open below it, so one click is always enough.
+        if e.kind == 0x401 && (e.code & 255) == 1 && hdr_reload_rect.w > 0 && !app.accounts.open && !settings.open && !search.open
+            && !terminal.visible && app.images.preview == 0 && consent.serial == 0 {
+            (px, py) := w.pointer_pos();
+            if ui_geometry::contains(hdr_reload_rect, px.i64(), py.i64()) {
+                mut rpath := "".to_string();
+                if reading && draft < drafts.len() {
+                    rpath = save_hot_restore(true, app, drafts[draft].text(), drafts[draft].caret(), false, team_pop.pinned);
+                    if drafts[draft].has_image() { fs::write(f"{rpath}.image".bytes(), drafts[draft].image_bytes()) ?? (); }
+                } else {
+                    rpath = save_hot_restore(false, app, b"", 0, false, false);
+                }
+                w.close();
+                ui_window::reexec(&rpath);
+            }
         }
         if app.accounts.open {
             if e.kind == 0x300 {
@@ -1891,19 +1911,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     app.dirty = true;
                     continue;
                 }
-                if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, cx, cy) {
-                    if draft < drafts.len() && drafts[draft].has_image() {
-                        app.toast("Send or remove the attached image first");
-                        app.dirty = true;
-                        continue;
-                    }
-                    dtxt := if draft < drafts.len() { drafts[draft].text() } else { b"" };
-                    dcar: u64 = if draft < drafts.len() { drafts[draft].caret() } else { 0 };
-                    rpath := save_hot_restore(reading, app, dtxt, dcar, settings.open, team_pop.pinned);
-                    w.close();
-                    ui_window::reexec(&rpath);
-                }
-
                 if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, cx, cy) {
                     if Some(ai) := app.first_approval(&app.active) {
                         if app.current(app.approvals[ai].serial) {
@@ -2177,10 +2184,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.open_accounts();
                 w.typing(false);
                 app.dirty = true;
-            } else if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, cx, cy) {
-                rpath := save_hot_restore(false, app, b"", 0, settings.open, false);
-                w.close();
-                ui_window::reexec(&rpath);
             } else if ui_geometry::contains(new_button(w.width), cx, cy) {
                 if app.online && !app.creating { app.create(); app.dirty = true; }
             } else if Some(i) := ui_rows::hit(list, cx, cy) {

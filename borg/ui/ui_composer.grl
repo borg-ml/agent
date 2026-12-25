@@ -669,6 +669,7 @@ impl Composer {
     pub fn text(&self) -> &[u8] { self.editor.text() }
     pub fn caret(&self) -> u64 { self.editor.caret() }
     pub fn has_image(&self) -> bool { self.image.bytes.len() != 0 }
+    pub fn image_bytes(&self) -> &[u8] { self.image.bytes[..] }
     pub fn restore(&mut self, bytes: &[u8]) {
         self.rejected = !self.editor.insert(bytes);
         self.editor.history(true);
