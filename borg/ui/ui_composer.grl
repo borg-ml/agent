@@ -310,7 +310,12 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
                 w.pill(gr, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
             }
             ic_col: u32 = if hov_g { 0xfaf4f1 } else { gcol };
-            w.pill(rect(cx + 1, sy - 8, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
+            if app.goal.status == "paused" || app.goal.status == "blocked" {
+                w.card(rect(cx + 1, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
+                w.card(rect(cx + 5, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
+            } else {
+                w.pill(rect(cx + 1, sy - 8, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
+            }
             cx += g_icon_w;
             w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
             w.describe(.Button, &glbl, "", false, gr.x, gr.y, gr.w, gr.h);
@@ -367,7 +372,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if app.watches_count > 0 && cx + gap + 66 < end_x {
         cx += gap;
         wlbl := if app.watches_count == 1 { "1 watcher".to_string() } else { f"{app.watches_count} watchers" };
-        w_icon_w: i64 = 13;
+        w_icon_w: i64 = 15;
         ww_wt := (w.label_width_tabular(&wlbl, 13.0, 500.0) ?? 64).min((end_x - cx - w_icon_w).max(0));
         if ww_wt > 0 {
             wtr := rect(cx - 6, sy - 15, ww_wt + w_icon_w + 12, 22);
@@ -376,7 +381,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             if hov_w {
                 w.pill(wtr, 0xc4b5fd, 0.16, 0xc4b5fd, 0.10, 0xc4b5fd, 0.36);
             }
-            w.label(cx, sy, 13, "◎", if hov_w { 0xffffff } else { 0xc4b5fd }, 12.0, 580.0);
+            wc: u32 = if hov_w { 0xffffff } else { 0xc4b5fd };
+            w.pill(rect(cx, sy - 10, 10, 10), wc, 0.14, wc, 0.14, wc, 0.92);
+            w.pill(rect(cx + 3, sy - 7, 4, 4), wc, 0.98, wc, 0.98, 0, 0.0);
             cx += w_icon_w;
             w.label_tabular(cx, sy, ww_wt + 2, &wlbl, if hov_w { 0xffffff } else { 0xc4b5fd }, 13.0, 500.0);
             w.describe(.Button, &wlbl, "", false, wtr.x, wtr.y, wtr.w, wtr.h);

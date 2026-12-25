@@ -263,8 +263,12 @@ impl Popover {
         // Header
         is_sh := self.mode == MODE_SHELLS;
         accent: u32 = if is_sh { 0x6ec3f8 } else { 0xc4b5fd };
-        glyph := if is_sh { "↗" } else { "◎" };
-        w.label(x + 16, y + 27, 16, glyph, accent, 14.0, 620.0);
+        if is_sh {
+            w.label(x + 16, y + 27, 16, "↗", accent, 14.0, 620.0);
+        } else {
+            w.pill(rect(x + 16, y + 17, 11, 11), accent, 0.14, accent, 0.14, accent, 0.92);
+            w.pill(rect(x + 19, y + 20, 5, 5), accent, 0.98, accent, 0.98, 0, 0.0);
+        }
         title := if is_sh {
             if shells.len() == 1 { "Background shell".to_string() } else { f"Background shells · {shells.len()}" }
         } else {

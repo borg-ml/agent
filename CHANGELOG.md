@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.29.1)
 
+- Replaced the missing Unicode watcher glyph (`◎`) in `borg-ui`'s status strip and Watchers popover with a vector concentric ring icon, and drew vector pause bars (`||`) for both `goal paused` and `goal blocked` to match TUI.
 ## 0.29.1 (2026-12-25)
 
 - `borg-ui` (desktop and phone) now supports attaching and pasting up to 16 images per message (matching TUI and `SendPrompt`), with individual removable chips above the composer and sequential pipelined blob uploads.
