@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.29.0)
+## Unreleased (since 0.29.1)
+
+## 0.29.1 (2026-12-25)
 
 - `borg-ui` (desktop and phone) now supports attaching and pasting up to 16 images per message (matching TUI and `SendPrompt`), with individual removable chips above the composer and sequential pipelined blob uploads.
 - Fixed direct-route failover in `client_link`: if the primary direct address fails immediately or drops while the rival direct address is still connecting, the surviving address is now promoted instead of cancelling both.
