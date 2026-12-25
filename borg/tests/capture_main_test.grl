@@ -323,14 +323,14 @@ fn cross_process_tests(t: &mut Tally) {
     mut owner := capture_main::spawn(&[]string[exe.to_text_lossy()], &env_s, false, true, false);
     deadline := now_ms() + 3000;
     while !fs::exists((dir + "/control.sock").bytes()) && (now_ms() < deadline) {
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
     }
     r1 := capture_main::send_control(dir.bytes(), b"status");
     check(t, reply_is(r1, "recording", "status"), "cross-process status");
     r2 := capture_main::send_control(dir.bytes(), b"toggle");
     check(t, reply_is(r2, "recording", "stopping_dictation"), "cross-process toggle stops dictation");
     while owner.running && (now_ms() < deadline + 2000) {
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
         owner.pump();
     }
     check(t, !owner.running && owner.exit_code == 0, "owner saw the stop and exited");
@@ -355,7 +355,7 @@ fn serve_role() -> u64 {
             inst.release();
             return 0;
         }
-        time::sleep_ms(2).ignore();
+        time::sleep_ms(2);
     }
     inst.release();
     4
@@ -993,7 +993,7 @@ fn wait_phase(dir: &[u8], phase: &str, timeout_ms: u64) -> bool {
                 return true;
             }
         }
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
     }
     false
 }
@@ -1001,7 +1001,7 @@ fn wait_phase(dir: &[u8], phase: &str, timeout_ms: u64) -> bool {
 fn wait_exit(c: &mut capture_main::Child, timeout_ms: u64) -> bool {
     deadline := now_ms() + timeout_ms;
     while (c.running || !c.out_eof) && (now_ms() < deadline) {
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
         c.pump();
     }
     !c.running
@@ -1014,7 +1014,7 @@ fn e2e_tests(t: &mut Tally) {
     mut borgd := spawn_role("borgd", root.bytes(), &[]string(), &[]string());
     deadline := now_ms() + 3000;
     while !fs::exists((root + "/borg/borgd.sock").bytes()) && (now_ms() < deadline) {
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
     }
     capture_dir := root + "/borg/capture";
 
@@ -1099,13 +1099,13 @@ fn e2e_tests(t: &mut Tally) {
     check(t, log3.contains("session.create " + ws + " ") && log3.contains("look here"), "e2e: borgd auto-started and session.create got the workspace cwd");
     mut waited_term: u64 = 0;
     while !fs::exists(term_log.bytes()) && (waited_term < 2000) {
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
         waited_term += 10;
     }
     tlog := (fs::read_text(term_log.bytes()) ?? "".to_string());
     check(t, tlog.contains("-e /bin/true --session 0190f0e0-1234-7abc-8def-0123456789ad"), "e2e: unattached delivery opened terminal attached to the new session");
     fs::write((root + "/borg/borgd.sock.stop").bytes(), b"") ?? ();
-    time::sleep_ms(100).ignore();
+    time::sleep_ms(100);
     fs::remove_dir_all(root.bytes()) ?? ();
     return;
 }

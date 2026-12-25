@@ -280,7 +280,7 @@ pub fn lock_file(path: &[u8], timeout_ms: u64) -> AuthError!FileLock {
             }
             return AuthError::Locked(f"{path.to_text_lossy()} is held by another process");
         }
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
     }
 }
 
@@ -365,7 +365,7 @@ fn lock_dirs(paths: &[string], timeout_ms: u64) -> AuthError!DirLock {
             if mono_ms() >= deadline {
                 return AuthError::Locked(f"{names} is held by another process");
             }
-            time::sleep_ms(10).ignore();
+            time::sleep_ms(10);
         }
     }
 }

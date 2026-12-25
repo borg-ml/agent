@@ -11,7 +11,8 @@ use borg_paths;
 use ffi_sys;
 use ffi_media;
 use tool_registry;
-use tool_regex;
+use regex;
+use grep;
 use net_http;
 use json;
 use fs;
@@ -668,6 +669,14 @@ impl SearchStop {
     }
 }
 
+fn utf8_floor_bytes(b: &[u8], idx: u64) -> u64 {
+    mut i := idx.min(b.len());
+    while (i > 0) && (i < b.len()) && ((b[i] & 192) == 128) {
+        i -= 1;
+    }
+    i
+}
+
 fn search_files(
     ctx: &ToolContext,
     pattern: &[u8],
@@ -680,56 +689,64 @@ fn search_files(
         return invalid(b"pattern must not be empty");
     }
     abs := resolve(ctx, b"search_files", tool_registry::ToolEffectClass::ReadOnly, path)?;
-    if !fs::exists(abs.bytes()) {
-        return ToolError::NotFound(display_path(ctx, abs.bytes()));
+    md := fs::metadata(abs.bytes()) ?? return ToolError::NotFound(display_path(ctx, abs.bytes()));
+    if stop.hit() {
+        return SearchResult {
+            matches: []SearchMatch(),
+            truncated: true,
+            timed_out: true,
+            engine: "grail-grep".to_string(),
+        };
     }
+
+    mut rx_opts := regex::default_options();
+    rx_opts.literal = literal;
+    rx := match regex::Regex::compile(pattern, rx_opts) {
+        Ok(r) => r,
+        Err(e) => return ToolError::Invalid(f"search failed: {e.message}")
+    };
+
     cap := limit.max(1).min(MAX_LIMIT);
-    mut argv := []string[
-        "rg".to_string(),
-        "--line-number",
-        "--no-heading",
-        "--with-filename",
-        "--color=never",
-        "--hidden",
-        "--sort=path",
-        "--max-columns=500",
-        "--glob=!.git"
-    ];
-    if literal {
-        argv.push("--fixed-strings".to_string());
+    mut opts := grep::default_options();
+    opts.show_filename = true;
+    opts.line_number = true;
+    opts.sort_path = true;
+    opts.walk.hidden = true;
+    opts.walk.respect_ignore = true;
+    opts.max_total = cap.wrap_add(1);
+
+    mut raw_out := []u8();
+    globs := []grep::GlobRule();
+    if md.is_dir() {
+        mut prefix := abs.bytes().to_vec();
+        if prefix.len() > 0 && prefix[prefix.len().wrap_sub(1)] != 47 && prefix[prefix.len().wrap_sub(1)] != 92 {
+            prefix.push(47u8);
+        }
+        _ := grep::search_dir(abs.bytes(), &prefix[..], &rx, &globs[..], opts, false, 1, &mut raw_out);
+    } else {
+        _ := grep::search_file(abs.bytes(), abs.bytes(), &rx, opts, &mut raw_out);
     }
-    argv.push("--regexp".to_string());
-    argv.push(pattern.to_text_lossy());
-    argv.push(abs.to_text_lossy());
-    match run_argv(&argv, ctx.root.bytes(), SEARCH_TIMEOUT_MS, 4 * 1024 * 1024) {
-        Ok(output) => {
-            // rg: 0 matches, 1 no match, 2 error.
-            if output.exit_code == 0 || output.exit_code == 1 || output.timed_out {
-                mut res := parse_rg(ctx, &output.stdout, cap);
-                if output.timed_out {
-                    res.truncated = true;
-                    res.timed_out = true;
-                }
-                return res;
-            }
-            if !literal {
-                return ToolError::Invalid(f"search failed: {output.stderr.to_text_lossy()}");
-            }
-        },
-        Err(e) => { _ := e; }
-    }
-    native_search(ctx, pattern, literal, &abs, cap, stop)
+
+    parse_grep_out(ctx, &raw_out[..], cap, stop.hit())
 }
 
-fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
-    mut res := SearchResult { matches: []SearchMatch(), truncated: false, timed_out: false, engine: "rg".to_string() };
+fn parse_grep_out(ctx: &ToolContext, out: &[u8], cap: u64, timed_out: bool) -> SearchResult {
+    mut res := SearchResult {
+        matches: []SearchMatch(),
+        truncated: timed_out,
+        timed_out,
+        engine: "grail-grep".to_string(),
+    };
     for row in out.lines() {
         if row.len() == 0 {
             continue;
         }
-        Some(c1) := row.find(b":") else {
+        // Skip Windows drive letter `C:` when finding the path:line separator.
+        col_from: u64 = if (row.len() >= 2) && (row[1] == 58) { 2 } else { 0 };
+        Some(rel_c1) := row[col_from..row.len()].find(b":") else {
             continue;
         };
+        c1 := col_from + rel_c1;
         rest := &row[c1 + 1..row.len()];
         Some(c2) := rest.find(b":") else {
             continue;
@@ -741,116 +758,23 @@ fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
             res.truncated = true;
             break;
         }
+        line_raw := &rest[c2 + 1..rest.len()];
+        line_cut := if line_raw.len() > 500 {
+            &line_raw[0..utf8_floor_bytes(line_raw, 500)]
+        } else {
+            line_raw
+        };
         res
             .matches
             .push(
                 SearchMatch {
                     path: display_path(ctx, &row[0..c1]),
                     line: n,
-                    text: rest[c2 + 1..rest.len()].to_text_lossy(),
+                    text: line_cut.to_text_lossy(),
                 }
             );
     }
     res
-}
-
-// How the fallback looks at a row.
-enum RowTest {
-    Literal([]u8),
-    Regex(tool_regex::Regex)
-}
-
-// Deterministic fallback when `rg` is unavailable: sorted walk, `.git` skipped, binary files
-// skipped.
-fn native_search(ctx: &ToolContext, pattern: &[u8], literal: bool, abs: &string, cap: u64, stop: &SearchStop) -> ToolError!SearchResult {
-    test := if literal {
-        RowTest::Literal(pattern.to_vec())
-    } else {
-        match tool_regex::compile(pattern) {
-            Ok(r) => RowTest::Regex(r),
-            Err(e) => {
-                match e { .Invalid(why) => { return ToolError::Invalid(f"search failed: {why}"); } }
-            }
-        }
-    };
-    mut matcher := tool_regex::matcher();
-    mut res := SearchResult {
-        matches: []SearchMatch(),
-        truncated: false,
-        timed_out: false,
-        engine: "native".to_string(),
-    };
-    search_walk(ctx, &test, &mut matcher, abs, cap, stop, &mut res, 0);
-    res
-}
-
-fn search_walk(
-    ctx: &ToolContext,
-    test: &RowTest,
-    matcher: &mut tool_regex::Matcher,
-    path: &string,
-    cap: u64,
-    stop: &SearchStop,
-    res: &mut SearchResult,
-    depth: u64
-) {
-    if res.truncated || (depth > 64) {
-        return;
-    }
-    if stop.hit() {
-        res.truncated = true;
-        res.timed_out = true;
-        return;
-    }
-    md := fs::symlink_metadata(path.bytes()) ?? return;
-    if md.is_dir() {
-        names := fs::list_dir(path.bytes()) ?? return;
-        for name in &names {
-            if name == ".git" {
-                continue;
-            }
-            search_walk(ctx, test, matcher, &(path + "/" + name.to_text_lossy()), cap, stop, res, depth + 1);
-            if res.truncated {
-                return;
-            }
-        }
-        return;
-    }
-    if !md.is_file() || (md.size() > MAX_FILE_BYTES) {
-        return;
-    }
-    data := fs::read(path.bytes()) ?? return;
-    if is_binary(&data) {
-        return;
-    }
-    mut n: u64 = 0;
-    for row in data.lines() {
-        n += 1;
-        if (n % 1024 == 0) && stop.hit() {
-            res.truncated = true;
-            res.timed_out = true;
-            return;
-        }
-        hit := match test {
-            .Literal(p) => row.find(p).is_some(),
-            .Regex(r) => r.matches(row, matcher)
-        };
-        if hit {
-            if res.matches.len() >= cap {
-                res.truncated = true;
-                return;
-            }
-            res
-                .matches
-                .push(
-                    SearchMatch {
-                        path: display_path(ctx, path.bytes()),
-                        line: n,
-                        text: row.to_text_lossy(),
-                    }
-                );
-        }
-    }
 }
 
 pub struct SearchReply {

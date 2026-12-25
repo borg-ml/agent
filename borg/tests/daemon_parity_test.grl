@@ -450,7 +450,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     while now() < deadline {
         d.step(5);
         if probe_count(mock, "TURN_KEY_PROBE") > before_n { first = true; break; }
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
     }
     check(t, first, "keyed turn: first request reaches the provider");
     if !first { d.shutdown(); rm_rf(root.bytes()); return; }
@@ -477,7 +477,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     while now() < deadline {
         d.step(5);
         if probe_count(mock, "TURN_KEY_PROBE") > before_n { next = true; break; }
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
     }
     check(t, next, "keyed turn: second turn reaches the provider");
     writer.add_key_account(.Glm, .Subscription, b"new", b"sk-glm-newer").expect("replace key succeeds");
@@ -501,7 +501,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     while now() < deadline {
         d.step(5);
         if probe_count(mock, "TURN_KEY_SPENT_PROBE") > spent_before { spent_first = true; break; }
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
     }
     check(t, spent_first, "keyed turn: stale-failure request reaches the provider");
     writer.switch_account(.Glm, .Subscription, b"new", prov_auth::now_ms()).expect("switch to new during stale request");
@@ -519,7 +519,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     while now() < deadline {
         d.step(5);
         if probe_count(mock, "TURN_KEY_PROBE") > before_n { cfirst = true; break; }
-        time::sleep_ms(5).ignore();
+        time::sleep_ms(5);
     }
     check(t, cfirst, "keyed turn: custom provider first request reaches the mock");
     if cfirst {
@@ -552,7 +552,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
         while now() < deadline {
             d.step(5);
             if probe_count(mock, "TURN_KEY_PROBE") > before_n { cnext = true; break; }
-            time::sleep_ms(5).ignore();
+            time::sleep_ms(5);
         }
         check(t, cnext, "keyed turn: custom second turn starts on the new active key");
         writer.update_store(b"custom_provider_keyco_key_new", b"sk-custom-newer").expect("replace custom key succeeds");
@@ -1225,7 +1225,7 @@ fn test_control(t: &mut Tally, mock: &str) {
             vibe_compared = contains(vlane.bytes(), b"\"plan\":\"Compare One\"") && contains(vlane.bytes(), b"\"plan\":\"Compare Two\"");
             break;
         }
-        time::sleep_ms(20).ignore();
+        time::sleep_ms(20);
     }
     check(t, vibe_compared && (read_text(&f"{root}/home/.borg/credentials.json") == vibe_compare_stored), "usage: concurrent comparison reads every Mistral Vibe login plan without switching");
 
@@ -2060,19 +2060,19 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     check(t, contains(st_idle_txt.bytes(), b"\"self_update_enabled\":true") && contains(st_idle_txt.bytes(), b"\"idle_for_update\":true"), f"daemon.status reports self_update_enabled and idle_for_update ({st_idle_txt})");
     ho_cur := rpc(&mut srpc, &mut d, 2, "daemon.update.handoff", "{}");
     check(t, contains(json::to_text(&ho_cur).bytes(), b"\"status\":\"current\""), f"handoff reports current before replacement ({json::to_text(&ho_cur)})");
-    time::sleep_ms(30).ignore();
+    time::sleep_ms(30);
     check(t, d.step(10), "unchanged exe keeps running");
     check(t, !d.update_ready, "unchanged exe does not set update_ready");
 
     write_text(&fake_exe, "#!/bin/sh\necho borgd-v1\n");
     chmod_exec(&fake_exe);
-    time::sleep_ms(30).ignore();
+    time::sleep_ms(30);
     check(t, d.step(10), "identical rewrite keeps running");
     check(t, !d.update_ready, "identical rewrite does not trigger update");
 
     write_text(&fake_exe, "not-an-executable-header");
     chmod_exec(&fake_exe);
-    time::sleep_ms(30).ignore();
+    time::sleep_ms(30);
     check(t, d.step(10), "invalid header keeps running");
     check(t, !d.update_ready, "invalid header does not trigger update");
 
@@ -2088,7 +2088,7 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     ho_busy := rpc(&mut srpc, &mut d, 3, "daemon.update.handoff", "{}");
     check(t, contains(json::to_text(&ho_busy).bytes(), b"\"status\":\"busy\""), f"handoff defers with busy while work is active ({json::to_text(&ho_busy)})");
     check(t, !d.update_ready, "busy handoff does not set update_ready");
-    time::sleep_ms(30).ignore();
+    time::sleep_ms(30);
     check(t, d.step(10), "daemon stays running while busy");
     check(t, !d.update_ready, "update_ready deferred while busy");
 

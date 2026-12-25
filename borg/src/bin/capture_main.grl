@@ -719,7 +719,7 @@ pub fn poll_readable(fds: &[i64], timeout_ms: u64) -> []bool {
     }
     mut out := []bool();
     if fds.len() == 0 {
-        time::sleep_ms(timeout_ms).ignore();
+        time::sleep_ms(timeout_ms);
         return out;
     }
     n := unsafe { c_poll(buf.cptr_mut(), fds.len(), timeout_ms.i32()) };
@@ -794,7 +794,7 @@ pub fn write_all(fd: i64, data: &[u8], timeout_ms: u64) -> bool {
             if now_ms() >= deadline {
                 return false;
             }
-            time::sleep_ms(1).ignore();
+            time::sleep_ms(1);
         }
     }
     true
@@ -943,7 +943,7 @@ impl Child {
             }
             deadline := now_ms() + grace_ms;
             while self.running && (now_ms() < deadline) {
-                time::sleep_ms(5).ignore();
+                time::sleep_ms(5);
                 self.pump();
             }
             if self.running {
@@ -952,7 +952,7 @@ impl Child {
                 }
                 deadline2 := now_ms() + 500;
                 while self.running && (now_ms() < deadline2) {
-                    time::sleep_ms(5).ignore();
+                    time::sleep_ms(5);
                     self.pump();
                 }
             }
@@ -2323,7 +2323,7 @@ fn copy_to_clipboard(text: &[u8]) {
     c.close_stdin();
     deadline := now_ms() + 1000;
     while c.running && (now_ms() < deadline) {
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
         c.pump();
     }
 }
@@ -3103,7 +3103,7 @@ fn deliver(rt: &mut Rt, req: &PromptRequest) -> CapErr!i64 {
             return CapErr { msg: "borgd rejected the prompt: " + reply.error };
         }
         last = reply.error;
-        time::sleep_ms(200).ignore();
+        time::sleep_ms(200);
     }
     CapErr { msg: last }
 }
@@ -3623,7 +3623,7 @@ pub fn launch(dir: &[u8]) -> CapErr!Launch {
     match try_acquire(dir) {
         Acquire::Owner(i) => { return Launch::Owner(i); },
         Acquire::Held => {
-            time::sleep_ms(LOCK_RETRY_MS).ignore();
+            time::sleep_ms(LOCK_RETRY_MS);
             if Some(reply) := send_control(dir, b"toggle") {
                 return Launch::Toggled(reply);
             }
@@ -3770,7 +3770,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
             Err(e) => {
                 if rt.hud_live() {
                     rt.hud_send(hud_error_line(e.msg.bytes()).bytes());
-                    time::sleep_ms(ERROR_LINGER_MS).ignore();
+                    time::sleep_ms(ERROR_LINGER_MS);
                 }
                 return e;
             },

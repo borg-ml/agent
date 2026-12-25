@@ -150,7 +150,7 @@ fn send_all(fd: i64, data: &[u8]) -> bool {
         }
         if n <= 0 {
             if n < 0 {
-                time::sleep_ms(1).ignore();
+                time::sleep_ms(1);
                 continue;
             }
             return false;
@@ -1284,7 +1284,7 @@ fn cua_tests(t: &mut Tally) {
     check(t, (app_pid > 0) && !fs::alive(app_pid.u64()), "launched app terminated on close");
     deadline := mono_ms() + 3000;
     while sidecar.is_running() && (mono_ms() < deadline) {
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
     }
     check(t, !sidecar.is_running(), "display exits when the owner disconnects");
     sidecar.stop();

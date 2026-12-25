@@ -2326,7 +2326,7 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
                     }
                 }
                 if !run.done {
-                    time::sleep_ms(10).ignore();
+                    time::sleep_ms(10);
                 }
             }
             check(t, run.done && run.outcome.ok && saw_live_before_done && contains(&live_buf, b"live_chunk_2"), "Code Mode EvalRun streams live stdout chunks before cell completes");

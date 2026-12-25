@@ -493,7 +493,7 @@ impl Browser {
         for step in 20 {
             if !b.pump() { break; }
             if b.online && b.rows.len() > 0 { break; }
-            if step >= 1 { time::sleep_ms(1) ?? (); }
+            if step >= 1 { time::sleep_ms(1); }
         }
         b
     }

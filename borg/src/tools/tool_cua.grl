@@ -633,9 +633,9 @@ fn terminate_process(proc: &ffi_sys::BorgProc, grace_ms: u64) {
             unsafe {
                 ffi_sys::borg_proc_signal_group(proc.id, proc.pgid, SIGKILL);
             }
-            time::sleep_ms(20).ignore();
+            time::sleep_ms(20);
         } else {
-            time::sleep_ms(10).ignore();
+            time::sleep_ms(10);
         }
     }
     close_fd(proc.stdin_fd);
@@ -1726,7 +1726,7 @@ impl CuaClient {
             }
         }
         if failure == None {
-            time::sleep_ms(hold_ms).ignore();
+            time::sleep_ms(hold_ms);
         }
         while pressed > 0 {
             pressed -= 1;
@@ -1854,7 +1854,7 @@ impl CuaClient {
             if (found != None) || (now_ms() >= deadline) {
                 break;
             }
-            time::sleep_ms(50).ignore();
+            time::sleep_ms(50);
         }
         mut members := []json::Member[member("pid", json::Value::Int(pid.i64()))];
         if Some(w) := found {
@@ -1928,7 +1928,7 @@ impl CuaClient {
             if (rc != 0) || (status.state != ffi_sys::BORG_PROC_RUNNING) || (now_ms() >= deadline) {
                 break;
             }
-            time::sleep_ms(5).ignore();
+            time::sleep_ms(5);
         }
         written?;
         if (status.state == ffi_sys::BORG_PROC_EXITED) && (status.code != 0) {

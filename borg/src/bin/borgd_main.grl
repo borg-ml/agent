@@ -292,7 +292,7 @@ fn reexec(exe: &[u8], raw_argv: &[string]) {
         unsafe {
             c_execv(path_c.cstr(), ptrs.cptr());
         }
-        time::sleep_ms(100).ignore();
+        time::sleep_ms(100);
     }
 }
 

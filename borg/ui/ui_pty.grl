@@ -116,7 +116,7 @@ pub fn start(rows: u64, cols: u64) -> Pty? {
             // Failed to acquire an identity (including exit during startup).
             for _ in 32 {
                 if waitpid(pid, CMutPtr::null(), 1) != 0 { break; }
-                time::sleep_ms(1).ignore();
+                time::sleep_ms(1);
             }
         }
         None
@@ -182,19 +182,19 @@ impl Pty {
         // Keep the session leader unreaped until subjobs have been signalled.
         unsafe {
             if ffi_sys::borg_proc_signal_subjobs(self.child, 15) > 0 {
-                time::sleep_ms(10).ignore();
+                time::sleep_ms(10);
                 ffi_sys::borg_proc_signal_subjobs(self.child, 9);
-                time::sleep_ms(10).ignore(); // Let the interactive shell reap its jobs.
+                time::sleep_ms(10); // Let the interactive shell reap its jobs.
             }
             ffi_sys::borg_proc_signal_group(self.child, self.child.pid.i64(), 1);
-            time::sleep_ms(10).ignore();
+            time::sleep_ms(10);
             ffi_sys::borg_proc_signal_subjobs(self.child, 9);
             ffi_sys::borg_proc_signal_group(self.child, self.child.pid.i64(), 9);
         }
         self.release();
         for _ in 64 {
             if self.reap() { return; }
-            time::sleep_ms(2).ignore();
+            time::sleep_ms(2);
         }
     }
 }

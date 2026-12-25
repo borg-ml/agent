@@ -171,7 +171,7 @@ fn wait(proc: &ffi_sys::BorgProc) -> u64 {
         if st.state == ffi_sys::BORG_PROC_SIGNALED {
             return 128 + (st.code.wrap_u64() & 127);
         }
-        time::sleep_ms(20).ignore();
+        time::sleep_ms(20);
     }
 }
 
@@ -450,7 +450,7 @@ fn agent_mcp() -> u64 {
                 code = if rc == 0 { st.code.i64() } else { -1 };
                 break;
             }
-            time::sleep_ms(100).ignore();
+            time::sleep_ms(100);
         }
         if code == 11 {
             return 0;
@@ -459,7 +459,7 @@ fn agent_mcp() -> u64 {
         if attempts > 100 {
             return agent_mcp_serve();
         }
-        time::sleep_ms(250).ignore();
+        time::sleep_ms(250);
     }
 }
 
@@ -703,7 +703,7 @@ fn ensure_borgd_ready(label: &str) -> bool {
                 return true;
             }
         }
-        time::sleep_ms(100).ignore();
+        time::sleep_ms(100);
     }
     s := text(&sock);
     println(f"{label}: borgd did not become ready ({s}); run `borg doctor`");
@@ -1092,7 +1092,7 @@ fn up_cmd(rest: &[[]u8]) -> u64 {
     if active_relay.len() != 0 {
         mut tries: u64 = 0;
         while !online && (tries < 48) {
-            time::sleep_ms(250).ignore();
+            time::sleep_ms(250);
             tries += 1;
             if Some(poll_v) := local_rpc(b"remote.status", json::Value::Object([]json::Member())) {
                 if poll_v.get("result").is_some() {
@@ -1377,7 +1377,7 @@ fn receive_invite(ep: &net_endpoints::DetectedEndpoints, src: &str, seconds: u64
             println(f"No invite received. Run `borg pair --to {dst}` there first, then retry here.");
             return None;
         }
-        time::sleep_ms(800).ignore();
+        time::sleep_ms(800);
     }
 }
 
@@ -1551,7 +1551,7 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
         if polls == max_polls {
             break;
         }
-        time::sleep_ms(250).ignore();
+        time::sleep_ms(250);
         polls += 1;
     }
 
@@ -2627,7 +2627,7 @@ fn start_borgd(cfg: &[u8]) -> bool {
         if fs::exists(&device) && fs::exists(&host) && fs::exists(&psk) {
             return true;
         }
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
     }
     false
 }
@@ -3129,7 +3129,7 @@ fn wait_accounts_usage(mut result: json::Value, params: &json::Value) -> json::V
         if !cli_accounts::usage_pending(&result) {
             return result;
         }
-        time::sleep_ms(150).ignore();
+        time::sleep_ms(150);
         match accounts_rpc(b"usage.fetch", prov_types::json_clone(params)) {
             Some(next) => { result = next; },
             None => { return result; }

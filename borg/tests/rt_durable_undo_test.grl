@@ -551,7 +551,7 @@ fn kill_and_reap(proc: &ffi_sys::BorgProc) -> bool {
             if status.state != ffi_sys::BORG_PROC_RUNNING {
                 break;
             }
-            time::sleep_ms(10).ignore();
+            time::sleep_ms(10);
         }
     }
     status.state == ffi_sys::BORG_PROC_SIGNALED && status.code == 9

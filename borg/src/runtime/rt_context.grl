@@ -2,6 +2,7 @@ module rt_context;
 use mem;
 use strings;
 use json;
+use regex;
 use sha256;
 use vecs;
 use ffi_store;
@@ -1575,7 +1576,6 @@ pub const DEFAULT_HISTORY_INDEX_LIMIT: u64 = 200;
 pub const MAX_HISTORY_INDEX_LIMIT: u64 = 1000;
 const MAX_HISTORY_INDEX_PAGE_BYTES: u64 = 786432;
 const MAX_HISTORY_INDEX_DOC_BYTES: u64 = 16384;
-const MAX_REGEX_STEPS: u64 = 65536;
 
 pub struct HistoryQuery {
     pub text: string,
@@ -1717,289 +1717,6 @@ fn h_lexical_match(hay: &[u8], query: &[u8], case_sensitive: bool) -> (bool, u64
         }
     }
     (true, if first_pos < hay.len() { first_pos } else { 0 })
-}
-
-// Bounded-step regular expression matcher (`.`, `*`, `+`, `?`, `^`, `$`, `[...]`, `[^...]`,
-// `|`, `(...)`, `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, literal escapes). Never loops unboundedly.
-fn h_is_digit(c: u8) -> bool { (c >= 48) && (c <= 57) }
-fn h_is_word(c: u8) -> bool {
-    ((c >= 48) && (c <= 57)) || ((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || (c == 95)
-}
-fn h_is_space(c: u8) -> bool { (c == 32) || (c == 9) || (c == 10) || (c == 13) }
-
-fn h_char_eq(a: u8, b: u8, cs: bool) -> bool {
-    if cs { a == b } else { h_ascii_lower(a) == h_ascii_lower(b) }
-}
-
-fn h_escape_match(esc: u8, c: u8, cs: bool) -> bool {
-    if esc == 100 { return h_is_digit(c); }      // \d
-    if esc == 68 { return !h_is_digit(c); }      // \D
-    if esc == 119 { return h_is_word(c); }       // \w
-    if esc == 87 { return !h_is_word(c); }       // \W
-    if esc == 115 { return h_is_space(c); }      // \s
-    if esc == 83 { return !h_is_space(c); }      // \S
-    if esc == 110 { return c == 10; }            // \n
-    if esc == 116 { return c == 9; }             // \t
-    if esc == 114 { return c == 13; }            // \r
-    h_char_eq(esc, c, cs)
-}
-
-fn h_class_end(pat: &[u8], start: u64) -> u64 {
-    mut i := start + 1;
-    if (i < pat.len()) && (pat[i] == 94) { i += 1; }
-    if (i < pat.len()) && (pat[i] == 93) { i += 1; }
-    while i < pat.len() {
-        if (pat[i] == 92) && (i + 1 < pat.len()) {
-            i += 2;
-            continue;
-        }
-        if pat[i] == 93 {
-            return i + 1;
-        }
-        i += 1;
-    }
-    pat.len()
-}
-
-fn h_group_end(pat: &[u8], start: u64) -> u64 {
-    mut depth: u64 = 0;
-    mut i := start;
-    while i < pat.len() {
-        b := pat[i];
-        if (b == 92) && (i + 1 < pat.len()) {
-            i += 2;
-            continue;
-        }
-        if b == 91 {
-            i = h_class_end(pat, i);
-            continue;
-        }
-        if b == 40 {
-            depth += 1;
-        } else if b == 41 {
-            if depth <= 1 {
-                return i + 1;
-            }
-            depth -= 1;
-        }
-        i += 1;
-    }
-    pat.len()
-}
-
-fn h_class_match(pat: &[u8], start: u64, end: u64, c: u8, cs: bool) -> bool {
-    mut i := start + 1;
-    mut neg := false;
-    if (i < end) && (pat[i] == 94) {
-        neg = true;
-        i += 1;
-    }
-    limit := if (end > start + 1) && (pat[end - 1] == 93) { end - 1 } else { end };
-    mut matched := false;
-    while i < limit {
-        if (pat[i] == 92) && (i + 1 < limit) {
-            if h_escape_match(pat[i + 1], c, cs) {
-                matched = true;
-            }
-            i += 2;
-            continue;
-        }
-        lo := pat[i];
-        if (i + 2 < limit) && (pat[i + 1] == 45) {
-            hi := pat[i + 2];
-            cc := if cs { c } else { h_ascii_lower(c) };
-            ll := if cs { lo } else { h_ascii_lower(lo) };
-            hh := if cs { hi } else { h_ascii_lower(hi) };
-            if (cc >= ll) && (cc <= hh) {
-                matched = true;
-            }
-            i += 3;
-            continue;
-        }
-        if h_char_eq(lo, c, cs) {
-            matched = true;
-        }
-        i += 1;
-    }
-    if neg { !matched } else { matched }
-}
-
-fn h_atom_match_one(pat: &[u8], start: u64, end: u64, c: u8, cs: bool) -> bool {
-    if start >= end {
-        return false;
-    }
-    b := pat[start];
-    if b == 46 { return c != 10; }
-    if (b == 92) && (start + 1 < end) { return h_escape_match(pat[start + 1], c, cs); }
-    if b == 91 { return h_class_match(pat, start, end, c, cs); }
-    h_char_eq(b, c, cs)
-}
-
-fn h_regex_alt(pat: &[u8], p0: u64, p1: u64, hay: &[u8], pos: u64, cs: bool, steps: &mut u64) -> u64? {
-    mut depth: u64 = 0;
-    mut seg := p0;
-    mut i := p0;
-    while i <= p1 {
-        if i == p1 {
-            if Some(end_pos) := h_regex_seq(pat, seg, p1, hay, pos, cs, steps) {
-                return Some(end_pos);
-            }
-            return None;
-        }
-        b := pat[i];
-        if (b == 92) && (i + 1 < p1) {
-            i += 2;
-            continue;
-        }
-        if b == 91 {
-            i = h_class_end(pat, i).min(p1);
-            continue;
-        }
-        if b == 40 {
-            depth += 1;
-        } else if (b == 41) && (depth > 0) {
-            depth -= 1;
-        } else if (b == 124) && (depth == 0) {
-            if Some(end_pos) := h_regex_seq(pat, seg, i, hay, pos, cs, steps) {
-                return Some(end_pos);
-            }
-            seg = i + 1;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn h_regex_seq(pat: &[u8], pi: u64, p1: u64, hay: &[u8], hi: u64, cs: bool, steps: &mut u64) -> u64? {
-    if steps.* >= MAX_REGEX_STEPS {
-        return None;
-    }
-    steps.* += 1;
-    if pi >= p1 {
-        return Some(hi);
-    }
-    b := pat[pi];
-    if b == 94 { // ^
-        if (hi == 0) || ((hi > 0) && (hay[hi - 1] == 10)) {
-            return h_regex_seq(pat, pi + 1, p1, hay, hi, cs, steps);
-        }
-        return None;
-    }
-    if b == 36 { // $
-        if (hi == hay.len()) || (hay[hi] == 10) {
-            return h_regex_seq(pat, pi + 1, p1, hay, hi, cs, steps);
-        }
-        return None;
-    }
-    mut atom_end := pi + 1;
-    mut is_group := false;
-    if (b == 92) && (pi + 1 < p1) {
-        atom_end = pi + 2;
-    } else if b == 91 {
-        atom_end = h_class_end(pat, pi).min(p1);
-    } else if b == 40 {
-        atom_end = h_group_end(pat, pi).min(p1);
-        is_group = true;
-    }
-    mut quant: u8 = 0;
-    mut next_pi := atom_end;
-    if (atom_end < p1) && ((pat[atom_end] == 42) || (pat[atom_end] == 43) || (pat[atom_end] == 63)) {
-        quant = pat[atom_end];
-        next_pi = atom_end + 1;
-        if (next_pi < p1) && (pat[next_pi] == 63) {
-            next_pi += 1;
-        }
-    }
-    if is_group {
-        inner_lo := pi + 1;
-        inner_hi := if (atom_end > pi + 1) && (pat[atom_end - 1] == 41) { atom_end - 1 } else { atom_end };
-        if quant == 0 {
-            Some(mid) := h_regex_alt(pat, inner_lo, inner_hi, hay, hi, cs, steps) else {
-                return None;
-            };
-            return h_regex_seq(pat, next_pi, p1, hay, mid, cs, steps);
-        }
-        if quant == 63 { // ?
-            if Some(mid) := h_regex_alt(pat, inner_lo, inner_hi, hay, hi, cs, steps) {
-                if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, mid, cs, steps) {
-                    return Some(end_p);
-                }
-            }
-            return h_regex_seq(pat, next_pi, p1, hay, hi, cs, steps);
-        }
-        // * or + on group: collect reachable positions without zero-width infinite loop
-        mut positions := []u64();
-        if quant == 42 {
-            positions.push(hi);
-        }
-        mut cur := hi;
-        while steps.* < MAX_REGEX_STEPS {
-            Some(nxt) := h_regex_alt(pat, inner_lo, inner_hi, hay, cur, cs, steps) else {
-                break;
-            };
-            positions.push(nxt);
-            if nxt == cur {
-                break;
-            }
-            cur = nxt;
-        }
-        mut k := positions.len();
-        while k > 0 {
-            k -= 1;
-            if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, positions[k], cs, steps) {
-                return Some(end_p);
-            }
-        }
-        return None;
-    }
-    if quant == 0 {
-        if (hi < hay.len()) && h_atom_match_one(pat, pi, atom_end, hay[hi], cs) {
-            return h_regex_seq(pat, next_pi, p1, hay, hi + 1, cs, steps);
-        }
-        return None;
-    }
-    if quant == 63 { // ?
-        if (hi < hay.len()) && h_atom_match_one(pat, pi, atom_end, hay[hi], cs) {
-            if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, hi + 1, cs, steps) {
-                return Some(end_p);
-            }
-        }
-        return h_regex_seq(pat, next_pi, p1, hay, hi, cs, steps);
-    }
-    // * or + on single-byte atom
-    min_rep: u64 = if quant == 43 { 1 } else { 0 };
-    mut cur := hi;
-    while (cur < hay.len()) && h_atom_match_one(pat, pi, atom_end, hay[cur], cs) {
-        cur += 1;
-    }
-    while cur >= hi + min_rep {
-        if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, cur, cs, steps) {
-            return Some(end_p);
-        }
-        if cur == hi {
-            break;
-        }
-        cur -= 1;
-    }
-    None
-}
-
-fn h_regex_search(hay: &[u8], pat: &[u8], case_sensitive: bool) -> (bool, u64) {
-    if pat.len() == 0 {
-        return (true, 0);
-    }
-    mut steps: u64 = 0;
-    mut pos: u64 = 0;
-    while pos <= hay.len() {
-        if steps >= MAX_REGEX_STEPS {
-            return (false, 0);
-        }
-        if h_regex_alt(pat, 0, pat.len(), hay, pos, case_sensitive, &mut steps).is_some() {
-            return (true, pos);
-        }
-        pos += 1;
-    }
-    (false, 0)
 }
 
 fn h_utf8_floor(b: &[u8], idx: u64) -> u64 {
@@ -2428,6 +2145,16 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
     scan_limit := (if q.scan_limit == 0 { DEFAULT_HISTORY_SCAN_LIMIT } else { q.scan_limit }).clamp(1, MAX_HISTORY_SCAN_LIMIT);
     max_payload := (if q.max_payload_bytes == 0 { DEFAULT_HISTORY_PAYLOAD_BYTES } else { q.max_payload_bytes }).clamp(256, MAX_HISTORY_PAYLOAD_BYTES);
     is_regex := h_eq_bytes(q.mode.bytes(), b"regex", false);
+    compiled_rx: regex::Regex? = if is_regex && (q.text.len() > 0) {
+        mut rx_opts := regex::default_options();
+        rx_opts.ignore_case = !q.case_sensitive;
+        match regex::Regex::compile(q.text.bytes(), rx_opts) {
+            Ok(r) => Some(r),
+            Err(_) => None
+        }
+    } else {
+        None
+    };
     (ev_sid, ev_seq_parsed) := h_parse_event_id(q.event_id.bytes());
     exact_seq := if q.sequence > 0 { q.sequence } else { ev_seq_parsed };
     mut target_sessions := []string();
@@ -2497,7 +2224,13 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
             (matched, match_pos) := if q.text.len() == 0 {
                 (true, 0)
             } else if is_regex {
-                h_regex_search(entry.full_text.bytes(), q.text.bytes(), q.case_sensitive)
+                match &compiled_rx {
+                    Some(rx) => match rx.find(entry.full_text.bytes(), 0) {
+                        Some((s, _)) => (true, s),
+                        None => (false, 0)
+                    },
+                    None => (false, 0)
+                }
             } else {
                 h_lexical_match(entry.full_text.bytes(), q.text.bytes(), q.case_sensitive)
             };

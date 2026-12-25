@@ -118,7 +118,7 @@ fn spawn_server(exe: &str, mode: &str, base: &str, resume: bool, tok_hex: &str, 
                 break;
             }
         }
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
     }
     (proc, port, cert)
 }
@@ -130,7 +130,7 @@ fn wait_server(proc: &ffi_sys::BorgProc) {
         if (rc != 0) || (st.state != ffi_sys::BORG_PROC_RUNNING) {
             return;
         }
-        time::sleep_ms(10).ignore();
+        time::sleep_ms(10);
     }
     unsafe { ffi_sys::borg_proc_signal_group(proc.id, proc.pgid, 9); }
 }

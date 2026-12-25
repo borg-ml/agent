@@ -1262,7 +1262,7 @@ impl TurnStream {
                         .policy
                         .delay_ms(self.attempts, status, secs, &event_code(&ev)) {
                         self.delays_ms.push(d);
-                        time::sleep_ms(d).ignore();
+                        time::sleep_ms(d);
                         continue;
                     }
                     out.push(ev);
@@ -1271,7 +1271,7 @@ impl TurnStream {
                 Err(e) => {
                     if Some(d) := self.policy.delay_ms(self.attempts, 0, 0, "") {
                         self.delays_ms.push(d);
-                        time::sleep_ms(d).ignore();
+                        time::sleep_ms(d);
                         continue;
                     }
                     out.push(prov_types::connection_lost(&f"{e.code}: {e.message}"));

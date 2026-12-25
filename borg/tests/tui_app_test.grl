@@ -2686,7 +2686,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
         if app.git_jobs.len() == 0 {
             break;
         }
-        time::sleep_ms(20).ignore();
+        time::sleep_ms(20);
         tms += 20;
         app.tick(tms);
     }
@@ -2707,7 +2707,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
         if app.git_jobs.len() == 0 {
             break;
         }
-        time::sleep_ms(20).ignore();
+        time::sleep_ms(20);
         tms += 20;
         app.tick(tms);
     }
