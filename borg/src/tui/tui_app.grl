@@ -1615,7 +1615,8 @@ fn reset_unsupported(lane: u64) -> []u8 {
 // Open a URL or an absolute local image path in the desktop's default handler.
 fn open_external(url: &[u8]) {
     argv := if borg_paths::windows() {
-        ["explorer.exe".bytes().to_vec(), url.to_vec()]
+        // Not explorer.exe: it answers a long link with parameters (every sign-in link) by opening Documents.
+        ["rundll32.exe".bytes().to_vec(), "url.dll,FileProtocolHandler".bytes().to_vec(), url.to_vec()]
     } else {
         ["/bin/sh".bytes().to_vec(), "-c".bytes().to_vec(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().to_vec(), "sh".bytes().to_vec(), url.to_vec()]
     };
