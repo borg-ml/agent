@@ -2647,6 +2647,7 @@ impl Browser {
                     wmsg := f"Welcome ({self.link.active_route_label})";
                     self.link.note(&wmsg);
                     if !client_host::save(c, &self.host, &mut self.pending_pair) { self.error = "Could not save this pairing".to_string(); }
+                    client_host::remember_route(&self.link.active_route_label);
                     self.approvals.clear();
                     self.online = true;
                     self.list_loaded = false;

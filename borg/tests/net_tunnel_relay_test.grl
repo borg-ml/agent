@@ -676,6 +676,11 @@ fn test_relay(t: &mut Tally) {
     mut wrong := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], net_tunnel::b64url(net_tunnel::random_bytes(32)[..])[..], &pairing_keys(&host, me), 3000).expect("connect_ws succeeds");
     s1 := refused_status(&mut relay, &mut hl, &mut wrong);
     check(t, s1 == 403, f"relay: wrong X-Borg-Pair-Ticket refused with 403 ({s1})");
+    mut grace := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], b"", &pairing_keys(&host, me), 3000).expect("connect_ws succeeds");
+    s_grace := refused_status(&mut relay, &mut hl, &mut grace);
+    check(t, s_grace == 503, f"relay: unpaired device during allowlist-sync grace gets 503 ({s_grace})");
+    hl.send_ready();
+    for _ in 10 { hl.step(); relay.step(5); }
     mut anon := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], b"", &pairing_keys(&host, me), 3000).expect("connect_ws succeeds");
     s2 := refused_status(&mut relay, &mut hl, &mut anon);
     check(t, s2 == 401, f"relay: unpaired device without ticket refused with 401 ({s2})");

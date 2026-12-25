@@ -635,7 +635,7 @@ pub fn default_config() -> DaemonConfig {
         provider_idle_timeout_ms: 300000,
         acp_cmd: "".to_string(),
         push_url: "".to_string(),
-        allow_peer_exec: true,
+        allow_peer_exec: false,
         allow_remote_cells: false,
         no_local_provision: false,
         // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-6 / gpt-6.2-sol / gemini-4-neon).
@@ -1263,6 +1263,8 @@ struct Peer {
     focus: []u8,
     credit: []u64,
     outq: []Out,
+    accepted_ms: u64 = 0,
+    last_rx_ms: u64 = 0,
     closed: bool
 }
 
@@ -1297,6 +1299,8 @@ fn new_peer(id: u64, wire: Wire, conn: net_tunnel::Conn, chan: u64) -> Peer {
         focus: []u8(),
         credit: []u64[0, INITIAL_CREDIT, INITIAL_CREDIT, INITIAL_CREDIT],
         outq: []Out(),
+        accepted_ms: mono_ms(),
+        last_rx_ms: mono_ms(),
         closed: false
     }
 }
@@ -3374,8 +3378,8 @@ impl Daemon {
         if (cfg.push_url.len() == 0) && (fc.remote.push_url.len() > 0) {
             cfg.push_url = fc.remote.push_url.bytes().to_text_lossy();
         }
-        if !fc.remote.allow_peer_exec {
-            cfg.allow_peer_exec = false;
+        if fc.remote.allow_peer_exec {
+            cfg.allow_peer_exec = true;
         }
         if fc.remote.allow_remote_cells {
             cfg.allow_remote_cells = true;
@@ -5049,6 +5053,7 @@ impl Daemon {
             self.relay_allow(p);
         }
         self.relay_sync_ticket();
+        self.relay_control(b"ready -");
     }
 
     fn relay_find(&self, chan: u64) -> u64? {
@@ -5873,8 +5878,17 @@ impl Daemon {
         if self.direct.len() == 0 {
             return;
         }
+        const MAX_DIRECT_CONNS: u64 = 128;
         loop {
-            tcp := self.direct[0].accept() ?? return;
+            mut tcp := self.direct[0].accept() ?? return;
+            mut direct_n: u64 = 0;
+            for p in &self.conns {
+                if !p.closed && (p.wire == Wire::Direct) { direct_n += 1; }
+            }
+            if direct_n >= MAX_DIRECT_CONNS {
+                tcp.close();
+                continue;
+            }
             s := net_tunnel::TlsStream::server(tcp, self.tls_ctx) ?? continue;
             id := self.next_peer;
             self.next_peer += 1;
@@ -5887,11 +5901,17 @@ impl Daemon {
             return;
         }
         self.conns[i].conn.pump();
+        now := mono_ms();
         if self.conns[i].conn.established() {
             data := self.conns[i].conn.take_rx();
             if data.len() > 0 {
+                self.conns[i].last_rx_ms = now;
                 self.feed_bytes(i, &data);
             }
+        }
+        // Bound unauthenticated direct TLS handshakes to 15 s (mitigates slowloris).
+        if (self.conns[i].wire == Wire::Direct) && !self.conns[i].welcomed && (now.saturating_sub(self.conns[i].accepted_ms) > 15000) {
+            self.conns[i].closed = true;
         }
         if self.conns[i].conn.is_dead() {
             self.conns[i].closed = true;
@@ -23737,8 +23757,8 @@ impl Daemon {
             if self.cfg.push_url.len() > 0 {
                 entries.push(borg_config::TomlEntry { key: "push_url".to_string(), value: borg_config::Toml::Str(self.cfg.push_url.bytes().to_text_lossy()) });
             }
-            if !self.cfg.allow_peer_exec {
-                entries.push(borg_config::TomlEntry { key: "allow_peer_exec".to_string(), value: borg_config::Toml::Bool(false) });
+            if self.cfg.allow_peer_exec {
+                entries.push(borg_config::TomlEntry { key: "allow_peer_exec".to_string(), value: borg_config::Toml::Bool(true) });
             }
             if self.cfg.allow_remote_cells {
                 entries.push(borg_config::TomlEntry { key: "allow_remote_cells".to_string(), value: borg_config::Toml::Bool(true) });

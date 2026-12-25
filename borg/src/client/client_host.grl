@@ -110,6 +110,15 @@ pub fn open() -> Attached? {
         mut routes := [][]u8();
         for line in read(b"routes").split(b"\n") { if line.len() != 0 { routes.push(line.to_vec()); } }
         targets = targets_of(&routes, &host_id);
+        last := read(b"last_route").trim().to_vec();
+        if last.len() > 0 {
+            for ti in 1..targets.len() {
+                if client_link::Link::route_label(&targets[ti]).bytes() == last[..] {
+                    targets.swap(0, ti);
+                    break;
+                }
+            }
+        }
     } else {
         targets.push(client_link::local_target(&borg_paths::socket_path()));
     }
@@ -211,7 +220,11 @@ pub fn save(client: u64, label: &str, pending: &mut (Pending?)) -> bool {
     true
 }
 
+pub fn remember_route(label: &str) {
+    if label.len() > 0 { _ := write(b"last_route", label.bytes()); }
+}
+
 pub fn forget() {
     drop_cache();
-    for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec()] { fs::remove_file(&file(&name)).ignore(); }
+    for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] { fs::remove_file(&file(&name)).ignore(); }
 }

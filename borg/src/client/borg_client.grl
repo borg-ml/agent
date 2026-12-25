@@ -305,6 +305,7 @@ struct Client {
     // link supervisor
     link: u32,
     route: u32,
+    last_good_route: u32,
     attempt: u32,
     routes: u8,
     tried: u8,
@@ -1409,13 +1410,23 @@ fn mint_token(c: &mut Client) -> i32 {
 }
 
 fn dial(c: &mut Client, cause: i32) -> i32 {
-    mut r: u32 = 0;
-    while r < BORG_ROUTE_COUNT {
-        bit: u8 = (1 << r.u64()).wrap_u8();
-        if ((c.routes & bit) != 0) && ((c.tried & bit) == 0) {
-            break;
+    mut r: u32 = BORG_ROUTE_COUNT;
+    // Try the last working route first on reconnects (when not fresh and not after a network change).
+    if c.last_good_route < BORG_ROUTE_COUNT {
+        lbit: u8 = (1 << c.last_good_route.u64()).wrap_u8();
+        if ((c.routes & lbit) != 0) && ((c.tried & lbit) == 0) {
+            r = c.last_good_route;
         }
-        r += 1;
+    }
+    if r == BORG_ROUTE_COUNT {
+        r = 0;
+        while r < BORG_ROUTE_COUNT {
+            bit: u8 = (1 << r.u64()).wrap_u8();
+            if ((c.routes & bit) != 0) && ((c.tried & bit) == 0) {
+                break;
+            }
+            r += 1;
+        }
     }
     if r == BORG_ROUTE_COUNT {
         return enter_backoff(c, cause);
@@ -2206,6 +2217,7 @@ fn on_welcome<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i3
         c.resume_token.append(tok);
     }
     c.welcomed = true;
+    c.last_good_route = c.route;
     c.attempt = 0;
     mut e := ev_new(c, BORG_EV_WELCOME);
     e.heartbeat_ms = c.heartbeat;
@@ -3153,6 +3165,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         ob_has_owned: false,
         link: BORG_LINK_DISCONNECTED,
         route: BORG_ROUTE_NONE,
+        last_good_route: BORG_ROUTE_NONE,
         attempt: 0,
         routes: 0,
         tried: 0,
@@ -3416,6 +3429,8 @@ pub extern "C" as "borg_client_notify_network_change" fn borg_client_notify_netw
     if (c.link == BORG_LINK_BACKOFF) || (c.link == BORG_LINK_DIALING) || (c.link == BORG_LINK_HANDSHAKING) {
         c.attempt = 0;
         c.tried = 0;
+        // Network changed (e.g. LTE -> Wi-Fi): re-evaluate best route priority from scratch.
+        c.last_good_route = BORG_ROUTE_NONE;
         return dial(c, 0);
     }
     if c.link == BORG_LINK_ONLINE {

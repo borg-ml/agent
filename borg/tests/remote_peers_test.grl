@@ -166,6 +166,13 @@ fn host_up(relay: &mut relay_main::RelayServer, host: &mut net_tunnel::RelayHost
         host.step();
         relay.step_at(5, now);
     }
+    if host.online() {
+        host.send_ready();
+        for _ in 5 {
+            host.step();
+            relay.step_at(5, now);
+        }
+    }
     return host.online();
 }
 

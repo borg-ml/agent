@@ -2160,6 +2160,11 @@ impl RelayHost {
         self.control(msg[..]);
     }
 
+    // Signals to the relay that the host has finished pushing its paired-device allowlist.
+    pub fn send_ready(&mut self) {
+        self.control(b"ready -");
+    }
+
     pub fn find(&mut self, chan: u64) -> (&mut HostChan)? {
         for c in &mut self.chans {
             if c.chan == chan {

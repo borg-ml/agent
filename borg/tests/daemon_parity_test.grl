@@ -1652,6 +1652,13 @@ fn test_peers(t: &mut Tally, mock: &str) {
         saw_spawned = contains(instances_of(&mut d, di).bytes(), b"run remote check on host-c");
     }
     check(t, saw_spawned, "peers: newly spawned remote session is immediately pushed to caller's list_instances");
+    // By default allow_peer_exec is opt-in (false), so remote.exec is rejected until explicitly enabled.
+    ex0_den := rpc_two(&mut rd_rpc, &mut d, &mut c, 29, "remote.exec", "{\"peer\":\"host-c\",\"cmd\":\"echo default-deny\"}");
+    check(t, contains(text_at(&ex0_den, b"error").bytes(), b"disabled"), f"remote.exec: denied by default when allow_peer_exec is unset ({json::to_text(&ex0_den)})");
+    mut rc_en := rpc_open(&f"{root_c}/run/borgd.sock");
+    _ := rpc(&mut rc_en, &mut c, 27, "remote.configure", "{\"allow_peer_exec\":true,\"persist\":false}");
+    rpc_close(&rc_en);
+    _ := rpc(&mut rd_rpc, &mut d, 28, "remote.configure", "{\"allow_peer_exec\":true,\"persist\":false}");
     // Native SSH-free peer exec over the live zero-CA PQC-TLS tunnel (no SSH server required).
     ex1 := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 30, "remote.exec", "{\"peer\":\"host-c\",\"cmd\":\"printf hello-stdout; printf hello-stderr >&2\"}"), b"result");
     check(t, rt_daemon::jget_bool(&ex1, b"ok") && (text_at(&ex1, b"stdout") == "hello-stdout") && (text_at(&ex1, b"stderr") == "hello-stderr") && (rt_daemon::jget_u64(&ex1, b"exit_code", 99) == 0), f"remote.exec: stdout/stderr/exit_code over PQC tunnel ({json::to_text(&ex1)})");

@@ -24,6 +24,8 @@ const MAX_PEER_BACKLOG: u64 = 8388608;
 const HTTP_IDLE_MS: u64 = 30000;
 const MAX_HOSTS: u64 = 4096;
 const MAX_ALLOWED_DEVICES: u64 = 256;
+const MAX_CLIENTS_PER_HOST: u64 = 64;
+const ALLOWLIST_GRACE_MS: u64 = 5000;
 const RELAY_PING_MS: u64 = 20000;
 const RELAY_IDLE_REAP_MS: u64 = 60000;
 const BROWSER_PROTOCOL: string = "borg-v2";
@@ -178,6 +180,9 @@ struct HostRec {
     ticket: []u8,
     allowed: []Allowed,
     conn_id: u64,
+    allowlist_ready: bool,
+    allowlist_since_ms: u64,
+    last_seen_ms: u64,
     push_window_ms: u64,
     push_count: u64
 }
@@ -670,9 +675,32 @@ impl RelayServer {
             }
             ident = self.hosts[h].ident;
         } else {
-            if (presented.len() == 0) || (self.hosts.len() >= MAX_HOSTS) {
+            if presented.len() == 0 {
                 self.reject(i, 401, b"host identity required");
                 return;
+            }
+            if self.hosts.len() >= MAX_HOSTS {
+                // Evict the least-recently-seen offline host so the table never deadlocks.
+                mut evict: u64? = None;
+                mut oldest: u64 = u64::MAX;
+                for hi2 in self.hosts.len() {
+                    if (self.hosts[hi2].conn_id == 0) && (self.hosts[hi2].last_seen_ms < oldest) {
+                        oldest = self.hosts[hi2].last_seen_ms;
+                        evict = Some(hi2);
+                    }
+                }
+                if Some(ei) := evict {
+                    mut gone := self.hosts.remove(ei);
+                    unsafe {
+                        if gone.ident != 0 { ffi_crypto::borg_identity_free(gone.ident); }
+                        for a in &gone.allowed {
+                            if a.ident != 0 { ffi_crypto::borg_identity_free(a.ident); }
+                        }
+                    }
+                } else {
+                    self.reject(i, 503, b"relay host table full");
+                    return;
+                }
             }
             ident = net_tunnel::identity_from_public(presented[..]);
             if (ident == 0) || (net_tunnel::identity_device_id(ident)[..] != host_id) {
@@ -704,7 +732,7 @@ impl RelayServer {
             return;
         }
         if fresh {
-            self.hosts.push(HostRec { host_id: net_tunnel::own(host_id), identity_pub: presented, ident, ticket: []u8(), allowed: []Allowed(), conn_id: 0, push_window_ms: 0, push_count: 0 });
+            self.hosts.push(HostRec { host_id: net_tunnel::own(host_id), identity_pub: presented, ident, ticket: []u8(), allowed: []Allowed(), conn_id: 0, allowlist_ready: false, allowlist_since_ms: self.now, last_seen_ms: self.now, push_window_ms: 0, push_count: 0 });
         }
         h := self.host_index(host_id) ?? return;
         old := self.hosts[h].conn_id;
@@ -712,6 +740,9 @@ impl RelayServer {
             self.drop_host_conn(old);
         }
         self.hosts[h].conn_id = self.conns[i].id;
+        self.hosts[h].allowlist_ready = false;
+        self.hosts[h].allowlist_since_ms = self.now;
+        self.hosts[h].last_seen_ms = self.now;
         if ticket.len() > 0 {
             self.hosts[h].ticket = ticket;
         }
@@ -732,6 +763,16 @@ impl RelayServer {
         h := hi ?? 0;
         if self.hosts[h].conn_id == 0 {
             self.reject(i, 404, b"host offline");
+            return;
+        }
+        mut live_clients: u64 = 0;
+        for cj in self.conns.len() {
+            if (self.conns[cj].role == .Client) && !self.conns[cj].closing && (self.conns[cj].host_id == host_id) {
+                live_clients += 1;
+            }
+        }
+        if live_clients >= MAX_CLIENTS_PER_HOST {
+            self.reject(i, 429, b"too many clients for host");
             return;
         }
         (token, ticket) := client_credentials(&self.conns[i].http.head, query);
@@ -760,6 +801,12 @@ impl RelayServer {
         }
         if !paired {
             if ticket.len() == 0 {
+                // Host just connected and is still pushing its paired-device allowlist:
+                // return 503 (transient) instead of 401 so clients retry instead of AUTH_BLOCKED.
+                if !self.hosts[h].allowlist_ready && (self.now < self.hosts[h].allowlist_since_ms + ALLOWLIST_GRACE_MS) {
+                    self.reject(i, 503, b"host syncing allowlist");
+                    return;
+                }
                 self.reject(i, 401, b"unknown device");
                 return;
             }
@@ -908,6 +955,9 @@ impl RelayServer {
                     k += 1;
                 }
             }
+        } else if cmd == b"ready" {
+            self.hosts[h].allowlist_ready = true;
+            self.hosts[h].last_seen_ms = self.now;
         } else if cmd == b"close" {
             chan := net_tunnel::parse_dec(arg) ?? return;
             for j in self.conns.len() {

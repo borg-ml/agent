@@ -137,15 +137,15 @@ fn toml_bool(table: &borg_config::Toml, key: &str, default_val: bool) -> bool {
     }
 }
 
-// The `[remote]` table of agent.toml (absent keys are empty; allow_peer_exec defaults to true).
+// The `[remote]` table of agent.toml (absent keys are empty; allow_peer_exec is opt-in).
 pub fn parse_remote_toml(doc: &borg_config::Toml) -> RemoteConfig {
-    mut cfg := RemoteConfig { relay_url: "".to_string(), relay_ca: "".to_string(), listen: "".to_string(), push_url: "".to_string(), allow_peer_exec: true, allow_remote_cells: false };
+    mut cfg := RemoteConfig { relay_url: "".to_string(), relay_ca: "".to_string(), listen: "".to_string(), push_url: "".to_string(), allow_peer_exec: false, allow_remote_cells: false };
     remote := doc.get("remote") ?? return cfg;
     cfg.relay_url = toml_text(remote, "relay_url");
     cfg.relay_ca = toml_text(remote, "relay_ca");
     cfg.listen = toml_text(remote, "listen");
     cfg.push_url = toml_text(remote, "push_url");
-    cfg.allow_peer_exec = toml_bool(remote, "allow_peer_exec", true);
+    cfg.allow_peer_exec = toml_bool(remote, "allow_peer_exec", false);
     cfg.allow_remote_cells = toml_bool(remote, "allow_remote_cells", false);
     cfg
 }
@@ -1331,6 +1331,7 @@ struct PeerLink {
     online: bool,
     backoff_ms: u64,
     next_attempt_ms: u64,
+    dial_started_ms: u64 = 0,
     last_rx_ms: u64,
     last_ping_ms: u64,
     frames_rx: u64,
@@ -2111,6 +2112,7 @@ impl PeerManager {
     }
 
     fn dial(&mut self, li: u64, now_ms: u64) {
+        self.links[li].dial_started_ms = now_ms;
         self.links[li].last_rx_ms = now_ms;
         self.links[li].last_ping_ms = now_ms;
         self.links[li].frames_rx = 0;
@@ -2255,6 +2257,12 @@ impl PeerManager {
                 continue;
             }
             self.links[li].note_rx(now_ms);
+            if !self.links[li].online && (since(now_ms, self.links[li].dial_started_ms) > 10000) {
+                rname := self.links[li].active_route.bytes().to_text_lossy();
+                raddr := self.links[li].active_addr.bytes().to_text_lossy();
+                self.link_down(li, now_ms, &f"{rname} ({raddr}): connect timed out");
+                continue;
+            }
             if since(now_ms, self.links[li].last_rx_ms) > PEER_DEAD_MS {
                 self.link_down(li, now_ms, "peer link silent");
                 continue;
