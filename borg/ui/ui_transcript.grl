@@ -305,6 +305,7 @@ fn notice_label(code: &[u8]) -> string {
     if c == "undo_error" { return "Undo error".to_string(); }
     if c == "invalid_image" { return "Image".to_string(); }
     if c == "restart_bg_cancelled" { return "Background".to_string(); }
+    if c == "restart_resume" { return "Resumed".to_string(); }
     if c == "recovery_running" || c == "recovery_settled" || c == "recovery_decision" || c == "recovery_resolved" { return "Recovery".to_string(); }
     if c == "refusal_fallback" { return "Refusal fallback".to_string(); }
     if c == "provider_wait" { return "Provider wait".to_string(); }

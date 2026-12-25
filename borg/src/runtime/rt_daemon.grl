@@ -2121,6 +2121,8 @@ struct Session {
     usage_reasoning: u64,
     // True when durable `phase` was active when borgd started (reboot/crash interruption).
     was_running_on_boot: bool,
+    // Consecutive automatic daemon-restart resumes without a normal completion or user prompt.
+    restart_resume_count: u64 = 0,
     // Consecutive goal continuation turns with no non-wait tool progress (blocks at 3).
     idle_goal_turns: u64,
     // Pause-aware goal elapsed tracking (persisted in session-prefs).
@@ -4209,6 +4211,7 @@ impl Daemon {
         mut interrupted_parent := false;
         mut goal_active_ms: u64 = 0;
         mut goal_resumed_ms: u64 = 0;
+        mut restart_resume_count: u64 = 0;
         mut ul_resume_at_ms: u64 = 0;
         mut ul_resume_goal := false;
         mut ul_resume_provider := "".to_string();
@@ -4236,6 +4239,7 @@ impl Daemon {
                 interrupted_parent = jget_bool(&v, b"interrupted_by_parent");
                 goal_active_ms = jget_u64(&v, b"goal_active_ms", 0);
                 goal_resumed_ms = jget_u64(&v, b"goal_resumed_ms", 0);
+                restart_resume_count = jget_u64(&v, b"restart_resume_count", 0);
                 ul_resume_at_ms = jget_u64(&v, b"usage_limit_resume_at_ms", 0);
                 ul_resume_goal = jget_bool(&v, b"usage_limit_resume_goal");
                 ul_resume_provider = jget_str(&v, b"usage_limit_resume_provider");
@@ -4378,6 +4382,7 @@ impl Daemon {
             usage_output: u_out,
             usage_reasoning: u_reas,
             was_running_on_boot: was_running,
+            restart_resume_count,
             idle_goal_turns: 0,
             goal_active_ms,
             goal_resumed_ms,
@@ -4468,6 +4473,7 @@ impl Daemon {
             jm("interrupted_by_parent", jbool(s.interrupted_by_parent)),
             jm("goal_active_ms", jint(s.goal_active_ms)),
             jm("goal_resumed_ms", jint(s.goal_resumed_ms)),
+            jm("restart_resume_count", jint(s.restart_resume_count)),
             jm("usage_limit_resume_at_ms", jint(s.usage_limit_resume_at_ms)),
             jm("usage_limit_resume_goal", jbool(s.usage_limit_resume_goal)),
             jm("usage_limit_resume_provider", jstr(s.usage_limit_resume_provider.bytes())),
@@ -4829,6 +4835,15 @@ impl Daemon {
         }
         if self.sessions[si].parent.len() == 16 {
             resume_prompt := b"The previous turn was interrupted by a daemon restart or system reboot while in progress. The conversation above contains everything that was done. Continue from where you left off without repeating completed steps, and report back to your parent when finished.";
+            self.start_turn_with_blobs_direct(si, resume_prompt, &[]string(), false, false);
+            return true;
+        }
+        if self.sessions[si].restart_resume_count < 2 {
+            self.sessions[si].restart_resume_count += 1;
+            self.save_session_prefs(si);
+            turn := self.sessions[si].turn.id;
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, b"Resuming turn interrupted by daemon restart.", b"restart_resume");
+            resume_prompt := b"The previous turn was interrupted by a daemon restart or handoff while in progress. The conversation above contains everything that was done. Inspect current state if needed and continue from where you left off without repeating completed steps.";
             self.start_turn_with_blobs_direct(si, resume_prompt, &[]string(), false, false);
             return true;
         }
@@ -8208,6 +8223,10 @@ impl Daemon {
         self.sessions[si].turn.active = true;
         self.sessions[si].turn.id = id;
         self.sessions[si].turn.user_direct = user_direct;
+        if user_direct && (self.sessions[si].restart_resume_count > 0) {
+            self.sessions[si].restart_resume_count = 0;
+            self.save_session_prefs(si);
+        }
         self.sessions[si].turn.meta_stamped = false;
         self.sessions[si].turn.last_user_visible_ms = mono_ms();
         self.sessions[si].interrupted_by_parent = false;
@@ -12346,6 +12365,10 @@ impl Daemon {
         was_goal_cont := self.sessions[si].turn.is_goal_continuation;
         advanced_goal := self.sessions[si].turn.ran_non_wait_tool;
         if state == borg_proto::TURN_STATE_COMPLETED {
+            if self.sessions[si].restart_resume_count > 0 {
+                self.sessions[si].restart_resume_count = 0;
+                self.save_session_prefs(si);
+            }
             if self.sessions[si].turn.saw_goal_complete || self.sessions[si].last_text.bytes().find("<!-- GOAL_COMPLETE -->").is_some() {
                 self.stop_active_goal(si, .Complete);
             } else if self.sessions[si].turn.saw_goal_cancelled || self.sessions[si].last_text.bytes().find("<!-- GOAL_CANCELLED -->").is_some() {

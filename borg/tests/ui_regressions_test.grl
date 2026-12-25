@@ -409,6 +409,24 @@ fn test_pretty_model_and_dates() {
     println("  ok test_pretty_model_and_dates");
 }
 
+fn test_composer_prompt_history() {
+    mut c := ui_composer::new(borg_types::Uuid::nil());
+    c.push_history_unique(b"first prompt");
+    c.push_history_unique(b"second prompt");
+    c.push_history_unique(b"first prompt"); // dedup moves to newest
+    c.insert_text("unsent draft");
+    assert_true(c.history_prev_loaded(), "up enters history");
+    assert_true(c.text() == b"first prompt", "newest deduplicated prompt first");
+    assert_true(c.history_prev_loaded(), "up goes to older prompt");
+    assert_true(c.text() == b"second prompt", "older prompt restored");
+    assert_true(c.history_next(), "down returns to newest prompt");
+    assert_true(c.text() == b"first prompt", "newest prompt restored");
+    assert_true(c.history_next(), "down past newest restores stashed draft");
+    assert_true(c.text() == b"unsent draft", "stashed draft restored");
+    assert_true(!c.history_next(), "down outside history returns false");
+    println("  ok test_composer_prompt_history");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
@@ -420,5 +438,6 @@ fn main() {
     test_multi_image_upload_queue();
     test_image_cache_generation_and_retry();
     test_pretty_model_and_dates();
+    test_composer_prompt_history();
     println("ui_regressions_test: all passed");
 }

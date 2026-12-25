@@ -15,6 +15,9 @@ use ui_transcript;
 use borg_types;
 use net_tunnel;
 use host;
+use borg_paths;
+use fs;
+use tui_select;
 
 struct Painted { offset: u64, key: string, image: ui_type::Run, tint: u32 }
 
@@ -661,6 +664,10 @@ pub struct Composer {
     left: i64 = 0,
     width: i64 = 0,
     count: u64 = 0,
+    prompt_history: [][]u8 = [],
+    history_index: u64? = None,
+    history_stash: []u8 = [],
+    history_loaded: bool = false,
     pub hits: StripHits = StripHits { .. },
     pub team_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
 }
@@ -775,6 +782,7 @@ impl Composer {
     }
 
     pub fn insert_text(&mut self, text: &str) {
+        if text.len() > 0 { self.reset_history_nav(); }
         if text.len() == 0 { return; }
         cur := self.editor.text();
         if cur.len() > 0 && cur[cur.len() - 1] != 32 && cur[cur.len() - 1] != 10 {
@@ -809,6 +817,7 @@ impl Composer {
     }
 
     pub fn paste_bytes(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > 0 { self.reset_history_nav(); }
         ok := self.editor.insert(bytes);
         self.rejected = !ok && bytes.len() > 0;
         ok
@@ -1226,12 +1235,113 @@ impl Composer {
     }
 
     pub fn input(&mut self, e: ui_window::Event) {
+        self.reset_history_nav();
         marked := e.kind == 0x302;
         data := ui_window::input(e);
         if marked {
             self.rejected = !self.editor.mark(&data.bytes);
             if !self.rejected { self.clause = data.clause; }
         } else { self.rejected = !self.editor.insert(&data.bytes); }
+    }
+
+    fn history_dir() -> []u8 {
+        fs::join(&borg_paths::data_dir(), b"drafts").bytes
+    }
+
+    pub fn push_history_unique(&mut self, entry: &[u8]) {
+        t := entry.trim();
+        if t.len() == 0 { return; }
+        mut i: u64 = 0;
+        while i < self.prompt_history.len() {
+            if self.prompt_history[i][..] == t {
+                _ := self.prompt_history.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.prompt_history.push(t.to_vec());
+        while self.prompt_history.len() > 100 {
+            _ := self.prompt_history.remove(0);
+        }
+    }
+
+    fn seed_history(&mut self, app: &ui_sessions::Browser) {
+        if !self.history_loaded {
+            self.history_loaded = true;
+            @if target.env == .host {
+                dir := Composer::history_dir();
+                loaded := tui_select::load_prompt_history(&dir);
+                for h in &loaded { self.push_history_unique(h); }
+            }
+        }
+        n := app.transcript.journal_len();
+        for i in n {
+            m := app.transcript.view(i);
+            if m.user && m.language.len() == 0 && m.text.len() > 0 {
+                self.push_history_unique(m.text.bytes());
+            }
+        }
+    }
+
+    fn save_history(&self) {
+        @if target.env == .host {
+            dir := Composer::history_dir();
+            fs::create_dir_all(&dir).ignore();
+            bytes := tui_select::prompt_history_bytes(&self.prompt_history);
+            fs::write(&tui_select::prompt_history_path(&dir), &bytes).ignore();
+        }
+    }
+
+    pub fn history_prev(&mut self, app: &ui_sessions::Browser) -> bool {
+        self.seed_history(app);
+        self.history_prev_loaded()
+    }
+
+    pub fn history_prev_loaded(&mut self) -> bool {
+        if self.prompt_history.len() == 0 { return false; }
+        next_idx := match self.history_index {
+            Some(i) => if i > 0 { i - 1 } else { 0 },
+            None => {
+                self.history_stash = self.editor.text().to_vec();
+                self.prompt_history.len() - 1
+            }
+        };
+        if Some(cur) := self.history_index {
+            if cur == next_idx { return true; }
+        }
+        self.history_index = Some(next_idx);
+        entry := self.prompt_history[next_idx].clone();
+        _ := self.editor.set_text(&entry);
+        end_pos := self.editor.text().len();
+        self.editor.set_caret(end_pos);
+        self.rejected = false;
+        true
+    }
+
+    pub fn history_next(&mut self) -> bool {
+        Some(cur) := self.history_index else { return false; };
+        if cur + 1 < self.prompt_history.len() {
+            next_idx := cur + 1;
+            self.history_index = Some(next_idx);
+            entry := self.prompt_history[next_idx].clone();
+            _ := self.editor.set_text(&entry);
+            end_pos := self.editor.text().len();
+        self.editor.set_caret(end_pos);
+            self.rejected = false;
+            return true;
+        }
+        self.history_index = None;
+        stash := mem::replace(&mut self.history_stash, []u8());
+        _ := self.editor.set_text(&stash);
+        end_pos := self.editor.text().len();
+        self.editor.set_caret(end_pos);
+        self.rejected = false;
+        true
+    }
+
+    fn reset_history_nav(&mut self) {
+        self.history_index = None;
+        self.history_stash = [];
     }
 
     fn submit(&mut self, app: &mut ui_sessions::Browser) {
@@ -1259,6 +1369,11 @@ impl Composer {
         self.last_send_ms = net_tunnel::now_ms();
         self.out_text = text.bytes().to_vec();
         self.out_images = mem::replace(&mut self.images, []ui_attachment::Image());
+        if text.bytes().trim().len() > 0 {
+            self.push_history_unique(text.bytes());
+            self.save_history();
+        }
+        self.reset_history_nav();
         self.editor = ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
         self.editor.history(true);
         self.rejected = false;
@@ -1274,12 +1389,28 @@ impl Composer {
         shift := (mods & 3) != 0;
         word_mod := ctrl || alt;
         if code == 40 && !ctrl && (self.runtime.len() > 0 || shift) {
+            self.reset_history_nav();
             self.rejected = !self.editor.insert("\n");
             return;
         }
-        if (code == 81 || code == 82) && self.multiline() {
-            self.editor.vertical(&self.lines, code == 81, shift);
-            return;
+        if code == 81 || code == 82 {
+            if self.runtime.len() == 0 && !ctrl && !alt && !shift {
+                if self.history_index.is_some() {
+                    if code == 82 { _ := self.history_prev(app); } else { _ := self.history_next(); }
+                    return;
+                }
+                if self.multiline() {
+                    before := self.editor.caret();
+                    self.editor.vertical(&self.lines, code == 81, false);
+                    if self.editor.caret() != before { return; }
+                }
+                if code == 82 { _ := self.history_prev(app); } else { _ := self.history_next(); }
+                return;
+            }
+            if self.multiline() {
+                self.editor.vertical(&self.lines, code == 81, shift);
+                return;
+            }
         }
         if self.runtime.len() > 0 {
             if code == 43 {
@@ -1297,6 +1428,7 @@ impl Composer {
                 app.error = "".to_string();
                 return;
             }
+            self.reset_history_nav();
             self.editor.delete_word(code == 76);
             self.rejected = false;
             return;

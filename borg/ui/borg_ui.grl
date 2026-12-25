@@ -2005,8 +2005,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         }
                     }
                 } else { drafts[draft].key(app, e.code, mods); }
-                if e.code == 82 && (reader.target != 0 || !drafts[draft].multiline()) { reader.step = -1; }
-                if e.code == 81 && (reader.target != 0 || !drafts[draft].multiline()) { reader.step = 1; }
+                if e.code == 82 && reader.target != 0 { reader.step = -1; }
+                if e.code == 81 && reader.target != 0 { reader.step = 1; }
                 app.dirty = true;
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
