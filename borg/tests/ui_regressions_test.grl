@@ -343,6 +343,17 @@ fn test_action_group_auto_collapse() {
     println("  ok test_action_group_auto_collapse");
 }
 
+fn test_short_cwd_remote_homes() {
+    assert_true(ui_composer::short_cwd("/home/shulgin/grail") == "~/grail", "Linux remote home subdir shortens to ~/");
+    assert_true(ui_composer::short_cwd("/home/shulgin") == "~", "Linux remote home root shortens to ~");
+    assert_true(ui_composer::short_cwd("/Users/alex/agent") == "~/agent", "macOS remote home subdir shortens to ~/");
+    assert_true(ui_composer::short_cwd("/Users/alex") == "~", "macOS remote home root shortens to ~");
+    assert_true(ui_composer::short_cwd("C:\\Users\\alex\\work") == "~/work", "Windows remote home subdir shortens to ~/");
+    assert_true(ui_composer::short_cwd("/tmp/work") == "/tmp/work", "non-home path unchanged");
+    assert_true(ui_composer::short_cwd("/home") == "/home", "bare /home unchanged");
+    println("  ok test_short_cwd_remote_homes");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
@@ -350,5 +361,6 @@ fn main() {
     test_accounts_signin_code_editor();
     test_hover_tag_near_u64_max();
     test_action_group_auto_collapse();
+    test_short_cwd_remote_homes();
     println("ui_regressions_test: all passed");
 }

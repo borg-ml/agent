@@ -68,6 +68,10 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
     extern "C" lib "grail_wl" fn gui_wl_take_resumed(w: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
     extern "C" lib "grail_wl" fn gui_wl_open_url(w: u64, url: CStr) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_dictate_start(w: u64) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_dictate_stop(w: u64);
+    extern "C" lib "grail_wl" fn gui_wl_dictate_cancel(w: u64);
+    extern "C" lib "grail_wl" fn gui_wl_dictate_poll(w: u64, out: CMutPtr, cap: u64) -> i32;
     extern "C" lib "grail_ui_vk" fn gui_vk_set_origin(vk: u64, x: f32, y: f32);
 
     // A link the system opened the app with (a scanned pairing code), once.
@@ -1172,6 +1176,42 @@ impl Window {
                 rect.x.f32(), rect.y.f32(), rect.w.f32(), rect.h.f32(),
                 cx, cy, cw, ch, 0.0, 2.0, 0.0,
                 rgb, 1.0, rgb, 1.0, 0, 0.0);
+        }
+    }
+
+    pub fn dictate_start(&mut self) -> bool {
+        @if target.env != .host {
+            return unsafe { gui_wl_dictate_start(self.wl) == 0 };
+        } else {
+            return false;
+        }
+    }
+
+    pub fn dictate_stop(&mut self) {
+        @if target.env != .host {
+            unsafe { gui_wl_dictate_stop(self.wl); }
+        }
+    }
+
+    pub fn dictate_cancel(&mut self) {
+        @if target.env != .host {
+            unsafe { gui_wl_dictate_cancel(self.wl); }
+        }
+    }
+
+    pub fn dictate_poll(&mut self) -> (i32, string) {
+        @if target.env != .host {
+            mut buf := []u8[0; 8192];
+            cap := buf.len();
+            st := unsafe { gui_wl_dictate_poll(self.wl, buf.cptr_mut(), cap) };
+            if st == 3 || st == -1 {
+                mut n: u64 = 0;
+                while n < buf.len() && buf[n] != 0 { n += 1; }
+                return (st, (buf[0..n].to_str() ?? "").to_string());
+            }
+            return (st, "".to_string());
+        } else {
+            return (0, "".to_string());
         }
     }
 

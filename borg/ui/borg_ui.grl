@@ -760,6 +760,23 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
         }
+        if ui_window::phone() {
+            (dst, dmsg) := w.dictate_poll();
+            if dst == 3 {
+                app.dict_state = 0;
+                if reading && !editing && drafts.len() > draft && dmsg.len() > 0 {
+                    drafts[draft].insert_text(&dmsg);
+                }
+                app.dirty = true;
+            } else if dst == -1 {
+                app.dict_state = 0;
+                if dmsg.len() > 0 { app.toast(&dmsg); }
+                app.dirty = true;
+            } else if dst >= 0 && dst <= 2 && dst.u8() != app.dict_state {
+                app.dict_state = dst.u8();
+                app.dirty = true;
+            }
+        }
         if reading && !editing && drafts.len() > draft {
             dt_txt := app.take_dictation_text();
             if dt_txt.len() > 0 {
@@ -1052,7 +1069,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
         }
         spinner_anim := (reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running;
-        pulse_anim := reading && app.dict_state == 1;
+        pulse_anim := reading && (app.dict_state == 1 || app.dict_state == 2);
         anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
@@ -2081,7 +2098,21 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         continue;
                     }
                     if h.dictation.w > 0 && ui_geometry::contains(h.dictation, cx, cy) {
-                        app.toggle_dictation();
+                        if ui_window::phone() {
+                            if app.dict_state == 0 {
+                                w.typing(false);
+                                if w.dictate_start() {
+                                    app.dict_state = 1;
+                                    app.toast("Listening… tap Mic to stop");
+                                }
+                            } else if app.dict_state == 1 {
+                                w.dictate_stop();
+                                app.dict_state = 2;
+                                app.toast("Transcribing…");
+                            }
+                        } else {
+                            app.toggle_dictation();
+                        }
                         app.dirty = true;
                         continue;
                     }

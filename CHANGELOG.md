@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.28.12)
 
+- Phone apps (Android and iOS) now include the composer microphone button backed by native speech recognition (`SpeechRecognizer` + runtime `RECORD_AUDIO` permission on Android; `SFSpeechRecognizer` + `AVAudioEngine` with usage descriptions on iOS), inserting transcribed speech at the caret.
+- Session list and composer paths now shorten remote host home prefixes (`/home/<user>`, `/Users/<user>`, `<drive>:\Users\<user>`) to `~/` even when viewing from a phone or another machine.
 - Action rows now truncate long titles cleanly with an ellipsis instead of clipping mid-character, and finished action groups of 2+ steps auto-collapse once a later block breaks up the group (manual expand/collapse overrides are preserved).
 - Android launcher icon is now a full-bleed `#FF6A00` adaptive icon (`mipmap-anydpi-v26/icon.xml` + centered foreground) with no white circular border.
 - Releases now automatically build and publish the signed Android arm64 APK (and refresh the rolling `android` pre-release) plus the iOS unsigned `.ipa` from GitHub Actions alongside Linux, macOS, and Windows bundles.

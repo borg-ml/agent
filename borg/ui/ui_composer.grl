@@ -27,12 +27,38 @@ pub const HINT_DISCARD_CELL: u8 = 9;
 pub const HINT_REVIEW: u8 = 10;
 
 pub fn short_cwd(cwd: &str) -> string {
+    b := cwd.bytes();
     home := host::env("HOME");
-    if home.len() > 1 && cwd.bytes().len() >= home.len() && cwd.bytes()[0..home.len()] == home[..] {
-        if cwd.bytes().len() == home.len() { return "~".to_string(); }
-        if cwd.bytes()[home.len()] == 47 {
-            rest := cwd.bytes()[home.len()..].to_str() ?? "";
+    if home.len() > 1 && b.len() >= home.len() && b[0..home.len()] == home[..] {
+        if b.len() == home.len() { return "~".to_string(); }
+        if b[home.len()] == 47 || b[home.len()] == 92 {
+            rest := b[home.len()..].to_str() ?? "";
             return f"~{rest}";
+        }
+    }
+    // Remote hosts (phone connected to Linux/macOS/Windows) don't match local $HOME:
+    // shorten /home/<user>, /Users/<user>, and <drive>:\Users\<user> prefixes cleanly.
+    mut pfx: u64 = 0;
+    if b.len() > 6 && b[0..6] == b"/home/"[..] {
+        pfx = 6;
+    } else if b.len() > 7 && b[0..7] == b"/Users/"[..] {
+        pfx = 7;
+    } else if b.len() > 9 && ((b[0] >= 65 && b[0] <= 90) || (b[0] >= 97 && b[0] <= 122))
+        && b[1] == 58 && (b[2] == 92 || b[2] == 47)
+        && b[3..8] == b"Users"[..] && (b[8] == 92 || b[8] == 47) {
+        pfx = 9;
+    }
+    if pfx > 0 {
+        mut end := pfx;
+        while end < b.len() && b[end] != 47 && b[end] != 92 { end += 1; }
+        if end > pfx {
+            if end == b.len() { return "~".to_string(); }
+            mut rest := []u8();
+            rest.push(126); // '~'
+            for i in end..b.len() {
+                rest.push(if b[i] == 92 { 47.u8() } else { b[i] });
+            }
+            return (rest[..].to_str() ?? cwd).to_string();
         }
     }
     cwd.to_string()
@@ -1093,8 +1119,7 @@ impl Composer {
         w.describe(.Button, action, "", false, btn_r.x, btn_r.y, btn_r.w, btn_r.h);
 
         // Right-side minimal outline Mic / Dictation glass pill (pulses crimson-amber while recording)
-        // A phone's keyboard has its own.
-        if !code && !slow && !ui_window::phone() {
+        if !code && !slow {
             mic_r := rect(btn_r.x - 8 - btn_h, btn_y, btn_h, btn_h);
             self.hits.dictation = mic_r;
             h_mic := px > 0.0 && py > 0.0 && ui_geometry::contains(mic_r, px.i64(), py.i64());

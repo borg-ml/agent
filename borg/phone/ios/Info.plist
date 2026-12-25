@@ -22,6 +22,8 @@
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>16.0</string>
     <key>NSLocalNetworkUsageDescription</key><string>Borg connects to your computer on this network.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Borg uses the microphone for voice dictation.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Borg transcribes your voice into the composer.</string>
     <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
     <key>UIUserInterfaceStyle</key><string>Dark</string>
