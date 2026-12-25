@@ -2154,7 +2154,7 @@ class CompactionCardsTest(LiveCase):
     """Auto-compaction shows a start and an end card in the live TUI for Claude, OpenAI and Gemini
     (Antigravity over ACP, which reports no compaction of its own)."""
 
-    BIG = 180000
+    BIG = 195000
     FILLER = " ".join(f"filler{i}" for i in range(5000))
 
     def _mock_http(self):
