@@ -297,7 +297,15 @@ desktop_packages() {
     gh run rerun "$run" --failed
     sleep 10
   done
-  gh run download "$run" --pattern 'borg-*' --dir "$destination"
+  for attempt in 1 2 3; do
+    rm -rf -- "$destination"/borg-*
+    if gh run download "$run" --pattern 'borg-*' --dir "$destination"; then
+      break
+    fi
+    ((attempt < 3)) || die "failed to download desktop artifacts from run $run"
+    echo "release: artifact download failed (attempt $attempt/3); retrying..." >&2
+    sleep $((attempt * 5))
+  done
   for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip borg-ios-unsigned.ipa; do
     dir="$destination/${name%.tar.gz}"
     dir=${dir%.zip}
@@ -350,8 +358,47 @@ publish_github_release() {
   else
     gh release create "$tag" --draft --verify-tag --title "Borg Agent $version" --notes-file "$notes"
   fi
-  gh release upload "$tag" "$work"/borg-*.{tar.gz,zip,apk,ipa,sha256} --clobber
-  gh release edit "$tag" --notes-file "$notes" --draft=false --latest
+  local asset attempt uploaded
+  local -a assets=(
+    "$work/borg-x86_64-unknown-linux-gnu.tar.gz"
+    "$work/borg-x86_64-unknown-linux-gnu.tar.gz.sha256"
+    "$work/borg-x86_64-apple-darwin.tar.gz"
+    "$work/borg-x86_64-apple-darwin.tar.gz.sha256"
+    "$work/borg-aarch64-apple-darwin.tar.gz"
+    "$work/borg-aarch64-apple-darwin.tar.gz.sha256"
+    "$work/borg-x86_64-pc-windows-msvc.zip"
+    "$work/borg-x86_64-pc-windows-msvc.zip.sha256"
+    "$work/borg-aarch64-pc-windows-msvc.zip"
+    "$work/borg-aarch64-pc-windows-msvc.zip.sha256"
+    "$work/borg-android-arm64.apk"
+    "$work/borg-android-arm64.apk.sha256"
+    "$work/borg-ios-unsigned.ipa"
+    "$work/borg-ios-unsigned.ipa.sha256"
+  )
+  for asset in "${assets[@]}"; do
+    [[ -s "$asset" ]] || die "missing staged release asset: $asset"
+    for attempt in 1 2 3 4 5; do
+      if gh release upload "$tag" "$asset" --clobber; then
+        break
+      fi
+      ((attempt < 5)) || die "failed to upload $(basename "$asset") to $tag after 5 attempts"
+      echo "release: upload of $(basename "$asset") failed (attempt $attempt/5); retrying..." >&2
+      sleep $((attempt * 5))
+    done
+  done
+  uploaded="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+  for asset in "${assets[@]}"; do
+    grep -Fxq "$(basename "$asset")" <<<"$uploaded" || die "release $tag is missing uploaded asset $(basename "$asset")"
+  done
+  for attempt in 1 2 3; do
+    if gh release edit "$tag" --notes-file "$notes" --draft=false --latest; then
+      break
+    fi
+    ((attempt < 3)) || die "failed to publish draft release $tag"
+    echo "release: publishing $tag failed (attempt $attempt/3); retrying..." >&2
+    sleep $((attempt * 5))
+  done
+  [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == false ]] || die "release $tag is still a draft after publish"
   echo "Updating rolling Android pre-release link..."
   bash borg/phone/android/publish.sh "$work/$apk"
   rm -rf -- "$work"

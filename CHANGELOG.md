@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.0)
 
+- Fixed `borg-ui` missing model/effort/speed attribution on `borg` turn headers when a turn starts with a Thinking block (`ui_transcript` now copies `th.meta()` onto thinking rows).
+- Fixed `borg-ui` Up-arrow pending-prompt recall (`pending.recall` when pressing Up in an empty composer while prompts are pending, matching TUI), kept trailing action groups expanded while only synthetic pending/steering user rows sit below them (`group_should_auto_collapse` now checks `journal_len()` instead of `len()`), and hardened `scripts/release.sh` with per-asset retried uploads and post-upload verification before publishing releases.
 - Fixed mid-turn steering on Gemini/ACP sessions when native ACP tools (`execute`, `read`, `manage_task`, etc.) are running: `rt_daemon::maybe_trigger_acp_steer_after_tool` now triggers `session/cancel` for any pending human steer (`has_pending_human_steers`) rather than only image-bearing steers, and `borg-ui` now preserves `pending_prompts[].delivery` to display `user · steering` vs `user · queued` (and honors `steer_active` for short text sends).
 - Fixed `borg-ui`'s bottom working-mode glow staying orange when a session is idle (or parked `waiting` on subagents/watchers, or after leaving a conversation for the Sessions list): `detect_mode` no longer scans transcript blocks when the session is not running and restricts running-tool checks (`has_running_tool_since_user`, `is_running_tool`) to tool/diff rows so completed compaction notices (`COMPACT_DONE == 1`) no longer collide with `TOOL_STATUS_RUNNING` (`1`).
 

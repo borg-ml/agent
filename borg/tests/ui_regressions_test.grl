@@ -318,8 +318,12 @@ fn test_action_group_auto_collapse() {
     mut rows := []ui_transcript::Message();
     rows.push(ui_transcript::Message { block_id: 10, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read a".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
     rows.push(ui_transcript::Message { block_id: 11, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read b".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
-    tr_trailing := ui_transcript::Transcript::from_rows(rows);
+    mut tr_trailing := ui_transcript::Transcript::from_rows(rows);
     assert_true(!ui_reading::group_should_auto_collapse(&tr_trailing, 0, 2), "trailing finished group stays expanded until broken up");
+
+    // Synthetic pending/steering/queued user rows at the tail must NOT count as breaking up the trailing action group!
+    tr_trailing.set_waiting(&[]ui_transcript::Waiting[ui_transcript::Waiting { text: "steer me".to_string(), label: "steering".to_string() }]);
+    assert_true(!ui_reading::group_should_auto_collapse(&tr_trailing, 0, 2), "pending user row at tail must not collapse trailing action group");
 
     // Add assistant prose after the group -> broken up and nothing running -> auto-collapse!
     mut rows_broken := []ui_transcript::Message();
@@ -451,6 +455,14 @@ fn test_composer_prompt_history() {
     assert_true(c.history_next(), "down past newest restores stashed draft");
     assert_true(c.text() == b"unsent draft", "stashed draft restored");
     assert_true(!c.history_next(), "down outside history returns false");
+
+    // Recalling a pending prompt replaces an empty draft and appends cleanly to a non-empty draft.
+    mut c_empty := ui_composer::new(borg_types::Uuid::nil());
+    c_empty.apply_recalled("recalled steer");
+    assert_true(c_empty.text() == b"recalled steer", "apply_recalled into empty composer populates exact text");
+    c_empty.apply_recalled("second recall");
+    assert_true(c_empty.text() == b"recalled steer\nsecond recall", "second recall appends on a new line");
+
     println("  ok test_composer_prompt_history");
 }
 

@@ -806,6 +806,24 @@ impl Composer {
         true
     }
 
+    pub fn apply_recalled(&mut self, text: &str) {
+        self.reset_history_nav();
+        if self.editor.text().trim().len() == 0 {
+            _ := self.editor.set_text(text.bytes());
+        } else {
+            end_pos := self.editor.text().len();
+            self.editor.set_caret(end_pos);
+            cur := self.editor.text();
+            if cur.len() > 0 && cur[cur.len() - 1] != 10 {
+                _ := self.editor.insert(b"\n");
+            }
+            _ := self.editor.insert(text.bytes());
+        }
+        end_pos := self.editor.text().len();
+        self.editor.set_caret(end_pos);
+        self.rejected = false;
+    }
+
     pub fn insert_text(&mut self, text: &str) {
         if text.len() > 0 { self.reset_history_nav(); }
         if text.len() == 0 { return; }
@@ -1422,6 +1440,10 @@ impl Composer {
             if self.runtime.len() == 0 && !ctrl && !alt && !shift {
                 if self.history_index.is_some() {
                     if code == 82 { _ := self.history_prev(app); } else { _ := self.history_next(); }
+                    return;
+                }
+                if code == 82 && app.has_pending_prompts() && self.editor.text().trim().len() == 0 {
+                    _ := app.recall_pending();
                     return;
                 }
                 if self.multiline() {

@@ -290,6 +290,7 @@ pub struct Browser {
     echo_after: u64 = 0,
     echo_until: u64 = 0,
     queued_items: []ui_transcript::Waiting = [],
+    recalled_prompt: string? = None,
     gone: []borg_types::Uuid = [],
     pub dict_state: u8 = 0,
     pub dict_enabled: bool = false,
@@ -1008,6 +1009,22 @@ impl Browser {
         self.invoke_control("watchers.stop", &payload, "watchers.stop")
     }
 
+    pub fn has_pending_prompts(&self) -> bool {
+        self.queued_items.len() > 0
+    }
+
+    pub fn recall_pending(&mut self) -> bool {
+        if self.queued_items.len() == 0 || !self.online || self.link.conn.failed || self.active.is_nil() {
+            return false;
+        }
+        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
+        self.invoke_control("pending.recall", &payload, "pending.recall")
+    }
+
+    pub fn take_recalled_prompt(&mut self) -> string? {
+        mem::replace(&mut self.recalled_prompt, None)
+    }
+
     pub fn refresh_goal(&mut self) {
         if !self.online || self.link.conn.failed || self.active.is_nil() { return; }
         cmd := net_tunnel::uuid_v7();
@@ -1115,6 +1132,7 @@ impl Browser {
         self.error = "".to_string();
         self.echo = None;
         self.queued_items = [];
+        self.recalled_prompt = None;
         self.transcript.clear();
         self.reset_status();
         self.reset_goal();
@@ -2402,6 +2420,22 @@ impl Browser {
             self.status_due = net_tunnel::now_ms() + 250;
             self.toast("Moved action to background");
             self.dirty = true;
+        } else if kind == "pending.recall" {
+            if Some(res) := doc.get("result") {
+                self.apply_queue(res);
+                mut recalled := false;
+                if Some(rv) := res.get("recalled") {
+                    recalled = rv.as_bool() ?? false;
+                }
+                if recalled {
+                    if Some(tv) := res.get("text") {
+                        if Some(ts) := tv.as_str() {
+                            self.recalled_prompt = Some(ts.to_string());
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
         }
     }
 
@@ -2666,6 +2700,7 @@ impl Browser {
         self.error = "".to_string();
         self.echo = None;
         self.queued_items = [];
+        self.recalled_prompt = None;
         self.transcript.clear();
         // What was here last time shows at once; the rest follows.
         if ui_window::phone() { _ := self.transcript.load(c, &id); }

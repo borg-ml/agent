@@ -964,6 +964,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 drafts[draft].insert_text(&dt_txt);
                 app.dirty = true;
             }
+            if Some(rec) := app.take_recalled_prompt() {
+                drafts[draft].apply_recalled(&rec);
+                store.observe(drafts[draft].text());
+                app.dirty = true;
+            }
         }
         if reading && drafts[draft].sending() && !app.pending {
             delivered := app.error.len() == 0;

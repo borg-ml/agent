@@ -440,7 +440,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
 }
 
 pub fn group_should_auto_collapse(t: &ui_transcript::Transcript, grp_start: u64, grp_end: u64) -> bool {
-    if grp_end <= grp_start + 1 || grp_end >= t.len() { return false; }
+    if grp_end <= grp_start + 1 || grp_end >= t.journal_len() { return false; }
     for gj in grp_start..grp_end {
         st := t.view(gj).status;
         if st == borg_proto::TOOL_STATUS_RUNNING
