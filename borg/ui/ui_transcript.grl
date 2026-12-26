@@ -1283,6 +1283,30 @@ impl Transcript {
         r.text.bytes().to_vec()
     }
 
+    // Copy text for a transcript message header (`user` copies its prompt; `borg` copies all
+    // assistant prose blocks in that turn instead of a leading Thinking/Tool block).
+    pub fn copy_message_text(&self, id: u64) -> []u8 {
+        i := self.locate(id);
+        if i >= self.rows.len() || self.rows[i].block_id != id { return []; }
+        if self.rows[i].user {
+            return self.rows[i].text.bytes().to_vec();
+        }
+        mut out := "".to_string();
+        mut j := i;
+        limit := self.journal_len();
+        while j < limit {
+            m := &self.rows[j];
+            if j > i && (m.user || m.language == "compaction") { break; }
+            if !m.user && m.language.len() == 0 && m.image_rows == 0 && m.text.bytes().trim().len() > 0 {
+                if out.len() > 0 { out.append("\n\n"); }
+                out.append(&m.text);
+            }
+            j += 1;
+        }
+        if out.len() > 0 { return out.bytes().to_vec(); }
+        self.block_text(id)
+    }
+
     pub fn running_cell(&self) -> u64 { self.running }
 
     pub fn has_background_tool(&self) -> bool {

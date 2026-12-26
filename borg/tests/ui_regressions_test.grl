@@ -373,6 +373,19 @@ fn test_action_group_auto_collapse() {
     tr_now := ui_transcript::Transcript::from_rows(rows_now);
     assert_true(tr_now.has_running_tool_since_user(), "running tool after latest user message is detected");
 
+    // Copy button on a borg turn header starting with Thinking/Tool copies the turn's assistant prose, not reasoning.
+    mut rows_copy := []ui_transcript::Message();
+    rows_copy.push(ui_transcript::Message { block_id: 50, user: true, language: "", text: "ask".to_string(), streaming: false, .. });
+    rows_copy.push(ui_transcript::Message { block_id: 51, user: false, language: "thinking", text: "internal reasoning".to_string(), streaming: false, .. });
+    rows_copy.push(ui_transcript::Message { block_id: 52, user: false, language: "tool", text: "ls".to_string(), tool_input: "ls".to_string(), streaming: false, .. });
+    rows_copy.push(ui_transcript::Message { block_id: 53, user: false, language: "", text: "First answer.".to_string(), streaming: false, .. });
+    rows_copy.push(ui_transcript::Message { block_id: 54, user: false, language: "", text: "Second paragraph.".to_string(), streaming: false, .. });
+    rows_copy.push(ui_transcript::Message { block_id: 55, user: true, language: "", text: "next".to_string(), streaming: false, .. });
+    rows_copy.push(ui_transcript::Message { block_id: 56, user: false, language: "", text: "Later turn.".to_string(), streaming: false, .. });
+    tr_copy := ui_transcript::Transcript::from_rows(rows_copy);
+    assert_true(tr_copy.copy_message_text(50) == b"ask", "user header copy returns exact user prompt");
+    assert_true(tr_copy.copy_message_text(51) == b"First answer.\n\nSecond paragraph.", "borg header copy skips thinking/tools and joins turn prose");
+
     println("  ok test_action_group_auto_collapse");
 }
 

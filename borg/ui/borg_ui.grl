@@ -2574,7 +2574,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 copy_blk := reader.copy_at(cx, cy);
                 if copy_blk != 0 {
-                    txt := app.transcript.block_text(copy_blk);
+                    txt := if reader.focused_tool != 0 {
+                        app.transcript.block_text(copy_blk)
+                    } else {
+                        app.transcript.copy_message_text(copy_blk)
+                    };
                     if txt.len() > 0 && ui_window::clone(&txt) {
                         app.toast(if reader.focused_tool != 0 { "Copied tool details" } else { "Copied message" });
                     }
