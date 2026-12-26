@@ -297,9 +297,11 @@ desktop_packages() {
     gh run rerun "$run" --failed
     sleep 10
   done
+  local dl_dir="$destination/ci-download"
   for attempt in 1 2 3; do
-    rm -rf -- "$destination"/borg-*
-    if gh run download "$run" --pattern 'borg-*' --dir "$destination"; then
+    rm -rf -- "$dl_dir"
+    mkdir -p -- "$dl_dir"
+    if gh run download "$run" --pattern 'borg-*' --dir "$dl_dir"; then
       break
     fi
     ((attempt < 3)) || die "failed to download desktop artifacts from run $run"
@@ -307,13 +309,14 @@ desktop_packages() {
     sleep $((attempt * 5))
   done
   for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip borg-ios-unsigned.ipa; do
-    dir="$destination/${name%.tar.gz}"
+    dir="$dl_dir/${name%.tar.gz}"
     dir=${dir%.zip}
     dir=${dir%.ipa}
     [[ -s $dir/$name && -s $dir/$name.sha256 ]] || die "missing $name or checksum from run $run"
     (cd "$dir" && [[ $(sha256sum "$name") == "$(cat "$name.sha256")" ]]) || die "invalid checksum for $name"
     mv "$dir/$name" "$dir/$name.sha256" "$destination/"
   done
+  rm -rf -- "$dl_dir"
 }
 
 publish_github_release() {
@@ -468,11 +471,18 @@ local_head="$(git rev-parse HEAD)"
 
 if [[ $release_kind == resume ]]; then
   tag="v$requested_version"
-  [[ $raw_version == "$requested_version" && $(git rev-parse "refs/tags/$tag^{commit}") == "$local_head" ]] ||
-    die "resume requires the original release commit for $tag at the tip of $branch"
+  tag_commit="$(git rev-parse "refs/tags/$tag^{commit}")"
+  [[ $raw_version == "$requested_version" ]] ||
+    die "resume requires workspace version $requested_version (got $raw_version)"
+  if [[ "$tag_commit" != "$local_head" ]]; then
+    git merge-base --is-ancestor "$tag_commit" "$local_head" &&
+      git diff --quiet "$tag_commit" "$local_head" -- ':!scripts/release.sh' ||
+      die "resume requires the original release commit for $tag (or only scripts/release.sh fixes on top) at the tip of $branch"
+  fi
   git diff --quiet HEAD -- || die "resume requires a clean release checkout"
   python3 "$script_dir/release-notes.py" verify "$current_version" CHANGELOG.md
   publish_github_release "$current_version" "$tag"
+  echo "Published $tag ($REPOSITORY_URL/releases/tag/$tag)."
   exit 0
 fi
 
