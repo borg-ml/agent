@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.6)
 
+- Fixed Code Mode history queries and index pages over 64 KiB arriving as broken text instead of structured results.
+
 ## 0.30.6 (2026-12-26)
 
 - Added automatic inline HTML previews and fixed inline image rendering in `borg-ui`:

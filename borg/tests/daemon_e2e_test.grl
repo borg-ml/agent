@@ -3282,7 +3282,11 @@ fn test_acp_resume_and_history_tools(t: &mut Tally, mock: &str) {
     raw[0] = 0x71;
     raw[15] = 0x01;
     si1 := d1.create_session(&raw, f"{root}/ws".bytes(), b"resume", b"gemini", b"gemini-4-neon").expect("s1");
-    d1.submit_prompt(si1, b"UNIQUE_TURN_ONE_MARKER", false);
+    // An expanded history hit larger than the normal 64 KiB tool preview
+    // must still reach a Code Mode caller as a structured, intact page.
+    mut first := b"UNIQUE_TURN_ONE_MARKER".to_vec();
+    first.append(&[]u8[120; 70000]);
+    d1.submit_prompt(si1, &first, false);
     mut done1 := false;
     dead1 := now() + 10000;
     while now() < dead1 {
@@ -3318,7 +3322,7 @@ fn test_acp_resume_and_history_tools(t: &mut Tally, mock: &str) {
     (cm_ok, cm_out) := d2.dispatch_tool(
         si2,
         b"runtime_exec",
-        b"{\"code\":\"h = borg.history('UNIQUE_TURN_ONE_MARKER')\\nq = borg.query_history(text='UNIQUE_TURN_TWO_MARKER')\\nidx = borg.history_index(0, 10)\\nprint(h['returned'], q['returned'], len(idx['documents']))\"}"
+        b"{\"code\":\"h = borg.history('UNIQUE_TURN_ONE_MARKER',expand_payloads=True,max_payload_bytes=100000)\\nassert 'x'*70000 in h['hits'][0]['content']\\nq = borg.query_history(text='UNIQUE_TURN_TWO_MARKER')\\nidx = borg.history_index(0, 10)\\nprint(h['returned'], q['returned'], len(idx['documents']))\"}"
     );
     check(t, cm_ok && contains(cm_out.bytes(), b"1 1 "), f"acp_resume_e2e: Code Mode borg.history/query_history/history_index returned hits ({cm_out})");
     d2.shutdown();
