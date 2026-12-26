@@ -483,8 +483,9 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     path := truncate_cwd(w, &cwd, (dock_r.w / 4).min(220).max(72));
     budget := app.effective_context_budget();
     left_pct := if budget > 0 { (budget.saturating_sub(app.effective_context_used()) * 100) / budget } else { 0 };
-    ctx := if budget > 0 { f"{left_pct}% left" } else { "".to_string() };
+    ctx := if budget > 0 { f"context {left_pct}% left" } else { "".to_string() };
     ql := app.accounts.compact_limits(&app.provider, &app.model);
+    q_lbl := if ql.text.len() > 0 { f"quota {ql.text}" } else { "".to_string() };
     model_lbl := ui_transcript::pretty_model(&app.model);
 
     mut mw := w.label_width(&model_lbl, 13.0, 480.0) ?? 0;
@@ -494,7 +495,7 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     mut aw: i64 = 0;
     if app.access >= 0 { aw = w.label_width(access, 13.0, 480.0) ?? 0; }
     mut pw := w.label_width(&path, 13.0, 480.0) ?? 0;
-    mut qw := if ql.text.len() > 0 { w.label_width(&ql.text, 13.0, 480.0) ?? 0 } else { 0 };
+    mut qw := if q_lbl.len() > 0 { w.label_width(&q_lbl, 13.0, 480.0) ?? 0 } else { 0 };
     xw := w.label_width(&ctx, 13.0, 480.0) ?? 0;
 
     x0 := dock_r.x + 14;
@@ -538,12 +539,15 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     rx -= 14;
     if xw > 0 {
         ccol: u32 = if left_pct <= 10 { 0xff7b88 } else if left_pct <= 20 { 0xf0ad32 } else { 0x9b9095 };
-        hits.context = config_item(w, rx - xw, y, xw, &ctx, &ctx, ccol);
+        hits.context = config_item(w, rx - xw, y, xw, &ctx, "Session context window remaining", ccol);
         rx -= xw + gap;
     }
     if qw > 0 {
+        if xw > 0 {
+            w.fill_alpha(rect(rx + gap / 2, y - 11, 1, 13), 0xffffff, 0.14);
+        }
         qcol: u32 = if ql.min_left <= 10 { 0xff7b88 } else if ql.min_left <= 20 { 0xf0ad32 } else { 0x9b9095 };
-        hits.quota = config_item(w, rx - qw, y, qw, &ql.text, "Subscription limits (click for Accounts)", qcol);
+        hits.quota = config_item(w, rx - qw, y, qw, &q_lbl, "Subscription quota remaining (click for Accounts)", qcol);
         rx -= qw + gap;
     }
     if pw > 0 {
@@ -559,7 +563,7 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         // No keys to name.
     } else if app.running {
         keys.push("Esc".to_string()); labels.push("Interrupt".to_string()); ids.push(HINT_STOP);
-        keys.push("Enter".to_string()); labels.push(if app.cfg.steer_active { "Steer".to_string() } else { "Queue".to_string() }); ids.push(HINT_NONE);
+        keys.push("Enter".to_string()); labels.push(if app.cfg.steer_active { "Send now".to_string() } else { "Queue".to_string() }); ids.push(HINT_NONE);
     } else {
         keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
     }
@@ -1176,7 +1180,7 @@ impl Composer {
         tw_max := if code { (width - 108).max(120) } else { (width - 132).max(120) };
         if display.len() == 0 {
             ph := if code { "Enter code…" }
-                else if app.running { if app.cfg.steer_active { "Steer this run…" } else { "Queue next message…" } }
+                else if app.running { if app.cfg.steer_active { "Send a follow-up…" } else { "Queue next message…" } }
                 else { "Ask Borg anything…" };
             w.label(tx, self.top + 16, tw_max, ph, 0x9b9095, 15.0, 400.0);
         }
@@ -1236,7 +1240,7 @@ impl Composer {
         // Right-side Paper Airplane send/steer/queue button, or Stop when running with empty input
         has_input := display.len() > 0 || self.images.len() > 0 || code;
         is_stop_btn := !slow && !code && !has_input && app.running;
-        action := if slow { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.images.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
+        action := if slow { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.images.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Send now" } else { "Queue" } } else { "Send" };
         btn_w: i64 = if code { 72 } else { 32 };
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, btn_y, btn_w, btn_h);
         self.hits.send = btn_r;

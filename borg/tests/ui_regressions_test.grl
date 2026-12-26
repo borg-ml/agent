@@ -19,6 +19,7 @@ use ui_file;
 use ui_sheet;
 use ui_sidebar;
 use ui_switch;
+use ui_picker;
 use fs;
 
 fn assert_true(cond: bool, msg: &str) {
@@ -1138,6 +1139,17 @@ fn test_markdown_table_parsing_bounds_and_layout() {
     // Medium table (>=55% of width) smoothly fills full prose width
     (cw_md, tw_md) := ui_reading::compute_table_col_widths(&[220i64, 280i64], 760, 10);
     assert_true(cw_md.len() == 2 && tw_md == 760 && cw_md[0] >= 240 && cw_md[1] >= 300, "medium table fills full prose width cleanly");
+
+    // Also verify every reasoning effort tier has a distinct, non-empty description
+    d_low := ui_picker::Picker::effort_detail("low");
+    d_med := ui_picker::Picker::effort_detail("medium");
+    d_hi := ui_picker::Picker::effort_detail("high");
+    d_xh := ui_picker::Picker::effort_detail("xhigh");
+    d_max := ui_picker::Picker::effort_detail("max");
+    d_ult := ui_picker::Picker::effort_detail("ultra");
+    d_per := ui_picker::Picker::effort_detail("persistent");
+    assert_true(d_low.len() > 0 && d_med.len() > 0 && d_hi.len() > 0 && d_xh.len() > 0 && d_max.len() > 0 && d_ult.len() > 0 && d_per.len() > 0, "all effort tiers have descriptions");
+    assert_true(d_xh != d_max && d_max != d_ult && d_ult != d_per && d_xh != d_per, "xhigh/max/ultra/persistent descriptions are distinct");
 
     println("  ok test_markdown_table_parsing_bounds_and_layout");
 }

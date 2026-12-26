@@ -326,6 +326,19 @@ impl Picker {
         w.set_text_alpha(1.0);
     }
 
+    pub fn effort_detail(e: &str) -> string {
+        if e == "none" || e == "off" { "No extended thinking".to_string() }
+        else if e == "minimal" { "Minimal thinking, lowest latency".to_string() }
+        else if e == "low" { "Fast replies, light reasoning".to_string() }
+        else if e == "medium" { "Balanced speed and depth".to_string() }
+        else if e == "high" { "Thorough reasoning for harder tasks".to_string() }
+        else if e == "xhigh" { "Extra-deep reasoning".to_string() }
+        else if e == "max" { "Maximum single-pass reasoning".to_string() }
+        else if e == "ultra" { "Extreme reasoning budget (higher cost)".to_string() }
+        else if e == "persistent" { "Time-budgeted; keeps iterating & verifying".to_string() }
+        else { "Custom reasoning tier".to_string() }
+    }
+
     pub fn rebuild(&mut self, app: &ui_sessions::Browser) {
         self.items.clear();
         if self.kind == .Effort {
@@ -333,11 +346,7 @@ impl Picker {
                 for e in &app.efforts {
                     self.items.push(Option {
                         label: e.to_string(),
-                        detail: if e == "low" { "Fastest, lighter reasoning".to_string() }
-                            else if e == "medium" { "Balanced reasoning".to_string() }
-                            else if e == "high" { "Deep reasoning".to_string() }
-                            else if e == "xhigh" || e == "max" || e == "ultra" { "Maximum reasoning depth".to_string() }
-                            else { "".to_string() },
+                        detail: Picker::effort_detail(e),
                         value: e.to_string(),
                         extra: "".to_string(),
                         active: e == &app.effort
@@ -347,10 +356,7 @@ impl Picker {
                 for e in ["low", "medium", "high", "xhigh", "max"] {
                     self.items.push(Option {
                         label: e.to_string(),
-                        detail: if e == "low" { "Fastest, lighter reasoning".to_string() }
-                            else if e == "medium" { "Balanced reasoning".to_string() }
-                            else if e == "high" { "Deep reasoning".to_string() }
-                            else { "Maximum reasoning depth".to_string() },
+                        detail: Picker::effort_detail(e),
                         value: e.to_string(),
                         extra: "".to_string(),
                         active: e == app.effort
@@ -444,7 +450,7 @@ impl Picker {
     }
 
     fn row_height(&self) -> i64 {
-        42
+        46
     }
 
     fn visible_rows(&self) -> u64 {
@@ -453,10 +459,12 @@ impl Picker {
 
     pub fn layout(&mut self, span: i64, height: i64) {
         if !self.open() { return; }
-        pw := 336.i64().min(span - 32).max(220);
-        vis_u := self.visible_rows();
+        pw := 372.i64().min(span - 32).max(240);
+        rh := self.row_height();
+        max_fit := ((height - 96 - self.header_height() - 14) / rh).max(1).u64();
+        vis_u := self.visible_rows().min(max_fit);
         vis := vis_u.i64();
-        ph := self.header_height() + vis * self.row_height() + 14;
+        ph := self.header_height() + vis * rh + 14;
         px := (self.anchor_x - 24).max(16).min((span - pw - 16).max(16));
         py := (self.anchor_y - ph - 10).max(62).min((height - ph - 16).max(62));
         self.box = rect(px, py, pw, ph);
@@ -620,7 +628,8 @@ impl Picker {
 
         top := b.y + self.header_height();
         rh := self.row_height();
-        vis := self.visible_rows();
+        fit_rows := ((b.h - self.header_height() - 10) / rh).max(1).u64();
+        vis := self.visible_rows().min(fit_rows);
         if self.items.len() == 0 {
             w.label(b.x + 16, top + 22, b.w - 32, "No matching options", 0x95878b, 13.0, 420.0);
             return;
@@ -628,6 +637,7 @@ impl Picker {
         max_sc := if self.items.len() > vis { self.items.len() - vis } else { 0 };
         if self.scroll > max_sc { self.scroll = max_sc; }
         end := (self.scroll + vis).min(self.items.len());
+        w.clip_rows(top, (vis.i64() * rh + 4).max(rh));
         // Crisp 85ms exponential glide for active selection highlight
         if self.cursor >= self.scroll && self.cursor < end {
             tgt_y := (top + (self.cursor - self.scroll).i64() * rh + 2).f64();
@@ -650,14 +660,15 @@ impl Picker {
                 w.card(rr, 10.0, 4.0, 1.0, 0xffffff, 0.05 * ease, 0xffffff, 0.035 * ease, 0xffffff, 0.08 * ease);
             }
             if it.active {
-                w.label(rr.x + 10, ry + 20, 14, "✓", 0x9fcb67, 13.0, 680.0);
+                w.label(rr.x + 10, ry + 21, 14, "✓", 0x9fcb67, 13.0, 680.0);
             }
             lx := rr.x + 26;
-            w.label(lx, ry + 18, rr.w - 36, &it.label, if it.active || selected { 0xfaf4f1 } else { 0xe2d8dc }, 13.0, if it.active { 620.0 } else { 540.0 });
+            w.label(lx, ry + 19, rr.w - 36, &it.label, if it.active || selected { 0xfaf4f1 } else { 0xe2d8dc }, 13.0, if it.active { 620.0 } else { 540.0 });
             if it.detail.len() > 0 {
-                w.label(lx, ry + 34, rr.w - 36, &it.detail, 0x9b8e93, 11.5, 420.0);
+                w.label(lx, ry + 36, rr.w - 36, &it.detail, 0x9b8e93, 11.5, 420.0);
             }
         }
+        w.unclip();
         // Thin scroll thumb when overflowing
         if self.items.len() > vis {
             track_y := top + 4;

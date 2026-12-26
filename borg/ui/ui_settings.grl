@@ -133,9 +133,9 @@ impl Settings {
             });
             self.items.push(SettingItem {
                 id: s("steer_active"), title: s("Messages while working"),
-                desc: s("Redirect Borg mid-turn immediately, or queue messages until the turn ends."),
+                desc: s("Send new messages immediately while Borg works, or queue them until the turn ends."),
                 kind: 1, selected: if st.steer_active { 0 } else { 1 },
-                opts: []string[s("Steer now"), s("Queue")], ..
+                opts: []string[s("Send now"), s("Queue")], ..
             });
         } else if self.section == SEC_PROVIDERS {
             prov := if app.provider.len() > 0 { app.provider.to_string() } else { s("Not set") };

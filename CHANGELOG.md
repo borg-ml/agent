@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.30.5)
 
+- Polished `borg-ui` composer, footer, and reasoning effort picker clarity:
+  - Replaced `Steer this run…` / `Steer` with clearer `Send a follow-up…` / `Send now` wording in the composer placeholder, shortcut hints, and Settings.
+  - Labeled the footer's account limits (`quota 5h XX% · wk YY%`) and session context (`context ZZ% left`) explicitly with a subtle vertical divider between them so the percentages are never confused.
+  - Gave every reasoning effort tier (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`) a distinct, accurate description in `ui_picker.grl`, widened the picker card (`372px`), increased row height (`46px`), and added viewport-clamped row clipping so long tier lists never clip.
 - Added full native Borg app icons across **macOS** and **Windows** (matching Android, iOS, and Linux; paired with `grail-ui` `70a9101`):
   - **macOS**: added Apple HIG squircle icon assets (`assets/borg-logo-macos.png` / `assets/borg-logo-macos-256.png`), embedded the icon directly in `borg-ui`'s Mach-O `(__DATA,__app_icon)` section so `[NSApp setApplicationIconImage:]` shows the Borg logo in the Dock & Cmd-Tab even on standalone launches or in-place updates, bundled `Borg.icns` + `borg-icon.png` into release packages & self-updates, and updated `scripts/install.sh` to install `~/Applications/Borg.app` for Spotlight and Launchpad.
   - **Windows**: added multi-resolution `assets/borg-logo.ico` (16–256px), embedded `RT_GROUP_ICON` directly into `borg-ui.exe` and `borg.exe` PE resources during packaging, wired `WNDCLASSEXW` / `WM_SETICON` / `Shell_NotifyIconW` in `grail-ui` to load the embedded or sibling icon, bundled `borg.ico` in release archives & self-updates, and updated `scripts/install.ps1` to create a Start Menu `Borg.lnk` shortcut.
