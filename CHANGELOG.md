@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.1)
+## Unreleased (since 0.30.2)
+
+## 0.30.2 (2026-12-26)
 
 - Added `export_history_message` tool (`borg.export_history_message(...)` in Code Mode) to write the verbatim public visible text of an earlier user message or assistant reply from the durable journal (including compacted multipart Markdown/UTF-8 messages) directly to a workspace file without loading its contents into model context; supports `selector` (`last_assistant`, `previous_user`, `last_user` with optional `offset`) and exact `sequence`/`event_id`, strips hidden thinking/tool/system/synthetic parts, enforces workspace permissions, scout read-only rules, undo capture, and no silent overwrite (`overwrite` defaults to `false`), and returns a compact receipt (`path`, `bytes`, `sha256`, `created`, `session_id`, `event_id`, `sequence`, `actor`, `created_ms`, `text_parts`).
 
