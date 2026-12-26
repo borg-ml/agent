@@ -766,7 +766,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 26, spacer: true, .. });
             }
             is_borg := !msg.user && msg.language.len() == 0;
-            role := if !msg.user { "borg" } else if msg.tool_meta.len() > 0 { "user · queued" } else { "user" };
+            role := if !msg.user { "borg" } else if msg.tool_meta == "steering" { "user · steering" } else if msg.tool_meta.len() > 0 { "user · queued" } else { "user" };
             output := msg.language == "result";
             title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
                 else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }

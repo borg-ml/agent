@@ -1146,7 +1146,7 @@ pub struct Transcript {
     waiting: u64 = 0
 }
 
-pub struct Waiting { pub text: string, pub queued: bool }
+pub struct Waiting { pub text: string, pub label: string }
 
 const WAITING_ID: u64 = 18446744073709551000;
 
@@ -1182,7 +1182,7 @@ impl Transcript {
         for k, m in items {
             if k == 64 { break; }
             self.rows.push(Message { block_id: WAITING_ID + k, user: true, text: m.text.to_string(), streaming: false,
-                tool_meta: (if m.queued { "queued" } else { "" }).to_string(), created_ms: net_tunnel::wall_ms(), .. });
+                tool_meta: m.label.to_string(), created_ms: net_tunnel::wall_ms(), .. });
             self.waiting += 1;
             self.rows[self.rows.len() - 1].index_tail();
         }

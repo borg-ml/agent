@@ -12718,7 +12718,7 @@ impl Daemon {
     }
 
     fn maybe_trigger_acp_steer_after_tool(&mut self, si: u64) -> bool {
-        if self.sessions[si].turn.active && self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si) && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.acp_stage == AcpStage::Prompted) && !self.sessions[si].turn.acp_cancelling && (self.sessions[si].approvals.len() == 0) && !self.has_non_wait_acp_tool(si) && self.foreground_mcp_cell(si, 0).is_none() {
+        if self.sessions[si].turn.active && self.sessions[si].turn.acp_steer_after_tool && self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.acp_stage == AcpStage::Prompted) && !self.sessions[si].turn.acp_cancelling && (self.sessions[si].approvals.len() == 0) && !self.has_non_wait_acp_tool(si) && self.foreground_mcp_cell(si, 0).is_none() {
             self.trigger_acp_cancel_for_steer(si);
             return true;
         }

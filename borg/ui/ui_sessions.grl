@@ -289,7 +289,7 @@ pub struct Browser {
     echo: string? = None,
     echo_after: u64 = 0,
     echo_until: u64 = 0,
-    queued_texts: []string = [],
+    queued_items: []ui_transcript::Waiting = [],
     gone: []borg_types::Uuid = [],
     pub dict_state: u8 = 0,
     pub dict_enabled: bool = false,
@@ -1114,7 +1114,7 @@ impl Browser {
         self.context_limit = 0;
         self.error = "".to_string();
         self.echo = None;
-        self.queued_texts = [];
+        self.queued_items = [];
         self.transcript.clear();
         self.reset_status();
         self.reset_goal();
@@ -1870,7 +1870,7 @@ impl Browser {
             sid := target.as_slice().cptr();
             if stop {
                 ffi_client::borg_client_cancel_turn(self.client, sid, 1, self.turn, now, cmd.cptr_mut())
-            } else if self.running {
+            } else if self.running && self.cfg.steer_active {
                 ffi_client::borg_client_steer_turn(self.client, sid, self.turn, body.cstr(), now, cmd.cptr_mut())
             } else {
                 ffi_client::borg_client_send_prompt(self.client, sid, body.cstr(), CPtr::null(), 0, now, cmd.cptr_mut())
@@ -2016,22 +2016,38 @@ impl Browser {
 
     fn show_waiting(&mut self) {
         mut items := []ui_transcript::Waiting();
-        for t in &self.queued_texts { items.push(ui_transcript::Waiting { text: t.to_string(), queued: true }); }
-        if Some(t) := &self.echo { items.push(ui_transcript::Waiting { text: t.to_string(), queued: false }); }
+        for q in &self.queued_items {
+            items.push(ui_transcript::Waiting { text: q.text.to_string(), label: q.label.to_string() });
+        }
+        if Some(t) := &self.echo { items.push(ui_transcript::Waiting { text: t.to_string(), label: "".to_string() }); }
         self.transcript.set_waiting(&items);
         self.dirty = true;
     }
 
     fn apply_queue(&mut self, result: &json::Value) {
         items := (result.get("pending_prompts") ?? return).as_array() ?? return;
-        mut texts := []string();
+        mut next := []ui_transcript::Waiting();
         for item in items {
-            if Some(t) := item.get("text") { if Some(v) := t.as_str() { texts.push(v.to_string()); } }
+            if Some(t) := item.get("text") {
+                if Some(v) := t.as_str() {
+                    mut lbl := "queued";
+                    if Some(d) := item.get("delivery") {
+                        if Some(ds) := d.as_str() {
+                            if ds == "steer" { lbl = "steering"; }
+                        }
+                    }
+                    next.push(ui_transcript::Waiting { text: v.to_string(), label: lbl.to_string() });
+                }
+            }
         }
-        mut changed := texts.len() != self.queued_texts.len();
-        for i in texts.len().min(self.queued_texts.len()) { if texts[i] != self.queued_texts[i] { changed = true; } }
-        grew := texts.len() > self.queued_texts.len();
-        self.queued_texts = texts;
+        mut changed := next.len() != self.queued_items.len();
+        for i in next.len().min(self.queued_items.len()) {
+            if next[i].text != self.queued_items[i].text || next[i].label != self.queued_items[i].label {
+                changed = true;
+            }
+        }
+        grew := next.len() > self.queued_items.len();
+        self.queued_items = next;
         // Queued, or gone without a trace since the daemon took it.
         if self.echo.is_some() && !self.pending && (grew || (self.echo_until != 0 && net_tunnel::now_ms() > self.echo_until)) {
             self.echo = None;
@@ -2649,7 +2665,7 @@ impl Browser {
         self.context_limit = 0;
         self.error = "".to_string();
         self.echo = None;
-        self.queued_texts = [];
+        self.queued_items = [];
         self.transcript.clear();
         // What was here last time shows at once; the rest follows.
         if ui_window::phone() { _ := self.transcript.load(c, &id); }

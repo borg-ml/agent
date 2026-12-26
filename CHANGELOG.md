@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.0)
 
+- Fixed mid-turn steering on Gemini/ACP sessions when native ACP tools (`execute`, `read`, `manage_task`, etc.) are running: `rt_daemon::maybe_trigger_acp_steer_after_tool` now triggers `session/cancel` for any pending human steer (`has_pending_human_steers`) rather than only image-bearing steers, and `borg-ui` now preserves `pending_prompts[].delivery` to display `user · steering` vs `user · queued` (and honors `steer_active` for short text sends).
 - Fixed `borg-ui`'s bottom working-mode glow staying orange when a session is idle (or parked `waiting` on subagents/watchers, or after leaving a conversation for the Sessions list): `detect_mode` no longer scans transcript blocks when the session is not running and restricts running-tool checks (`has_running_tool_since_user`, `is_running_tool`) to tool/diff rows so completed compaction notices (`COMPACT_DONE == 1`) no longer collide with `TOOL_STATUS_RUNNING` (`1`).
 
 ## 0.30.0 (2026-12-25)
