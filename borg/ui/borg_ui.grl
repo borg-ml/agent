@@ -2937,9 +2937,11 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
         mut why := "".to_string();
         mut force_pair := false;
         loop {
-            mut app := if !force_pair && link.len() == 0 && why.len() == 0 && client_host::paired() { ui_sessions::Browser::open() } else { None };
+            has_paired := client_host::paired();
+            mut app := if !force_pair && link.len() == 0 && why.len() == 0 && has_paired { ui_sessions::Browser::open() } else { None };
+            can_back := force_pair && has_paired;
             force_pair = false;
-            if app.is_none() { app = ui_pair::screen(&mut w, &link, &why); }
+            if app.is_none() { app = ui_pair::screen(&mut w, &link, &why, can_back); }
             link = [];
             why = "".to_string();
             Some(mut b) := app else { break; };

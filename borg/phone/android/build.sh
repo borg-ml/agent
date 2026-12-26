@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Borg phone app: borg/phone/android/build.sh OUT.apk [arm64-v8a|x86_64 ...]
+# Builds the Borg phone app (APK or Play Store AAB): borg/phone/android/build.sh OUT.apk|OUT.aab [arm64-v8a|x86_64 ...]
 #   ANDROID_HOME, JAVA_HOME, ANDROID_NDK   SDK (platform 35, build-tools 35.0.0), JDK 17, NDK r27
 #   GRAIL_HOME, GRAIL_BIN                  a Grail with the android-* targets
 #   GRAIL_UI_DIR                           grail-ui with android/
@@ -13,9 +13,9 @@ here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd); borg=$r
 [[ -n ${GRAIL_BIN:-} && -n ${GRAIL_HOME:-} ]] || . "$borg/tools/grail-toolchain.sh"
 : "${ANDROID_HOME:=$HOME/Android/Sdk}"
 : "${JAVA_HOME:=$HOME/Android/jdk}"
-: "${ANDROID_NDK:=$(ls -d "$HOME/Android/ndk/"* "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -n1)}"
+: "${ANDROID_NDK:=$({ ls -d "$HOME/Android/ndk/"* "$ANDROID_HOME/ndk/"* 2>/dev/null || true; } | sort -V | tail -n1)}"
 : "${BORG_ANDROID_DEPS:=$HOME/Android/borg-deps}"
-: "${HARFBUZZ:=$(ls -d "$HOME/Android/dl/harfbuzz-"* "$BORG_ANDROID_DEPS/src/harfbuzz" 2>/dev/null | sort -V | tail -n1)}"
+: "${HARFBUZZ:=$({ ls -d "$HOME/Android/dl/harfbuzz-"* "$BORG_ANDROID_DEPS/src/harfbuzz" 2>/dev/null || true; } | sort -V | tail -n1)}"
 if [[ -z ${GRAIL_UI_DIR:-} ]]; then [[ -d $repo/../grail-ui ]] && GRAIL_UI_DIR=$repo/../grail-ui || GRAIL_UI_DIR=$HOME/grail-ui; fi
 export PATH="$JAVA_HOME/bin:$PATH"
 ui=$GRAIL_UI_DIR; work=$borg/build/android; stage=$work/stage
@@ -71,14 +71,53 @@ for abi in "${abis[@]}"; do
     "$bin/llvm-strip" "$stage/lib/$abi/libborgapp.so"
 done
 
-mkdir -p "$work/res/mipmap-xxxhdpi" "$work/res/mipmap-anydpi-v26" "$work/res/values"
+mkdir -p "$work/res/mipmap-xxxhdpi" "$work/res/mipmap-anydpi-v26" "$work/res/values" "$work/res/xml"
 cp "$here/icon.png" "$work/res/mipmap-xxxhdpi/icon.png"
 cp "$here/icon_fg.png" "$work/res/mipmap-xxxhdpi/icon_fg.png"
 cat > "$work/res/values/colors.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#FF6A00</color>
+    <color name="borg_bg">#120F10</color>
 </resources>
+XML
+cat > "$work/res/values/styles.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Borg" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/borg_bg</item>
+        <item name="android:statusBarColor">@color/borg_bg</item>
+        <item name="android:navigationBarColor">@color/borg_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
+XML
+cat > "$work/res/xml/backup_rules.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+</full-backup-content>
+XML
+cat > "$work/res/xml/data_extraction_rules.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>
 XML
 cat > "$work/res/mipmap-anydpi-v26/icon.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
@@ -88,16 +127,44 @@ cat > "$work/res/mipmap-anydpi-v26/icon.xml" <<'XML'
 </adaptive-icon>
 XML
 "$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
-"$tools/aapt2" link -o "$work/unaligned.apk" -I "$jar" --manifest "$here/AndroidManifest.xml" \
-    --version-name "$version" --version-code $((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch)) "$work/res.zip"
 "$JAVA_HOME/bin/javac" --release 11 -cp "$jar" -d "$work/classes" "$ui"/android/java/ml/grail/ui/*.java
 "$tools/d8" --release --lib "$jar" --min-api 30 --output "$stage" "$work"/classes/ml/grail/ui/*.class
-(cd "$stage" && zip -qr "$work/unaligned.apk" classes.dex lib)
-"$tools/zipalign" -f -P 16 4 "$work/unaligned.apk" "$out"
+ver_code=$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch))
 own=$HOME/.local/share/borg-android/app-key.jks # the published app's, where there is one
 [[ -n ${BORG_KEYSTORE:-} || ! -f $own ]] || BORG_KEYSTORE=$own
-key=${BORG_KEYSTORE:-$work/debug.jks}; pass=${BORG_KEYSTORE_PASS:-android}
+key=${BORG_KEYSTORE:-$work/debug.jks}; pass=${BORG_KEYSTORE_PASS:-android}; alias=${BORG_KEY_ALIAS:-borg}
 if [[ -z ${BORG_KEYSTORE:-} && ! -f $key ]]; then
-    "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$key" -storepass "$pass" -alias borg -keyalg RSA -dname CN=borg-debug -validity 10000 2>/dev/null
+    "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$key" -storepass "$pass" -alias "$alias" -keyalg RSA -dname CN=borg-debug -validity 10000 2>/dev/null
 fi
-BORG_PASS=$pass "$tools/apksigner" sign --ks "$key" --ks-pass env:BORG_PASS "$out"
+if [[ "$out" == *.aab ]]; then
+    "$tools/aapt2" link --proto-format -o "$work/proto.apk" -I "$jar" --manifest "$here/AndroidManifest.xml" \
+        --version-name "$version" --version-code "$ver_code" "$work/res.zip"
+    rm -rf "$work/base" "$work/base.zip"
+    mkdir -p "$work/base/manifest" "$work/base/dex"
+    (cd "$work/base" && unzip -q "$work/proto.apk" && mv AndroidManifest.xml manifest/AndroidManifest.xml)
+    cp "$stage/classes.dex" "$work/base/dex/classes.dex"
+    cp -r "$stage/lib" "$work/base/lib"
+    (cd "$work/base" && zip -qr "$work/base.zip" manifest dex lib res resources.pb)
+    rm -f "$out"
+    if [[ -n ${BUNDLETOOL:-} ]]; then
+        if [[ "$BUNDLETOOL" == *.jar ]]; then
+            "$JAVA_HOME/bin/java" -jar "$BUNDLETOOL" build-bundle --modules="$work/base.zip" --output="$out"
+        else
+            "$BUNDLETOOL" build-bundle --modules="$work/base.zip" --output="$out"
+        fi
+    elif command -v bundletool >/dev/null 2>&1; then
+        bundletool build-bundle --modules="$work/base.zip" --output="$out"
+    elif [[ -f "$HOME/Android/bundletool.jar" ]]; then
+        "$JAVA_HOME/bin/java" -jar "$HOME/Android/bundletool.jar" build-bundle --modules="$work/base.zip" --output="$out"
+    else
+        echo "error: bundletool not found (set BUNDLETOOL=/path/to/bundletool.jar or install bundletool on PATH)" >&2
+        exit 1
+    fi
+    "$JAVA_HOME/bin/jarsigner" -sigalg SHA256withRSA -digestalg SHA-256 -keystore "$key" -storepass "$pass" "$out" "$alias"
+else
+    "$tools/aapt2" link -o "$work/unaligned.apk" -I "$jar" --manifest "$here/AndroidManifest.xml" \
+        --version-name "$version" --version-code "$ver_code" "$work/res.zip"
+    (cd "$stage" && zip -qr "$work/unaligned.apk" classes.dex lib)
+    "$tools/zipalign" -f -P 16 4 "$work/unaligned.apk" "$out"
+    BORG_PASS=$pass "$tools/apksigner" sign --ks "$key" --ks-pass env:BORG_PASS "$out"
+fi

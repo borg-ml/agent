@@ -30,14 +30,40 @@ rm -rf "$app"; mkdir -p "$app"
 libs=(); for l in ssl crypto zstd png16 jpeg webp sharpyuv gif vterm harfbuzz MoltenVK; do libs+=("$DEPS/lib/lib$l.a"); done
 xcrun --sdk "$sdk" clang++ -arch arm64 "$minflag" -Wl,-dead_strip -o "$app/Borg" "$work"/*.o "$OBJECTS/borg_ui.o" "$OBJECTS/borg_client.o" \
     "${libs[@]}" -lsqlite3 -lz -framework UIKit -framework PhotosUI -framework Foundation -framework QuartzCore -framework Metal \
-    -framework IOSurface -framework CoreGraphics -framework Security -framework CoreFoundation -framework Speech -framework AVFoundation -framework AVFAudio -framework Network
+    -framework IOSurface -framework CoreGraphics -framework Security -framework CoreFoundation -framework Speech -framework AVFoundation -framework AVFAudio -framework Network -framework UserNotifications
 [[ $sdk == iphoneos ]] && xcrun --sdk "$sdk" strip -x "$app/Borg"
 version=$(sed -n 's/^const VERSION: string = "\(.*\)";.*/\1/p' "$borg/ui/borg_ui.grl")
 [[ -n $version ]] || { echo "no VERSION in borg_ui.grl" >&2; exit 1; }
+IFS=. read -r major minor patch <<<"$version"
+build_num=${BUILD_NUMBER:-$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch))}
 platform=iPhoneOS; [[ $sdk == iphoneos ]] || platform=iPhoneSimulator
-sed -e "s/@VERSION@/$version/g" -e "s/@PLATFORM@/$platform/g" "$here/Info.plist" > "$app/Info.plist"
-cp "$DEPS/cacert.pem" "$here"/fonts/*.ttf "$app/"
-cp "$here/icon.png" "$app/AppIcon60x60@2x.png"
+sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$build_num/g" -e "s/@PLATFORM@/$platform/g" "$here/Info.plist" > "$app/Info.plist"
+cp "$DEPS/cacert.pem" "$here/PrivacyInfo.xcprivacy" "$here"/fonts/*.ttf "$app/"
+src_icon="$repo/assets/borg-logo-solid.png"
+[[ -f $src_icon ]] || src_icon="$here/icon.png"
+sips -z 120 120 "$src_icon" --out "$app/AppIcon60x60@2x.png" >/dev/null 2>&1 || cp "$here/icon.png" "$app/AppIcon60x60@2x.png"
+sips -z 180 180 "$src_icon" --out "$app/AppIcon60x60@3x.png" >/dev/null 2>&1 || true
+sips -z 152 152 "$src_icon" --out "$app/AppIcon76x76@2x~ipad.png" >/dev/null 2>&1 || true
+sips -z 167 167 "$src_icon" --out "$app/AppIcon83.5x83.5@2x~ipad.png" >/dev/null 2>&1 || true
+if xcrun --find actool >/dev/null 2>&1 && [[ -f $repo/assets/borg-logo-solid.png ]]; then
+    xcassets="$work/Assets.xcassets/AppIcon.appiconset"
+    mkdir -p "$xcassets"
+    cp "$repo/assets/borg-logo-solid.png" "$xcassets/icon-1024.png"
+    cat > "$xcassets/Contents.json" <<'JSON'
+{
+  "images": [
+    { "filename": "icon-1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+JSON
+    cat > "$work/Assets.xcassets/Contents.json" <<'JSON'
+{ "info": { "author": "xcode", "version": 1 } }
+JSON
+    xcrun actool --compile "$app" --platform "$sdk" --minimum-deployment-target "$min" \
+        --app-icon AppIcon --output-partial-info-plist "$work/assetcatalog.plist" \
+        "$work/Assets.xcassets" >/dev/null
+fi
 if [[ -n ${SIGN_IDENTITY:-} ]]; then
     cp "$PROFILE" "$app/embedded.mobileprovision"
     security cms -D -i "$PROFILE" > "$work/profile.plist"

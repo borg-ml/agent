@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.30.3)
 
+- Launch-readiness polish for the iOS and Android apps (paired with `grail-ui` `db209a1`):
+  - **iOS (`borg/phone/ios`)**: added Apple Privacy Manifest (`PrivacyInfo.xcprivacy`), export compliance (`ITSAppUsesNonExemptEncryption=false`), full iPhone + iPad app icons + `Assets.car` compilation via `actool`, iPad orientations, monotonic `CFBundleVersion` build numbers, `UIBackgroundModes` (`remote-notification`), native `UNUserNotificationCenter` authorization/delegate/badge clearing + `UserNotifications` framework link, and wired `ui_window::Window::alert` to native local notifications & haptics.
+  - **Android (`borg/phone/android`)**: added `POST_NOTIFICATIONS` and `VIBRATE` permissions, `NotificationChannel` (`borg_alerts`) + native `showAlert` notifications & haptics, dark `Theme.Borg` launch theme + dark status/navigation bars (`#120F10`), API 31+ `dataExtractionRules` & `backup_rules` (keeping private keys/outbox out of cloud backup), predictive back (`enableOnBackInvokedCallback`), optional microphone `uses-feature`, and Google Play Store `.aab` App Bundle packaging alongside 16 KiB-aligned `.apk` builds.
+  - **Mobile UX**: added a Back button and Escape/Android-Back handling to the pairing screen (`ui_pair::screen`) when adding another computer while already paired.
 - Integrated the full Grail Agent-Tools ecosystem (`9379096865`) into Borg so agents automatically get Grail-speed drop-in tools and search bars:
   - Upgraded `borg/.grail-toolchain` to `9379096865dc` (bringing `lib/fuzzy`, `lib/diff`, `lib/json_stream`, `lib/loc`, `lib/outline`, and the 10 zero-libc `apps/g*` tools).
   - Added `./borg/tools/build.sh gtools` (`just gtools`) and bundled all 10 zero-libc Grail Agent-Tools (`ggrep`, `gfd`, `gjson`, `gfzf`, `gdiff`, `gwc`, `gsd`, `gloc`, `gast`, `gtools`) in `just install` and Linux release builds.

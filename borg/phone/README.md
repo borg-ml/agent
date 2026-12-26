@@ -36,6 +36,8 @@ native platform layers (`android/`, `ios/`, `phone/` in `graillang/grail-ui`).
 export ANDROID_HOME=... JAVA_HOME=... ANDROID_NDK=... GRAIL_HOME=... GRAIL_BIN=... GRAIL_UI_DIR=...
 borg/phone/android/deps.sh ~/borg-deps arm64-v8a
 BORG_ANDROID_DEPS=~/borg-deps HARFBUZZ=~/borg-deps/src/harfbuzz borg/phone/android/build.sh borg.apk arm64-v8a
+# Or build a Google Play Store App Bundle (.aab, requires bundletool on PATH or BUNDLETOOL=...):
+BORG_ANDROID_DEPS=~/borg-deps HARFBUZZ=~/borg-deps/src/harfbuzz borg/phone/android/build.sh borg.aab arm64-v8a
 ```
 
 `build.sh` defaults to `~/.local/share/borg-android/app-key.jks` when present

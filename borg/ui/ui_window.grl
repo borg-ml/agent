@@ -39,7 +39,7 @@ extern "C" lib "grail_wl" fn gui_wl_pixel_width(w: u64) -> u32;
 extern "C" lib "grail_wl" fn gui_wl_pixel_height(w: u64) -> u32;
 extern "C" lib "grail_wl" fn gui_wl_scale(w: u64) -> f32;
 extern "C" lib "grail_wl" fn gui_wl_focused(w: u64) -> i32;
-@if target.os == .windows {
+@if target.os == .windows || target.env != .host {
     extern "C" lib "grail_wl" fn gui_wl_alert(w: u64, title: CPtr, body: CPtr, sound: i32);
 }
 extern "C" lib "grail_wl" fn gui_wl_pointer_x(w: u64) -> f32;
@@ -1801,6 +1801,16 @@ impl Window {
             @if target.os != .windows {
                 if show { _ := borg_alert::notify(title, body); }
                 if chime { borg_alert::chime(); }
+            }
+        }
+        @if target.env != .host {
+            focused := unsafe { gui_wl_focused(self.wl) != 0 };
+            show := borg_alert::wanted(notify, focused);
+            chime := borg_alert::wanted(sound, focused);
+            if show || chime {
+                t := ffi_client::cstring(if show { title.bytes() } else { b"" });
+                b := ffi_client::cstring(body.bytes());
+                unsafe { gui_wl_alert(self.wl, t.cptr(), b.cptr(), if chime { 1 } else { 0 }); }
             }
         }
     }

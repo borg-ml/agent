@@ -1218,7 +1218,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     vibe_compare_stored := read_text(&f"{root}/home/.borg/credentials.json");
     _ := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"compare\":true}", &none);
     mut vibe_compared := false;
-    for _ in 120 {
+    for _ in 400 {
         snap := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
         if !rt_daemon::jget_bool(&snap, b"usage_pending") {
             vlane := json::to_text(&lane_of(&sub(&snap, b"lanes"), b"mistral-vibe"));

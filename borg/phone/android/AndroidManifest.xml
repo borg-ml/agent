@@ -3,14 +3,20 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="true" />
-    <application android:label="Borg" android:icon="@mipmap/icon" android:roundIcon="@mipmap/icon" android:allowBackup="false"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <application android:label="Borg" android:icon="@mipmap/icon" android:roundIcon="@mipmap/icon"
+        android:allowBackup="false" android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:supportsRtl="true" android:enableOnBackInvokedCallback="true"
+        android:theme="@style/Theme.Borg">
         <activity android:name="ml.grail.ui.GrailActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|density|fontScale|uiMode"
             android:windowSoftInputMode="stateAlwaysHidden|adjustResize">

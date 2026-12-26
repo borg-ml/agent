@@ -10,11 +10,18 @@ use ui_window;
 
 static STEPS: [3]string = ["On your computer, run  borg pair", "Scan the code with your phone\u{2019}s camera", "Or copy the code and tap Paste"];
 
-fn paint(w: &mut ui_window::Window, status: &str, error: &str, busy: bool) -> ui_geometry::Rect {
+fn paint(w: &mut ui_window::Window, status: &str, error: &str, busy: bool, can_back: bool) -> (ui_geometry::Rect, ui_geometry::Rect) {
     w.begin("Pair with a computer");
+    mut back_r := ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+    if can_back {
+        back_r = ui_geometry::Rect { x: 20, y: 14, w: 84, h: 36 };
+        w.pill(back_r, 0xffffff, 0.08, 0xffffff, 0.04, 0xffffff, 0.16);
+        w.label(back_r.x + 14, back_r.y + 23, 60, "‹  Back", 0xe8e0df, 14.0, 540.0);
+        w.describe(.Button, "Back to paired host", "", false, back_r.x, back_r.y, back_r.w, back_r.h);
+    }
     x: i64 = 28;
     width := w.width - 2 * x;
-    mut y := (w.height / 2 - 170).max(40);
+    mut y := (w.height / 2 - 170).max(if can_back { 76 } else { 40 });
     w.label(x, y, width, "Borg", 0xf2ecea, 34.0, 700.0);
     y += 40;
     w.label(x, y, width, "Pair with your computer", 0xb5a9ae, 18.0, 450.0);
@@ -33,12 +40,12 @@ fn paint(w: &mut ui_window::Window, status: &str, error: &str, busy: bool) -> ui
     if error.len() != 0 { w.label(x, y, width, error, 0xf08a7a, 15.0, 500.0); }
     else if status.len() != 0 { w.label(x, y, width, status, 0xb5a9ae, 15.0, 450.0); }
     w.present();
-    button
+    (button, back_r)
 }
 
 @if target.env != .host {
-// Returns the paired computer's sessions, or None when the app closes.
-pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str) -> ui_sessions::Browser? {
+// Returns the paired computer's sessions, or None when cancelled/closed.
+pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str, can_back: bool) -> ui_sessions::Browser? {
     mut code := link.to_vec();
     mut error := why.to_string();
     w.typing(false);
@@ -53,6 +60,7 @@ pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str) -> ui_sessions:
         }
         started := net_tunnel::now_ms();
         mut button := ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        mut back_r := ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         mut dirty := true;
         loop {
             if Some(b) := &mut busy {
@@ -69,19 +77,33 @@ pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str) -> ui_sessions:
             }
             if dirty {
                 status := if Some(b) := &busy { f"Connecting to {b.host}\u{2026}" } else { "".to_string() };
-                button = paint(w, &status, &error, busy.is_some());
+                rects := paint(w, &status, &error, busy.is_some(), can_back);
+                button = rects.0;
+                back_r = rects.1;
                 dirty = false;
             }
             Some(event) := ui_window::wait(if busy.is_some() { 30 } else { -1 }) else { continue; };
             mut e := event;
             if e.kind == 0x100 { if Some(b) := &mut busy { b.close(); } return None; }
+            if can_back && e.kind == 0x300 && e.code == 41 && e.repeat == 0 {
+                if Some(b) := &mut busy { b.close(); }
+                return ui_sessions::Browser::open();
+            }
             if e.kind == 0x206 { w.resize(); }
             dirty = true;
             if e.kind == 0x20e || e.kind == 0x206 { code = ui_window::take_link(); }
-            if e.kind == 0x401 && w.coordinates(&mut e) && ui_geometry::contains(button, e.x.i64(), e.y.i64()) {
-                if Some(b) := &mut busy { b.close(); busy = None; continue; }
-                code = ui_window::copied();
-                if code.len() == 0 { error = "Nothing copied yet".to_string(); }
+            if e.kind == 0x401 && w.coordinates(&mut e) {
+                cx := e.x.i64();
+                cy := e.y.i64();
+                if can_back && back_r.w > 0 && ui_geometry::contains(back_r, cx, cy) {
+                    if Some(b) := &mut busy { b.close(); }
+                    return ui_sessions::Browser::open();
+                }
+                if ui_geometry::contains(button, cx, cy) {
+                    if Some(b) := &mut busy { b.close(); busy = None; continue; }
+                    code = ui_window::copied();
+                    if code.len() == 0 { error = "Nothing copied yet".to_string(); }
+                }
             }
             if code.len() != 0 {
                 if Some(b) := &mut busy { b.close(); }
