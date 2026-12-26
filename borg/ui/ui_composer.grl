@@ -101,6 +101,8 @@ pub struct StripHits {
     pub speed: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub access: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub context: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub quota: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub attention_clear: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub cwd_path: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub settings: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub attach: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -421,8 +423,29 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
     }
 
+    // 2.5. Active thread elevated `needs_attention` dismissible pill on right of status strip
+    (act_attn, act_attn_reason) := app.active_needs_attention();
+    mut eff_end_x := end_x;
+    if act_attn && !app.focused_subagent {
+        lbl_a := if act_attn_reason.len() > 0 {
+            f"! {truncate_cwd(w, &act_attn_reason, (end_x - cx - 32).max(96).min(240))}  ×"
+        } else {
+            "! Needs attention  ×".to_string()
+        };
+        aw_a := (w.label_width(&lbl_a, 12.5, 560.0) ?? 120) + 16;
+        if cx + aw_a < end_x + 12 {
+            ar := rect(end_x - aw_a, sy - 16, aw_a, 22);
+            hits.attention_clear = ar;
+            hov_a := has_ptr && ui_geometry::contains(ar, px.i64(), py.i64());
+            w.pill(ar, 0xff6b35, if hov_a { 0.28 } else { 0.18 }, 0xff6b35, 0.10, 0xff8c5a, if hov_a { 0.72 } else { 0.48 });
+            w.label(ar.x + 8, sy, aw_a - 14, &lbl_a, 0xffc8b0, 12.5, 560.0);
+            w.describe(.Button, "Dismiss attention flag", "", false, ar.x, ar.y, ar.w, ar.h);
+            eff_end_x = ar.x - 10;
+        }
+    }
+
     // 3. Subtle hover-only Goal trigger when no goal is currently open (Ctrl+G)
-    if !app.goal.is_open() && cx + gap + 36 < end_x {
+    if !app.goal.is_open() && cx + gap + 36 < eff_end_x {
         cx += gap;
         glbl := "goal";
         gw := (w.label_width(glbl, 13.0, 480.0) ?? 30).min((end_x - cx).max(0));
@@ -461,6 +484,7 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     budget := app.effective_context_budget();
     left_pct := if budget > 0 { (budget.saturating_sub(app.effective_context_used()) * 100) / budget } else { 0 };
     ctx := if budget > 0 { f"{left_pct}% left" } else { "".to_string() };
+    ql := app.accounts.compact_limits(&app.provider, &app.model);
     model_lbl := ui_transcript::pretty_model(&app.model);
 
     mut mw := w.label_width(&model_lbl, 13.0, 480.0) ?? 0;
@@ -470,16 +494,18 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     mut aw: i64 = 0;
     if app.access >= 0 { aw = w.label_width(access, 13.0, 480.0) ?? 0; }
     mut pw := w.label_width(&path, 13.0, 480.0) ?? 0;
+    mut qw := if ql.text.len() > 0 { w.label_width(&ql.text, 13.0, 480.0) ?? 0 } else { 0 };
     xw := w.label_width(&ctx, 13.0, 480.0) ?? 0;
 
     x0 := dock_r.x + 14;
     x1 := dock_r.x + dock_r.w - 14;
     room := x1 - x0 - 24;
     mut used: i64 = 0;
-    for iw in [mw, ew, sw, aw, pw, xw] { if iw > 0 { used += iw + gap; } }
+    for iw in [mw, ew, sw, aw, pw, qw, xw] { if iw > 0 { used += iw + gap; } }
     if used > room && pw > 0 { used -= pw + gap; pw = 0; }
     if used > room && sw > 0 { used -= sw + gap; sw = 0; }
     if used > room && aw > 0 { used -= aw + gap; aw = 0; }
+    if used > room && qw > 0 { used -= qw + gap; qw = 0; }
     if used > room && ew > 0 { used -= ew + gap; ew = 0; }
     if used > room { mw = (mw - (used - room)).max(0); }
 
@@ -514,6 +540,11 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         ccol: u32 = if left_pct <= 10 { 0xff7b88 } else if left_pct <= 20 { 0xf0ad32 } else { 0x9b9095 };
         hits.context = config_item(w, rx - xw, y, xw, &ctx, &ctx, ccol);
         rx -= xw + gap;
+    }
+    if qw > 0 {
+        qcol: u32 = if ql.min_left <= 10 { 0xff7b88 } else if ql.min_left <= 20 { 0xf0ad32 } else { 0x9b9095 };
+        hits.quota = config_item(w, rx - qw, y, qw, &ql.text, "Subscription limits (click for Accounts)", qcol);
+        rx -= qw + gap;
     }
     if pw > 0 {
         hits.cwd_path = config_item(w, rx - pw, y, pw, &path, &cwd, 0x8f858a);

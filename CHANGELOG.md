@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.30.2)
 
+- Added a consistent compact 5-hour & weekly subscription quota readout (`5h XX% · wk YY%`, clickable to open Accounts) to `borg-ui`'s footer strip across all subscription providers (`claude`, `openai`/`codex`, `google`/`gemini` + Antigravity Claude/GPT buckets, `opencode-go`, `muse`), with automatic background quota refresh on connect, after turns, and periodically.
+- Surfaced ACID persistent unread red dots and elevated coral-amber `!` `needs_attention` badges (with reason subtitles and click-to-dismiss pill on the active thread) across `borg-ui`'s Sessions menu, floating top-left back button, and active composer status strip.
+
 - Added ACID persistent unread tracking and an elevated `request_attention` agent tool (`borg.request_attention(reason=..., clear=False)` in Code Mode): `borg_store` now persists per-session `unread_count`, `last_response_ms`, `last_read_ms`, `needs_attention`, `attention_reason`, and `attention_set_ms` in an ACID SQLite WAL `session_attention` table; `borgd` increments `unread` when a top-level turn finishes without an attached viewer, clears `unread` on focus / `session.mark_read`, preserves `needs_attention` until the user replies or dismisses via `session.clear_attention`, and propagates `needsAttention` + `attentionReason` over `SessionSummary` and `sessions.list`.
 
 ## 0.30.2 (2026-12-26)

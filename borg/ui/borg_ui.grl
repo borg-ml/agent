@@ -299,10 +299,12 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         pad_x: i64 = if touch { 12 } else { 18 };
         // Subtle hairline separating live (running/waiting/approval) sessions from settled ones
         row_app := has_app || row.pending_approvals > 0 || row.state == borg_proto::TURN_STATE_AWAITING_APPROVAL;
+        row_attn := row.needs_attention;
         row_run := row.state == borg_proto::TURN_STATE_RUNNING || row.state == borg_proto::TURN_STATE_QUEUED || (active && app.running && app.turn_state != borg_proto::TURN_STATE_AWAITING_INPUT);
         row_wait := row.state == borg_proto::TURN_STATE_AWAITING_INPUT;
         row_fail := row.state == borg_proto::TURN_STATE_FAILED;
-        row_live := row_app || row_run || row_wait;
+        row_unread := !active && row.unread > 0;
+        row_live := row_app || row_attn || row_run || row_wait;
         if !search.open && i > 0 && !row_live {
             pr := &app.rows[i - 1];
             prev_live := pr.pending_approvals > 0 || pr.state == borg_proto::TURN_STATE_AWAITING_APPROVAL || pr.state == borg_proto::TURN_STATE_RUNNING || pr.state == borg_proto::TURN_STATE_QUEUED || pr.state == borg_proto::TURN_STATE_AWAITING_INPUT;
@@ -318,29 +320,48 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             w.label_tabular(right_edge - aw, r.y + 24, aw + 4, &age_s, MUTED, 12.0, 450.0);
             right_edge = (right_edge - 30).min(right_edge - aw - 10);
         }
-        st := if row_app { "approval" } else if row_run { if touch { "" } else { "running" } } else if row_wait { if touch { "" } else { "waiting" } } else if row_fail { "failed" } else { "" };
-        scol: u32 = if row_app { GOLD } else if row_run { 0xf29a4b } else if row_wait { 0x6ebed2 } else { 0xff7b88 };
+        st := if row_app { "approval" } else if row_attn { if touch { "" } else { "attention" } } else if row_run { if touch { "" } else { "running" } } else if row_wait { if touch { "" } else { "waiting" } } else if row_fail { "failed" } else { "" };
+        scol: u32 = if row_app { GOLD } else if row_attn { 0xff6b35 } else if row_run { 0xf29a4b } else if row_wait { 0x6ebed2 } else { 0xff7b88 };
         if st.len() > 0 {
-            sw := w.label_width(st, 12.0, 500.0) ?? 48;
-            w.label(right_edge - sw, r.y + 24, sw + 4, st, scol, 12.0, 500.0);
+            sw := w.label_width(st, 12.0, 540.0) ?? 48;
+            w.label(right_edge - sw, r.y + 24, sw + 4, st, scol, 12.0, 540.0);
             right_edge -= sw + 14;
         }
-        if row_app || row_run || row_wait || row_fail {
+        if row_app || row_attn || row_run || row_wait || row_fail || row_unread {
             off_sp: i64 = if st.len() == 0 { 10 } else { 0 };
             off_dt: i64 = if st.len() == 0 { 8 } else { -2 };
-            if row_run && app.online { w.spinner(right_edge - off_sp, r.y + 15, scol, 0.96); }
-            else if row_wait { w.hourglass_icon(right_edge - off_sp, r.y + 15, scol, 0.96); }
-            else { w.pill(rect(right_edge - off_dt, r.y + 17, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0); }
-            step_r: i64 = if st.len() == 0 { 18 } else { 14 };
-            right_edge -= step_r;
+            if row_attn && !row_app {
+                attn_off: i64 = if st.len() == 0 { 15 } else { 6 };
+                br := rect(right_edge - attn_off, r.y + 12, 15, 15);
+                w.pill(br, 0xff6b35, 0.96, 0xff4f24, 0.96, 0xffc8b0, 0.45);
+                w.label(br.x + 5, r.y + 24, 8, "!", 0xffffff, 11.5, 760.0);
+                attn_step: i64 = if st.len() == 0 { 22 } else { 18 };
+                right_edge -= attn_step;
+            } else if row_run && app.online {
+                w.spinner(right_edge - off_sp, r.y + 15, scol, 0.96);
+                right_edge -= if st.len() == 0 { 18 } else { 14 };
+            } else if row_wait {
+                w.hourglass_icon(right_edge - off_sp, r.y + 15, scol, 0.96);
+                right_edge -= if st.len() == 0 { 18 } else { 14 };
+            } else if row_app || row_fail {
+                w.pill(rect(right_edge - off_dt, r.y + 17, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0);
+                right_edge -= if st.len() == 0 { 18 } else { 14 };
+            } else if row_unread {
+                w.pill(rect(right_edge - 8, r.y + 16, 7, 7), 0xff4d6d, 0.98, 0xff4d6d, 0.98, 0, 0.0);
+                right_edge -= 16;
+            }
         }
         room := (right_edge - (r.x + pad_x)).max(80);
-        title_s := ui_window::ellipsis(w, &full_title(&row.title), room, 14.5, 550.0);
-        w.label(r.x + pad_x, r.y + 24, room, &title_s, if i == cursor && !touch { 0xffffff } else { TEXT }, 14.5, 550.0);
+        title_wt: f64 = if row_unread || row_attn { 620.0 } else { 550.0 };
+        title_col: u32 = if (i == cursor && !touch) || row_unread || row_attn { 0xffffff } else { TEXT };
+        title_s := ui_window::ellipsis(w, &full_title(&row.title), room, 14.5, title_wt);
+        w.label(r.x + pad_x, r.y + 24, room, &title_s, title_col, 14.5, title_wt);
         mut model_s := ui_transcript::pretty_model(&row.model);
         if row.effort.len() > 0 && model_s.len() > 0 { model_s.append(&f" {row.effort}"); }
         if row.speed.len() > 0 && model_s.len() > 0 { model_s.append(&f" {row.speed}"); }
-        raw_last := if row.latest_text.len() > 0 {
+        raw_last := if row_attn && !row_app && row.attention_reason.len() > 0 {
+            f"! {row.attention_reason}"
+        } else if row.latest_text.len() > 0 {
             if row.latest_from_user { f"You: {row.latest_text}" } else { row.latest_text.to_string() }
         } else if row.response.len() > 0 { row.response.to_string() }
         else { row.prompt.to_string() };
@@ -1173,6 +1194,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     cw_b := w.label_width("‹", 20.0, 500.0) ?? 8;
                     bx_ch := hdr_r.x + (hdr_r.w - cw_b) / 2 - 1;
                     w.label(bx_ch, 36, cw_b + 4, "‹", if hov_back { 0xffffff } else { 0xd4cacf }, 20.0, 500.0);
+                    (o_attn, o_unrd) := app.other_attention_counts();
+                    if o_attn > 0 {
+                        br := rect(hdr_r.x + hdr_r.w - 11, hdr_r.y - 2, 13, 13);
+                        w.pill(br, 0xff6b35, 0.98, 0xff4f24, 0.98, 0xffc8b0, 0.55);
+                        w.label(br.x + 4, br.y + 10, 6, "!", 0xffffff, 10.0, 760.0);
+                    } else if o_unrd > 0 {
+                        w.pill(rect(hdr_r.x + hdr_r.w - 8, hdr_r.y + 1, 7, 7), 0xff4d6d, 0.98, 0xff4d6d, 0.98, 0, 0.0);
+                    }
                 }
                 if pill_t_show.len() > 0 {
                     tx_p := hdr_r.x + back_btn_w + 11;
@@ -2492,6 +2521,22 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     if h.context.w > 0 && ui_geometry::contains(h.context, cx, cy) {
                         picker.toggle(.Context, h.context.x, h.popover_y, app);
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.quota.w > 0 && ui_geometry::contains(h.quota, cx, cy) {
+                        picker.close();
+                        team_pop.close();
+                        goal_pop.close();
+                        plan_pop.close();
+                        bg_pop.close();
+                        app.open_accounts();
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.attention_clear.w > 0 && ui_geometry::contains(h.attention_clear, cx, cy) {
+                        app.clear_attention(app.active);
+                        app.toast("Dismissed attention flag");
                         app.dirty = true;
                         continue;
                     }

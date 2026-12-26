@@ -499,6 +499,7 @@ fn main() {
     test_file_viewer_url_jump_search_edit_and_save();
     test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit();
     test_gpt_thinking_preview_and_markdown_norm();
+    test_subscription_compact_limits_all_providers();
     println("ui_regressions_test: all passed");
 }
 
@@ -916,4 +917,43 @@ fn test_gpt_thinking_preview_and_markdown_norm() {
         "normalize_thinking_markdown leaves normal bold text unchanged"
     );
     println("  ok test_gpt_thinking_preview_and_markdown_norm");
+}
+
+fn test_subscription_compact_limits_all_providers() {
+    c1 := ui_accounts::format_compact_quotas("claude", "claude-opus-5-6",
+        &["5-hour".to_string(), "Weekly".to_string(), "Weekly · Opus".to_string(), "Weekly · Sonnet".to_string()],
+        &[82i64, 70i64, 45i64, 95i64]);
+    assert_true(c1.text == "5h 82% · wk 45%" && c1.min_left == 45, "claude opus picks 5h and tighter Weekly · Opus");
+
+    c2 := ui_accounts::format_compact_quotas("claude", "claude-sonnet-5-6",
+        &["5-hour".to_string(), "Weekly".to_string(), "Weekly · Opus".to_string(), "Weekly · Sonnet".to_string()],
+        &[82i64, 70i64, 45i64, 95i64]);
+    assert_true(c2.text == "5h 82% · wk 70%" && c2.min_left == 70, "claude sonnet picks 5h and tighter general Weekly");
+
+    o1 := ui_accounts::format_compact_quotas("openai", "gpt-6.3-astra",
+        &["5-hour".to_string(), "Weekly".to_string()], &[91i64, 64i64]);
+    assert_true(o1.text == "5h 91% · wk 64%" && o1.min_left == 64, "codex formats 5h and weekly");
+
+    g1 := ui_accounts::format_compact_quotas("google", "gemini-4-neon",
+        &["Gemini · 5-hour".to_string(), "Gemini · Weekly".to_string(), "Claude/GPT · 5-hour".to_string(), "Claude/GPT · Weekly".to_string()],
+        &[75i64, 60i64, 20i64, 15i64]);
+    assert_true(g1.text == "5h 75% · wk 60%" && g1.min_left == 60, "google selects Gemini 5h/weekly buckets for Gemini model");
+
+    g2 := ui_accounts::format_compact_quotas("google", "claude-sonnet-5-6",
+        &["Gemini · 5-hour".to_string(), "Gemini · Weekly".to_string(), "Claude/GPT · 5-hour".to_string(), "Claude/GPT · Weekly".to_string()],
+        &[75i64, 60i64, 20i64, 15i64]);
+    assert_true(g2.text == "5h 20% · wk 15%" && g2.min_left == 15, "google selects Claude/GPT buckets when running Claude on Antigravity");
+
+    oc := ui_accounts::format_compact_quotas("opencode", "opencode-go/deepseek-v4.1-flash",
+        &["Rolling".to_string(), "Weekly".to_string(), "Monthly".to_string()], &[88i64, 52i64, 90i64]);
+    assert_true(oc.text == "5h 88% · wk 52%" && oc.min_left == 52, "opencode-go maps Rolling+Weekly to compact 5h/wk");
+
+    ms := ui_accounts::format_compact_quotas("muse", "muse-1",
+        &["Window".to_string(), "Weekly".to_string()], &[66i64, 41i64]);
+    assert_true(ms.text == "5h 66% · wk 41%" && ms.min_left == 41, "muse maps Window+Weekly to compact 5h/wk");
+
+    mv := ui_accounts::format_compact_quotas("mistral-vibe", "mistral-large-4", &[], &[]);
+    assert_true(mv.text == "" && !mv.has_short && !mv.has_week, "provider with no quota windows omits readout cleanly");
+
+    println("  ok test_subscription_compact_limits_all_providers");
 }

@@ -163,7 +163,10 @@ pub struct Row {
     pub turn_at_ms: u64 = 0,
     pub updated_ms: u64 = 0,
     pub state: u16 = 0,
-    pub pending_approvals: u16 = 0
+    pub pending_approvals: u16 = 0,
+    pub unread: u32 = 0,
+    pub needs_attention: bool = false,
+    pub attention_reason: string = "".to_string()
 }
 
 pub struct Approval {
@@ -364,6 +367,7 @@ pub struct Browser {
     account_total: u64,
     account_waiting: bool,
     account_due: u64,
+    account_last_ms: u64 = 0,
     account_deadline: u64,
     login_due: u64,
     pub dirty: bool = true
@@ -459,7 +463,9 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         latest_text: lt, latest_from_user: s.latest_from_user(),
         turn_at_ms: if s.turn_at_ms() > 0 { s.turn_at_ms() } else { s.updated_at_ms() },
         updated_ms: s.updated_at_ms(),
-        state: s.state().u16(), pending_approvals: s.pending_approvals() })
+        state: s.state().u16(), pending_approvals: s.pending_approvals(),
+        unread: s.unread(), needs_attention: s.needs_attention(),
+        attention_reason: s.attention_reason().to_string() })
 }
 
 // A phone opens a session with its newest messages and fetches the rest as they are scrolled to.
@@ -955,6 +961,11 @@ impl Browser {
             if sid_s.len() == 0 { continue; }
             lp := preview_text(match it.get("latest_prompt") { Some(v) => v.as_str() ?? "", None => "" });
             lr := preview_text(match it.get("latest_response") { Some(v) => v.as_str() ?? "", None => "" });
+            u_cnt := match it.get("unread") { Some(v) => (v.as_i64() ?? 0).max(0).u32(), None => 0 };
+            n_attn := match it.get("needs_attention") { Some(v) => v.as_bool() ?? false, None => false };
+            a_rsn := match it.get("attention_reason") { Some(v) => v.as_str() ?? "", None => "" };
+            has_u := it.get("unread").is_some();
+            has_a := it.get("needs_attention").is_some();
             for i in self.rows.len() {
                 if self.rows[i].id.format() == sid_s {
                     if lp.len() > 0 && self.rows[i].prompt != lp {
@@ -963,6 +974,15 @@ impl Browser {
                     }
                     if lr.len() > 0 && self.rows[i].response != lr {
                         self.rows[i].response = lr.to_string();
+                        changed = true;
+                    }
+                    if has_u && self.rows[i].unread != u_cnt {
+                        self.rows[i].unread = u_cnt;
+                        changed = true;
+                    }
+                    if has_a && (self.rows[i].needs_attention != n_attn || self.rows[i].attention_reason != a_rsn) {
+                        self.rows[i].needs_attention = n_attn;
+                        self.rows[i].attention_reason = a_rsn.to_string();
                         changed = true;
                     }
                     break;
@@ -1227,6 +1247,58 @@ impl Browser {
                 self.dirty = true;
             }
         }
+    }
+
+    pub fn active_needs_attention(&self) -> (bool, string) {
+        if self.active.is_nil() { return (false, "".to_string()); }
+        for r in &self.rows {
+            if r.id.eq(&self.active) {
+                return (r.needs_attention, r.attention_reason.to_string());
+            }
+        }
+        (false, "".to_string())
+    }
+
+    pub fn other_attention_counts(&self) -> (u64, u64) {
+        mut attn: u64 = 0;
+        mut unrd: u64 = 0;
+        for r in &self.rows {
+            if !self.active.is_nil() && r.id.eq(&self.active) { continue; }
+            if r.needs_attention { attn += 1; }
+            else if r.unread > 0 { unrd += 1; }
+        }
+        (attn, unrd)
+    }
+
+    pub fn clear_attention(&mut self, id: borg_types::Uuid) {
+        if id.is_nil() { return; }
+        for i in self.rows.len() {
+            if self.rows[i].id.eq(&id) {
+                self.rows[i].needs_attention = false;
+                self.rows[i].attention_reason = "".to_string();
+                break;
+            }
+        }
+        if self.online && !self.link.conn.failed {
+            payload := f"{{\"session_id\":\"{id.format()}\"}}";
+            _ := self.invoke_control("session.clear_attention", &payload, "session.clear_attention");
+        }
+        self.dirty = true;
+    }
+
+    pub fn mark_session_read(&mut self, id: borg_types::Uuid) {
+        if id.is_nil() { return; }
+        for i in self.rows.len() {
+            if self.rows[i].id.eq(&id) {
+                self.rows[i].unread = 0;
+                break;
+            }
+        }
+        if self.online && !self.link.conn.failed {
+            payload := f"{{\"session_id\":\"{id.format()}\"}}";
+            _ := self.invoke_control("session.mark_read", &payload, "session.mark_read");
+        }
+        self.dirty = true;
     }
 
     pub fn open_accounts(&mut self) {
@@ -1689,8 +1761,9 @@ impl Browser {
             self.accounts.key_saved();
             self.reset_status();
         }
-        if self.accounts.open && self.accounts.usage_pending {
-            self.account_due = net_tunnel::now_ms() + 250;
+        self.account_last_ms = net_tunnel::now_ms();
+        if self.accounts.usage_pending {
+            self.account_due = net_tunnel::now_ms() + (if self.accounts.open { 250 } else { 400 });
         } else {
             self.account_due = 0;
             self.accounts.reading = false;
@@ -2717,6 +2790,12 @@ impl Browser {
         self.reset_status();
         self.reset_goal();
         self.team_due = 0;
+        for i in self.rows.len() {
+            if self.rows[i].id.eq(&id) {
+                self.rows[i].unread = 0;
+                break;
+            }
+        }
         self.active = id;
         self.live = false;
         self.dirty = true;
@@ -3005,6 +3084,12 @@ impl Browser {
                         self.running_since_ms = 0;
                         self.compacting = false;
                         self.transcript.settle_running_compactions(net_tunnel::wall_ms(), false);
+                        if was_running && !self.account_waiting {
+                            now_q := net_tunnel::now_ms();
+                            if self.account_last_ms == 0 || now_q >= self.account_last_ms + 30_000 {
+                                self.account_due = now_q + 1500;
+                            }
+                        }
                     }
                     if !self.focused_subagent { self.root_running = self.running; }
                     self.dirty = true;
@@ -3064,8 +3149,14 @@ impl Browser {
             if self.account_waiting && net_tunnel::now_ms() >= self.account_deadline {
                 self.abort_account_call("borgd did not answer the accounts request");
             }
-            if self.accounts.open && !self.account_waiting && self.account_due != 0 && net_tunnel::now_ms() >= self.account_due {
-                self.refresh_accounts(false);
+            now_acct := net_tunnel::now_ms();
+            if !self.account_waiting {
+                if self.account_due == 0 && (self.accounts.lanes.len() == 0 || (self.account_last_ms > 0 && now_acct >= self.account_last_ms + 90_000)) {
+                    self.account_due = if self.accounts.lanes.len() == 0 { now_acct + 150 } else { now_acct };
+                }
+                if self.account_due != 0 && now_acct >= self.account_due {
+                    self.refresh_accounts(false);
+                }
             }
             if self.login_due != 0 && net_tunnel::now_ms() >= self.login_due {
                 self.login_due = 0;

@@ -626,6 +626,134 @@ fn parse_custom_provider(p: &json::Value) -> Lane? {
     })
 }
 
+pub struct CompactLimits {
+    pub text: string,
+    pub short_left: i64,
+    pub week_left: i64,
+    pub has_short: bool,
+    pub has_week: bool,
+    pub min_left: i64
+}
+
+fn infer_lane_from_model(model: &str) -> string {
+    m := model.trim().to_lower();
+    if m.len() == 0 { return "".to_string(); }
+    if m.starts_with("opencode-go/") || m.starts_with("opencode/") { return "opencode".to_string(); }
+    if m.starts_with("mistral-vibe/") { return "mistral-vibe".to_string(); }
+    if m.starts_with("openrouter/") { return "openrouter".to_string(); }
+    if m.starts_with("vercel/") { return "vercel".to_string(); }
+    if m.find("claude").is_some() || m.find("opus").is_some() || m.find("sonnet").is_some() || m.find("haiku").is_some() {
+        return "claude".to_string();
+    }
+    if m.find("gpt").is_some() || m.find("codex").is_some() || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+        return "openai".to_string();
+    }
+    if m.find("gemini").is_some() || m.find("neon").is_some() || m.find("carbon").is_some() || m.find("hydrogen").is_some() {
+        return "google".to_string();
+    }
+    if m.find("muse").is_some() { return "muse".to_string(); }
+    if m.find("grok").is_some() { return "grok".to_string(); }
+    "".to_string()
+}
+
+fn is_short_window_label(low: &str) -> bool {
+    low == "5-hour" || low == "5h" || low == "session" || low == "rolling" || low == "window"
+        || low.find("5-hour").is_some() || low.find("5h").is_some() || low.find("-hour").is_some()
+        || low.find("rolling").is_some()
+}
+
+fn is_weekly_window_label(low: &str) -> bool {
+    low == "weekly" || low == "7d" || low == "7-day"
+        || low.find("weekly").is_some() || low.find("7-day").is_some() || low.find("7d").is_some()
+}
+
+// Normalizes quota windows across all subscription providers (Claude, Codex/OpenAI,
+// Gemini/Antigravity, OpenCode Go, Muse, Mistral Vibe) into a consistent compact
+// `5h XX% · wk YY%` readout for the active provider & model.
+pub fn format_compact_quotas(lane_id: &str, model: &str, labels: &[string], lefts: &[i64]) -> CompactLimits {
+    n := labels.len().min(lefts.len());
+    if n == 0 {
+        return CompactLimits { text: "".to_string(), short_left: 0, week_left: 0, has_short: false, has_week: false, min_left: 100 };
+    }
+    lane := lane_id.trim().to_lower();
+    mlow := model.trim().to_lower();
+    google_non_gemini := (lane == "google") && (mlow.find("claude").is_some() || mlow.find("gpt").is_some() || mlow.find("opus").is_some() || mlow.find("sonnet").is_some());
+
+    mut has_short := false;
+    mut short_left: i64 = 100;
+    mut short_prio: i64 = -1;
+
+    mut has_week := false;
+    mut week_left: i64 = 100;
+    mut week_prio: i64 = -1;
+
+    for i in n {
+        low := labels[i].trim().to_lower();
+        left := lefts[i].clamp(0, 100);
+        if is_short_window_label(&low) {
+            mut prio: i64 = 1;
+            if lane == "google" {
+                is_cg := low.find("claude/gpt").is_some();
+                is_gm := low.find("gemini").is_some();
+                if google_non_gemini {
+                    if is_cg { prio = 3; } else if is_gm { prio = 0; }
+                } else {
+                    if is_gm { prio = 3; } else if is_cg { prio = 0; }
+                }
+            } else if low == "5-hour" || low == "rolling" || low == "window" {
+                prio = 3;
+            }
+            if prio > 0 && (!has_short || prio > short_prio || (prio == short_prio && left < short_left)) {
+                has_short = true;
+                short_left = left;
+                short_prio = prio;
+            }
+        } else if is_weekly_window_label(&low) {
+            mut prio: i64 = 1;
+            if lane == "google" {
+                is_cg := low.find("claude/gpt").is_some();
+                is_gm := low.find("gemini").is_some();
+                if google_non_gemini {
+                    if is_cg { prio = 3; } else if is_gm { prio = 0; }
+                } else {
+                    if is_gm { prio = 3; } else if is_cg { prio = 0; }
+                }
+            } else if lane == "claude" {
+                if low == "weekly" {
+                    prio = 2;
+                } else if (mlow.find("opus").is_some() && low.find("opus").is_some())
+                    || (mlow.find("sonnet").is_some() && low.find("sonnet").is_some()) {
+                    // Model-scoped weekly cap can be tighter than overall weekly; take the tighter of both.
+                    prio = 2;
+                } else {
+                    prio = 0;
+                }
+            } else if low == "weekly" {
+                prio = 3;
+            }
+            if prio > 0 && (!has_week || prio > week_prio || (prio == week_prio && left < week_left)) {
+                has_week = true;
+                week_left = left;
+                week_prio = prio;
+            }
+        }
+    }
+
+    mut text := "".to_string();
+    mut min_left: i64 = 100;
+    if has_short && has_week {
+        text = f"5h {short_left}% · wk {week_left}%";
+        min_left = short_left.min(week_left);
+    } else if has_short {
+        text = f"5h {short_left}%";
+        min_left = short_left;
+    } else if has_week {
+        text = f"wk {week_left}%";
+        min_left = week_left;
+    }
+    CompactLimits { text, short_left, week_left, has_short, has_week, min_left }
+}
+
 fn provider_lane(provider: &str) -> string {
     p := provider.trim().to_lower();
     if p == "claude" || p == "anthropic" { return "claude".to_string(); }
@@ -1623,6 +1751,34 @@ impl Accounts {
             self.error = "".to_string();
         }
         .None
+    }
+
+    pub fn compact_limits(&self, provider: &str, model: &str) -> CompactLimits {
+        mut lid := provider_lane(provider);
+        if lid.len() == 0 { lid = infer_lane_from_model(model); }
+        if lid.len() == 0 {
+            return CompactLimits { text: "".to_string(), short_left: 0, week_left: 0, has_short: false, has_week: false, min_left: 100 };
+        }
+        for l in &self.lanes {
+            if l.id != lid { continue; }
+            mut pick: i64 = -1;
+            for ai in l.accounts.len() {
+                a := &l.accounts[ai];
+                if a.quotas.len() == 0 { continue; }
+                if a.active { pick = ai.i64(); break; }
+                if pick < 0 { pick = ai.i64(); }
+            }
+            if pick < 0 { break; }
+            acct := &l.accounts[pick.u64()];
+            mut labels := []string();
+            mut lefts := []i64();
+            for q in &acct.quotas {
+                labels.push(q.label.to_string());
+                lefts.push(q.left);
+            }
+            return format_compact_quotas(&lid, model, &labels, &lefts);
+        }
+        CompactLimits { text: "".to_string(), short_left: 0, week_left: 0, has_short: false, has_week: false, min_left: 100 }
     }
 
     pub fn open(&mut self, provider: &str) {
