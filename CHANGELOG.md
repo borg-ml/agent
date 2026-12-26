@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.4)
 
+- Fixed Windows cross-compilation in `borg_gtools::ensure_shims_on_path` (`@if target.os == .windows { ... } else { ... }`) so Windows x86_64/ARM64 release builds succeed cleanly alongside the Grail Agent-Tools and mobile launch-readiness updates.
+
 ## 0.30.4 (2026-12-26)
 
 - Launch-readiness polish for the iOS and Android apps (paired with `grail-ui` `db209a1`):

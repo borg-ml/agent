@@ -237,8 +237,7 @@ pub fn ensure_shims_on_path(self_exe: &[u8], data_dir: &[u8]) -> []u8 {
     @if target.os == .windows {
         _ := self_exe; _ := data_dir;
         return []u8();
-    }
-    @if target.os != .windows {
+    } else {
         if Some(v) := env::var("GRAIL_SHIM_OFF") {
             if v == "1" { return []u8(); }
         }
