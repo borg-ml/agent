@@ -3267,6 +3267,7 @@ fn builtin_tool_schemas() -> []rt_context::ToolSchema {
     t.push(rt_context::ToolSchema { name: "get_plan".to_string(), description: "Read this session's ordered plan.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "query_history".to_string(), description: "Search this session's lossless durable journal (including compacted/omitted messages and cleared tool outputs) with lexical/regex text, sequence range, event_id, actor, and kind filters; set all_sessions=true to search every session.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"lexical\",\"regex\"]},\"prefilter\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"},\"sequence\":{\"type\":\"integer\",\"minimum\":1},\"start_sequence\":{\"type\":\"integer\",\"minimum\":1},\"end_sequence\":{\"type\":\"integer\",\"minimum\":1},\"event_kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"actors\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"user\",\"assistant\",\"tool\",\"system\"]}},\"newest_first\":{\"type\":\"boolean\"},\"case_sensitive\":{\"type\":\"boolean\"},\"all_sessions\":{\"type\":\"boolean\"},\"session_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200},\"scan_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50000},\"expand_payloads\":{\"type\":\"boolean\"},\"max_payload_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":1048576}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "history_index".to_string(), description: "Read a bounded, sequence-cursored feed of normalized canonical journal documents for this session (or session_id). Resolve hits with query_history(event_id=..., expand_payloads=true) when full payload text is needed.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"after_sequence\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000},\"session_id\":{\"type\":\"string\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "export_history_message".to_string(), description: "Write the verbatim public visible text of an earlier user message or assistant reply from the durable journal directly to a workspace file without loading its contents into context. Select by selector (last_assistant, previous_user, last_user, optional offset) or exact sequence/event_id; never exports thinking, system, or tool content; refuses to overwrite unless overwrite=true.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\",\"enum\":[\"last_assistant\",\"previous_user\",\"last_user\"]},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"sequence\":{\"type\":\"integer\",\"minimum\":1},\"event_id\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"},\"create_parent_dirs\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_plan".to_string(), description: "Replace the ordered plan; reuse item ids to keep items.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"blocked\",\"awaiting_review\",\"completed\"]}},\"required\":[\"content\",\"status\"]}},\"expected_revision\":{\"type\":\"integer\"}},\"required\":[\"plan\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers and running background jobs (py-N/js-N cells, sh-N commands).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher, or kill a background job by its watch_id (py-N, js-N, sh-N).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
@@ -8773,7 +8774,7 @@ impl Daemon {
             if (nm == b"python") || (nm == b"runtime_exec") || (nm == b"send_user_message") {
                 continue;
             }
-            if scout && ((nm == b"spawn_agent") || (nm == b"scout") || (nm == b"write_file") || (nm == b"edit_file")) {
+            if scout && ((nm == b"spawn_agent") || (nm == b"scout") || (nm == b"write_file") || (nm == b"edit_file") || (nm == b"export_history_message")) {
                 continue;
             }
             out.push(rt_context::ToolSchema {
@@ -14575,7 +14576,7 @@ impl Daemon {
     // `kind` 3 approvals belong to calls made outside a provider turn.
     fn gate_call(&mut self, si: u64, c: &prov_types::ToolCall, kind: u8) -> Gate {
         name := c.name.bytes().to_text_lossy();
-        if self.sessions[si].is_scout && ((name == "spawn_agent") || (name == "scout") || (name == "write_file") || (name == "edit_file")) {
+        if self.sessions[si].is_scout && ((name == "spawn_agent") || (name == "scout") || (name == "write_file") || (name == "edit_file") || (name == "export_history_message")) {
             return Gate::Deny("scout subagents are read-only and cannot edit files or delegate further".to_string());
         }
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj([]json::Member());
@@ -14783,6 +14784,58 @@ impl Daemon {
         }
     }
 
+    fn run_export_history_message(&mut self, si: u64, args: &json::Value) -> (bool, string) {
+        if self.ctx_store == 0 {
+            return (false, "lossless session history is unavailable".to_string());
+        }
+        path := jget_str(args, b"path");
+        if path.len() == 0 {
+            return (false, "`path` (string) is required".to_string());
+        }
+        overwrite := jget_bool(args, b"overwrite");
+        mut create_parent_dirs := true;
+        if Some(v) := args.get("create_parent_dirs") {
+            if Some(b) := v.as_bool() {
+                create_parent_dirs = b;
+            }
+        }
+        mut req := rt_context::ExportHistoryRequest::default();
+        req.selector = jget_str(args, b"selector");
+        req.offset = jget_u64(args, b"offset", 0);
+        req.sequence = jget_u64(args, b"sequence", 0);
+        req.event_id = jget_str(args, b"event_id");
+        req.session_id = jget_str(args, b"session_id");
+        default_sid := self.sessions[si].key.bytes().to_text_lossy();
+        exported := match rt_context::export_history_message(self.ctx_store, &default_sid, &req) {
+            Ok(m) => m,
+            Err(e) => { return (false, e.message); }
+        };
+        ctx := match self.tool_context(si) {
+            Ok(c) => c,
+            Err(e) => { return (false, e.show()); }
+        };
+        wr := match tool_builtins::write_bytes(&ctx, b"export_history_message", &path, exported.content.bytes(), overwrite, create_parent_dirs) {
+            Ok(r) => r,
+            Err(e) => { return (false, e.show()); }
+        };
+        undo_path := resolve_path(self.sessions[si].cwd.bytes(), wr.capture.path.bytes()).to_text_lossy();
+        self.sessions[si].undo.capture_pre_bytes(&self.store, &undo_path, wr.capture.existed, &wr.capture.bytes, wr.capture.mode) ?? ();
+        self.sessions[si].undo.capture_post(&self.store, &undo_path) ?? ();
+        receipt := jobj([]json::Member[
+            jm("path", jstr(wr.path.bytes())),
+            jm("bytes", jint(wr.bytes_written)),
+            jm("sha256", jstr(wr.sha256.bytes())),
+            jm("created", jbool(wr.created)),
+            jm("session_id", jstr(exported.session_id.bytes())),
+            jm("event_id", jstr(exported.event_id.bytes())),
+            jm("sequence", jint(exported.sequence)),
+            jm("actor", jstr(exported.actor.bytes())),
+            jm("created_ms", json::Value::Int(exported.created_ms)),
+            jm("text_parts", jint(exported.text_parts))
+        ]);
+        (true, json::to_text(&receipt))
+    }
+
     fn run_daemon_tool(&mut self, si: u64, c: &prov_types::ToolCall, name: &string, args: &json::Value, conf: tool_cua::Confirmation?) -> (bool, string, []json::Value)? {
         no_images := []json::Value();
         if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
@@ -14815,6 +14868,10 @@ impl Daemon {
         }
         if name == "history_index" {
             (o, text) := self.run_history_index(si, args);
+            return Some((o, text, no_images));
+        }
+        if name == "export_history_message" {
+            (o, text) := self.run_export_history_message(si, args);
             return Some((o, text, no_images));
         }
         if is_coordination_tool(name.bytes()) {
@@ -14852,7 +14909,7 @@ impl Daemon {
     // opening a duplicate ToolCallCard (ACP already renders a tool row for the MCP call).
     fn execute_mcp_bridge_tool(&mut self, si: u64, c: &prov_types::ToolCall, args: &json::Value) -> (ToolResult, []json::Value) {
         name := c.name.bytes().to_text_lossy();
-        if self.sessions[si].is_scout && ((name == "spawn_agent") || (name == "scout") || (name == "write_file") || (name == "edit_file")) {
+        if self.sessions[si].is_scout && ((name == "spawn_agent") || (name == "scout") || (name == "write_file") || (name == "edit_file") || (name == "export_history_message")) {
             return (ToolResult { id: c.id.bytes().to_text_lossy(), content: "scout subagents are read-only and cannot edit files or delegate further".to_string(), is_error: true }, []json::Value());
         }
         if name == SEND_USER_MESSAGE_TOOL {
@@ -14970,7 +15027,7 @@ impl Daemon {
         sid := self.sessions[si].sid;
         mut handle: []rt_durable::EffectHandle = [];
         if side_effect {
-            class := if (name == "write_file") || (name == "edit_file") { rt_durable::ReplayClass::Compensatable } else { rt_durable::ReplayClass::NonIdempotent };
+            class := if (name == "write_file") || (name == "edit_file") || (name == "export_history_message") { rt_durable::ReplayClass::Compensatable } else { rt_durable::ReplayClass::NonIdempotent };
             pre := jget_str(&args, b"path");
             eid := uuid_text(&new_uuid());
             match rt_durable::effect_log_intent(&self.store, &eid, &sid, TurnId(turn), &name, class, c.arguments.bytes(), pre.bytes()) {
@@ -29784,7 +29841,7 @@ fn partial_tool_view(cwd: &[u8], name: &[u8], raw_args: &[u8]) -> (string, strin
         preview := if has_new && (new_t.len() > 0) { new_t } else if has_old { old_t } else { "".to_string() };
         return (summary, preview);
     }
-    if (name == b"read_file") || (name == b"list_files") {
+    if (name == b"read_file") || (name == b"list_files") || (name == b"export_history_message") {
         (has_path, path) := partial_json_str(raw_args, b"path", 240);
         summary := if has_path && (path.len() > 0) { trunc_text(rel_display_path(cwd, path.bytes()).bytes(), 240).to_text_lossy() }
             else if has_act { trunc_text(act.bytes().trim(), 240).to_text_lossy() } else { "".to_string() };
@@ -29849,6 +29906,12 @@ fn tool_start_view(cwd: &[u8], name: &[u8], args: &json::Value, raw_args: &[u8])
             content := first_json_str(args, &["content", "Content"]);
             (diff, _, _) := synthesize_unified_diff(rel.bytes(), b"", content.bytes(), true);
             return (trunc_text(rel.bytes(), 240).to_text_lossy(), diff);
+        }
+    } else if name == b"export_history_message" {
+        path := jget_str(args, b"path");
+        if path.len() > 0 {
+            rel := rel_display_path(cwd, path.bytes());
+            return (trunc_text(rel.bytes(), 240).to_text_lossy(), "".to_string());
         }
     } else if name == b"list_files" {
         path := jget_str(args, b"path");
@@ -30036,6 +30099,14 @@ fn tool_done_view(cwd: &[u8], name: &[u8], args: &json::Value, start_detail: &[u
     } else if name == b"write_file" {
         lines := count_text_lines(first_json_str(args, &["content", "Content"]).bytes());
         outcome = f"+{lines}";
+    } else if name == b"export_history_message" {
+        if Some(v) := prov_types::parse_json(content) {
+            nb := jget_u64(&v, b"bytes", 0);
+            seq := jget_u64(&v, b"sequence", 0);
+            if nb > 0 {
+                outcome = if seq > 0 { f"{nb} B (#{seq})" } else { f"{nb} B" };
+            }
+        }
     } else if name == b"web_search" {
         if Some(v) := prov_types::parse_json(content) {
             if Some(arr_v) := v.get("results") {
@@ -30663,7 +30734,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if name.starts_with(b"mcp__") {
         return .ExecProcess;
     }
-    if (name == b"write_file") || (name == b"edit_file") {
+    if (name == b"write_file") || (name == b"edit_file") || (name == b"export_history_message") {
         return .LocalWrite;
     }
     if is_coordination_tool(name) || (name == b"reload_extensions") {

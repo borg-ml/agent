@@ -2361,3 +2361,227 @@ pub fn history_index(store: u64, session_id: &str, after_sequence: u64, req_limi
         h_jm("page_truncated", h_jbool(page_truncated))
     ])
 }
+
+pub struct ExportHistoryRequest {
+    pub selector: string,
+    pub offset: u64,
+    pub sequence: u64,
+    pub event_id: string,
+    pub session_id: string
+}
+
+impl ExportHistoryRequest {
+    pub fn default() -> ExportHistoryRequest {
+        ExportHistoryRequest {
+            selector: "".to_string(),
+            offset: 0,
+            sequence: 0,
+            event_id: "".to_string(),
+            session_id: "".to_string()
+        }
+    }
+}
+
+pub struct ExportedHistoryMessage {
+    pub session_id: string,
+    pub event_id: string,
+    pub sequence: u64,
+    pub actor: string,
+    pub created_ms: i64,
+    pub text_parts: u64,
+    pub content: string
+}
+
+fn h_is_synthetic_user_text(t: &str) -> bool {
+    b := t.bytes();
+    if b.starts_with(b"<background-updates>") && b.ends_with(b"</background-updates>") {
+        return true;
+    }
+    if b.starts_with(b"<system-reminder>") && b.ends_with(b"</system-reminder>") {
+        return true;
+    }
+    if b.starts_with(b"[System notice: ") && b.ends_with(b"]") {
+        return true;
+    }
+    if b.starts_with(b"Live subagent counts — direct children:") {
+        return true;
+    }
+    false
+}
+
+fn h_extract_public_visible_text(m: &ContextMessage) -> (string, u64, bool, bool) {
+    mut out := "".to_string();
+    mut text_parts: u64 = 0;
+    mut has_tool_use := false;
+    mut has_tool_output := false;
+    mut only_tool_output := m.parts.len() > 0;
+    is_user := m.role == .User;
+    for p in &m.parts {
+        match p {
+            .Text(t) => {
+                only_tool_output = false;
+                if t.len() == 0 {
+                    continue;
+                }
+                if is_user && h_is_synthetic_user_text(t) {
+                    continue;
+                }
+                if text_parts > 0 {
+                    out.append("\n");
+                }
+                out.append(t);
+                text_parts += 1;
+            },
+            .ToolUse(_) => {
+                only_tool_output = false;
+                has_tool_use = true;
+            },
+            .ToolOutput(_) => {
+                has_tool_output = true;
+            },
+            .Thinking(_) | .RedactedThinking(_) | .ImageRef(_) | .Fallback(_) | .ServerCompaction(_) => {
+                only_tool_output = false;
+            }
+        }
+    }
+    (out, text_parts, has_tool_use, only_tool_output && has_tool_output)
+}
+
+pub fn export_history_message(
+    store: u64,
+    default_session_id: &str,
+    req: &ExportHistoryRequest
+) -> borg_types::BorgError!ExportedHistoryMessage {
+    has_sel := req.selector.len() > 0;
+    has_seq := req.sequence > 0;
+    has_eid := req.event_id.len() > 0;
+
+    if has_sel && (has_seq || has_eid) {
+        return borg_types::BorgError::about(.Invalid, "export_history_message", "cannot combine `selector` with `sequence` or `event_id`");
+    }
+
+    mut target_sid := if req.session_id.len() > 0 { req.session_id.to_string() } else { default_session_id.to_string() };
+    mut exact_seq: u64 = req.sequence;
+
+    if has_eid {
+        (ev_sid, ev_seq) := h_parse_event_id(req.event_id.bytes());
+        if ev_seq == 0 {
+            return borg_types::BorgError::about(.Invalid, "export_history_message", &f"invalid event_id `{req.event_id}` (expected `<session_id>:<sequence>`)");
+        }
+        if ev_sid.len() > 0 {
+            if (req.session_id.len() > 0) && (req.session_id != ev_sid) {
+                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event_id session `{ev_sid}` conflicts with session_id `{req.session_id}`");
+            }
+            target_sid = ev_sid;
+        }
+        if has_seq && (exact_seq != ev_seq) {
+            return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event_id sequence {ev_seq} conflicts with sequence {exact_seq}");
+        }
+        exact_seq = ev_seq;
+    }
+
+    // Exact lookup by sequence / event_id.
+    if exact_seq > 0 {
+        after := if exact_seq > 1 { exact_seq - 1 } else { 0 };
+        evs := read_event_kinds(store, &target_sid, after, Some((EV_CONTEXT_MESSAGE, EV_CONTEXT_MESSAGE)))?;
+        for i in evs.len() {
+            ev := &evs[i];
+            if ev.seq > exact_seq {
+                break;
+            }
+            if ev.seq != exact_seq {
+                continue;
+            }
+            mut d := Dec::new(&ev.payload);
+            Some(m) := ContextMessage::decode(&mut d) else {
+                return borg_types::BorgError::about(.Protocol, "export_history_message", &f"corrupt context message at {target_sid}:{exact_seq}");
+            };
+            if (m.role != .User) && (m.role != .Assistant) {
+                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} is not a public user or assistant message");
+            }
+            (content, text_parts, _, only_to) := h_extract_public_visible_text(&m);
+            if only_to {
+                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} is a tool output, not a public message");
+            }
+            if text_parts == 0 || content.len() == 0 {
+                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} contains no public visible text");
+            }
+            actor := h_role_actor(m.role);
+            return ExportedHistoryMessage {
+                session_id: target_sid.to_string(),
+                event_id: f"{target_sid}:{ev.seq}",
+                sequence: ev.seq,
+                actor,
+                created_ms: ev.created_ms,
+                text_parts,
+                content
+            };
+        }
+        return borg_types::BorgError::about(.NotFound, "export_history_message", &f"no public user or assistant message at {target_sid}:{exact_seq}");
+    }
+
+    sel := if has_sel { req.selector.to_string() } else { "last_assistant".to_string() };
+    want_assistant := sel == "last_assistant";
+    want_prev_user := sel == "previous_user";
+    want_last_user := sel == "last_user";
+    if !want_assistant && !want_prev_user && !want_last_user {
+        return borg_types::BorgError::about(.Invalid, "export_history_message", &f"unsupported selector `{sel}` (expected `last_assistant`, `previous_user`, or `last_user`)");
+    }
+
+    skip_target: u64 = if want_prev_user { req.offset + 1 } else { req.offset };
+    evs := read_event_kinds(store, &target_sid, 0, Some((EV_CONTEXT_MESSAGE, EV_CONTEXT_MESSAGE)))?;
+    mut matched: u64 = 0;
+    mut idx := evs.len();
+    while idx > 0 {
+        idx -= 1;
+        ev := &evs[idx];
+        mut d := Dec::new(&ev.payload);
+        Some(m) := ContextMessage::decode(&mut d) else {
+            continue;
+        };
+        if want_assistant {
+            if m.role != .Assistant {
+                continue;
+            }
+            (content, text_parts, has_tu, _) := h_extract_public_visible_text(&m);
+            // Skip intermediate tool-call turns (including the current turn invoking this tool) and non-text turns.
+            if has_tu || text_parts == 0 || content.len() == 0 {
+                continue;
+            }
+            if matched == skip_target {
+                return ExportedHistoryMessage {
+                    session_id: target_sid.to_string(),
+                    event_id: f"{target_sid}:{ev.seq}",
+                    sequence: ev.seq,
+                    actor: "assistant".to_string(),
+                    created_ms: ev.created_ms,
+                    text_parts,
+                    content
+                };
+            }
+            matched += 1;
+        } else {
+            if m.role != .User {
+                continue;
+            }
+            (content, text_parts, _, only_to) := h_extract_public_visible_text(&m);
+            if only_to || text_parts == 0 || content.len() == 0 {
+                continue;
+            }
+            if matched == skip_target {
+                return ExportedHistoryMessage {
+                    session_id: target_sid.to_string(),
+                    event_id: f"{target_sid}:{ev.seq}",
+                    sequence: ev.seq,
+                    actor: "user".to_string(),
+                    created_ms: ev.created_ms,
+                    text_parts,
+                    content
+                };
+            }
+            matched += 1;
+        }
+    }
+
+    borg_types::BorgError::about(.NotFound, "export_history_message", &f"no matching public message for selector `{sel}` (offset {req.offset}) in session {target_sid}")
+}

@@ -926,6 +926,7 @@ fn human_tool_name(raw: &[u8]) -> []u8 {
         "read_file" | "read" | "view_file" => { return "Read".bytes().to_vec(); },
         "view" | "view_image" => { return "View".bytes().to_vec(); },
         "write_file" | "write" | "write_to_file" => { return "Write".bytes().to_vec(); },
+        "export_history_message" => { return "Export".bytes().to_vec(); },
         "edit_file" | "edit" | "apply_patch" | "replace_file_content" | "multi_replace_file_content" => { return "Edit".bytes().to_vec(); },
         "delete_file" | "delete" | "remove" => { return "Delete".bytes().to_vec(); },
         "move_file" | "move" | "rename" => { return "Move".bytes().to_vec(); },

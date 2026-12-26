@@ -30,6 +30,8 @@ use tui_app;
 use relay_main;
 use tool_builtins;
 use rt_daemon;
+use ffi_store;
+use rt_context;
 
 struct Tally {
     passed: u64,
@@ -667,6 +669,7 @@ fn main() -> u64 {
     test_acp_image_steer_and_local_images(&mut t, &mock);
     test_subagent_uncapped_returns_and_acp_step_separation(&mut t, &mock);
     test_acp_resume_and_history_tools(&mut t, &mock);
+    test_export_history_message_e2e(&mut t, &mock);
     mc.close(2000);
     check(&mut t, open_fds() == fds_before, f"no leaked descriptors ({open_fds()} vs {fds_before})");
     println(f"daemon_e2e_test: {t.passed} passed, {t.failed} failed");
@@ -3339,5 +3342,158 @@ fn test_acp_resume_and_history_tools(t: &mut Tally, mock: &str) {
     check(t, contains(&log3, b"Borg canonical provider context v2"), "acp_resume_e2e: replayed canonical handoff on fallback");
     d3.shutdown();
 
+    rm_rf(root.bytes());
+}
+
+// End-to-end verification of `export_history_message` (direct + Code Mode):
+//  - Exports >26,490-byte compacted multipart Markdown + non-ASCII assistant reply directly to a workspace file.
+//  - Returns a compact receipt (path, bytes, sha256, sequence, event_id, actor, text_parts) with zero message body leakage.
+//  - Enforces no silent overwrite (`overwrite: false` default refuses and preserves existing file; `overwrite: true` replaces).
+//  - Enforces workspace boundary (escapes denied) and scout read-only policy.
+//  - Supports `previous_user` skipping the current user prompt and stripping synthetic harness wrappers.
+fn test_export_history_message_e2e(t: &mut Tally, mock: &str) {
+    root := f"/tmp/borg-e2e-export-msg-{now()}";
+    ws := f"{root}/ws";
+    data := f"{root}/data";
+    fs::create_dir_all(ws.bytes()).expect("create ws");
+    fs::create_dir_all(data.bytes()).expect("create data");
+
+    cfg0 := daemon_cfg(&root, mock);
+    mut d0 := rt_daemon::Daemon::start(cfg0).expect("daemon0 start");
+    raw := [3u8, 1u8, 4u8, 1u8, 5u8, 9u8, 2u8, 6u8, 5u8, 3u8, 5u8, 8u8, 9u8, 7u8, 9u8, 3u8];
+    _ := d0.create_session(&raw, ws.bytes(), b"export-test", b"anthropic", b"claude-sonnet-5-6").expect("create_session");
+    d0.shutdown();
+
+    // Seed durable context/journal.db directly for this session with:
+    //  1) earlier user prompt (+ synthetic wrappers),
+    //  2) >26.5 KB multipart Markdown + non-ASCII assistant reply (+ hidden Thinking),
+    //  3) compaction checkpoint (so both are compacted out of live context!),
+    //  4) current user request ("export that") + current assistant tool-use turn.
+    sid_str := rt_daemon::uuid_text(&raw);
+    ctx_dir := f"{data}/context";
+    mut c_db := f"{ctx_dir}/journal.db".bytes().to_vec();
+    c_db.push(0);
+    mut c_search := f"{ctx_dir}/search.db".bytes().to_vec();
+    c_search.push(0);
+    mut c_blobs := f"{ctx_dir}/blobs".bytes().to_vec();
+    c_blobs.push(0);
+    mut st_out := ffi_store::PtrOut { val: 0 };
+    rc_open := unsafe { ffi_store::borg_store_open(c_db.cstr(), c_search.cstr(), c_blobs.cstr(), 2, &mut st_out) };
+    cstore := st_out.val;
+    check(t, (rc_open == 0) && (cstore != 0), "export_e2e: open context journal store");
+    mut c_sid := sid_str.bytes().to_vec();
+    c_sid.push(0);
+    mut c_ws := ws.bytes().to_vec();
+    c_ws.push(0);
+    mut cat_out := ffi_store::SizeOut { val: 0 };
+    rc_up := unsafe {
+        ffi_store::borg_store_upsert_session(cstore, c_sid.cstr(), CPtr::null(), "/root".cstr(), c_ws.cstr(), "anthropic".cstr(), "claude-sonnet-5-6".cstr(), &mut cat_out)
+    };
+    check(t, rc_up == ffi_store::BORG_OK, "export_e2e: upsert session in context store");
+
+    mut proj := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", []rt_context::ToolSchema()), 100000);
+    prev_user := "  User spec — λ & 日本語\n\nKeep exact spacing.\n";
+    s_u1 := proj.record(cstore, &sid_str, rt_context::ContextMessage {
+        role: .User,
+        parts: [
+            rt_context::ContextPart::Text("<background-updates>\nignored\n</background-updates>".to_string()),
+            rt_context::ContextPart::Text(prev_user.to_string()),
+            rt_context::ContextPart::Text("<system-reminder>hidden reminder</system-reminder>".to_string())
+        ],
+        seq: 0
+    }).expect("seed u1");
+
+    mut mp1 := "# Long Design Specification — 日本語 🚀\n\nUNIQUE_LONG_BODY_NEEDLE_ALPHA\n\n".to_string();
+    for i in 0..260 {
+        mp1.append(&f"- Item {i}: preserves exact `Markdown`, whitespace, and non-ASCII — café λ naïve\n");
+    }
+    mut mp2 := "## Appendix — Benchmarks\n\n```rust\nfn fast() -> u64 { 42 }\n```\n".to_string();
+    for i in 0..160 {
+        mp2.append(&f"| bench_{i} | 0.{i} ms | ✓ |\n");
+    }
+    mut expected := mp1.bytes().to_text_lossy();
+    expected.append("\n");
+    expected.append(&mp2);
+    check(t, expected.len() > 26490, f"export_e2e: seeded assistant reply > 26,490 bytes ({expected.len()})");
+
+    s_a1 := proj.record(cstore, &sid_str, rt_context::ContextMessage {
+        role: .Assistant,
+        parts: [
+            rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: "HIDDEN_CHAIN_OF_THOUGHT".to_string(), signature: "s".to_string(), encrypted_content: "e".to_string() }),
+            rt_context::ContextPart::Text(mp1.bytes().to_text_lossy()),
+            rt_context::ContextPart::Text(mp2.bytes().to_text_lossy())
+        ],
+        seq: 0
+    }).expect("seed a1");
+    _ := proj.commit_compaction(cstore, &sid_str, "compacted summary", 2, s_a1).expect("compact");
+    _ := proj.record(cstore, &sid_str, rt_context::ContextMessage::text(.User, "please copy your reply to exports/design.md")).expect("seed cur user");
+    _ := proj.record(cstore, &sid_str, rt_context::ContextMessage {
+        role: .Assistant,
+        parts: [rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: "c_exp".to_string(), tool_name: "export_history_message".to_string(), args_json: "{}".to_string() })],
+        seq: 0
+    }).expect("seed cur tu");
+    unsafe { ffi_store::borg_store_close(cstore); }
+
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .Auto;
+    mut d := rt_daemon::Daemon::start(cfg).expect("daemon start");
+    si := d.session_index(&raw).expect("session reloaded");
+
+    // 1. Direct tool call: export default (last_assistant) to nested path `exports/design.md`.
+    req1 := d.request_tool(si, b"export_history_message", b"{\"path\":\"exports/design.md\"}");
+    check(t, req1.ok && !req1.pending, f"export_e2e: default last_assistant export succeeded ({req1.content})");
+    check(t, req1.content.len() < 600, f"export_e2e: receipt is compact ({req1.content.len()} B)");
+    check(t, !contains(req1.content.bytes(), b"UNIQUE_LONG_BODY_NEEDLE_ALPHA"), "export_e2e: receipt does not leak message body into context");
+    check(t, contains(req1.content.bytes(), f"\"sequence\":{s_a1}".bytes()), "export_e2e: receipt reports exact source sequence");
+    check(t, contains(req1.content.bytes(), f"\"bytes\":{expected.len()}".bytes()), "export_e2e: receipt reports exact byte count");
+    check(t, contains(req1.content.bytes(), b"\"text_parts\":2"), "export_e2e: receipt reports multipart count");
+    check(t, contains(req1.content.bytes(), b"\"sha256\":\""), "export_e2e: receipt includes sha256 digest");
+
+    disk1 := fs::read(f"{ws}/exports/design.md".bytes()) ?? []u8();
+    check(t, disk1 == expected.bytes(), "export_e2e: written file matches compacted >26KB multipart Markdown byte-for-byte");
+    check(t, !contains(&disk1, b"HIDDEN_CHAIN_OF_THOUGHT"), "export_e2e: written file never contains thinking");
+
+    // 2. No silent overwrite: default overwrite=false must fail and preserve existing file contents.
+    fs::write(f"{ws}/exports/existing.md".bytes(), b"DO_NOT_CLOBBER").expect("seed existing");
+    req_no_ow := d.request_tool(si, b"export_history_message", b"{\"path\":\"exports/existing.md\"}");
+    check(t, !req_no_ow.ok && contains(req_no_ow.content.bytes(), b"overwrite is false"), f"export_e2e: refuses silent overwrite ({req_no_ow.content})");
+    check(t, (fs::read(f"{ws}/exports/existing.md".bytes()) ?? []u8()) == b"DO_NOT_CLOBBER", "export_e2e: existing file untouched after refused overwrite");
+
+    // 3. Explicit overwrite=true succeeds and reports created=false.
+    req_ow := d.request_tool(si, b"export_history_message", b"{\"path\":\"exports/existing.md\",\"selector\":\"previous_user\",\"overwrite\":true}");
+    check(t, req_ow.ok && contains(req_ow.content.bytes(), b"\"created\":false") && contains(req_ow.content.bytes(), f"\"sequence\":{s_u1}".bytes()),
+        f"export_e2e: explicit overwrite=true + previous_user succeeded ({req_ow.content})");
+    disk_u := fs::read(f"{ws}/exports/existing.md".bytes()) ?? []u8();
+    check(t, disk_u == prev_user.bytes(), "export_e2e: previous_user wrote exact user prompt without synthetic wrappers");
+
+    // 4. Workspace escape under Auto requires approval and does not create the file.
+    req_esc := d.request_tool(si, b"export_history_message", b"{\"path\":\"../escaped.md\"}");
+    check(t, !req_esc.ok && contains(req_esc.content.bytes(), b"escapes the workspace"), f"export_e2e: workspace escape denied under Auto ({req_esc.content})");
+    check(t, !fs::exists(f"{root}/escaped.md".bytes()), "export_e2e: escaped file was not created");
+
+    // 5. Code Mode `borg.export_history_message(...)` works end-to-end by event_id.
+    cm_args := f"{{\"code\":\"r = borg.export_history_message(path='exports/from_cm.md', event_id='{sid_str}:{s_a1}')\\nprint(r['bytes'], r['sequence'], r['actor'])\"}}";
+    (cm_ok, cm_out) := d.dispatch_tool(si, b"runtime_exec", cm_args.bytes());
+    check(t, cm_ok && contains(cm_out.bytes(), f"{expected.len()} {s_a1} assistant".bytes()), f"export_e2e: Code Mode borg.export_history_message succeeded ({cm_out})");
+    check(t, (fs::read(f"{ws}/exports/from_cm.md".bytes()) ?? []u8()) == expected.bytes(), "export_e2e: Code Mode file matches verbatim");
+
+    // 6. Scout read-only subagent is denied export_history_message.
+    (sc_ok, sc_out) := d.dispatch_tool(si, b"scout", b"{\"task_name\":\"ro\",\"message\":\"inspect\"}");
+    check(t, sc_ok, f"export_e2e: spawned scout subagent ({sc_out})");
+    mut scout_si_opt: u64? = None;
+    if Ok(sv) := json::parse(sc_out.bytes()) {
+        sc_sid := rt_daemon::jget_str(&sv, b"session_id");
+        if Some(sc_raw) := rt_daemon::parse_uuid_text(sc_sid.bytes()) {
+            scout_si_opt = d.session_index(&sc_raw);
+        }
+    }
+    check(t, scout_si_opt.is_some(), "export_e2e: located scout session index");
+    if Some(scout_si) := scout_si_opt {
+        req_scout := d.request_tool(scout_si, b"export_history_message", b"{\"path\":\"exports/scout.md\"}");
+        check(t, !req_scout.ok && contains(req_scout.content.bytes(), b"read-only"), f"export_e2e: scout denied export_history_message ({req_scout.content})");
+        check(t, !fs::exists(f"{ws}/exports/scout.md".bytes()), "export_e2e: scout did not create file");
+    }
+
+    d.shutdown();
     rm_rf(root.bytes());
 }

@@ -430,18 +430,39 @@ struct WriteRequest {
     pub create_parent_dirs: bool
 }
 
-struct WriteResult {
+pub struct WriteResult {
     pub path: string,
-    bytes_written: u64,
+    pub bytes_written: u64,
     pub created: bool,
     pub sha256: string,
     pub capture: PreEditCapture
 }
 
+pub fn write_bytes(
+    ctx: &ToolContext,
+    tool: &[u8],
+    path: &str,
+    content: &[u8],
+    overwrite: bool,
+    create_parent_dirs: bool
+) -> ToolError!WriteResult {
+    req := WriteRequest {
+        path: path.to_string(),
+        content: content.to_vec(),
+        overwrite,
+        create_parent_dirs,
+    };
+    write_file_as(ctx, tool, &req)
+}
+
 fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
+    write_file_as(ctx, b"write_file", req)
+}
+
+fn write_file_as(ctx: &ToolContext, tool: &[u8], req: &WriteRequest) -> ToolError!WriteResult {
     abs := resolve(
         ctx,
-        b"write_file",
+        tool,
         tool_registry::ToolEffectClass::LocalWrite,
         req.path.bytes()
     )?;

@@ -831,6 +831,129 @@ fn history_query_and_index(t: &mut Tally, dir: &str) {
     unsafe { ffi_store::borg_store_close(store); }
 }
 
+fn export_history_message_unit(t: &mut Tally, dir: &str) {
+    fs::create_dir_all(dir.bytes()) ?? ();
+    store := open_store(dir);
+    check(t, store != 0, "export_msg: open store");
+    sid_obj := new_session();
+    check(t, upsert(store, &sid_obj, "/root"), "export_msg: upsert session");
+    sid_s := sid_obj.uuid.format();
+    sid := &sid_s;
+
+    mut p := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", []rt_context::ToolSchema()), 100000);
+
+    // 1. Earlier user prompt with exact whitespace, Markdown, non-ASCII, and synthetic harness parts that MUST be excluded.
+    prev_user_verbatim := "  Keep leading spaces & trailing newline\n\n- λ-calculus — 日本語 🚀\n```grl\nfn f() {}\n```\n";
+    s_u1 := p.record(store, sid, rt_context::ContextMessage {
+        role: .User,
+        parts: [
+            rt_context::ContextPart::Text("<background-updates>\njob finished\n</background-updates>".to_string()),
+            rt_context::ContextPart::Text(prev_user_verbatim.to_string()),
+            rt_context::ContextPart::Text("<system-reminder>ultrathink hidden</system-reminder>".to_string()),
+            rt_context::ContextPart::Text("[System notice: Host filesystem is full]".to_string()),
+            rt_context::ContextPart::Text("Live subagent counts — direct children: total=1".to_string()),
+            rt_context::ContextPart::ImageRef(rt_context::ImageRefPart { blob_sha256: "abc123".to_string(), media_type: "image/png".to_string() })
+        ],
+        seq: 0
+    }).expect("u1");
+
+    // 2. Long (>26,490 bytes) multipart Markdown + non-ASCII assistant reply interleaved with Thinking & RedactedThinking.
+    mut part1 := "# Architecture & Design Notes — 日本語 🚀\n\n  Indented line with `λ` and **Markdown**.\n\n".to_string();
+    for i in 0..260 {
+        part1.append(&f"- Section {i}: `emit_ir(x)` preserves exact whitespace & UTF-8 — résumé café naïve\n");
+    }
+    mut part2 := "## Part Two (Multipart Continuation)\n\n```python\ndef check(x):\n    return x * 2  # trailing spaces  \n```\n".to_string();
+    for i in 0..160 {
+        part2.append(&f"| row_{i} | value_λ_{i} | ✓ exact |\n");
+    }
+    mut expected_long := part1.bytes().to_text_lossy();
+    expected_long.append("\n");
+    expected_long.append(&part2);
+    check(t, expected_long.len() > 26490, f"export_msg: test payload exceeds 26,490 bytes (got {expected_long.len()})");
+
+    s_a1 := p.record(store, sid, rt_context::ContextMessage {
+        role: .Assistant,
+        parts: [
+            rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: "SECRET_HIDDEN_THINKING_ONE".to_string(), signature: "sig1".to_string(), encrypted_content: "enc1".to_string() }),
+            rt_context::ContextPart::Text(part1.bytes().to_text_lossy()),
+            rt_context::ContextPart::RedactedThinking("SECRET_REDACTED".to_string()),
+            rt_context::ContextPart::Text(part2.bytes().to_text_lossy())
+        ],
+        seq: 0
+    }).expect("a1");
+
+    // 3. Tool-call assistant message + tool result + compaction (so u1 & a1 are compacted out of live context!).
+    s_tu := p.record(store, sid, rt_context::ContextMessage {
+        role: .Assistant,
+        parts: [
+            rt_context::ContextPart::Text("Calling a tool...".to_string()),
+            rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: "c1".to_string(), tool_name: "read_file".to_string(), args_json: "{\"path\":\"a.txt\"}".to_string() })
+        ],
+        seq: 0
+    }).expect("tu");
+    s_to := p.record(store, sid, rt_context::ContextMessage {
+        role: .ToolResult,
+        parts: [rt_context::ContextPart::ToolOutput(rt_context::ToolOutputPart { call_id: "c1".to_string(), content: "TOOL_SECRET_OUTPUT".to_string(), is_error: false, truncated: false })],
+        seq: 0
+    }).expect("to");
+    _ := p.commit_compaction(store, sid, "COMPACTION_SUMMARY_SECRET", 4, s_to).expect("compact");
+
+    // 4. Synthetic background-only user event (must be skipped by user selectors) + current user request + current tool call.
+    _ := p.record(store, sid, rt_context::ContextMessage::text(.User, "<background-updates>\nbg done\n</background-updates>")).expect("bg");
+    cur_user := "please copy your big reply to design.md";
+    s_u2 := p.record(store, sid, rt_context::ContextMessage::text(.User, cur_user)).expect("u2");
+    _ := p.record(store, sid, rt_context::ContextMessage {
+        role: .Assistant,
+        parts: [rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: "c2".to_string(), tool_name: "export_history_message".to_string(), args_json: "{}".to_string() })],
+        seq: 0
+    }).expect("cur_tu");
+
+    // Test selector=last_assistant (default): recovers compacted 26.5KB multipart reply verbatim, skipping tool-use turns & thinking.
+    r_la := rt_context::export_history_message(store, sid, &rt_context::ExportHistoryRequest::default()).expect("last_assistant");
+    check(t, r_la.sequence == s_a1, "export_msg: last_assistant selects compacted final assistant seq");
+    check(t, r_la.actor == "assistant", "export_msg: last_assistant actor");
+    check(t, r_la.text_parts == 2, "export_msg: last_assistant text_parts == 2");
+    check(t, r_la.content == expected_long, "export_msg: last_assistant preserves >26KB multipart Markdown + UTF-8 verbatim");
+    check(t, r_la.content.bytes().find(b"SECRET_HIDDEN_THINKING").is_none(), "export_msg: excludes hidden thinking");
+    check(t, r_la.content.bytes().find(b"SECRET_REDACTED").is_none(), "export_msg: excludes redacted thinking");
+
+    // Test selector=previous_user: skips current request & synthetic bg-only event, strips synthetic parts, preserves exact whitespace.
+    mut req_pu := rt_context::ExportHistoryRequest::default();
+    req_pu.selector = "previous_user".to_string();
+    r_pu := rt_context::export_history_message(store, sid, &req_pu).expect("previous_user");
+    check(t, r_pu.sequence == s_u1, "export_msg: previous_user skips current request and bg-only event");
+    check(t, r_pu.actor == "user", "export_msg: previous_user actor");
+    check(t, r_pu.content == prev_user_verbatim, "export_msg: previous_user preserves exact whitespace/UTF-8 and strips synthetic wrappers");
+
+    // Test selector=last_user: returns current user request.
+    mut req_lu := rt_context::ExportHistoryRequest::default();
+    req_lu.selector = "last_user".to_string();
+    r_lu := rt_context::export_history_message(store, sid, &req_lu).expect("last_user");
+    check(t, r_lu.sequence == s_u2 && r_lu.content == cur_user, "export_msg: last_user returns latest user message");
+
+    // Test exact sequence & event_id lookup.
+    mut req_eid := rt_context::ExportHistoryRequest::default();
+    req_eid.event_id = f"{sid}:{s_a1}";
+    r_eid := rt_context::export_history_message(store, sid, &req_eid).expect("event_id");
+    check(t, r_eid.sequence == s_a1 && r_eid.content == expected_long, "export_msg: exact event_id lookup works");
+
+    // Test rejecting non-public ToolResult sequence and conflicting selector+sequence.
+    mut req_to := rt_context::ExportHistoryRequest::default();
+    req_to.sequence = s_to;
+    check(t, match rt_context::export_history_message(store, sid, &req_to) { Ok(_) => false, Err(_) => true }, "export_msg: rejects ToolResult event");
+    mut req_bad := rt_context::ExportHistoryRequest::default();
+    req_bad.selector = "last_assistant".to_string();
+    req_bad.sequence = s_a1;
+    check(t, match rt_context::export_history_message(store, sid, &req_bad) { Ok(_) => false, Err(_) => true }, "export_msg: rejects selector+sequence conflict");
+    // Also verify s_tu can be looked up by exact sequence without leaking ToolUse args, while last_assistant skipped it.
+    mut req_tu := rt_context::ExportHistoryRequest::default();
+    req_tu.sequence = s_tu;
+    r_tu := rt_context::export_history_message(store, sid, &req_tu).expect("exact seq on tu");
+    check(t, r_tu.content == "Calling a tool..." && r_tu.content.bytes().find(b"read_file").is_none(), "export_msg: exact seq omits ToolUse payloads");
+
+    unsafe { ffi_store::borg_store_close(store); }
+}
+
 fn main() -> u64 {
     mut t := Tally { passed: 0, failed: 0 };
     mut me: ffi_sys::BorgProcId;
@@ -844,6 +967,7 @@ fn main() -> u64 {
     compaction(&mut t, &f"{dir}/ctx");
     sota_compaction_persistence(&mut t, &f"{dir}/sota");
     history_query_and_index(&mut t, &f"{dir}/hist");
+    export_history_message_unit(&mut t, &f"{dir}/export_msg");
     supervisor(&mut t, &f"{dir}/sup");
     goals_plans(&mut t, &f"{dir}/goal");
     team_bus(&mut t, &f"{dir}/bus");
