@@ -11,6 +11,7 @@ use borg_paths;
 use ffi_sys;
 use ffi_media;
 use tool_registry;
+use dirwalk;
 use regex;
 use grep;
 use net_http;
@@ -601,6 +602,11 @@ fn kind_name(k: fs::Kind) -> string {
 
 // Sorted entries of `path` (recursively, depth-first, to `max_depth` levels when `recursive`),
 // skipping `.git`, at most `limit` of them.
+struct DirWalkAcc {
+    entries: []ListEntry,
+    truncated: bool
+}
+
 fn list_files(
     ctx: &ToolContext,
     path: &[u8],
@@ -619,42 +625,62 @@ fn list_files(
         entries: []ListEntry(),
         truncated: false,
     };
-    mut depth := 1;
+    mut depth: u64 = 1;
     if recursive {
         depth = max_depth.max(1);
     }
-    walk_dir(ctx, &abs, depth, cap, &mut out);
-    out
-}
-
-fn walk_dir(ctx: &ToolContext, dir: &string, depth: u64, cap: u64, out: &mut ListResult) {
-    names := fs::list_dir(dir.bytes()) ?? return;
-    for name in &names {
-        if name == ".git" {
-            continue;
-        }
-        if out.entries.len() >= cap {
-            out.truncated = true;
-            return;
-        }
-        child := dir + "/" + name.to_text_lossy();
-        md := fs::symlink_metadata(child.bytes()) ?? continue;
-        out
-            .entries
-            .push(
-                ListEntry {
-                    path: display_path(ctx, child.bytes()),
-                    kind: kind_name(md.kind()),
-                    size: md.size(),
+    mut opts := dirwalk::default_options();
+    opts.hidden = true;
+    opts.respect_ignore = true;
+    opts.follow_symlinks = false;
+    opts.max_depth = depth;
+    opts.threads = 1;
+    base_prefix := display_path(ctx, abs.bytes());
+    has_prefix := base_prefix.len() > 0 && base_prefix != ".";
+    dirwalk::walk_parallel(
+        abs.bytes(),
+        opts,
+        |_tid: u64| DirWalkAcc { entries: []ListEntry(), truncated: false },
+        |acc: &mut DirWalkAcc, ent: dirwalk::Entry| {
+            if ent.name == b".git" || ent.rel_path.starts_with(b".git/") {
+                return true;
+            }
+            if acc.entries.len() >= cap {
+                acc.truncated = true;
+                return false;
+            }
+            rel_txt := ent.rel_path.to_text_lossy();
+            shown := if has_prefix { f"{base_prefix}/{rel_txt}" } else { rel_txt };
+            kind := if ent.is_symlink {
+                "symlink".to_string()
+            } else if ent.is_dir {
+                "dir".to_string()
+            } else {
+                "file".to_string()
+            };
+            mut sz: u64 = 0;
+            if !ent.is_dir && !ent.is_symlink {
+                if Ok(st) := fs::fstatat_info(ent.dir_fd, ent.name, false) {
+                    sz = st.size;
                 }
-            );
-        if md.is_dir() && (depth > 1) {
-            walk_dir(ctx, &child, depth - 1, cap, out);
-            if out.truncated {
-                return;
+            }
+            acc.entries.push(ListEntry { path: shown, kind, size: sz });
+            true
+        },
+        |_tid: u64, mut acc: DirWalkAcc| {
+            for e in acc.entries {
+                if out.entries.len() >= cap {
+                    out.truncated = true;
+                    break;
+                }
+                out.entries.push(e);
+            }
+            if acc.truncated {
+                out.truncated = true;
             }
         }
-    }
+    );
+    out
 }
 
 // ---------- search_files ----------

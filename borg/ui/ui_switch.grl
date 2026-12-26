@@ -4,25 +4,11 @@ use borg_types;
 use borg_config;
 use borg_paths;
 use fs;
+use fuzzy;
 use ui_edit;
 use ui_sessions;
 use ui_type;
 use ui_window;
-
-$no_alloc fn fold(b: u8) -> u8 {
-    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
-}
-
-// Fold ASCII only, preserving exact UTF-8 matches without copying either field.
-$no_alloc fn contains(text: &[u8], query: &[u8]) -> bool {
-    if query.len() > text.len() { return false; }
-    for i in (text.len() - query.len() + 1) {
-        mut j: u64 = 0;
-        while j < query.len() && fold(text[i + j]) == fold(query[j]) { j += 1; }
-        if j == query.len() { return true; }
-    }
-    false
-}
 
 // Only navigation and opening editors belong here, never draft or review commands.
 $copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell, Team, Goal, Plan, Background, Shells, Watchers, Contrast, Attach, Accounts, OpenFile, Sidebar }
@@ -147,26 +133,89 @@ impl Search {
     }
 
     // Keep the highlighted identity when live summaries reorder the list.
+    // Ranked using Grail's AVX2 `lib/fuzzy` (`gfzf`) engine.
     pub fn refresh(&mut self, app: &ui_sessions::Browser) {
+        self.rank_rows(&app.rows);
+    }
+
+    pub fn rank_rows(&mut self, rows: &[ui_sessions::Row]) {
         self.hits.clear();
-        q := self.query.text();
+        q := self.query.text().trim();
+        mut fopts := fuzzy::default_options();
+        fopts.case_mode = fuzzy::CASE_SMART;
+        pat := fuzzy::compile_pattern(q, fopts);
+
         if self.actions.len() > 0 {
+            if q.len() == 0 {
+                for i in self.actions.len() { self.hits.push(i); }
+                self.cursor = self.cursor.min(self.hits.len().max(1) - 1);
+                return;
+            }
+            mut scores := []i64();
             for i in self.actions.len() {
                 a := self.actions[i];
-                if contains(a.title.bytes(), q) || contains(a.hint.bytes(), q) { self.hits.push(i); }
+                (ok1, sc1) := fuzzy::score_line(a.title.bytes(), &pat);
+                (ok2, sc2) := fuzzy::score_line(a.hint.bytes(), &pat);
+                if ok1 || ok2 {
+                    sc := if ok1 && ok2 { sc1.max(sc2) } else if ok1 { sc1 } else { sc2 };
+                    mut pos := self.hits.len();
+                    while pos > 0 && scores[pos - 1] < sc { pos -= 1; }
+                    self.hits.push(i);
+                    scores.push(sc);
+                    mut k := self.hits.len() - 1;
+                    while k > pos {
+                        self.hits[k] = self.hits[k - 1];
+                        scores[k] = scores[k - 1];
+                        k -= 1;
+                    }
+                    self.hits[pos] = i;
+                    scores[pos] = sc;
+                }
             }
             self.cursor = self.cursor.min(self.hits.len().max(1) - 1);
             return;
         }
+
         self.cursor = 0;
-        for i in app.rows.len() {
-            row := &app.rows[i];
-            if q.len() == 0 || contains(row.title.bytes(), q) || contains(row.cwd.bytes(), q) {
-                if row.id.eq(&self.focus) { self.cursor = self.hits.len(); }
+        if q.len() == 0 {
+            for i in rows.len() {
+                if rows[i].id.eq(&self.focus) { self.cursor = self.hits.len(); }
                 self.hits.push(i);
             }
+            if self.hits.len() > 0 { self.focus = rows[self.hits[self.cursor]].id; }
+            return;
         }
-        if self.hits.len() > 0 { self.focus = app.rows[self.hits[self.cursor]].id; }
+        mut scores := []i64();
+        for i in rows.len() {
+            row := &rows[i];
+            (ok1, sc1) := fuzzy::score_line(row.title.bytes(), &pat);
+            (ok2, sc2) := fuzzy::score_line(row.cwd.bytes(), &pat);
+            if ok1 || ok2 {
+                // Slightly prefer title matches over cwd matches on equal raw scores.
+                s1 := if ok1 { sc1 + 16 } else { i64::MIN };
+                s2 := if ok2 { sc2 } else { i64::MIN };
+                sc := s1.max(s2);
+                mut pos := self.hits.len();
+                while pos > 0 && scores[pos - 1] < sc { pos -= 1; }
+                self.hits.push(i);
+                scores.push(sc);
+                mut k := self.hits.len() - 1;
+                while k > pos {
+                    self.hits[k] = self.hits[k - 1];
+                    scores[k] = scores[k - 1];
+                    k -= 1;
+                }
+                self.hits[pos] = i;
+                scores[pos] = sc;
+            }
+        }
+        for hi in self.hits.len() {
+            if rows[self.hits[hi]].id.eq(&self.focus) {
+                self.cursor = hi;
+                break;
+            }
+        }
+        if self.hits.len() > 0 { self.focus = rows[self.hits[self.cursor]].id; }
     }
 
     pub fn begin(&mut self, app: &ui_sessions::Browser) {

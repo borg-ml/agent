@@ -1,6 +1,8 @@
 module tui_chrome;
 use mem;
 use strings;
+use dirwalk;
+use fuzzy;
 use ffi_sys;
 use fs;
 use tui_term;
@@ -86,31 +88,35 @@ fn has_upper(s: &[u8]) -> bool {
     false
 }
 
-// OG `fuzzy_matches`: every non-space needle character appears in order, case-insensitively.
-// Model ids write a version 5-6 where people say 5.6: either finds the other.
-fn loose(c: u8) -> u8 { if c == b'.' { b'-' } else { lower(c) } }
+// Grail `lib/fuzzy` matcher (`gfzf` engine) with `.` <-> `-` version normalization
+// so model IDs like `5-6` match queries like `5.6` and vice versa.
+fn normalize_dots(src: &[u8]) -> []u8 {
+    mut out := []u8::with_capacity(src.len());
+    for b in src {
+        out.push(if b == b'.' { b'-' } else { b });
+    }
+    out
+}
 
 fn fuzzy_matches(hay: &[u8], needle: &[u8]) -> bool {
-    mut j: u64 = 0;
-    for c in needle {
-        if c == b' ' {
-            continue;
-        }
-        want := loose(c);
-        mut found := false;
-        while j < hay.len() {
-            h := loose(hay[j]);
-            j += 1;
-            if h == want {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return false;
-        }
+    q := needle.trim();
+    if q.len() == 0 { return true; }
+    mut opts := fuzzy::default_options();
+    opts.case_mode = fuzzy::CASE_IGNORE;
+    pat := fuzzy::compile_pattern(q, opts);
+    (ok, _) := fuzzy::score_line(hay, &pat);
+    if ok { return true; }
+    // Fallback with `.` <-> `-` normalization for versioned identifiers (e.g. 5.6 vs 5-6).
+    mut has_dot_or_dash := false;
+    for b in q {
+        if b == b'.' || b == b'-' { has_dot_or_dash = true; break; }
     }
-    true
+    if !has_dot_or_dash { return false; }
+    nq := normalize_dots(q);
+    nh := normalize_dots(hay);
+    npat := fuzzy::compile_pattern(&nq, opts);
+    (nok, _) := fuzzy::score_line(&nh, &npat);
+    nok
 }
 
 // Byte offset of `needle` in `hay` at or after `from`; case-insensitive unless `exact`.
@@ -1033,59 +1039,99 @@ fn base_name(path: &[u8]) -> &[u8] {
 
 const MENTION_SCAN_LIMIT: u64 = 20000;
 
-// Files under `root` for the `@` mention popup, as root-relative paths: breadth first (shallow
-// files first), generated trees skipped, at most MENTION_SCAN_LIMIT entries visited. Ranked
-// basename-prefix, then substring, then fuzzy; at most `max_results`.
+struct MentionCandidate {
+    rel: []u8,
+    tier: u8,
+    score: i64
+}
+
+struct MentionAcc {
+    visited: u64,
+    strong: u64,
+    items: []MentionCandidate
+}
+
+// Files under `root` for the `@` mention popup, walked via Grail's zero-lstat `lib/dirwalk`
+// (`gfd` engine) and ranked with `lib/fuzzy` (`gfzf` engine): basename-prefix, then substring,
+// then fuzzy score; at most `max_results`.
 pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> []PickerOption {
     q := query.trim();
-    mut tiers: [][][]u8 = [][][]u8[[][]u8(), [][]u8(), [][]u8()];
-    mut pending := [][]u8();
-    pending.push(root.to_vec());
-    mut head: u64 = 0;
-    mut visited: u64 = 0;
-    mut strong: u64 = 0;
-    prefix_len := root.len() + 1;
-    while (head < pending.len()) && (visited < MENTION_SCAN_LIMIT) && (strong < max_results) {
-        dir := pending[head].clone();
-        head += 1;
-        entries := fs::read_dir(&dir) ?? continue;
-        for e in &entries {
-            visited += 1;
-            path := e.to_path();
-            name := base_name(&path);
-            if e.is_dir() {
-                if !skipped_dir(name) {
-                    pending.push(path.clone());
+    mut fopts := fuzzy::default_options();
+    fopts.case_mode = fuzzy::CASE_IGNORE;
+    pat := fuzzy::compile_pattern(q, fopts);
+
+    mut wopts := dirwalk::default_options();
+    wopts.hidden = false;
+    wopts.respect_ignore = true;
+    wopts.follow_symlinks = false;
+    wopts.max_depth = 0;
+    wopts.threads = 1;
+
+    mut all := []MentionCandidate();
+    dirwalk::walk_parallel(
+        root,
+        wopts,
+        |_tid: u64| MentionAcc { visited: 0, strong: 0, items: []MentionCandidate() },
+        |acc: &mut MentionAcc, ent: dirwalk::Entry| {
+            acc.visited += 1;
+            if acc.visited > MENTION_SCAN_LIMIT || (q.len() == 0 && acc.strong >= max_results) {
+                return false;
+            }
+            if ent.is_dir {
+                return true;
+            }
+            // Skip known heavy generated trees even if not in .gitignore.
+            mut seg_start: u64 = 0;
+            for k in ent.rel_path.len() {
+                if ent.rel_path[k] == b'/' {
+                    if skipped_dir(&ent.rel_path[seg_start..k]) { return true; }
+                    seg_start = k + 1;
                 }
-                continue;
             }
-            if !e.is_file() || (path.len() <= prefix_len) {
-                continue;
-            }
-            rel := path[prefix_len..path.len()].to_vec();
             if q.len() == 0 {
-                tiers[0].push(rel);
-                strong += 1;
-            } else if starts_with_ci(name, q) {
-                tiers[0].push(rel);
-                strong += 1;
-            } else if contains_ci(&rel, q) {
-                tiers[1].push(rel);
-            } else if fuzzy_matches(&rel, q) {
-                tiers[2].push(rel);
+                acc.items.push(MentionCandidate { rel: ent.rel_path.to_vec(), tier: 0, score: 0 });
+                acc.strong += 1;
+            } else if starts_with_ci(ent.name, q) {
+                (_, sc) := fuzzy::score_line(ent.rel_path, &pat);
+                acc.items.push(MentionCandidate { rel: ent.rel_path.to_vec(), tier: 0, score: sc });
+                acc.strong += 1;
+            } else if contains_ci(ent.rel_path, q) {
+                (_, sc) := fuzzy::score_line(ent.rel_path, &pat);
+                acc.items.push(MentionCandidate { rel: ent.rel_path.to_vec(), tier: 1, score: sc });
+            } else {
+                (ok, sc) := fuzzy::score_line(ent.rel_path, &pat);
+                if ok {
+                    acc.items.push(MentionCandidate { rel: ent.rel_path.to_vec(), tier: 2, score: sc });
+                }
+            }
+            true
+        },
+        |_tid: u64, mut acc: MentionAcc| {
+            for it in acc.items {
+                all.push(it);
             }
         }
-    }
+    );
+
+    // Partial selection sort for top `max_results` by (tier ASC, score DESC).
     mut out := []PickerOption();
-    for t in 3 {
-        for rel in &tiers[t] {
-            if out.len() >= max_results {
-                return out;
+    mut used := []bool[false; all.len()];
+    want := max_results.min(all.len());
+    for _ in want {
+        mut best: u64 = all.len();
+        for i in all.len() {
+            if used[i] { continue; }
+            if best == all.len() ||
+                all[i].tier < all[best].tier ||
+                (all[i].tier == all[best].tier && all[i].score > all[best].score) {
+                best = i;
             }
-            mut label := bytes_of("@");
-            label.append(rel);
-            out.push(PickerOption::new(rel, &label, ""));
         }
+        if best == all.len() { break; }
+        used[best] = true;
+        mut label := bytes_of("@");
+        label.append(&all[best].rel);
+        out.push(PickerOption::new(&all[best].rel, &label, ""));
     }
     out
 }

@@ -196,6 +196,32 @@ case "$cmd" in
     done
     echo "Built $built binaries into $BORG_OUT_DIR"
     ;;
+  gtools)
+    export GRAIL_CACHE_DIR="$GRAIL_CACHE_DIR/gtools"
+    mkdir -p "$GRAIL_CACHE_DIR"
+    rel_flags=()
+    for arg in "$@"; do
+      if [ "$arg" = "--release" ]; then
+        rel_flags+=(--release)
+      fi
+    done
+    gtools_list=(ggrep gfd gjson gfzf gdiff gwc gsd gloc gast gtools)
+    built=0
+    for t in "${gtools_list[@]}"; do
+      src="$GRAIL_HOME/apps/$t/main.grl"
+      if [ ! -f "$src" ]; then
+        continue
+      fi
+      out="$BORG_OUT_DIR/$t"
+      echo "=== BUILD $t (${rel_flags[*]:-dev}) ==="
+      env -u GRAIL_LINKER "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" --module-root "$GRAIL_HOME/lib" -o "$out" "$src"
+      if [ "${#rel_flags[@]}" -gt 0 ] && command -v strip >/dev/null 2>&1; then
+        strip --strip-all "$out"
+      fi
+      built=$((built + 1))
+    done
+    echo "Built $built Grail agent-tools into $BORG_OUT_DIR"
+    ;;
   install)
     ensure_native_dist
     rel_flags=()
@@ -232,6 +258,12 @@ case "$cmd" in
     for b in borg borgd borg-relay borg-capture borg-display; do
       install_atomic "$BORG_OUT_DIR/$b" "$b"
     done
+    if [ "${BORG_SKIP_GTOOLS:-0}" != "1" ] && [ -f "$GRAIL_HOME/apps/ggrep/main.grl" ]; then
+      "$0" gtools "${rel_flags[@]}"
+      for t in ggrep gfd gjson gfzf gdiff gwc gsd gloc gast gtools; do
+        install_atomic "$BORG_OUT_DIR/$t" "$t"
+      done
+    fi
     ln -sf borg "$bindir/borg-tui"
     echo "Installed $bindir/borg-tui -> borg"
     install_gui_desktop() {

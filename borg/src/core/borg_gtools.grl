@@ -1,0 +1,289 @@
+// Managed POSIX PATH shims for the Grail Agent-Tools Ecosystem (`ggrep`, `gfd`, `gjson`, `gfzf`,
+// `gdiff`, `gwc`, `gsd`, `gloc`, plus direct `gast`/`gtools` binaries).
+//
+// At `borgd` startup on POSIX hosts, when sibling or installed `g*` binaries exist and the user
+// has not opted out (`GRAIL_SHIM_OFF=1` or `BORG_GRAIL_SHIMS=0`), Borg atomically materializes
+// strict-allowlist drop-in shims (`rg`, `fd`, `jq`, `fzf`, `diff`, `wc`, `sd`, `tokei`) under
+// `<data_dir>/shims` and prepends `<shims_dir>` (and `<bin_dir>` if needed) to `PATH`.
+// Every shim preserves upstream exit codes and transparently falls back to the real upstream
+// binary on any unsupported flag, piped stdin without path (for `rg`), interactive TTY (for `fzf`),
+// or `GRAIL_SHIM_OFF=1` / `GRAIL_SHIM_OFF_<TOOL>=1`.
+module borg_gtools;
+use borg_paths;
+use env;
+use fs;
+use host;
+
+pub const SHIM_VERSION: &static str = "borg-grail-shim-v1";
+pub const SHIM_COUNT: u64 = 8;
+
+@if target.os != .windows {
+extern "C" lib "c" fn setenv(name: CPtr, value: CPtr, overwrite: i32) -> i32;
+}
+
+pub fn shim_upstream(i: u64) -> &static str {
+    if i == 0 { return "rg"; }
+    if i == 1 { return "fd"; }
+    if i == 2 { return "jq"; }
+    if i == 3 { return "fzf"; }
+    if i == 4 { return "diff"; }
+    if i == 5 { return "wc"; }
+    if i == 6 { return "sd"; }
+    "tokei"
+}
+
+pub fn shim_grail_bin(i: u64) -> &static str {
+    if i == 0 { return "ggrep"; }
+    if i == 1 { return "gfd"; }
+    if i == 2 { return "gjson"; }
+    if i == 3 { return "gfzf"; }
+    if i == 4 { return "gdiff"; }
+    if i == 5 { return "gwc"; }
+    if i == 6 { return "gsd"; }
+    "gloc"
+}
+
+fn shim_env_guard(i: u64) -> &static str {
+    if i == 0 { return "GRAIL_SHIM_OFF_RG"; }
+    if i == 1 { return "GRAIL_SHIM_OFF_FD"; }
+    if i == 2 { return "GRAIL_SHIM_OFF_JQ"; }
+    if i == 3 { return "GRAIL_SHIM_OFF_FZF"; }
+    if i == 4 { return "GRAIL_SHIM_OFF_DIFF"; }
+    if i == 5 { return "GRAIL_SHIM_OFF_WC"; }
+    if i == 6 { return "GRAIL_SHIM_OFF_SD"; }
+    "GRAIL_SHIM_OFF_TOKEI"
+}
+
+fn append_sh_single_quoted(out: &mut []u8, s: &[u8]) {
+    out.push(b'\'');
+    for b in s {
+        if b == b'\'' {
+            out.append(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+}
+
+fn is_exec_file(path: &[u8]) -> bool {
+    if Ok(m) := fs::metadata(path) {
+        return m.is_file() && m.is_executable();
+    }
+    false
+}
+
+fn has_any_gtool(dir: &[u8]) -> bool {
+    if dir.len() == 0 { return false; }
+    for i in SHIM_COUNT {
+        p := fs::join(dir, shim_grail_bin(i).bytes()).to_bytes();
+        if is_exec_file(&p) { return true; }
+    }
+    gast := fs::join(dir, b"gast").to_bytes();
+    is_exec_file(&gast)
+}
+
+/// Locate the directory holding the installed Grail `g*` binaries.
+/// Prefers the directory next to `borgd` (`self_exe`), then `~/.local/bin`, then `~/.grail/bin`.
+pub fn find_bin_dir(self_exe: &[u8]) -> []u8 {
+    if self_exe.len() > 0 {
+        d := borg_paths::dir_of(self_exe);
+        if has_any_gtool(&d) { return d; }
+    }
+    if Some(home) := env::var("HOME") {
+        local_bin := fs::join(home.bytes(), b".local/bin").to_bytes();
+        if has_any_gtool(&local_bin) { return local_bin; }
+        grail_bin := fs::join(home.bytes(), b".grail/bin").to_bytes();
+        if has_any_gtool(&grail_bin) { return grail_bin; }
+    }
+    []u8()
+}
+
+/// Build the strict-allowlist POSIX shim script for tool index `idx` (0..SHIM_COUNT).
+pub fn build_shim_script(idx: u64, shims_dir: &[u8], bin_dir: &[u8]) -> []u8 {
+    up := shim_upstream(idx);
+    gbin := shim_grail_bin(idx);
+    guard := shim_env_guard(idx);
+    tool_path := fs::join(bin_dir, gbin.bytes()).to_bytes();
+
+    mut s := []u8::with_capacity(2560);
+    s.append(b"#!/bin/sh\n# ");
+    s.append(SHIM_VERSION.bytes());
+    s.append(b" (");
+    s.append(up.bytes());
+    s.append(b" -> ");
+    s.append(gbin.bytes());
+    s.append(b")\nSHIM_DIR=");
+    append_sh_single_quoted(&mut s, shims_dir);
+    s.append(b"\nGRAIL_BIN=");
+    append_sh_single_quoted(&mut s, &tool_path);
+    s.append(b"\nUPSTREAM=");
+    append_sh_single_quoted(&mut s, up.bytes());
+    s.append(b"\n\nfallback() {\n  _clean=\"\"\n  _old_ifs=$IFS\n  IFS=:\n  for _d in $PATH; do\n    [ \"$_d\" = \"$SHIM_DIR\" ] && continue\n    if [ -z \"$_clean\" ]; then _clean=\"$_d\"; else _clean=\"$_clean:$_d\"; fi\n  done\n  IFS=$_old_ifs\n  PATH=\"$_clean\" _real=$(command -v \"$UPSTREAM\" 2>/dev/null)\n  if [ -n \"$_real\" ]; then\n    PATH=\"$_clean\" exec \"$_real\" \"$@\"\n  fi\n  printf '%s: upstream binary not found on PATH\\n' \"$UPSTREAM\" >&2\n  exit 127\n}\n\n");
+
+    s.append(b"if [ \"${GRAIL_SHIM_OFF:-0}\" = \"1\" ] || [ \"${");
+    s.append(guard.bytes());
+    s.append(b":-0}\" = \"1\" ] || [ ! -x \"$GRAIL_BIN\" ]; then\n  fallback \"$@\"\nfi\n\n");
+
+    if idx == 0 {
+        // rg -> ggrep (strict allowlist + piped-stdin-without-path fallback)
+        s.append(b"_expect_val=0\n_after_dd=0\n_has_e=0\n_pos=0\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then\n    _pos=$((_pos + 1))\n    continue\n  fi\n  if [ \"$_expect_val\" = \"1\" ]; then\n    _expect_val=0\n    continue\n  fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -F|--fixed-strings|-i|--ignore-case|-s|--case-sensitive|-S|--smart-case|-w|--word-regexp|-v|--invert-match|-n|--line-number|-N|--no-line-number|-c|--count|-l|--files-with-matches|-o|--only-matching|-H|-h|-.|--hidden|--no-ignore|-L|--follow|-a|--text|-q|--quiet|--json|--cache|--sort=path|-V|--version|--help) ;;\n    -e|--regexp) _has_e=1; _expect_val=1 ;;\n    --regexp=*) _has_e=1 ;;\n    -m|--max-count|--max-total|-g|--glob|-t|--type|-j|--threads) _expect_val=1 ;;\n    --max-count=*|--max-total=*|--glob=*|--type=*|--threads=*) ;;\n    -?*) _rest=${_a#-}\n      case \"$_rest\" in\n        *[!FisSwvnNcloHh.Laq]*) fallback \"$@\" ;;\n      esac ;;\n    *) _pos=$((_pos + 1)) ;;\n  esac\ndone\n[ \"$_expect_val\" = \"1\" ] && fallback \"$@\"\n_need_pos=2\n[ \"$_has_e\" = \"1\" ] && _need_pos=1\nif [ ! -t 0 ] && [ \"$_pos\" -lt \"$_need_pos\" ]; then\n  fallback \"$@\"\nfi\n");
+    } else if idx == 1 {
+        // fd -> gfd (strict allowlist)
+        s.append(b"_expect_val=0\n_after_dd=0\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then continue; fi\n  if [ \"$_expect_val\" = \"1\" ]; then _expect_val=0; continue; fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -H|--hidden|-I|--no-ignore|-0|--print0|--tracked|-h|--help|-V|--version) ;;\n    -t|--type|-e|--extension|-d|--max-depth|-j|--threads) _expect_val=1 ;;\n    --type=*|--extension=*|--max-depth=*|--threads=*) ;;\n    -?*) fallback \"$@\" ;;\n  esac\ndone\n[ \"$_expect_val\" = \"1\" ] && fallback \"$@\"\n");
+    } else if idx == 2 {
+        // jq -> gjson (strict flag allowlist + conservative filter-syntax screen)
+        s.append(b"_expect_val=0\n_after_dd=0\n_has_f=0\n_filter=\"\"\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then\n    [ -z \"$_filter\" ] && _filter=\"$_a\"\n    continue\n  fi\n  if [ \"$_expect_val\" = \"1\" ]; then _expect_val=0; continue; fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -c|--compact-output|-r|--raw-output|--raw-output0|-j|--join-output|-a|--ascii-output|-S|--sort-keys|-s|--slurp|-R|--raw-input|-n|--null-input|-e|--exit-status|-M|--monochrome-output|--tab|-h|--help|-V|--version) ;;\n    -f|--from-file) _has_f=1; _expect_val=1 ;;\n    --from-file=*) _has_f=1 ;;\n    --indent|--threads) _expect_val=1 ;;\n    --indent=*|--threads=*) ;;\n    -?*) _rest=${_a#-}\n      case \"$_rest\" in\n        *[!crjaSsRneM]*) fallback \"$@\" ;;\n      esac ;;\n    *) [ -z \"$_filter\" ] && _filter=\"$_a\" ;;\n  esac\ndone\n[ \"$_expect_val\" = \"1\" ] && fallback \"$@\"\n[ \"$_has_f\" = \"1\" ] && fallback \"$@\"\ncase \"$_filter\" in\n  *'$'*|*'@'*|*'..'*|*'def '*|*'reduce '*|*'foreach '*|*'while('*|*'until('*|*'try '*|*'catch'*|*'label '*|*'break '*|*'recurse'*|*'walk('*|*'env'*|*'input'*|*'test('*|*'match('*|*'gsub('*|*'sub('*|*'fromjson'*|*'tojson'*|*'with_entries'*)\n    fallback \"$@\" ;;\nesac\n");
+    } else if idx == 3 {
+        // fzf -> gfzf (non-interactive -f / --filter / --filter=Q ONLY; normalizes --filter=Q)
+        s.append(b"_has_filter=0\n_expect_val=0\n_after_dd=0\n_need_rewrite=0\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then continue; fi\n  if [ \"$_expect_val\" = \"1\" ]; then _expect_val=0; continue; fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -f|--filter) _has_filter=1; _expect_val=1 ;;\n    --filter=*) _has_filter=1; _need_rewrite=1 ;;\n    -i|+i|--exact|--no-sort|--read0|--print0|-h|--help|-V|--version) ;;\n    -?*|+?*) fallback \"$@\" ;;\n  esac\ndone\n[ \"$_has_filter\" = \"1\" ] || fallback \"$@\"\n[ \"$_expect_val\" = \"1\" ] && fallback \"$@\"\nif [ \"$_need_rewrite\" = \"1\" ]; then\n  _first=1\n  for _a in \"$@\"; do\n    if [ \"$_first\" = \"1\" ]; then set --; _first=0; fi\n    case \"$_a\" in\n      --filter=*) set -- \"$@\" --filter \"${_a#--filter=}\" ;;\n      *) set -- \"$@\" \"$_a\" ;;\n    esac\n  done\nfi\n");
+    } else if idx == 4 {
+        // diff -> gdiff (strict allowlist for unified/brief/identical/stat)
+        s.append(b"_can_fast=0\n_expect_val=0\n_after_dd=0\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then continue; fi\n  if [ \"$_expect_val\" = \"1\" ]; then _expect_val=0; continue; fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -u|--unified|-q|--brief|-s|--report-identical-files|--stat) _can_fast=1 ;;\n    -U) _can_fast=1; _expect_val=1 ;;\n    -U*|--unified=*) _can_fast=1 ;;\n    --label) _expect_val=1 ;;\n    --label=*|-V|--version|-h|--help) ;;\n    -?*) fallback \"$@\" ;;\n  esac\ndone\n[ \"$_can_fast\" = \"1\" ] || fallback \"$@\"\n[ \"$_expect_val\" = \"1\" ] && fallback \"$@\"\n");
+    } else if idx == 5 {
+        // wc -> gwc (strict allowlist)
+        s.append(b"_after_dd=0\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then continue; fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -l|-w|-c|-m|-L|--lines|--words|--bytes|--chars|--max-line-length|-h|--help|-V|--version) ;;\n    -?*) _rest=${_a#-}\n      case \"$_rest\" in\n        *[!lwcLm]*) fallback \"$@\" ;;\n      esac ;;\n  esac\ndone\n");
+    } else if idx == 6 {
+        // sd -> gsd (strict allowlist)
+        s.append(b"_expect_val=0\n_after_dd=0\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then continue; fi\n  if [ \"$_expect_val\" = \"1\" ]; then _expect_val=0; continue; fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -p|--preview|-i|--in-place|-F|--fixed-strings|-h|--help|-V|--version) ;;\n    -f|--flags|-n|--max-replacements|-j|--threads) _expect_val=1 ;;\n    --max-replacements=*|--threads=*) ;;\n    -?*) fallback \"$@\" ;;\n  esac\ndone\n[ \"$_expect_val\" = \"1\" ] && fallback \"$@\"\n");
+    } else {
+        // tokei -> gloc (strict allowlist)
+        s.append(b"_expect_val=0\n_after_dd=0\nfor _a in \"$@\"; do\n  if [ \"$_after_dd\" = \"1\" ]; then continue; fi\n  if [ \"$_expect_val\" = \"1\" ]; then _expect_val=0; continue; fi\n  case \"$_a\" in\n    --) _after_dd=1 ;;\n    -H|--hidden|-I|--no-ignore|-f|--files|--json|--tracked|-h|--help|-V|--version) ;;\n    -s|--sort|-t|--type|-j|--threads) _expect_val=1 ;;\n    --sort=*|--type=*|--threads=*) ;;\n    -?*) fallback \"$@\" ;;\n  esac\ndone\n[ \"$_expect_val\" = \"1\" ] && fallback \"$@\"\n");
+    }
+
+    s.append(b"exec \"$GRAIL_BIN\" \"$@\"\n");
+    s
+}
+
+fn write_exec_atomic(path: &[u8], content: &[u8]) -> bool {
+    mut tmp := path.to_vec();
+    tmp.append(b".tmp.");
+    tmp.append(f"{host::now_ns()}".bytes());
+    if Err(_) := fs::write(&tmp, content) {
+        return false;
+    }
+    if host::chmod(&tmp, 493) != 0 {
+        fs::remove_file(&tmp).ignore();
+        return false;
+    }
+    if Err(_) := fs::rename(&tmp, path) {
+        fs::remove_file(&tmp).ignore();
+        return false;
+    }
+    true
+}
+
+/// Atomically materialize all 8 drop-in shims into `shims_dir` pointing at `bin_dir`.
+/// Uses a version+bindir stamp file so unchanged startups do zero disk writes.
+pub fn install_shims(shims_dir: &[u8], bin_dir: &[u8]) -> bool {
+    if shims_dir.len() == 0 || bin_dir.len() == 0 { return false; }
+    mut want_stamp := []u8();
+    want_stamp.append(SHIM_VERSION.bytes());
+    want_stamp.push(b'|');
+    want_stamp.append(bin_dir);
+    want_stamp.push(b'\n');
+
+    stamp_path := fs::join(shims_dir, b".borg-shims-stamp").to_bytes();
+    rg_path := fs::join(shims_dir, b"rg").to_bytes();
+    if Ok(cur) := fs::read(&stamp_path) {
+        if cur == want_stamp && is_exec_file(&rg_path) {
+            return true;
+        }
+    }
+
+    if Err(_) := fs::create_dir_all(shims_dir) {
+        return false;
+    }
+    mut any_ok := false;
+    for i in SHIM_COUNT {
+        gbin := fs::join(bin_dir, shim_grail_bin(i).bytes()).to_bytes();
+        if !is_exec_file(&gbin) { continue; }
+        sp := fs::join(shims_dir, shim_upstream(i).bytes()).to_bytes();
+        script := build_shim_script(i, shims_dir, bin_dir);
+        if write_exec_atomic(&sp, &script) {
+            any_ok = true;
+        }
+    }
+    if any_ok {
+        fs::write(&stamp_path, &want_stamp).ignore();
+    }
+    any_ok
+}
+
+fn path_contains_dir(path_env: &[u8], dir: &[u8]) -> bool {
+    if dir.len() == 0 { return true; }
+    mut start: u64 = 0;
+    n := path_env.len();
+    while start <= n {
+        mut end := start;
+        while end < n && path_env[end] != b':' { end += 1; }
+        if &path_env[start..end] == dir { return true; }
+        if end >= n { break; }
+        start = end + 1;
+    }
+    false
+}
+
+fn cstr_bytes(s: &[u8]) -> []u8 {
+    mut out := []u8::with_capacity(s.len() + 1);
+    out.append(s);
+    out.push(0u8);
+    out
+}
+
+/// Ensure Borg-managed Grail shims are installed and prepended to `PATH` for child processes.
+/// Returns the active shims directory (or empty if skipped/unavailable).
+pub fn ensure_shims_on_path(self_exe: &[u8], data_dir: &[u8]) -> []u8 {
+    @if target.os == .windows {
+        _ := self_exe; _ := data_dir;
+        return []u8();
+    }
+    @if target.os != .windows {
+        if Some(v) := env::var("GRAIL_SHIM_OFF") {
+            if v == "1" { return []u8(); }
+        }
+        if Some(v) := env::var("BORG_GRAIL_SHIMS") {
+            if v == "0" || v == "false" || v == "off" { return []u8(); }
+        }
+        bin_dir := find_bin_dir(self_exe);
+        if bin_dir.len() == 0 { return []u8(); }
+        base := if data_dir.len() > 0 { data_dir.to_vec() } else { borg_paths::data_dir() };
+        if base.len() == 0 { return []u8(); }
+        shims_dir := fs::join(&base, b"shims").to_bytes();
+        if !install_shims(&shims_dir, &bin_dir) { return []u8(); }
+
+        cur_path := match env::var("PATH") {
+            Some(v) => v.bytes().to_vec(),
+            None => b"/usr/local/bin:/usr/bin:/bin".to_vec()
+        };
+        mut next_path := []u8::with_capacity(shims_dir.len() + bin_dir.len() + cur_path.len() + 4);
+        // Always ensure shims_dir is first on PATH (skip duplicate if already present later).
+        next_path.append(&shims_dir);
+        if !path_contains_dir(&cur_path, &bin_dir) && bin_dir != shims_dir {
+            next_path.push(b':');
+            next_path.append(&bin_dir);
+        }
+        mut start: u64 = 0;
+        n := cur_path.len();
+        while start <= n {
+            mut end := start;
+            while end < n && cur_path[end] != b':' { end += 1; }
+            seg := &cur_path[start..end];
+            if seg.len() > 0 && seg != &shims_dir[..] {
+                next_path.push(b':');
+                next_path.append(seg);
+            }
+            if end >= n { break; }
+            start = end + 1;
+        }
+        k_path := cstr_bytes(b"PATH");
+        v_path := cstr_bytes(&next_path);
+        k_dir := cstr_bytes(b"BORG_GRAIL_SHIMS_DIR");
+        v_dir := cstr_bytes(&shims_dir);
+        unsafe {
+            _ := setenv(k_path.cptr(), v_path.cptr(), 1);
+            _ := setenv(k_dir.cptr(), v_dir.cptr(), 1);
+        }
+        return shims_dir;
+    }
+}

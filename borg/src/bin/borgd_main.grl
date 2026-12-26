@@ -7,6 +7,7 @@ module borgd_main;
 use strings;
 use env;
 use fs;
+use borg_gtools;
 use borg_paths;
 use json;
 use process;
@@ -315,6 +316,7 @@ fn start(given: Cli, raw_argv: &[string]) -> u64 {
         cli.cfg.auto_update_borg = installed_borg_beside(cli.cfg.self_update_path.bytes());
     }
     cli.cfg.defer_boot_work = true;
+    _ := borg_gtools::ensure_shims_on_path(resolve_self_exe(raw_argv).bytes(), cli.cfg.data_dir.bytes());
     raise_fd_limit();
     sigfd := install_signals();
     dr := rt_daemon::Daemon::start(cli.cfg);

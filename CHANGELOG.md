@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.30.3)
 
+## Unreleased (since 0.30.3)
+
+- Integrated the full Grail Agent-Tools ecosystem (`9379096865`) into Borg so agents automatically get Grail-speed drop-in tools and search bars:
+  - Upgraded `borg/.grail-toolchain` to `9379096865dc` (bringing `lib/fuzzy`, `lib/diff`, `lib/json_stream`, `lib/loc`, `lib/outline`, and the 10 zero-libc `apps/g*` tools).
+  - Added `./borg/tools/build.sh gtools` (`just gtools`) and bundled all 10 zero-libc Grail Agent-Tools (`ggrep`, `gfd`, `gjson`, `gfzf`, `gdiff`, `gwc`, `gsd`, `gloc`, `gast`, `gtools`) in `just install` and Linux release builds.
+  - Added `borg_gtools` (`borg/src/core/borg_gtools.grl`): on POSIX `borgd` startup, atomically materializes strict-allowlist drop-in shims (`rg`→`ggrep`, `fd`→`gfd`, `jq`→`gjson`, `fzf --filter`→`gfzf`, `diff -u`→`gdiff`, `wc`→`gwc`, `sd`→`gsd`, `tokei`→`gloc`) into `<data_dir>/shims` and prepends `<shims_dir>` to `PATH` (respecting `GRAIL_SHIM_OFF=1` / `GRAIL_SHIM_OFF_<TOOL>=1` / `BORG_GRAIL_SHIMS=0`, with automatic upstream fallback on any unsupported flag, piped stdin without path for `rg`, interactive `fzf`, or complex `jq` filters).
+  - Upgraded in-process Borg tools & search bars: `list_files` and TUI `@`-file search now use `lib/dirwalk` (zero-lstat `openat`/`getdents64`), `synthesize_unified_diff` now uses `lib/diff` (AVX2 Myers + Patience LIS), and TUI pickers + `borg-ui` session/command search (`ui_switch`) now use `lib/fuzzy` (`gfzf` AVX2 ranked fuzzy matching).
+
 ## 0.30.3 (2026-12-26)
 
 - Added a toggleable t3-code-style left sidebar (`ui_sidebar`) to `borg-ui`: toggleable in Settings (`Appearance -> Left sidebar`), via `Ctrl+\` / `Ctrl+Shift+B`, or from the Command Palette (persisted as `ui_sidebar` in `borg.toml`), featuring workspace-grouped collapsible folders with per-folder `+` thread creation, live running/approval/attention/unread indicators, relative timestamps, quick search & collapse controls, and a bottom compact quota + Settings footer.

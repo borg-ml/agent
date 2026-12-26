@@ -18,6 +18,7 @@ use ui_accounts;
 use ui_file;
 use ui_sheet;
 use ui_sidebar;
+use ui_switch;
 use fs;
 
 fn assert_true(cond: bool, msg: &str) {
@@ -502,6 +503,7 @@ fn main() {
     test_gpt_thinking_preview_and_markdown_norm();
     test_subscription_compact_limits_all_providers();
     test_sidebar_grouping_collapse_and_responsive_width();
+    test_ui_switch_fuzzy_ranking();
     println("ui_regressions_test: all passed");
 }
 
@@ -1032,4 +1034,53 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
 
     println("  ok test_sidebar_grouping_collapse_and_responsive_width");
 }
+
+fn test_ui_switch_fuzzy_ranking() {
+    // Command palette fuzzy matching via lib/fuzzy (gfzf)
+    mut s := ui_switch::new();
+    keys := ui_switch::bindings();
+    s.palette(true, false, true, keys);
+    _ := s.query.insert(b"tglsb");
+    empty_rows := []ui_sessions::Row();
+    s.rank_rows(&empty_rows);
+    assert_true(s.hits.len() >= 1 && s.actions[s.hits[0]].action == ui_switch::Action::Sidebar, "fuzzy palette query 'tglsb' ranks Toggle left sidebar first");
+
+    // Session finder ranked fuzzy matching across title + cwd
+    mut s2 := ui_switch::new();
+    s2.open = true;
+    r0 := ui_sessions::Row {
+        id: borg_types::Uuid { bytes: [1; 16] },
+        title: "Unrelated weather notes".to_string(),
+        cwd: "/home/shulgin/notes".to_string(),
+        model: "gemini-4-neon".to_string(),
+        ..
+    };
+    r1 := ui_sessions::Row {
+        id: borg_types::Uuid { bytes: [2; 16] },
+        title: "Fix sidebar layout".to_string(),
+        cwd: "/home/shulgin/agent".to_string(),
+        model: "gemini-4-neon".to_string(),
+        ..
+    };
+    r2 := ui_sessions::Row {
+        id: borg_types::Uuid { bytes: [3; 16] },
+        title: "Grail IR pass".to_string(),
+        cwd: "/home/shulgin/grail".to_string(),
+        model: "gemini-4-neon".to_string(),
+        ..
+    };
+    rows := []ui_sessions::Row[r0, r1, r2];
+    _ := s2.query.insert(b"sblay");
+    s2.rank_rows(&rows);
+    assert_true(s2.hits.len() == 1 && s2.hits[0] == 1, "fuzzy session query 'sblay' matches 'Fix sidebar layout'");
+
+    mut s3 := ui_switch::new();
+    s3.open = true;
+    _ := s3.query.insert(b"grail ir");
+    s3.rank_rows(&rows);
+    assert_true(s3.hits.len() >= 1 && s3.hits[0] == 2, "multi-term fuzzy query 'grail ir' ranks 'Grail IR pass' first");
+
+    println("  ok test_ui_switch_fuzzy_ranking");
+}
+
 

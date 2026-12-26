@@ -4,6 +4,10 @@ set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 bins:
     ./borg/tools/build.sh bins --release
 
+# Build all 10 Grail Agent-Tools release binaries (`ggrep`, `gfd`, `gjson`, `gfzf`, `gdiff`, `gwc`, `gsd`, `gloc`, `gast`, `gtools`).
+gtools:
+    ./borg/tools/build.sh gtools --release
+
 # Build debug binaries.
 bins-dev:
     ./borg/tools/build.sh bins

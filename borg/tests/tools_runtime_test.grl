@@ -11,6 +11,7 @@ use sha256;
 use ffi_sys;
 use ffi_media;
 use tool_registry;
+use borg_gtools;
 use tool_builtins;
 use tool_regex;
 use tool_codemode;
@@ -769,6 +770,70 @@ fn shell_argv_tests(t: &mut Tally) {
     check(t, (u_sh.len() == 3) && (u_sh[0] == "/bin/sh"), "shell_argv_for_os: Unix /bin/sh mode");
 }
 
+
+fn gtools_shim_tests(t: &mut Tally, root: &str) {
+    @if target.os == .windows {
+        _ := t; _ := root;
+        return;
+    }
+    @if target.os != .windows {
+        gbin := f"{root}/gbin";
+        upbin := f"{root}/upbin";
+        shims := f"{root}/shims";
+        fs::create_dir_all(gbin.bytes()).expect("mkdir gbin");
+        fs::create_dir_all(upbin.bytes()).expect("mkdir upbin");
+
+        // Stub Grail binaries emit "GRAIL:<tool>:<args>" and stub upstream binaries emit "UPSTREAM:<tool>:<args>".
+        for i in borg_gtools::SHIM_COUNT {
+            gb := borg_gtools::shim_grail_bin(i);
+            up := borg_gtools::shim_upstream(i);
+            gp := f"{gbin}/{gb}";
+            upp := f"{upbin}/{up}";
+            gscript := f"#!/bin/sh\nprintf 'GRAIL:{gb}:%s\\n' \"$*\"\n";
+            uscript := f"#!/bin/sh\nprintf 'UPSTREAM:{up}:%s\\n' \"$*\"\n";
+            fs::write(gp.bytes(), gscript.bytes()).expect("write gbin stub");
+            fs::write(upp.bytes(), uscript.bytes()).expect("write upbin stub");
+            _ := host::chmod(gp.bytes(), 493);
+            _ := host::chmod(upp.bytes(), 493);
+        }
+
+        ok1 := borg_gtools::install_shims(shims.bytes(), gbin.bytes());
+        check(t, ok1, "borg_gtools: install_shims creates all 8 shims");
+        ok2 := borg_gtools::install_shims(shims.bytes(), gbin.bytes());
+        check(t, ok2, "borg_gtools: repeated install_shims hits stamp fast path");
+
+        run_shim := |cmd: &str| -> string {
+            full := f"export PATH='{shims}:{upbin}:/usr/bin:/bin'; {cmd}";
+            argv := [][]u8[b"/bin/sh".to_vec(), b"-c".to_vec(), full.bytes().to_vec()];
+            match process::run(&argv) {
+                Ok(out) => out.stdout.trim().to_text_lossy(),
+                Err(_) => "ERR".to_string()
+            }
+        };
+
+        // Accelerated paths (strict allowlist matched)
+        check(t, run_shim("rg -ni foo bar.txt") == "GRAIL:ggrep:-ni foo bar.txt", "gtools rg: supported bundled flags hit ggrep");
+        check(t, run_shim("fd -e grl sidebar src") == "GRAIL:gfd:-e grl sidebar src", "gtools fd: supported flags hit gfd");
+        check(t, run_shim("jq -r '.a.b' file.json") == "GRAIL:gjson:-r .a.b file.json", "gtools jq: supported filter hits gjson");
+        check(t, run_shim("fzf --filter=uisb") == "GRAIL:gfzf:--filter uisb", "gtools fzf: --filter=Q normalizes and hits gfzf");
+        check(t, run_shim("diff -u a.txt b.txt") == "GRAIL:gdiff:-u a.txt b.txt", "gtools diff: -u hits gdiff");
+        check(t, run_shim("wc -lwc a.txt") == "GRAIL:gwc:-lwc a.txt", "gtools wc: bundled -lwc hits gwc");
+        check(t, run_shim("sd -F old new a.txt") == "GRAIL:gsd:-F old new a.txt", "gtools sd: -F hits gsd");
+        check(t, run_shim("tokei --json src") == "GRAIL:gloc:--json src", "gtools tokei: --json hits gloc");
+
+        // Transparent upstream fallbacks (unsupported flags, piped stdin without path, interactive fzf, complex jq, opt-out env)
+        check(t, run_shim("rg -C 1 foo bar.txt") == "UPSTREAM:rg:-C 1 foo bar.txt", "gtools rg: -C context flag falls back to upstream rg");
+        check(t, run_shim("printf 'alpha\\nbeta\\n' | rg beta") == "UPSTREAM:rg:beta", "gtools rg: piped stdin without path falls back to upstream rg");
+        check(t, run_shim("rg --files src") == "UPSTREAM:rg:--files src", "gtools rg: --files falls back to upstream rg");
+        check(t, run_shim("fd -E '*.bak' foo src") == "UPSTREAM:fd:-E *.bak foo src", "gtools fd: -E exclude falls back to upstream fd");
+        check(t, run_shim("jq 'reduce .[] as $x (0; . + $x)' a.json") == "UPSTREAM:jq:reduce .[] as $x (0; . + $x) a.json", "gtools jq: complex filter falls back to upstream jq");
+        check(t, run_shim("fzf") == "UPSTREAM:fzf:", "gtools fzf: interactive invocation falls back to upstream fzf");
+        check(t, run_shim("diff -r dir1 dir2") == "UPSTREAM:diff:-r dir1 dir2", "gtools diff: -r falls back to upstream diff");
+        check(t, run_shim("GRAIL_SHIM_OFF=1 rg -n foo bar.txt") == "UPSTREAM:rg:-n foo bar.txt", "gtools: GRAIL_SHIM_OFF=1 bypasses shims");
+        check(t, run_shim("GRAIL_SHIM_OFF_RG=1 rg -n foo bar.txt") == "UPSTREAM:rg:-n foo bar.txt", "gtools: GRAIL_SHIM_OFF_RG=1 bypasses rg shim only");
+    }
+}
+
 fn main() {
     mut t := Tally { pass: 0, fail: 0 };
     dir := scratch();
@@ -785,6 +850,7 @@ fn main() {
     codemode_tests(&mut t, &ctx, &ws);
     runtime_exec_tests(&mut t, &ctx, &ws);
     shell_argv_tests(&mut t);
+    gtools_shim_tests(&mut t, &dir);
     fs::remove_dir_all(dir.bytes()) ?? ();
     println(f"tools_runtime_test: {t.pass} passed, {t.fail} failed");
     if t.fail != 0 {
