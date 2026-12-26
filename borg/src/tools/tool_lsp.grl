@@ -21,7 +21,7 @@ const MAX_REPORT_BYTES: u64 = 32 * 1024;
 const MAX_REPORT_SAMPLES: u64 = 12;
 const MAX_REPORT_SERVERS: u64 = 16;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-const CLIENT_VERSION: string = "0.30.2";
+const CLIENT_VERSION: string = "0.30.3";
 
 pub struct LspError {
     pub message: string

@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.2)
+## Unreleased (since 0.30.3)
+
+## 0.30.3 (2026-12-26)
 
 - Added a toggleable t3-code-style left sidebar (`ui_sidebar`) to `borg-ui`: toggleable in Settings (`Appearance -> Left sidebar`), via `Ctrl+\` / `Ctrl+Shift+B`, or from the Command Palette (persisted as `ui_sidebar` in `borg.toml`), featuring workspace-grouped collapsible folders with per-folder `+` thread creation, live running/approval/attention/unread indicators, relative timestamps, quick search & collapse controls, and a bottom compact quota + Settings footer.
 - Added a consistent compact 5-hour & weekly subscription quota readout (`5h XX% · wk YY%`, clickable to open Accounts) to `borg-ui`'s footer strip across all subscription providers (`claude`, `openai`/`codex`, `google`/`gemini` + Antigravity Claude/GPT buckets, `opencode-go`, `muse`), with automatic background quota refresh on connect, after turns, and periodically.
