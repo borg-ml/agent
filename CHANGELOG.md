@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.0)
+## Unreleased (since 0.30.1)
+
+## 0.30.1 (2026-12-26)
 
 - Fixed Antigravity (`agy acp`) accidentally arming its native `/goal` stop hook (and re-injecting stale canonical replay prompts after compaction) whenever `/goal` or another built-in slash command appeared inside a prompt or serialized tool result: `prov_acp::defang_slash_commands` now neutralizes unintended slash-command tokens in `acp_dispatch_prompt` while leaving filesystem paths and Borg's own `/compact` intact.
 - Fixed `borg-ui` Copy button & Wayland clipboard: clicking `Copy` on a `borg` turn header now copies the turn's assistant prose instead of a leading Thinking/Tool block (`copy_message_text`), and updated pinned `grail-ui` (`6eb8fdb`) to fix same-window Wayland self-paste deadlock, >64 KiB clipboard writes, `text/plain` MIME offering, and `ptr_enter` serial clobbering.
