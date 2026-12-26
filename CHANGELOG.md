@@ -5,8 +5,6 @@ Git comparison.
 
 ## Unreleased (since 0.30.3)
 
-## Unreleased (since 0.30.3)
-
 - Integrated the full Grail Agent-Tools ecosystem (`9379096865`) into Borg so agents automatically get Grail-speed drop-in tools and search bars:
   - Upgraded `borg/.grail-toolchain` to `9379096865dc` (bringing `lib/fuzzy`, `lib/diff`, `lib/json_stream`, `lib/loc`, `lib/outline`, and the 10 zero-libc `apps/g*` tools).
   - Added `./borg/tools/build.sh gtools` (`just gtools`) and bundled all 10 zero-libc Grail Agent-Tools (`ggrep`, `gfd`, `gjson`, `gfzf`, `gdiff`, `gwc`, `gsd`, `gloc`, `gast`, `gtools`) in `just install` and Linux release builds.
