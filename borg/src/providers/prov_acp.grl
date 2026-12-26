@@ -258,6 +258,7 @@ pub struct AcpClient {
     pub resume_support: bool,
     pub load_session_support: bool,
     pub supports_compact: bool,
+    pub available_commands: []string,
     pending_resume_id: string,
     // `agentInfo.name` from `initialize` ("Antigravity ACP Server" for `agy`).
     pub agent_name: string,
@@ -365,6 +366,7 @@ impl AcpClient {
             resume_support: false,
             load_session_support: false,
             supports_compact: false,
+            available_commands: []string(),
             pending_resume_id: "".to_string(),
             agent_name: "".to_string(),
             context_size: 0,
@@ -1062,10 +1064,15 @@ impl AcpClient {
             },
             "available_commands_update" => {
                 if Some(list) := update.get("availableCommands") {
+                    self.available_commands.clear();
                     for i in list.len() {
                         if Some(cmd) := list.at(i) {
-                            if prov_types::text_of(cmd, "name") == "compact" {
-                                self.supports_compact = true;
+                            nm := prov_types::text_of(cmd, "name");
+                            if nm.len() > 0 {
+                                if nm == "compact" {
+                                    self.supports_compact = true;
+                                }
+                                self.available_commands.push(nm);
                             }
                         }
                     }
@@ -1390,4 +1397,92 @@ pub fn call_rpc_timeout_ms(name: &[u8], arguments: &json::Value) -> u64 {
         return MCP_LONG_RPC_TIMEOUT_MS + MCP_RPC_GRACE_MS;
     }
     MCP_DEFAULT_RPC_TIMEOUT_MS
+}
+
+fn is_slash_path_prev(b: u8) -> bool {
+    ((b >= b'a') && (b <= b'z'))
+        || ((b >= b'A') && (b <= b'Z'))
+        || ((b >= b'0') && (b <= b'9'))
+        || (b == b'_') || (b == b'.') || (b == b'-') || (b == b'/')
+}
+
+fn is_slash_cmd_char(b: u8) -> bool {
+    ((b >= b'a') && (b <= b'z'))
+        || ((b >= b'A') && (b <= b'Z'))
+        || ((b >= b'0') && (b <= b'9'))
+        || (b == b'_') || (b == b'-')
+}
+
+fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in a.len() {
+        mut ca := a[i];
+        mut cb := b[i];
+        if (ca >= b'A') && (ca <= b'Z') { ca += 32; }
+        if (cb >= b'A') && (cb <= b'Z') { cb += 32; }
+        if ca != cb { return false; }
+    }
+    true
+}
+
+fn matches_slash_cmd_at(text: &[u8], start: u64, name: &[u8]) -> bool {
+    n := name.len();
+    if (n == 0) || (start + n > text.len()) { return false; }
+    if !eq_ascii_ci(text[start..start + n], name) { return false; }
+    if (start + n < text.len()) && is_slash_cmd_char(text[start + n]) { return false; }
+    true
+}
+
+// Neutralizes Antigravity ACP slash-command tokens (such as `/goal`, `/compact`, `/swarm`,
+// `/plan`, etc.) inside normal prompts and canonical context replays by inserting U+2060
+// (WORD JOINER) right after `/`, so `agy acp` cannot accidentally arm its native `/goal`
+// stop hook from prose or serialized tool output while paths like `docs/goal.md` stay intact.
+pub fn defang_slash_commands(text: &[u8], advertised: &[string]) -> string {
+    builtins := []&static str[
+        "goal", "compact", "schedule", "browser", "plan",
+        "grill-me", "teamwork", "learn", "boost", "swarm"
+    ];
+    mut out := []u8();
+    mut last: u64 = 0;
+    mut i: u64 = 0;
+    while i < text.len() {
+        if text[i] == b'/' {
+            json_ws := (i >= 2) && (text[i - 2] == b'\\')
+                && ((text[i - 1] == b'n') || (text[i - 1] == b'r') || (text[i - 1] == b't'));
+            prev_ok := (i == 0) || !is_slash_path_prev(text[i - 1]) || json_ws;
+            if prev_ok {
+                mut hit := false;
+                for name in &builtins {
+                    if matches_slash_cmd_at(text, i + 1, name.bytes()) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if !hit {
+                    for name in advertised {
+                        if matches_slash_cmd_at(text, i + 1, name.bytes()) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if hit {
+                    if out.len() == 0 {
+                        out = []u8::with_capacity(text.len() + 16);
+                    }
+                    out.append(text[last..i + 1]);
+                    out.push(0xe2);
+                    out.push(0x81);
+                    out.push(0xa0);
+                    last = i + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return text.to_text_lossy();
+    }
+    out.append(text[last..text.len()]);
+    out.to_text_lossy()
 }

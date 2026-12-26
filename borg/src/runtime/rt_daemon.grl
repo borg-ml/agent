@@ -20394,6 +20394,9 @@ impl Daemon {
         } else {
             base_text
         };
+        if self.is_agy_acp(si) {
+            prompt_text = prov_acp::defang_slash_commands(prompt_text.bytes(), &proc.client.available_commands);
+        }
         parts := acp_image_parts(&self.sessions[si].turn.acp_pending_images, proc.client.image_support, &mut prompt_text);
         added_media := acp_parts_media_bytes(&parts);
         use_steer := self.sessions[si].turn.acp_pending_steer && !fresh_acp;

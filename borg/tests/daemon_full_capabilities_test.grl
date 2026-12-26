@@ -2131,6 +2131,9 @@ fn test_subagent_routing_and_acp_mcp_enrichment(t: &mut Tally, mock: &str) {
     empty_args := json::Value::Object([]json::Member());
     long_args := json::Value::Object([]json::Member[json::Member { key: "timeout_ms".to_string(), value: json::Value::Int(660000) }]);
     over_args := json::Value::Object([]json::Member[json::Member { key: "timeout_ms".to_string(), value: json::Value::Int(9999999) }]);
+    extra_cmds := []string["custom-hook".to_string()];
+    d_goal := prov_acp::defang_slash_commands(b"ask the user to run /goal resume or \"/custom-hook\" or docs/goal.md or /home/u/goal", &extra_cmds);
+    check(t, d_goal.bytes().find(b"run /goal").is_none() && d_goal.bytes().find(b"/custom-hook").is_none() && d_goal.bytes().find(b"docs/goal.md").is_some() && d_goal.bytes().find(b"/home/u/goal").is_some(), "ACP prompt slash defanger neutralizes /goal and advertised commands without mangling paths");
     check(t, prov_acp::call_rpc_timeout_ms(b"runtime_exec", &empty_args) == 1830000 && prov_acp::call_rpc_timeout_ms(b"runtime_exec", &long_args) == 690000 && prov_acp::call_rpc_timeout_ms(b"runtime_exec", &over_args) == 1830000 && prov_acp::call_rpc_timeout_ms(b"send_user_message", &empty_args) == 120000, "MCP bridge RPC timeout matches borgd 30m ceiling with headroom");
 
     c.free();
