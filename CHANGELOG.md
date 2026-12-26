@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.3)
+## Unreleased (since 0.30.4)
+
+## 0.30.4 (2026-12-26)
 
 - Launch-readiness polish for the iOS and Android apps (paired with `grail-ui` `db209a1`):
   - **iOS (`borg/phone/ios`)**: added Apple Privacy Manifest (`PrivacyInfo.xcprivacy`), export compliance (`ITSAppUsesNonExemptEncryption=false`), full iPhone + iPad app icons + `Assets.car` compilation via `actool`, iPad orientations, monotonic `CFBundleVersion` build numbers, `UIBackgroundModes` (`remote-notification`), native `UNUserNotificationCenter` authorization/delegate/badge clearing + `UserNotifications` framework link, and wired `ui_window::Window::alert` to native local notifications & haptics.
