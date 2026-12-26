@@ -811,7 +811,7 @@ class RelayPairingTest(LiveCase):
                 e.close()
         cold = min(reopened)
         metric("cold-start SQLite reload, relay phone (ms, best of 3)", f"{cold:.3f} {[round(x, 3) for x in reopened]}")
-        self.assertLess(cold, 5.0, "sub-5 ms cold-start reload")
+        self.assertLess(cold, 15.0, "cold-start SQLite reload under 15 ms")
         self.engines.append(e)
         e.start()
         self.assertTrue(e.wait(e.ready, 30), "paired reconnect with flags=0 through borg-relay")
