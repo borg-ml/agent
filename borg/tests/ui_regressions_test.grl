@@ -1167,6 +1167,17 @@ fn test_markdown_table_parsing_bounds_and_layout() {
     assert_true(d_low.len() > 0 && d_med.len() > 0 && d_hi.len() > 0 && d_xh.len() > 0 && d_max.len() > 0 && d_ult.len() > 0 && d_per.len() > 0, "all effort tiers have descriptions");
     assert_true(d_xh != d_max && d_max != d_ult && d_ult != d_per && d_xh != d_per, "xhigh/max/ultra/persistent descriptions are distinct");
 
+    // Screenshot regression: huge prose middle column must NOT crush sibling title & commit-hash
+    // columns below their longest unbreakable word/chip!
+    nat_skew := []i64[340, 4500, 300];
+    min_skew := []i64[100, 110, 88];
+    (cw_s, tw_s) := ui_reading::compute_table_col_widths_with_min(&nat_skew, &min_skew, 904, 10);
+    assert_true(cw_s.len() == 3, "skewed 3-col count");
+    assert_true(tw_s == 904, f"skewed table fills width cleanly (got {tw_s})");
+    assert_true(cw_s[0] - 20 >= 140, f"left title col not crushed (inner={cw_s[0] - 20})");
+    assert_true(cw_s[2] - 20 >= 110, f"right hash col not crushed (inner={cw_s[2] - 20})");
+    assert_true(cw_s[1] > cw_s[0] * 2, f"middle description col still gets majority share (mid={cw_s[1]} vs left={cw_s[0]})");
+
     println("  ok test_markdown_table_parsing_bounds_and_layout");
 }
 

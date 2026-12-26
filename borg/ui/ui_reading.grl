@@ -1467,11 +1467,28 @@ pub fn find_md_table_bounds(b: &[u8], at: u64) -> (u64, u64) {
     (0, 0)
 }
 
-// Water-filling column width allocation:
-// Preserves narrow columns (filenames, counts, status tags) at their full natural width so they never
-// wrap awkwardly while wide description columns share the remaining width proportionally.
+fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    mut x := n;
+    mut y := (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+// Water-filling column width allocation with per-column unbreakable-token floors and concave
+// (sqrt-weighted) slack distribution so a single huge prose column never crushes sibling
+// title/hash/tag columns below their longest word or code chip.
 // Returns `(col_outer_widths, total_table_width)` where each `col_outer_widths[c]` includes `2 * pad_x`.
 pub fn compute_table_col_widths(nat_w: &[i64], max_table_w: i64, pad_x: i64) -> ([]i64, i64) {
+    mut mins := []i64();
+    for _ in nat_w.len() { mins.push(0); }
+    compute_table_col_widths_with_min(nat_w, &mins, max_table_w, pad_x)
+}
+
+pub fn compute_table_col_widths_with_min(nat_w: &[i64], min_w: &[i64], max_table_w: i64, pad_x: i64) -> ([]i64, i64) {
     ncols := nat_w.len();
     if ncols == 0 { return ([], 0); }
     nc := ncols.i64();
@@ -1535,33 +1552,75 @@ pub fn compute_table_col_widths(nat_w: &[i64], max_table_w: i64, pad_x: i64) -> 
             if !locked_any { break; }
         }
         if rem_cols > 0 {
-            mut rem_nat: i64 = 0;
+            // Per-column minimum width: longest unbreakable word/chip (capped so one giant URL
+            // cannot monopolize the table), scaled down proportionally if floors exceed rem_budget.
+            cap_each := ((rem_budget * 36) / 100).max(min_floor);
+            default_min := (rem_budget / rem_cols).min(56).max(min_floor);
+            mut floors := []i64();
+            mut sum_floors: i64 = 0;
             mut widest_u: u64 = 0;
             mut first_u := true;
             for c in ncols {
                 if !locked[c] {
-                    rem_nat += wanted[c];
+                    raw_m := if c < min_w.len() && min_w[c] > 0 { min_w[c] } else { default_min };
+                    fl := raw_m.min(wanted[c]).min(cap_each).max(min_floor);
+                    floors.push(fl);
+                    sum_floors += fl;
                     if first_u || wanted[c] > wanted[widest_u] { widest_u = c; first_u = false; }
+                } else {
+                    floors.push(0);
                 }
             }
-            col_min := (rem_budget / rem_cols).min(56).max(min_floor);
+            if sum_floors > rem_budget {
+                mut new_sum: i64 = 0;
+                for c in ncols {
+                    if !locked[c] {
+                        sf := ((floors[c] * rem_budget) / sum_floors).max(min_floor);
+                        floors[c] = sf;
+                        new_sum += sf;
+                    }
+                }
+                sum_floors = new_sum;
+            }
+            slack := (rem_budget - sum_floors).max(0);
+            mut weights := []i64();
+            mut sum_wt: i64 = 0;
+            for c in ncols {
+                if !locked[c] {
+                    excess := (wanted[c] - floors[c]).max(1);
+                    wt_c := isqrt_i64(excess).max(1);
+                    weights.push(wt_c);
+                    sum_wt += wt_c;
+                } else {
+                    weights.push(0);
+                }
+            }
             mut assigned: i64 = 0;
             for c in ncols {
                 if !locked[c] {
-                    share := if rem_nat > 0 { (rem_budget * wanted[c]) / rem_nat } else { rem_budget / rem_cols };
-                    w_c := share.max(col_min);
+                    extra := if sum_wt > 0 { (slack * weights[c]) / sum_wt } else { 0 };
+                    w_c := (floors[c] + extra).min(wanted[c]);
                     col_text[c] = w_c;
                     assigned += w_c;
                 }
             }
-            // Rebalance rounding / floor overflow so total matches `rem_budget` cleanly
+            // Rebalance any cap/rounding remainder so total matches `rem_budget` cleanly
             if assigned < rem_budget {
-                col_text[widest_u] += rem_budget - assigned;
+                mut leftover := rem_budget - assigned;
+                // Prefer columns still below their natural width first
+                for c in ncols {
+                    if !locked[c] && leftover > 0 && col_text[c] < wanted[c] {
+                        room := (wanted[c] - col_text[c]).min(leftover);
+                        col_text[c] += room;
+                        leftover -= room;
+                    }
+                }
+                if leftover > 0 { col_text[widest_u] += leftover; }
             } else if assigned > rem_budget {
                 mut excess := assigned - rem_budget;
                 for c in ncols {
-                    if !locked[c] && excess > 0 && col_text[c] > col_min {
-                        cut := (col_text[c] - col_min).min(excess);
+                    if !locked[c] && excess > 0 && col_text[c] > min_floor {
+                        cut := (col_text[c] - min_floor).min(excess);
                         col_text[c] -= cut;
                         excess -= cut;
                     }
@@ -1700,10 +1759,11 @@ fn emit_md_table(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcrip
     if ncols == 0 || row_starts.len() == 0 { return; }
     while aligns.len() < ncols { aligns.push(0); }
 
-    // 3. Measure natural single-line pixel width per column across ALL rows of the table
+    // 3. Measure natural single-line width AND widest unbreakable word/token per column across ALL rows
     table_font_px: f64 = 13.5;
     mut nat_w := []i64();
-    for _ in ncols { nat_w.push(28); }
+    mut min_w := []i64();
+    for _ in ncols { nat_w.push(28); min_w.push(28); }
     for ri in parsed_cells.len() {
         wt: f64 = if row_is_hdr[ri] { 600.0 } else { 400.0 };
         cells := &parsed_cells[ri];
@@ -1712,11 +1772,31 @@ fn emit_md_table(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcrip
             (cclean, _, _, _) := format_md_line(cells[ci].bytes());
             cw := measure_inline_line_width(w, &cclean, table_font_px, wt, false, 0) + 6;
             if cw > nat_w[ci] { nat_w[ci] = cw; }
+            // Walk whitespace-delimited tokens to find the widest single unbreakable word/hash/chip
+            mut ti: u64 = 0;
+            mut t_code := false;
+            mut t_st: u8 = 0;
+            while ti < cclean.len() {
+                while ti < cclean.len() && cclean[ti] == 32 { ti += 1; }
+                if ti >= cclean.len() { break; }
+                ts := ti;
+                while ti < cclean.len() && cclean[ti] != 32 { ti += 1; }
+                tw := measure_inline_line_width(w, &cclean[ts..ti], table_font_px, wt, t_code, t_st) + 4;
+                if tw > min_w[ci] { min_w[ci] = tw; }
+                for k in ts..ti {
+                    ch := cclean[k];
+                    if ch == 96 { t_code = !t_code; }
+                    else if !t_code {
+                        if ch == 2 || ch == 4 || ch == 6 { t_st = ch; }
+                        else if ch == 3 || ch == 5 || ch == 7 { t_st = 0; }
+                    }
+                }
+            }
         }
     }
 
     pad_x: i64 = if width < 420 { 7 } else { 10 };
-    (col_widths, table_w) := compute_table_col_widths(&nat_w, width, pad_x);
+    (col_widths, table_w) := compute_table_col_widths_with_min(&nat_w, &min_w, width, pad_x);
     n_rows := row_starts.len();
     line_h: i64 = 22;
     mut body_idx: u64 = 0;
@@ -1831,69 +1911,135 @@ fn line_has_md(line: &[u8]) -> bool {
 }
 
 // Measure prose + inline mono code + bold tokens at their exact painted weights so rows never clip.
+fn advance_inline_state(clean: &[u8], start: u64, end: u64, mut in_code: bool, mut cur_st: u8) -> (bool, u8) {
+    for k in start..end {
+        ch := clean[k];
+        if ch == 96 { in_code = !in_code; }
+        else if !in_code {
+            if ch == 2 || ch == 4 || ch == 6 { cur_st = ch; }
+            else if ch == 3 || ch == 5 || ch == 7 { cur_st = 0; }
+        }
+    }
+    (in_code, cur_st)
+}
+
+fn is_inline_ctrl(b: u8) -> bool {
+    b == 96 || (b >= 2 && b <= 7)
+}
+
 fn wrap_prose_with_code(w: &mut ui_window::Window, clean: &[u8], width: i64, base_size: f64, base_wt: f64) -> [](u64, u64) {
     mut spans := [](u64, u64)();
     n := clean.len();
     if n == 0 { return spans; }
-    sp_w := ((w.label_width("a b", base_size, base_wt) ?? 12) - (w.label_width("ab", base_size, base_wt) ?? 8)).max(4);
+    max_w := width.max(16);
     mut line_start: u64 = 0;
-    mut line_w: i64 = 0;
+    mut line_in_code := false;
+    mut line_st: u8 = 0;
+    mut line_has_content := false;
     mut i: u64 = 0;
     mut in_code := false;
     mut cur_st: u8 = 0;
     while i < n {
-        // Consume one word/delimiter token (break at spaces, respecting backtick & style boundaries)
         tok_start := i;
         mut tok_end := i;
         if clean[i] == 32 {
             while tok_end < n && clean[tok_end] == 32 { tok_end += 1; }
-        } else {
-            while tok_end < n && clean[tok_end] != 32 {
-                if tok_end > tok_start && clean[tok_end] == 96 { break; }
-                tok_end += 1;
-                if clean[tok_end - 1] == 96 { break; }
-            }
+            i = tok_end;
+            continue;
         }
-        mut tok_w: i64 = 0;
-        mut next_in_code := in_code;
-        mut next_st := cur_st;
-        if tok_end == tok_start + 1 && clean[tok_start] == 96 {
-            tok_w = 5;
-            next_in_code = !in_code;
-        } else if clean[tok_start] == 32 {
-            tok_w = (tok_end - tok_start).i64() * (if in_code { w.code_width(" ") ?? sp_w } else { sp_w });
-        } else {
-            mut vis := []u8();
-            mut has_bold := cur_st == 4;
-            for k in tok_start..tok_end {
-                c := clean[k];
-                if c == 2 || c == 4 || c == 6 { next_st = c; if c == 4 { has_bold = true; } continue; }
-                if c == 3 || c == 5 || c == 7 { next_st = 0; continue; }
-                mut ch: u8 = c;
-                if ch == 8 { ch = 96; }
-                vis.push(ch);
-            }
-            if vis.len() > 0 {
-                s := vis.to_str() ?? "";
-                wt := if has_bold { 620.0 } else { base_wt };
-                tok_w = if in_code { (w.code_width(s) ?? 0) + 1 } else { (w.label_width(s, base_size, wt) ?? 0) + 1 };
-            }
-        }
-        if line_w > 0 && line_w + tok_w > width && clean[tok_start] != 32 {
+        // Consume one full whitespace-delimited cluster so inline code spans and attached
+        // trailing punctuation (e.g. `a6d24b38`, or `(foo)`) stay atomic and never orphan `,`.
+        while tok_end < n && clean[tok_end] != 32 { tok_end += 1; }
+        (next_in_code, next_st) := advance_inline_state(clean, tok_start, tok_end, in_code, cur_st);
+
+        // Measure the exact candidate line including this token
+        cand_w := measure_inline_line_width(w, &clean[line_start..tok_end], base_size, base_wt, line_in_code, line_st);
+        if line_has_content && cand_w > max_w {
+            // Flush current line before this token
             mut e := tok_start;
             while e > line_start && clean[e - 1] == 32 { e -= 1; }
             if e > line_start { spans.push((line_start, e)); }
             line_start = tok_start;
-            line_w = if in_code { tok_w + 5 } else { tok_w };
+            line_in_code = in_code;
+            line_st = cur_st;
+            line_has_content = false;
+        }
+
+        // Check if this single token alone STILL exceeds max_w; if so, break it cleanly at
+        // `/`, `-`, `_`, `.`, `,` or UTF-8 character boundaries so no text is ever clipped!
+        tok_line_w := measure_inline_line_width(w, &clean[line_start..tok_end], base_size, base_wt, line_in_code, line_st);
+        if !line_has_content && tok_line_w > max_w {
+            mut seg_s := tok_start;
+            mut seg_code := in_code;
+            mut seg_st := cur_st;
+            while seg_s < tok_end {
+                rem_w := measure_inline_line_width(w, &clean[seg_s..tok_end], base_size, base_wt, seg_code, seg_st);
+                if rem_w <= max_w {
+                    line_start = seg_s;
+                    line_in_code = seg_code;
+                    line_st = seg_st;
+                    line_has_content = true;
+                    break;
+                }
+                // Scan UTF-8 codepoints to find the longest prefix that fits within max_w
+                mut k := seg_s;
+                mut last_fit := seg_s;
+                mut last_soft := seg_s;
+                mut vis_seen := false;
+                while k < tok_end {
+                    mut nxt := k + 1;
+                    if !is_inline_ctrl(clean[k]) {
+                        while nxt < tok_end && (clean[nxt] & 0xc0) == 0x80 { nxt += 1; }
+                        vis_seen = true;
+                    }
+                    // Include any trailing inline control markers that close at nxt
+                    mut chk := nxt;
+                    while chk < tok_end && is_inline_ctrl(clean[chk]) { chk += 1; }
+                    pw := measure_inline_line_width(w, &clean[seg_s..nxt], base_size, base_wt, seg_code, seg_st);
+                    if pw <= max_w {
+                        last_fit = nxt;
+                        b_end := clean[nxt - 1];
+                        if vis_seen && (b_end == 47 || b_end == 45 || b_end == 95 || b_end == 46 || b_end == 44) {
+                            last_soft = nxt;
+                        }
+                        k = nxt;
+                    } else {
+                        if !vis_seen || last_fit == seg_s {
+                            last_fit = nxt;
+                        }
+                        break;
+                    }
+                }
+                mut cut := if last_soft > seg_s && (last_soft - seg_s) * 2 >= (last_fit - seg_s) { last_soft } else { last_fit };
+                if cut <= seg_s { cut = (seg_s + 1).min(tok_end); }
+                if cut >= tok_end {
+                    line_start = seg_s;
+                    line_in_code = seg_code;
+                    line_st = seg_st;
+                    line_has_content = true;
+                    break;
+                }
+                spans.push((seg_s, cut));
+                st_next := advance_inline_state(clean, seg_s, cut, seg_code, seg_st);
+                seg_code = st_next.0;
+                seg_st = st_next.1;
+                seg_s = cut;
+                line_start = seg_s;
+                line_in_code = seg_code;
+                line_st = seg_st;
+                line_has_content = false;
+            }
         } else {
-            line_w += tok_w;
+            line_has_content = true;
         }
         in_code = next_in_code;
         cur_st = next_st;
         i = tok_end;
     }
     if line_start < n {
-        spans.push((line_start, n));
+        mut e := n;
+        while e > line_start && clean[e - 1] == 32 { e -= 1; }
+        if e > line_start { spans.push((line_start, e)); }
     }
     spans
 }

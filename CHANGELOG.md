@@ -5,8 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.30.7)
 
-## Unreleased (since 0.30.7)
-
+- Fixed Markdown table column clipping and orphan punctuation wrapping in `borg-ui`:
+  - Added per-column unbreakable-token minimum widths and square-root concave slack distribution in `compute_table_col_widths_with_min`, so wide description columns no longer crush sibling title or commit-hash columns below a single word.
+  - Updated `wrap_prose_with_code` to keep inline-code tokens and attached punctuation (e.g. `` `a6d24b38`, ``) atomic, measure exact candidate lines, and cleanly break oversized single tokens at `/`, `-`, `_`, `.`, `,`, or UTF-8 boundaries so text never clips off cell edges.
 - Fixed the invisible top-left back arrow (`‹`) on mobile transcripts (`borg_ui.grl`): centered `‹` inside `back_btn_w` instead of the full session-title pill width, added a divider between `‹` and the title, and made the full top-left pill tappable on phones.
 - Added multi-file and non-image attachment support across **Android**, **iOS**, **Linux**, **macOS**, **Windows**, `borg-ui`, and `borgd` (paired with `grail-ui` `bf6ff54`):
   - Selecting multiple images or arbitrary files (PDFs, text/code, JSON/CSV, logs, archives, audio, etc., up to 16 attachments / 50 MiB each) now works in a single picker invocation on every platform (Android `ACTION_OPEN_DOCUMENT` + `EXTRA_ALLOW_MULTIPLE`, iOS multi-select Photos + Files picker, Linux `zenity`/`kdialog --multiple`, macOS `NSOpenPanel`, Windows `OFN_ALLOWMULTISELECT`).
