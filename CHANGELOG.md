@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.5)
+## Unreleased (since 0.30.6)
+
+## 0.30.6 (2026-12-26)
 
 - Added automatic inline HTML previews and fixed inline image rendering in `borg-ui`:
   - Updated `borg/ui/html/borg-html` to use `borg-display` cleanly on Wayland when `xvfb-run` is absent, and wired `borg/tools/build.sh` (`install` and `gui`) to build and install `borg-html` + `borg-html-gtk` alongside `borg-ui` when `webkit2gtk-4.1` is present.
