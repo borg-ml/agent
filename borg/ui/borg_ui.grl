@@ -109,21 +109,24 @@ fn demo_mode_override() -> ui_glass::Mode? {
     None
 }
 
-fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64) -> ui_glass::Mode {
+fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64, reading: bool) -> ui_glass::Mode {
     if Some(m) := demo_mode_override() { return m; }
+    if !reading {
+        if app.error.len() > 0 { return .Error; }
+        return .Ready;
+    }
     if consent_serial != 0 || app.first_approval(&app.active).is_some() { return .Approval; }
     if app.error.len() > 0 { return .Error; }
     if app.transcript.running_cell() != 0 { return .Tool; }
-    if app.transcript.journal_len() > 0 {
-        mut i := app.transcript.journal_len();
-        while i > 0 {
-            i -= 1;
-            m := app.transcript.view(i);
-            if m.user { break; }
-            if m.status == borg_proto::TOOL_STATUS_RUNNING { return .Tool; }
-        }
+    if app.compacting || app.transcript.has_active_compaction() { return .Thinking; }
+    // Parked waiting on subagents or watchers: calm look, no active glow.
+    if app.running && app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT && !app.pending {
+        return .Ready;
+    }
+    if app.running && app.transcript.journal_len() > 0 {
+        if app.transcript.has_running_tool_since_user() { return .Tool; }
         last := app.transcript.view(app.transcript.journal_len() - 1);
-        if app.running && last.streaming && last.text.len() > 0 { return .Streaming; }
+        if last.language == "" && last.streaming && last.text.len() > 0 { return .Streaming; }
     }
     if app.running || app.pending { return .Thinking; }
     .Ready
@@ -1013,7 +1016,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if reader.animate() || pane.rubber.relax(ui_window::ticks()) || app.images.animate() { app.dirty = true; }
         if reading && reader.near_start { app.load_older(); }
         if terminal.pump() { app.dirty = true; }
-        cur_mode := detect_mode(app, consent.serial);
+        cur_mode := detect_mode(app, consent.serial, reading);
         // Working is one colour, whether it writes or runs a tool.
         mode_glow.set_mode(if cur_mode == .Tool { .Streaming } else { cur_mode });
         now_ns := ui_window::ticks();

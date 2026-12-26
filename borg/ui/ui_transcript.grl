@@ -106,11 +106,12 @@ impl Message {
     }
 
     pub fn is_running_tool(&self) -> bool {
-        self.status == borg_proto::TOOL_STATUS_PENDING
-            || self.status == borg_proto::TOOL_STATUS_RUNNING
-            || self.status == TOOL_STATUS_BACKGROUND
-            || self.status == TOOL_STATUS_WAITING
-            || self.status == TOOL_STATUS_QUEUED
+        (self.language == "tool" || self.language == "diff" || self.language == "thinking")
+            && (self.status == borg_proto::TOOL_STATUS_PENDING
+                || self.status == borg_proto::TOOL_STATUS_RUNNING
+                || self.status == TOOL_STATUS_BACKGROUND
+                || self.status == TOOL_STATUS_WAITING
+                || self.status == TOOL_STATUS_QUEUED)
     }
 
     pub fn is_inspectable(&self) -> bool {
@@ -1297,6 +1298,20 @@ impl Transcript {
             if self.rows[i].is_foreground_running_tool() { return self.rows[i].block_id; }
         }
         0
+    }
+
+    pub fn has_running_tool_since_user(&self) -> bool {
+        mut i := self.journal_len();
+        while i > 0 {
+            i -= 1;
+            m := self.view(i);
+            if m.user { break; }
+            if (m.language == "tool" || m.language == "diff")
+                && m.status == borg_proto::TOOL_STATUS_RUNNING {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn has_active_tool(&self) -> bool {

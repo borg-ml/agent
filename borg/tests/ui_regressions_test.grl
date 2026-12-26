@@ -347,6 +347,28 @@ fn test_action_group_auto_collapse() {
     tr_wait := ui_transcript::Transcript::from_rows(rows_wait);
     assert_true(!ui_reading::group_should_auto_collapse(&tr_wait, 0, 2), "group with waiting action must not auto-collapse");
 
+    // Completed compaction notices share status == 1 (COMPACT_DONE == TOOL_STATUS_RUNNING) and must never look like a running tool.
+    mut rows_compact := []ui_transcript::Message();
+    rows_compact.push(ui_transcript::Message { block_id: 20, user: true, language: "", text: "run".to_string(), streaming: false, .. });
+    rows_compact.push(ui_transcript::Message { block_id: 21, user: false, language: "compaction", text: "Compacted".to_string(), streaming: false, status: ui_transcript::COMPACT_DONE, .. });
+    rows_compact.push(ui_transcript::Message { block_id: 22, user: false, language: "thinking", text: "Thinking".to_string(), streaming: true, status: borg_proto::TOOL_STATUS_RUNNING, .. });
+    rows_compact.push(ui_transcript::Message { block_id: 23, user: false, language: "", text: "All done.".to_string(), streaming: false, .. });
+    assert_true(!rows_compact[1].is_running_tool(), "completed compaction row must not report is_running_tool");
+    tr_compact := ui_transcript::Transcript::from_rows(rows_compact);
+    assert_true(!tr_compact.has_running_tool_since_user(), "compaction/thinking must not trigger running-tool mode");
+
+    mut rows_active := []ui_transcript::Message();
+    rows_active.push(ui_transcript::Message { block_id: 30, user: false, language: "tool", text: "".to_string(), streaming: false, status: borg_proto::TOOL_STATUS_RUNNING, .. });
+    rows_active.push(ui_transcript::Message { block_id: 31, user: true, language: "", text: "next".to_string(), streaming: false, .. });
+    tr_old := ui_transcript::Transcript::from_rows(rows_active);
+    assert_true(!tr_old.has_running_tool_since_user(), "running tool before latest user message is ignored");
+
+    mut rows_now := []ui_transcript::Message();
+    rows_now.push(ui_transcript::Message { block_id: 40, user: true, language: "", text: "next".to_string(), streaming: false, .. });
+    rows_now.push(ui_transcript::Message { block_id: 41, user: false, language: "tool", text: "".to_string(), streaming: false, status: borg_proto::TOOL_STATUS_RUNNING, .. });
+    tr_now := ui_transcript::Transcript::from_rows(rows_now);
+    assert_true(tr_now.has_running_tool_since_user(), "running tool after latest user message is detected");
+
     println("  ok test_action_group_auto_collapse");
 }
 

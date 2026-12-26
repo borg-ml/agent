@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.0)
 
+- Fixed `borg-ui`'s bottom working-mode glow staying orange when a session is idle (or parked `waiting` on subagents/watchers, or after leaving a conversation for the Sessions list): `detect_mode` no longer scans transcript blocks when the session is not running and restricts running-tool checks (`has_running_tool_since_user`, `is_running_tool`) to tool/diff rows so completed compaction notices (`COMPACT_DONE == 1`) no longer collide with `TOOL_STATUS_RUNNING` (`1`).
+
 ## 0.30.0 (2026-12-25)
 
 - Added smooth cursor-anchored desktop zoom and pan to `borg-ui`'s built-in image viewer (`ui_images` / `ui_window`): wired mouse wheel and trackpad zoom (`1x`–`16x` with spring-gliding `Lens` and crisp nearest-neighbor pixel inspection above `2x` native resolution), click-drag panning clamped via `Lens::held_in` with zero void border, double-click fit/zoom toggle, backdrop click-outside dismissal only when not dragging, keyboard shortcuts (`+`/`=`, `-`, `0` fit, `1` 1:1 actual-pixel zoom, `Space`, arrow pan when zoomed vs `←`/`→` prev/next at fit), local image opening (`file://` / `Ctrl+O` / `--open`), and a subtle Liquid Glass zoom HUD (`−` / `%` / `+` / `1:1`–`Fit`) while preserving mobile pinch-zoom and touch gestures.
