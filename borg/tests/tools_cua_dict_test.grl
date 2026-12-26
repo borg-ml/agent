@@ -357,6 +357,7 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
                         []json::Member[
                             member("code", json::Value::Int(get_i64(req, "code"))),
                             member("pressed", json::Value::Bool(pressed)),
+                            member("t", json::Value::Int(now)),
                             member("x", json::Value::Float(m.px)),
                             member("y", json::Value::Float(m.py))
                         ]
@@ -955,6 +956,27 @@ fn cua_tests(t: &mut Tally) {
     check(t, count(&st, "buttons") == 2, "click is one press and one release");
     if Some(p) := st.get("pointer") {
         check(t, (get_i64(p, "x") == 10) && (get_i64(p, "y") == 20), "click lands at the point");
+    }
+
+    // The display must see the requested button held across the drag, not a click at the end.
+    move_item := obj([]json::Member[
+        member("window_id", jstr(b"pd:1")), member("button", jstr(b"right")),
+        member("from_x", json::Value::Int(20)), member("from_y", json::Value::Int(20)),
+        member("to_x", json::Value::Int(180)), member("to_y", json::Value::Int(20)),
+        member("duration_ms", json::Value::Int(160))
+    ]);
+    check(t, runs(&mut c, &tool_cua::call_ctx(b"move"), "drag", &move_item), "drag on Terminal");
+    moved := info(&mut c);
+    check(t, count(&moved, "buttons") == 4, "drag emits one press and release");
+    if Some(log) := moved.get("buttons") {
+        if Some(bs) := log.as_array() {
+            if bs.len() == 4 {
+                check(t, get_bool(&bs[2], "pressed") && !get_bool(&bs[3], "pressed")
+                    && get_i64(&bs[2], "code") == 273 && get_i64(&bs[3], "code") == 273
+                    && get_i64(&bs[2], "x") == 20 && get_i64(&bs[3], "x") == 180, "right drag endpoints");
+                check(t, get_i64(&bs[3], "t") - get_i64(&bs[2], "t") >= 150, "drag duration at display");
+            }
+        }
     }
 
     // key with hold_ms: press in order, hold, release in reverse.

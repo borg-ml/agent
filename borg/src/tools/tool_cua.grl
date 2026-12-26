@@ -1559,6 +1559,12 @@ impl CuaClient {
                 ) := self.resolve_point(args, need_f64(args, "to_x")?, need_f64(args, "to_y")?)?;
                 self.check_point(fx, fy)?;
                 self.check_point(tx, ty)?;
+                code := button_code(&(arg_str(args, "button") ?? "left".to_string()))?;
+                duration := if args.get("duration_ms") == None { 320 } else { arg_i64(args, "duration_ms") ?? -1 };
+                steps := if args.get("steps") == None { 8 } else { arg_i64(args, "steps") ?? -1 };
+                if duration < 0 || duration > 10000 || steps < 1 || steps > 1000 {
+                    return CuaError::Invalid("drag needs duration_ms 0..10000 and steps 1..1000".to_string());
+                }
                 hit := self.window_at(tx, ty)?;
                 mut title := "".to_string();
                 mut resolvable := false;
@@ -1573,13 +1579,26 @@ impl CuaClient {
                     &self.target("drag", ctx, title.bytes(), resolvable, b"")
                 )?;
                 self.move_to(fx, fy)?;
-                self.button(BTN_LEFT, true)?;
-                steps := 8;
-                for i in steps {
+                self.button(code, true)?;
+                // A frame-sampled client must see the press at the source, not a click at the
+                // destination. Space motion against one clock so slow replies don't add drift.
+                start := now_ms();
+                for i in steps.u64() {
+                    due := start + duration.u64() * (i + 1) / steps.u64();
+                    now := now_ms();
+                    if due > now {
+                        time::sleep_ms(due - now);
+                    }
                     k := (i + 1).f64() / steps.f64();
-                    self.move_to(fx + (tx - fx) * k, fy + (ty - fy) * k)?;
+                    match self.move_to(fx + (tx - fx) * k, fy + (ty - fy) * k) {
+                        Err(e) => {
+                            self.button(code, false)?;
+                            return e;
+                        },
+                        _ => {}
+                    }
                 }
-                self.button(BTN_LEFT, false)?;
+                self.button(code, false)?;
                 return outcome(
                     json::Value::Object([]json::Member[member("dropped", json::Value::Bool(true))])
                 );

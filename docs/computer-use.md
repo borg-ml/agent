@@ -161,6 +161,9 @@ loss, including descendants left behind when a launcher shell exits.
   works on them. `screenshot {display: "private", scope: "desktop"}` captures
   the display, `scope: "window"` one window, and `cursor: true` draws the
   pointer. Pointer x,y are private display pixels.
+- `drag` on the private seat accepts `button` (`left`, `right` or `middle`),
+  `duration_ms` (0–10000, default 320) and `steps` (1–1000, default 8). For
+  games that sample slowly, allow at least one frame per step.
 - All input goes through the compositor's private seat, never uinput or the
   user's focused window. `type_text` types any Unicode (characters outside
   the layout go through a temporary keymap). Apps can lock or confine the
