@@ -67,7 +67,15 @@ const SOFT_PNG_LIMIT: u64 = 12582912;
 pub const MAX_IMAGES: u64 = 16;
 
 fn clone_image(img: &Image) -> Image {
-    Image { bytes: img.bytes.clone(), width: img.width, height: img.height, jpeg: img.jpeg }
+    Image {
+        bytes: img.bytes.clone(),
+        width: img.width,
+        height: img.height,
+        jpeg: img.jpeg,
+        is_image: img.is_image,
+        name: img.name.to_string(),
+        mime: img.mime.to_string()
+    }
 }
 
 // Advance one command per matched ACK: no cross-lane Finish before the last chunk.
@@ -82,6 +90,7 @@ pub struct Upload {
     pub hash: []u8,
     data: []u8,
     jpeg: bool,
+    mime: string = "".to_string(),
     offset: u64 = 0,
     pub finishing: bool = false
 }
@@ -90,13 +99,25 @@ pub fn begin(session: borg_types::Uuid, text: &str, images: &[Image]) -> Upload 
     count := images.len().min(MAX_IMAGES);
     first := &images[0];
     mut rest := []Image();
-    for i in 1..count { rest.push(clone_image(&images[i])); }
-    default_txt := if count > 1 { f"Attached {count} images." } else { "Attached image.".to_string() };
+    mut all_images := first.is_image;
+    for i in 1..count {
+        if !images[i].is_image { all_images = false; }
+        rest.push(clone_image(&images[i]));
+    }
+    default_txt := if count > 1 {
+        if all_images { f"Attached {count} images." } else { f"Attached {count} files." }
+    } else if first.is_image {
+        "Attached image.".to_string()
+    } else if first.name.len() > 0 {
+        f"Attached {first.name}."
+    } else {
+        "Attached file.".to_string()
+    };
     body := if text.bytes().trim().len() == 0 { default_txt } else { text.to_string() };
     Upload {
         session, text: body, queue: rest,
         transfer: net_tunnel::uuid_v7(), hash: first.bytes.sha256_digest(),
-        data: first.bytes.clone(), jpeg: first.jpeg, ..
+        data: first.bytes.clone(), jpeg: first.jpeg, mime: first.mime.to_string(), ..
     }
 }
 
@@ -122,7 +143,7 @@ pub fn next_image_upload(
     Upload {
         session, text, text_hash_hex, queue, uploaded_hashes,
         transfer: net_tunnel::uuid_v7(), hash: next.bytes.sha256_digest(),
-        data: next.bytes, jpeg: next.jpeg, ..
+        data: next.bytes, jpeg: next.jpeg, mime: next.mime, ..
     }
 }
 
@@ -136,7 +157,7 @@ impl Upload {
             r.set_transfer_id(&mut b, &self.transfer)?;
             r.set_total_len(&mut b, self.data.len())?;
             r.set_sha256(&mut b, &self.hash)?;
-            mime := if self.text_blob { b"text/plain; charset=utf-8" } else if self.jpeg { b"image/jpeg" } else { b"image/png" };
+            mime := if self.text_blob { b"text/plain; charset=utf-8" } else if self.mime.len() > 0 { self.mime.bytes() } else if self.jpeg { b"image/jpeg" } else { b"image/png" };
             r.set_mime(&mut b, mime)?;
         } else if self.offset < self.data.len() {
             kind = borg_proto::Kind::BlobChunkCmd.u8();
@@ -163,7 +184,10 @@ pub struct Image {
     pub bytes: []u8 = [],
     pub width: u32 = 0,
     pub height: u32 = 0,
-    pub jpeg: bool = false
+    pub jpeg: bool = false,
+    pub is_image: bool = true,
+    pub name: string = "".to_string(),
+    pub mime: string = "".to_string()
 }
 
 fn pair(data: &[u8], i: u64) -> u64 {
@@ -216,11 +240,95 @@ pub fn load_bytes(bytes: &[u8]) -> Image? {
         }
         defer ffi_media::borg_buf_free(&mut buf);
         if buf.len == 0 || buf.len > LIMIT { return None; }
-        Some(Image { bytes: buf.data.to_vec<u8>(buf.len), width: img.width, height: img.height, jpeg: want_jpeg })
+        Some(Image {
+            bytes: buf.data.to_vec<u8>(buf.len),
+            width: img.width,
+            height: img.height,
+            jpeg: want_jpeg,
+            is_image: true,
+            name: "".to_string(),
+            mime: if want_jpeg { "image/jpeg".to_string() } else { "image/png".to_string() }
+        })
     }
+}
+
+pub fn basename_of(path: &[u8]) -> string {
+    mut start: u64 = 0;
+    for i in path.len() {
+        if path[i] == 47 || path[i] == 92 { start = i + 1; }
+    }
+    if start >= path.len() { return "".to_string(); }
+    mut clean := []u8();
+    for b in path[start..] {
+        if b < 32 || b == 127 || b == 59 || b == 34 { continue; }
+        clean.push(b);
+        if clean.len() >= 120 { break; }
+    }
+    clean.to_text_lossy()
+}
+
+pub fn infer_mime(name: &str, bytes: &[u8]) -> string {
+    if bytes.starts_with(b"%PDF-") { return "application/pdf".to_string(); }
+    low := name.bytes().to_lower();
+    if low.ends_with(b".pdf") { return "application/pdf".to_string(); }
+    if low.ends_with(b".md") || low.ends_with(b".markdown") { return "text/markdown".to_string(); }
+    if low.ends_with(b".json") || low.ends_with(b".jsonl") { return "application/json".to_string(); }
+    if low.ends_with(b".csv") { return "text/csv".to_string(); }
+    if low.ends_with(b".tsv") { return "text/tab-separated-values".to_string(); }
+    if low.ends_with(b".html") || low.ends_with(b".htm") { return "text/html".to_string(); }
+    if low.ends_with(b".xml") || low.ends_with(b".svg") { return "application/xml".to_string(); }
+    if low.ends_with(b".zip") { return "application/zip".to_string(); }
+    if low.ends_with(b".gz") || low.ends_with(b".tgz") { return "application/gzip".to_string(); }
+    if low.ends_with(b".tar") { return "application/x-tar".to_string(); }
+    if low.ends_with(b".mp3") { return "audio/mpeg".to_string(); }
+    if low.ends_with(b".wav") { return "audio/wav".to_string(); }
+    if low.ends_with(b".ogg") { return "audio/ogg".to_string(); }
+    if low.ends_with(b".m4a") { return "audio/mp4".to_string(); }
+    if low.ends_with(b".mp4") { return "video/mp4".to_string(); }
+    if low.ends_with(b".webm") { return "video/webm".to_string(); }
+    if low.ends_with(b".txt") || low.ends_with(b".log") || low.ends_with(b".yaml") || low.ends_with(b".yml")
+        || low.ends_with(b".toml") || low.ends_with(b".ini") || low.ends_with(b".cfg") || low.ends_with(b".env")
+        || low.ends_with(b".grl") || low.ends_with(b".rs") || low.ends_with(b".py") || low.ends_with(b".js")
+        || low.ends_with(b".ts") || low.ends_with(b".tsx") || low.ends_with(b".jsx") || low.ends_with(b".c")
+        || low.ends_with(b".h") || low.ends_with(b".cpp") || low.ends_with(b".cc") || low.ends_with(b".hpp")
+        || low.ends_with(b".go") || low.ends_with(b".java") || low.ends_with(b".kt") || low.ends_with(b".swift")
+        || low.ends_with(b".sh") || low.ends_with(b".bash") || low.ends_with(b".zsh") || low.ends_with(b".sql")
+        || low.ends_with(b".css") || low.ends_with(b".patch") || low.ends_with(b".diff") {
+        return "text/plain; charset=utf-8".to_string();
+    }
+    mut has_nul := false;
+    sample_n := bytes.len().min(4096);
+    for i in sample_n { if bytes[i] == 0 { has_nul = true; break; } }
+    if !has_nul && bytes.is_utf8() { return "text/plain; charset=utf-8".to_string(); }
+    "application/octet-stream".to_string()
+}
+
+pub fn load_file_bytes(name: &str, bytes: &[u8]) -> Image? {
+    if bytes.len() == 0 || bytes.len() > LIMIT { return None; }
+    if Some(mut img) := load_bytes(bytes) {
+        img.name = name.to_string();
+        if name.len() > 0 {
+            base := if img.jpeg { "image/jpeg" } else { "image/png" };
+            img.mime = f"{base}; name={name}";
+        }
+        return Some(img);
+    }
+    base_mime := infer_mime(name, bytes);
+    full_mime := if name.len() > 0 { f"{base_mime}; name={name}" } else { base_mime };
+    Some(Image {
+        bytes: bytes.to_vec(),
+        width: 0,
+        height: 0,
+        jpeg: false,
+        is_image: false,
+        name: name.to_string(),
+        mime: full_mime
+    })
 }
 
 pub fn load(path: &[u8]) -> Image? {
     bytes := local(path);
-    load_bytes(&bytes)
+    if bytes.len() == 0 { return None; }
+    name := basename_of(path);
+    load_file_bytes(&name, &bytes)
 }

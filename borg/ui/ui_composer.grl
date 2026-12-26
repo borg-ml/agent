@@ -800,19 +800,76 @@ impl Composer {
     pub fn attach(&mut self, app: &mut ui_sessions::Browser, path: &[u8]) {
         if self.composing() || app.pending || !self.matches(&app.active) { return; }
         if self.images.len() >= ui_attachment::MAX_IMAGES {
-            app.error = f"Up to {ui_attachment::MAX_IMAGES} images per message".to_string();
-        } else if Some(image) := ui_attachment::load(path) {
-            fmt := if image.jpeg { "JPEG" } else { "PNG" };
-            w_px := image.width;
-            h_px := image.height;
-            self.images.push(image);
+            app.error = f"Up to {ui_attachment::MAX_IMAGES} attachments per message".to_string();
+        } else if Some(item) := ui_attachment::load(path) {
+            is_img := item.is_image;
+            fmt := if item.jpeg { "JPEG" } else { "PNG" };
+            w_px := item.width;
+            h_px := item.height;
+            kb := ((item.bytes.len() + 512) / 1024).max(1);
+            nm := if item.name.len() > 0 { item.name.to_string() } else { "file".to_string() };
+            self.images.push(item);
             app.error = "".to_string();
-            if self.images.len() > 1 {
-                app.toast(&f"Attached {fmt} ({w_px}×{h_px}) · {self.images.len()} images");
+            if is_img {
+                if self.images.len() > 1 {
+                    app.toast(&f"Attached {fmt} ({w_px}×{h_px}) · {self.images.len()} attached");
+                } else {
+                    app.toast(&f"Attached {fmt} ({w_px}×{h_px})");
+                }
+            } else if self.images.len() > 1 {
+                app.toast(&f"Attached {nm} ({kb} KB) · {self.images.len()} attached");
             } else {
-                app.toast(&f"Attached {fmt} ({w_px}×{h_px})");
+                app.toast(&f"Attached {nm} ({kb} KB)");
             }
-        } else { app.error = "Unsupported image or over 50 MiB".to_string(); }
+        } else { app.error = "Could not attach file (empty, unreadable, or over 50 MiB)".to_string(); }
+        app.dirty = true;
+    }
+
+    pub fn attach_many(&mut self, app: &mut ui_sessions::Browser, raw_paths: &[u8]) {
+        if self.composing() || app.pending || !self.matches(&app.active) { return; }
+        mut paths := [][]u8();
+        mut start: u64 = 0;
+        for i in 0..=raw_paths.len() {
+            if i == raw_paths.len() || raw_paths[i] == 10 {
+                seg := raw_paths[start..i].trim();
+                if seg.len() > 0 { paths.push(seg.to_vec()); }
+                start = i + 1;
+            }
+        }
+        if paths.len() == 0 { return; }
+        if paths.len() == 1 {
+            self.attach(app, &paths[0]);
+            return;
+        }
+        mut added: u64 = 0;
+        mut failed: u64 = 0;
+        mut hit_cap := false;
+        for p in &paths {
+            if self.images.len() >= ui_attachment::MAX_IMAGES {
+                hit_cap = true;
+                break;
+            }
+            if Some(item) := ui_attachment::load(p) {
+                self.images.push(item);
+                added += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        if added > 0 {
+            app.error = "".to_string();
+            if hit_cap {
+                app.toast(&f"Attached {added} files (limit {ui_attachment::MAX_IMAGES})");
+            } else if failed > 0 {
+                app.toast(&f"Attached {added} files ({failed} skipped)");
+            } else {
+                app.toast(&f"Attached {added} files · {self.images.len()} total");
+            }
+        } else if hit_cap {
+            app.error = f"Up to {ui_attachment::MAX_IMAGES} attachments per message".to_string();
+        } else {
+            app.error = "Could not attach selected files (empty, unreadable, or over 50 MiB)".to_string();
+        }
         app.dirty = true;
     }
 
@@ -1127,10 +1184,16 @@ impl Composer {
             max_x := x + width + 2;
             for i in self.images.len() {
                 im := &self.images[i];
-                fmt_s := if multi {
-                    if im.jpeg { f"#{i + 1} JPEG" } else { f"#{i + 1} PNG" }
+                fmt_s := if im.is_image {
+                    if multi {
+                        if im.jpeg { f"#{i + 1} JPEG" } else { f"#{i + 1} PNG" }
+                    } else {
+                        if im.jpeg { "JPEG".to_string() } else { "PNG".to_string() }
+                    }
                 } else {
-                    if im.jpeg { "JPEG".to_string() } else { "PNG".to_string() }
+                    raw_n := if im.name.len() > 0 { im.name.to_string() } else { "file".to_string() };
+                    short_n := if raw_n.len() > 22 { f"{raw_n.bytes()[0..19].to_text_lossy()}…" } else { raw_n };
+                    if multi { f"#{i + 1} {short_n}" } else { short_n }
                 };
                 kb := (im.bytes.len() + 512) / 1024;
                 sz_lbl := if kb >= 1024 {
@@ -1138,7 +1201,7 @@ impl Composer {
                 } else {
                     f"{kb.max(1)} KB"
                 };
-                meta_lbl := if multi { sz_lbl } else { f"{im.width}×{im.height} · {sz_lbl}" };
+                meta_lbl := if !im.is_image || multi { sz_lbl } else { f"{im.width}×{im.height} · {sz_lbl}" };
                 fw := w.label_width(&fmt_s, 12.0, 580.0) ?? 38;
                 mw := w.label_width(&meta_lbl, 12.0, 440.0) ?? 64;
                 cw := (28 + fw + 8 + mw + 26).min(width);

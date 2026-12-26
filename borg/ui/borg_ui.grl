@@ -1003,24 +1003,26 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             closing = false;
         }
         if reading && !app.pending { drafts[draft].follow_up(app); }
-        if Some(path) := w.chosen() {
+        if Some(raw_paths) := w.chosen() {
             for_open := pick_for_open;
             pick_for_open = false;
-            if path.len() == 0 {
-                if !for_open {
-                    app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".to_string();
-                }
+            if raw_paths.len() == 0 {
+                // User cancelled the picker; leave composer untouched without an error banner.
                 app.dirty = true;
             } else if for_open {
-                pstr := path.to_text_lossy();
-                if open_local_viewer(&pstr, 0, 0, w, app, &mut file_view, &mut sheet_view) {
-                    w.typing(file_view.typing_active() || sheet_view.typing_active());
-                } else {
-                    ui_sessions::open_external_file(&pstr);
-                    app.toast("Opened externally");
+                mut first_path := raw_paths[..];
+                if Some(nl) := first_path.find("\n") { first_path = first_path[0..nl]; }
+                pstr := first_path.trim().to_text_lossy();
+                if pstr.len() > 0 {
+                    if open_local_viewer(&pstr, 0, 0, w, app, &mut file_view, &mut sheet_view) {
+                        w.typing(file_view.typing_active() || sheet_view.typing_active());
+                    } else {
+                        ui_sessions::open_external_file(&pstr);
+                        app.toast("Opened externally");
+                    }
                 }
                 app.dirty = true;
-            } else if reading && !editing { drafts[draft].attach(app, &path); }
+            } else if reading && !editing { drafts[draft].attach_many(app, &raw_paths); }
         }
         created_now := app.take_created();
         if created_now || (opening && (app.online || ui_window::phone()) && app.cursor < app.rows.len()) {
@@ -1189,7 +1191,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     sidebar.paint(w, app, sb_w, height, net_tunnel::wall_ms());
                 }
                 if show_back_pill {
-                    back_rect = if pill_t_show.len() > 0 { rect(hdr_r.x + 4, 15, back_btn_w - 4, 30) } else { hdr_r };
+                    back_rect = if pill_t_show.len() > 0 && (in_tool || app.focused_subagent) {
+                        rect(hdr_r.x + 4, 15, back_btn_w - 4, 30)
+                    } else {
+                        hdr_r
+                    };
                     hov_back := !app.pending && has_ptr && ui_geometry::contains(back_rect, px.i64(), py.i64());
                     if in_tool {
                         if hov_back {
@@ -1211,9 +1217,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         if hov_back {
                             w.pill(rect(hdr_r.x + 2, hdr_r.y + 2, hdr_r.w - 4, hdr_r.h - 4), 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
                         }
-                        cw_b := w.label_width("‹", 20.0, 500.0) ?? 8;
-                        bx_ch := hdr_r.x + (hdr_r.w - cw_b) / 2 - 1;
-                        w.label(bx_ch, 36, cw_b + 4, "‹", if hov_back { 0xffffff } else { 0xd4cacf }, 20.0, 500.0);
+                        cw_b := w.label_width("‹", 20.0, 540.0) ?? 8;
+                        bx_ch := hdr_r.x + (back_btn_w - cw_b) / 2 - 1;
+                        w.label(bx_ch, 36, cw_b + 4, "‹", if hov_back { 0xffffff } else { 0xeee5e8 }, 20.0, 540.0);
+                        if pill_t_show.len() > 0 {
+                            w.fill_alpha(rect(hdr_r.x + back_btn_w + 1, hdr_r.y + 10, 1, 16), 0xffffff, 0.11);
+                        }
                         (o_attn, o_unrd) := app.other_attention_counts();
                         if o_attn > 0 {
                             br := rect(hdr_r.x + hdr_r.w - 11, hdr_r.y - 2, 13, 13);
@@ -2254,7 +2263,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
             }
             if e.kind == 0x1000 {
-                if reader.target == 0 { drafts[draft].attach(app, &w.drop_path(e)); }
+                if reader.target == 0 { drafts[draft].attach_many(app, &w.drop_path(e)); }
                 continue;
             }
             if e.kind == 0x303 || e.kind == 0x302 {

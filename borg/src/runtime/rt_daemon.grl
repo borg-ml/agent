@@ -1336,6 +1336,11 @@ struct MemBlob {
     data: []u8
 }
 
+struct BlobMime {
+    sha: string,
+    mime: string
+}
+
 // The blob a provider request sends in place of context image `src`; empty `sha` sends `src`.
 struct ModelImage {
     src: string,
@@ -2964,6 +2969,7 @@ pub struct Daemon {
     mem_cmds: []string,
     mem_blobs: []MemBlob,
     mem_blobs_bytes: u64,
+    blob_mimes: []BlobMime,
     model_images: []ModelImage,
     // Open-addressed hash table (stores session index + 1; 0 = empty) for O(1) find_session.
     session_hash: []u64,
@@ -3686,6 +3692,7 @@ impl Daemon {
             mem_cmds: []string(),
             mem_blobs: []MemBlob(),
             mem_blobs_bytes: 0,
+            blob_mimes: []BlobMime(),
             model_images: []ModelImage(),
             session_hash: []u64(),
             cache_warm_scan_ms: 0,
@@ -7231,6 +7238,7 @@ impl Daemon {
                             why = own(b"corrupted or truncated image");
                         } else {
                             h := self.store_put_blob(&u.data, &u.mime, None);
+                            self.remember_blob_mime(&h, &u.mime);
                             status = borg_proto::ACK_STATUS_ACCEPTED;
                             why = h.bytes().to_vec();
                         }
@@ -7945,8 +7953,118 @@ impl Daemon {
         Some(first)
     }
 
+    fn remember_blob_mime(&mut self, sha: &str, mime: &str) {
+        if sha.len() == 0 || mime.len() == 0 { return; }
+        for bm in &mut self.blob_mimes {
+            if bm.sha == sha {
+                bm.mime = mime.to_string();
+                return;
+            }
+        }
+        if self.blob_mimes.len() >= 512 {
+            _ := self.blob_mimes.remove(0);
+        }
+        self.blob_mimes.push(BlobMime { sha: sha.to_string(), mime: mime.to_string() });
+    }
+
+    fn lookup_blob_mime(&self, sha: &str) -> string {
+        for bm in &self.blob_mimes {
+            if bm.sha == sha {
+                return bm.mime.to_string();
+            }
+        }
+        "".to_string()
+    }
+
+    fn parse_blob_mime_and_name(stored_mime: &str, bytes: &[u8], sha: &str) -> (string, string) {
+        mut base := "".to_string();
+        mut fname := "".to_string();
+        if stored_mime.len() > 0 {
+            sb := stored_mime.bytes();
+            mut start: u64 = 0;
+            mut first := true;
+            for i in 0..=sb.len() {
+                if i == sb.len() || sb[i] == 59 {
+                    part := sb[start..i].trim();
+                    if first {
+                        base = part.to_text_lossy();
+                        first = false;
+                    } else if part.starts_with(b"name=") {
+                        mut raw_n := part[5..].trim();
+                        if raw_n.len() >= 2 && raw_n[0] == 34 && raw_n[raw_n.len() - 1] == 34 {
+                            raw_n = raw_n[1..raw_n.len() - 1];
+                        }
+                        mut clean := []u8();
+                        for b in raw_n {
+                            if b < 32 || b == 127 || b == 47 || b == 92 { clean.push(95); }
+                            else { clean.push(b); }
+                            if clean.len() >= 100 { break; }
+                        }
+                        fname = clean.to_text_lossy();
+                    }
+                    start = i + 1;
+                }
+            }
+        }
+        if base.len() == 0 {
+            if Some(im) := prov_types::sniff_image_mime(bytes) {
+                base = im;
+            } else if bytes.starts_with(b"%PDF-") {
+                base = "application/pdf".to_string();
+            } else {
+                mut has_nul := false;
+                sn := bytes.len().min(4096);
+                for i in sn { if bytes[i] == 0 { has_nul = true; break; } }
+                base = if !has_nul && bytes.is_utf8() { "text/plain".to_string() } else { "application/octet-stream".to_string() };
+            }
+        }
+        if fname.len() == 0 {
+            pfx := if sha.len() >= 8 { sha.bytes()[0..8].to_text_lossy() } else { sha.to_string() };
+            ext := if base == "application/pdf" { ".pdf" }
+                else if base == "application/json" { ".json" }
+                else if base == "text/markdown" { ".md" }
+                else if base == "text/csv" { ".csv" }
+                else if base == "text/html" { ".html" }
+                else if base == "application/zip" { ".zip" }
+                else if base.bytes().starts_with(b"text/") { ".txt" }
+                else { ".bin" };
+            fname = f"attachment-{pfx}{ext}";
+        }
+        (base, fname)
+    }
+
+    fn format_byte_size(n: u64) -> string {
+        if n >= 1048576 {
+            mb10 := (n * 10) / 1048576;
+            f"{mb10 / 10}.{mb10 % 10} MB"
+        } else if n >= 1024 {
+            f"{(n + 512) / 1024} KB"
+        } else {
+            f"{n} B"
+        }
+    }
+
+    fn materialize_attachment(&self, sha: &str, name: &str, bytes: &[u8]) -> string {
+        dir := f"{self.cfg.data_dir}/attachments";
+        _ := mkdir_p(dir.bytes());
+        pfx := if sha.len() >= 12 { sha.bytes()[0..12].to_text_lossy() } else { sha.to_string() };
+        mut safe := []u8();
+        for b in name.bytes() {
+            if b < 32 || b == 127 || b == 47 || b == 92 { safe.push(95); }
+            else { safe.push(b); }
+            if safe.len() >= 96 { break; }
+        }
+        while safe.len() > 0 && safe[0] == 46 { _ := safe.remove(0); }
+        safe_s := if safe.len() > 0 { safe.to_text_lossy() } else { "file.bin".to_string() };
+        full := f"{dir}/{pfx}-{safe_s}";
+        if !fs::exists(full.bytes()) {
+            if Err(_) := fs::write(full.bytes(), bytes) {}
+        }
+        full
+    }
+
     // Validates/normalizes uploaded image blobs and immediately commits `ImageRef` render blocks
-    // right under the user's message so previews appear immediately even while a turn is queued/steered.
+    // (or `attached_file` notices for non-image files) right under the user's message.
     fn emit_blob_blocks(&mut self, si: u64, turn: u64, blobs: &[string]) -> []string {
         mut out := []string();
         for hex_id in blobs {
@@ -7961,6 +8079,17 @@ impl Daemon {
                 continue;
             }
             mut store_hex := hex_id.bytes().to_text_lossy();
+            stored_mime := self.lookup_blob_mime(hex_id);
+            (base_mime, fname) := Daemon::parse_blob_mime_and_name(&stored_mime, &bytes, hex_id);
+            want_image := base_mime.bytes().starts_with(b"image/") || prov_types::sniff_image_mime(&bytes).is_some();
+            if !want_image {
+                saved := self.materialize_attachment(&store_hex, &fname, &bytes);
+                sz := Daemon::format_byte_size(bytes.len());
+                msg := f"Attached file: {fname} ({sz}, {base_mime}) · {saved}";
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, msg.bytes(), b"attached_file");
+                out.push(store_hex);
+                continue;
+            }
             mut mime := Daemon::detect_mime(&bytes);
             mut send_bytes := bytes.clone();
             mut w: u32 = 0;
@@ -8145,8 +8274,8 @@ impl Daemon {
         prov_types::sniff_image_mime(bytes) ?? "image/png".to_string()
     }
 
-    // Attaches uploaded image blobs to the durable context message and ACP prompt parts,
-    // optionally emitting `ImageRef` render blocks in the transcript.
+    // Attaches uploaded image or file blobs to the durable context message and ACP prompt parts,
+    // optionally emitting `ImageRef` or `attached_file` render blocks in the transcript.
     fn collect_blob_parts(&mut self, si: u64, turn: u64, blobs: &[string], emit_blocks: bool, ctx_parts: &mut []rt_context::ContextPart, acp_parts: &mut []prov_types::ContentPart) {
         for hex_id in blobs {
             if hex_id.len() == 0 {
@@ -8160,6 +8289,30 @@ impl Daemon {
                 continue;
             }
             mut store_hex := hex_id.bytes().to_text_lossy();
+            stored_mime := self.lookup_blob_mime(hex_id);
+            (base_mime, fname) := Daemon::parse_blob_mime_and_name(&stored_mime, &bytes, hex_id);
+            want_image := base_mime.bytes().starts_with(b"image/") || prov_types::sniff_image_mime(&bytes).is_some();
+            if !want_image {
+                saved := self.materialize_attachment(&store_hex, &fname, &bytes);
+                sz := Daemon::format_byte_size(bytes.len());
+                if emit_blocks {
+                    notice_msg := f"Attached file: {fname} ({sz}, {base_mime}) · {saved}";
+                    self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, notice_msg.bytes(), b"attached_file");
+                }
+                mut has_nul := false;
+                if bytes.len() <= 32768 {
+                    for b in &bytes { if b == 0 { has_nul = true; break; } }
+                }
+                part_txt := if bytes.len() <= 32768 && !has_nul && bytes.is_utf8() {
+                    body := bytes.to_text_lossy();
+                    f"<attached-file name=\"{fname}\" mime=\"{base_mime}\" bytes=\"{bytes.len()}\" path=\"{saved}\">\n{body}\n</attached-file>"
+                } else {
+                    f"[Attached file: {fname} ({sz}, {base_mime}) saved at {saved} — inspect with read_file or tools]"
+                };
+                ctx_parts.push(rt_context::ContextPart::Text(part_txt.to_string()));
+                acp_parts.push(prov_types::ContentPart::Text(part_txt));
+                continue;
+            }
             mut mime := Daemon::detect_mime(&bytes);
             mut send_bytes := bytes.clone();
             mut w: u32 = 0;

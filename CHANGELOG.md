@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.30.7)
 
+## Unreleased (since 0.30.7)
+
+- Fixed the invisible top-left back arrow (`‹`) on mobile transcripts (`borg_ui.grl`): centered `‹` inside `back_btn_w` instead of the full session-title pill width, added a divider between `‹` and the title, and made the full top-left pill tappable on phones.
+- Added multi-file and non-image attachment support across **Android**, **iOS**, **Linux**, **macOS**, **Windows**, `borg-ui`, and `borgd` (paired with `grail-ui` `bf6ff54`):
+  - Selecting multiple images or arbitrary files (PDFs, text/code, JSON/CSV, logs, archives, audio, etc., up to 16 attachments / 50 MiB each) now works in a single picker invocation on every platform (Android `ACTION_OPEN_DOCUMENT` + `EXTRA_ALLOW_MULTIPLE`, iOS multi-select Photos + Files picker, Linux `zenity`/`kdialog --multiple`, macOS `NSOpenPanel`, Windows `OFN_ALLOWMULTISELECT`).
+  - `borgd` now preserves attachment filenames/MIME types, materializes non-image uploads to `<data_dir>/attachments/`, emits an `attached_file` transcript notice, and passes small UTF-8 text files inline (or binary/large files by saved path) to the agent.
+
 ## 0.30.7 (2026-12-26)
 
 - Includes all unpublished `0.30.6` highlights (automatic inline `show_html` previews + `borg-html`, faster/unclipped inline images, multi-column Markdown tables, native macOS & Windows app icons, and composer/footer/reasoning-picker polish); moved Apple Silicon release runners from `macos-15` to `macos-26`.

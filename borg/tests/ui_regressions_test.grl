@@ -406,9 +406,25 @@ fn test_short_cwd_remote_homes() {
 fn test_multi_image_upload_queue() {
     sid := borg_types::Uuid::nil();
     mut imgs := []ui_attachment::Image();
-    imgs.push(ui_attachment::Image { bytes: b"img-one".to_vec(), width: 100, height: 100, jpeg: false });
-    imgs.push(ui_attachment::Image { bytes: b"img-two".to_vec(), width: 200, height: 150, jpeg: true });
-    imgs.push(ui_attachment::Image { bytes: b"img-three".to_vec(), width: 300, height: 200, jpeg: false });
+    imgs.push(ui_attachment::Image { bytes: b"img-one".to_vec(), width: 100, height: 100, jpeg: false, .. });
+    imgs.push(ui_attachment::Image { bytes: b"img-two".to_vec(), width: 200, height: 150, jpeg: true, .. });
+    imgs.push(ui_attachment::Image { bytes: b"img-three".to_vec(), width: 300, height: 200, jpeg: false, .. });
+
+    // Non-image files (markdown, PDF) preserve filename + MIME and default prompt text.
+    md := ui_attachment::load_file_bytes("notes.md", b"# Hello\nworld\n") ?? panic("load md");
+    if md.is_image { panic("markdown file is not an image"); }
+    if md.name != "notes.md" { panic("markdown filename preserved"); }
+    if md.mime != "text/markdown; name=notes.md" { panic(f"markdown mime: {md.mime}"); }
+    pdf := ui_attachment::load_file_bytes("report.pdf", b"%PDF-1.7\nbody") ?? panic("load pdf");
+    if pdf.is_image { panic("pdf is not an image"); }
+    if pdf.mime != "application/pdf; name=report.pdf" { panic(f"pdf mime: {pdf.mime}"); }
+    mut files := []ui_attachment::Image();
+    files.push(md);
+    files.push(pdf);
+    uf := ui_attachment::begin(sid, "", &files);
+    if uf.text != "Attached 2 files." { panic(f"multi-file default text: {uf.text}"); }
+    if ui_attachment::basename_of(b"/tmp/dir/report.pdf") != "report.pdf" { panic("posix basename"); }
+    if ui_attachment::basename_of(b"C:\\Users\\s\\notes.md") != "notes.md" { panic("windows basename"); }
 
     u0 := ui_attachment::begin(sid, "", &imgs);
     assert_true(u0.text == "Attached 3 images.", "default multi-image prompt names image count");

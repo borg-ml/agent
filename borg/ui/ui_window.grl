@@ -1286,7 +1286,7 @@ impl Window {
     pub fn chosen(&mut self) -> ([]u8)? {
         if !self.picker_open { return None; }
         mut buf := []u8();
-        for _ in 4096 { buf.push(0); }
+        for _ in 16384 { buf.push(0); }
         cap := buf.len();
         rc := unsafe { gui_wl_poll_file_dialog(self.wl, buf.cptr_mut(), cap) };
         if rc == 0 { return None; }
