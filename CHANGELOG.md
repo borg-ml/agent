@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.6)
 
+- Includes all unpublished `0.30.6` highlights (automatic inline `show_html` previews + `borg-html`, faster/unclipped inline images, multi-column Markdown tables, native macOS & Windows app icons, and composer/footer/reasoning-picker polish); moved Apple Silicon release runners from `macos-15` to `macos-26`.
+
 - Fixed private-display drags being delivered as instant left clicks in frame-based apps. Drags now use the requested mouse button and support `duration_ms` and `steps`.
 
 - Fixed Code Mode history queries and index pages over 64 KiB arriving as broken text instead of structured results.

@@ -540,6 +540,10 @@ if [[ "$recovered" -eq 1 ]]; then
   fi
   echo "Pushing $tag atomically to $remote to publish $tag..."
   git push --atomic "$remote" "HEAD:refs/heads/$branch" "refs/tags/$tag"
+  if [[ -n "${landing_lock_fd:-}" ]]; then
+    exec {landing_lock_fd}>&-
+    landing_lock_fd=""
+  fi
   publish_github_release "$target_version" "$tag"
   echo "Published $tag ($REPOSITORY_URL/releases/tag/$tag)."
   exit 0
@@ -588,6 +592,11 @@ git tag -a "$tag" -m "Borg Agent $target_version"
 
 echo "Pushing $tag atomically to $remote to publish $tag..."
 git push --atomic "$remote" "HEAD:refs/heads/$branch" "refs/tags/$tag"
+# Release the landing lock before waiting on GitHub Actions so other agents can land on main.
+if [[ -n "${landing_lock_fd:-}" ]]; then
+  exec {landing_lock_fd}>&-
+  landing_lock_fd=""
+fi
 publish_github_release "$target_version" "$tag"
 
 echo "Published $tag ($REPOSITORY_URL/releases/tag/$tag)."
