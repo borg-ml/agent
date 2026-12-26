@@ -198,11 +198,34 @@ try {
         Write-Warn "Another 'borg' precedes $destExe on PATH: $($resolved.Source)"
     }
 
+    $uiExe = Join-Path $env:LOCALAPPDATA 'Borg\runtime\bin\borg-ui.exe'
+    $uiIco = Join-Path $env:LOCALAPPDATA 'Borg\runtime\share\borg\borg.ico'
+    if (Test-Path $uiExe) {
+        try {
+            $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+            New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+            $lnkPath = Join-Path $programsDir 'Borg.lnk'
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($lnkPath)
+            $sc.TargetPath = $uiExe
+            $sc.WorkingDirectory = $env:USERPROFILE
+            $sc.Description = 'Borg Agent'
+            if (Test-Path $uiIco) { $sc.IconLocation = "$uiIco,0" } else { $sc.IconLocation = "$uiExe,0" }
+            $sc.Save()
+        } catch {
+            Write-Warn "Could not create Start Menu shortcut: $_"
+        }
+    }
+
     Write-Ok "Installed $verOut"
     Write-Info ""
     Write-Info "Next steps:"
+    if (Test-Path $uiExe) {
+        Write-Info "  Borg               Launch Borg GUI from the Start Menu (or run 'borg' in this terminal)"
+    } else {
+        Write-Info "  borg               Start Borg in this terminal"
+    }
     Write-Info "  borg up            Enable remote access, start background service, and show pairing code"
-    Write-Info "  borg               Start Borg in this terminal"
 } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

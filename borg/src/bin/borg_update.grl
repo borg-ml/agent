@@ -42,7 +42,7 @@ try {
 
     # The root borg.exe is a bootstrapper, not the CLI. Never unpack arbitrary paths.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $files = @('share/borg/python/borg_worker.py','share/borg/python/borg_sdk.py','share/borg/python/protocol.py','share/borg/python/borg_worker_bun.js','bin/borg-relay.exe','bin/borg-ui.exe','bin/borgd.exe','bin/borg-cli.exe')
+    $files = @('share/borg/python/borg_worker.py','share/borg/python/borg_sdk.py','share/borg/python/protocol.py','share/borg/python/borg_worker_bun.js','share/borg/borg.ico','share/borg/borg-icon.png','bin/borg-relay.exe','bin/borg-ui.exe','bin/borgd.exe','bin/borg-cli.exe')
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
         $entries = @{}
@@ -222,6 +222,10 @@ ln -sf borg \"$prefix/bin/borg-tui\"
 if [ -d \"$prefix/share/applications\" ]; then
     update-desktop-database \"$prefix/share/applications\" >/dev/null 2>&1 || true
 fi
+if [ -f \"$prefix/share/borg/Borg.icns\" ] && [ -d \"$HOME/Applications/Borg.app/Contents/Resources\" ]; then
+    cp \"$prefix/share/borg/Borg.icns\" \"$HOME/Applications/Borg.app/Contents/Resources/Borg.icns\" 2>/dev/null || true
+    touch \"$HOME/Applications/Borg.app\" 2>/dev/null || true
+fi
 ";
 
 fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
@@ -239,6 +243,8 @@ fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     args.push(b"share/borg/python/borg_worker_bun.js".to_vec());
     args.push(b"bin/borg-relay".to_vec());
     if triple.ends_with(b"-apple-darwin") {
+        args.push(b"share/borg/Borg.icns".to_vec());
+        args.push(b"share/borg/borg-icon.png".to_vec());
         args.push(b"bin/borg-ui".to_vec());
     }
     if linux {

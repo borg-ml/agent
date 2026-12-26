@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.30.5)
 
+- Added full native Borg app icons across **macOS** and **Windows** (matching Android, iOS, and Linux; paired with `grail-ui` `70a9101`):
+  - **macOS**: added Apple HIG squircle icon assets (`assets/borg-logo-macos.png` / `assets/borg-logo-macos-256.png`), embedded the icon directly in `borg-ui`'s Mach-O `(__DATA,__app_icon)` section so `[NSApp setApplicationIconImage:]` shows the Borg logo in the Dock & Cmd-Tab even on standalone launches or in-place updates, bundled `Borg.icns` + `borg-icon.png` into release packages & self-updates, and updated `scripts/install.sh` to install `~/Applications/Borg.app` for Spotlight and Launchpad.
+  - **Windows**: added multi-resolution `assets/borg-logo.ico` (16–256px), embedded `RT_GROUP_ICON` directly into `borg-ui.exe` and `borg.exe` PE resources during packaging, wired `WNDCLASSEXW` / `WM_SETICON` / `Shell_NotifyIconW` in `grail-ui` to load the embedded or sibling icon, bundled `borg.ico` in release archives & self-updates, and updated `scripts/install.ps1` to create a Start Menu `Borg.lnk` shortcut.
 - Replaced `borg-ui`'s flattened `·`-separated Markdown table fallback with a real multi-column GFM table renderer (`borg/ui/ui_reading.grl`): supports both outer-piped and pipe-less tables, column alignments (`:---`, `:---:`, `---:`), cross-part table boundary detection (keeping columns aligned across `msg.cuts` and emoji/RTL messages), water-filling column widths so narrow filename/status columns stay unwrapped while description columns wrap cleanly, full inline Markdown (code chips, bold, italic, clickable links) inside cells, rounded dark-glass table cards with elevated headers and subtle dividers, and drag-selection/copy.
 
 ## 0.30.5 (2026-12-26)

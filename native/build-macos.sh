@@ -128,9 +128,15 @@ if [[ -f $gui_dir/cocoa/grail_cocoa.m && -d $grail_dir/graphics ]]; then
         "$hb_prefix/lib/libharfbuzz.dylib"
         "${libs[@]}"
     )
+    icon_flags=()
+    if [[ -f $repo_root/assets/borg-logo-macos-256.png ]]; then
+        icon_flags=(-Wl,-sectcreate,__DATA,__app_icon,"$repo_root/assets/borg-logo-macos-256.png")
+    elif [[ -f $repo_root/assets/borg-logo-solid.png ]]; then
+        icon_flags=(-Wl,-sectcreate,__DATA,__app_icon,"$repo_root/assets/borg-logo-solid.png")
+    fi
     {
         printf '#!/usr/bin/env bash\n# link-macos-ui.sh -o borg-ui borg-ui.o\nset -euo pipefail\n%q "$@"' "$cc"
-        printf ' %q' "${ui_libs[@]}" -lz -framework Cocoa -framework QuartzCore -framework Metal -framework Security -framework CoreFoundation
+        printf ' %q' "${ui_libs[@]}" "${icon_flags[@]}" -lz -framework Cocoa -framework QuartzCore -framework Metal -framework Security -framework CoreFoundation
         printf '\nbash %q "$2" %q\n' "$PWD/bundle-macos.sh" "$mvk_dylib"
     } >dist/link-macos-ui.sh
     chmod +x dist/link-macos-ui.sh

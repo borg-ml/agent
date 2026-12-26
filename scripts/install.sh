@@ -96,6 +96,55 @@ if [ "$IS_MACOS" -eq 1 ]; then
     mv "$RUNTIME_DIR" "$OLD" && mv "$STAGE" "$RUNTIME_DIR" && rm -rf "$OLD"
   fi
   BORG_BIN="$INSTALL_DIR/borg"
+  # Install ~/Applications/Borg.app so Spotlight, Launchpad, and the Dock show the Borg logo.
+  if [ -f "$TMP/extract/bin/borg-ui" ]; then
+    APP_BUNDLE="$HOME/Applications/Borg.app"
+    APP_STAGE="$HOME/Applications/.Borg.app.new.$$"
+    mkdir -p "$APP_STAGE/Contents/MacOS" "$APP_STAGE/Contents/Resources"
+    if [ -f "$TMP/extract/share/borg/Borg.icns" ]; then
+      cp "$TMP/extract/share/borg/Borg.icns" "$APP_STAGE/Contents/Resources/Borg.icns"
+    fi
+    cat > "$APP_STAGE/Contents/MacOS/Borg" <<'LAUNCH'
+#!/bin/sh
+RUNTIME="$HOME/Library/Application Support/Borg/runtime"
+if [ ! -x "$RUNTIME/bin/borg-ui" ]; then
+  if [ -x "$HOME/.local/bin/borg" ]; then
+    "$HOME/.local/bin/borg" --version >/dev/null 2>&1 || true
+  fi
+fi
+if [ -x "$RUNTIME/bin/borg-ui" ]; then
+  exec "$RUNTIME/bin/borg-ui" "$@"
+fi
+exec "$HOME/.local/bin/borg" "$@"
+LAUNCH
+    chmod 755 "$APP_STAGE/Contents/MacOS/Borg"
+    APP_VER="${TAG#v}"
+    cat > "$APP_STAGE/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>Borg</string>
+  <key>CFBundleExecutable</key><string>Borg</string>
+  <key>CFBundleIconFile</key><string>Borg</string>
+  <key>CFBundleIdentifier</key><string>ml.borg.desktop</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Borg</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${APP_VER}</string>
+  <key>CFBundleVersion</key><string>${APP_VER}</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Borg connects to your daemon and paired devices on your local network or Tailscale.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Borg uses the microphone for voice dictation into the composer.</string>
+</dict>
+</plist>
+PLIST
+    rm -rf "$APP_BUNDLE"
+    mv "$APP_STAGE" "$APP_BUNDLE"
+    touch "$APP_BUNDLE" 2>/dev/null || true
+    say "Installed $APP_BUNDLE"
+  fi
 else
   step "Installing Borg into $PREFIX..."
   mkdir -p "$PREFIX"
@@ -129,7 +178,10 @@ esac
 
 say ""
 say "Next steps:"
-if [ "$IS_MACOS" -eq 0 ] && [ -x "$PREFIX/bin/borg-ui" ]; then
+if [ "$IS_MACOS" -eq 1 ] && [ -d "$HOME/Applications/Borg.app" ]; then
+  say "  open -a Borg       Launch Borg GUI (also in ~/Applications and Spotlight)"
+  say "  borg               Launch Borg from this terminal"
+elif [ "$IS_MACOS" -eq 0 ] && [ -x "$PREFIX/bin/borg-ui" ]; then
   say "  borg               Launch Borg GUI (or run 'borg-ui' / open Borg from your app launcher)"
   say "  borg-tui           Launch Borg TUI in this terminal"
 else

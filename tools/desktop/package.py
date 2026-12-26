@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build and exercise both the single-file Rust upgrade and Grail update payload."""
+import ctypes
 import hashlib
 import http.server
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -425,6 +427,79 @@ def _cli_version():
     return match[1]
 
 
+def _build_macos_icns(src_png: Path, out_icns: Path) -> None:
+    """Build a multi-resolution macOS .icns bundle from a 1024x1024 PNG using sips + iconutil."""
+    with tempfile.TemporaryDirectory(prefix='borg-icns-') as tmp:
+        iconset = Path(tmp) / 'Borg.iconset'
+        iconset.mkdir()
+        specs = [
+            ('icon_16x16.png', 16),
+            ('icon_16x16@2x.png', 32),
+            ('icon_32x32.png', 32),
+            ('icon_32x32@2x.png', 64),
+            ('icon_128x128.png', 128),
+            ('icon_128x128@2x.png', 256),
+            ('icon_256x256.png', 256),
+            ('icon_256x256@2x.png', 512),
+            ('icon_512x512.png', 512),
+            ('icon_512x512@2x.png', 1024),
+        ]
+        for fname, px in specs:
+            subprocess.run(
+                ['sips', '-z', str(px), str(px), str(src_png), '--out', str(iconset / fname)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        subprocess.run(['iconutil', '-c', 'icns', str(iconset), '-o', str(out_icns)], check=True)
+
+
+def _embed_windows_ico(exe_path: Path, ico_path: Path) -> None:
+    """Embed a multi-resolution .ico file as RT_GROUP_ICON #1 in a Windows PE executable."""
+    raw = ico_path.read_bytes()
+    if len(raw) < 6:
+        raise SystemExit(f'invalid .ico: {ico_path}')
+    reserved, ico_type, count = struct.unpack_from('<HHH', raw, 0)
+    if reserved != 0 or ico_type != 1 or count == 0:
+        raise SystemExit(f'invalid .ico header: {ico_path}')
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, ctypes.c_bool]
+    kernel32.BeginUpdateResourceW.restype = ctypes.c_void_p
+    kernel32.UpdateResourceW.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_uint16, ctypes.c_void_p, ctypes.c_uint32,
+    ]
+    kernel32.UpdateResourceW.restype = ctypes.c_bool
+    kernel32.EndUpdateResourceW.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+    kernel32.EndUpdateResourceW.restype = ctypes.c_bool
+
+    h = kernel32.BeginUpdateResourceW(str(exe_path), False)
+    if not h:
+        raise ctypes.WinError(ctypes.get_last_error())
+    discard = True
+    try:
+        grp = bytearray(struct.pack('<HHH', 0, 1, count))
+        rt_icon = ctypes.c_void_p(3)
+        rt_group_icon = ctypes.c_void_p(14)
+        lang_en_us = 0x0409
+        for idx in range(count):
+            w, ht, colors, resv, planes, bpp, size, offset = struct.unpack_from('<BBBBHHII', raw, 6 + idx * 16)
+            frame = raw[offset:offset + size]
+            if len(frame) != size:
+                raise SystemExit(f'truncated .ico frame {idx} in {ico_path}')
+            icon_id = idx + 1
+            buf = ctypes.create_string_buffer(frame, size)
+            if not kernel32.UpdateResourceW(h, rt_icon, ctypes.c_void_p(icon_id), lang_en_us, buf, size):
+                raise ctypes.WinError(ctypes.get_last_error())
+            grp += struct.pack('<BBBBHHIH', w, ht, colors, resv, planes, bpp, size, icon_id)
+        grp_buf = ctypes.create_string_buffer(bytes(grp), len(grp))
+        if not kernel32.UpdateResourceW(h, rt_group_icon, ctypes.c_void_p(1), lang_en_us, grp_buf, len(grp)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        discard = False
+    finally:
+        if not kernel32.EndUpdateResourceW(h, discard) and not discard:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
 def main(target):
     windows = sys.platform == 'win32'
     suffix = '.exe' if windows else ''
@@ -434,6 +509,27 @@ def main(target):
     workers.mkdir(parents=True)
     for name in ('borg_worker.py', 'borg_sdk.py', 'protocol.py', 'borg_worker_bun.js'):
         shutil.copyfile(Path('python') / name, workers / name)
+
+    # Bundle platform app icons into share/borg/ and embed Windows PE icons directly in the executables.
+    share_borg = stage / 'share/borg'
+    if windows:
+        ico_src = Path('assets/borg-logo.ico')
+        png_src = Path('assets/borg-logo-solid.png')
+        if ico_src.is_file():
+            shutil.copyfile(ico_src, share_borg / 'borg.ico')
+            ui_exe = stage / 'bin/borg-ui.exe'
+            if ui_exe.is_file():
+                _embed_windows_ico(ui_exe, ico_src)
+        if png_src.is_file():
+            shutil.copyfile(png_src, share_borg / 'borg-icon.png')
+    elif sys.platform == 'darwin':
+        mac_png = Path('assets/borg-logo-macos.png')
+        if not mac_png.is_file():
+            mac_png = Path('assets/borg-logo-solid.png')
+        if mac_png.is_file():
+            shutil.copyfile(mac_png, share_borg / 'borg-icon.png')
+            _build_macos_icns(mac_png, share_borg / 'Borg.icns')
+
     bins = ['borg', 'borgd', 'borg-relay']
     if (stage / 'bin' / ('borg-ui' + suffix)).is_file():
         bins.append('borg-ui')
@@ -449,6 +545,8 @@ def main(target):
     env = dict(os.environ, CGO_ENABLED='0', GO111MODULE='off',
                GOARCH='arm64' if target.startswith('aarch64') else 'amd64')
     subprocess.run(['go', 'build', '-trimpath', '-o', launcher, '.'], cwd=stage, env=env, check=True)
+    if windows and Path('assets/borg-logo.ico').is_file():
+        _embed_windows_ico(launcher, Path('assets/borg-logo.ico'))
     dist = Path('packages')
     dist.mkdir(exist_ok=True)
     asset = dist / ('borg-' + target + ('.zip' if windows else '.tar.gz'))
