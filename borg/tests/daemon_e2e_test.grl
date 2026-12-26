@@ -951,8 +951,8 @@ fn test_acp(t: &mut Tally, mock: &str) {
     }
     check(t, cancels_after == cancels_before, f"acp: zero session/cancel sent for non-preemptive subagent steer ({cancels_before} -> {cancels_after})");
 
-    // Preemptive human SteerTurn while an ACP tool is open MUST NOT cancel it; once approved and
-    // finished, the steer is delivered cleanly without sending session/cancel.
+    // Preemptive human SteerTurn while an ACP tool/approval is open MUST NOT cancel the active
+    // tool; once approved and finished, the steer wakes ACP immediately without waiting for end_turn.
     before2 := c.count(.ApprovalRequested);
     send_prompt(&mut c, &sid, b"[[mock:permission]] keep tool alive");
     approval2 := spin_until_approval(&mut c, &mut d, before2, 15000);
@@ -963,23 +963,27 @@ fn test_acp(t: &mut Tally, mock: &str) {
         ffi_client::borg_client_steer_turn(c.c, sid.cptr(), 0, stxt.cstr(), now(), scmd.cptr_mut());
     }
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &scmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: human SteerTurn accepted while tool open");
+    for _ in 5 {
+        c.pump();
+        d.step(5);
+    }
+    mut cancels_while_open: u64 = 0;
+    if Some(st_open) := d.acp_call(si, b"_mock/state") {
+        if Some(ss) := st_open.get("sessions") {
+            if Some(ms) := ss.as_object() {
+                for m in ms {
+                    cancels_while_open += rt_daemon::jget_u64(&m.value, b"cancels", 0);
+                }
+            }
+        }
+    }
+    check(t, cancels_while_open == cancels_after, f"acp: zero session/cancel sent for human steer while tool/approval open ({cancels_after} -> {cancels_while_open})");
     (aid2, token2) := approval2 ?? ([]u8(), []u8());
     ok2 := approve(&mut c, &sid, &aid2, &token2);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &ok2, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: second permission approved after human steer");
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp: tool + deferred human steer completed");
     after_texts2 := commit_texts(&c);
     check(t, contains(&after_texts2, b"Mock Antigravity reply to: follow up without cancelling tool"), "acp: deferred human steer answered after tool finished");
-    mut cancels_after2: u64 = 0;
-    if Some(st2) := d.acp_call(si, b"_mock/state") {
-        if Some(ss) := st2.get("sessions") {
-            if Some(ms) := ss.as_object() {
-                for m in ms {
-                    cancels_after2 += rt_daemon::jget_u64(&m.value, b"cancels", 0);
-                }
-            }
-        }
-    }
-    check(t, cancels_after2 == cancels_after, f"acp: zero session/cancel sent for human steer while tool active ({cancels_after} -> {cancels_after2})");
 
     // Hold an ACP prompt open while the daemon runs its nested shell. The MCP socket stands in
     // for the provider bridge: it must get the redirect before the shell can finish.
