@@ -29,6 +29,11 @@ jobs:
           repository: graillang/grail-ui
           ref: ${{ steps.pins.outputs.grail_ui }}
           path: .grail-ui
+      - name: Cache compiled Grail compiler
+        uses: actions/cache@v4
+        with:
+          path: .grail/.work/native
+          key: grail-native-linux-${{ steps.pins.outputs.grail }}
       - name: Build the desktop CLI, GUI, daemon and relay
         run: |
           sudo apt-get update

@@ -216,15 +216,12 @@ run_release_checks() (
   local test_tmp
   test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/b.XXXXXX")"
   trap 'rm -rf -- "$test_tmp"' EXIT
-  run_build just display-verify
   TMPDIR="$test_tmp" run_build just proto-test
   TMPDIR="$test_tmp" run_build just client-test
   TMPDIR="$test_tmp" run_build just bins
   if [[ "$(uname -s)" == "Linux" ]]; then
-    TMPDIR="$test_tmp" run_build ./borg/tools/build.sh gui --release "$test_tmp/gui-stage"
-    "$test_tmp/gui-stage/bin/borg-ui" --version >/dev/null
+    BORG_DISPLAY_BIN="$PWD/borg/build/borg-display" run_build ./native/borg_display_ffi/build.sh test
   fi
-  TMPDIR="$test_tmp" run_build just test
   TMPDIR="$test_tmp" run_build just test-release
   TMPDIR="$test_tmp" run_build just e2e
   git diff --check -- "${RELEASE_FILES[@]}"

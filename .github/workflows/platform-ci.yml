@@ -70,6 +70,11 @@ jobs:
           repository: graillang/grail
           ref: ${{ steps.grail.outputs.commit }}
           path: .grail
+      - name: Cache compiled Grail compiler
+        uses: actions/cache@v4
+        with:
+          path: .grail/.work/native
+          key: grail-native-linux-${{ steps.grail.outputs.commit }}
       - name: Build Grail compiler
         run: |
           GRAIL_HOME="$PWD/.grail"
