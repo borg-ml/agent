@@ -498,6 +498,7 @@ fn main() {
     test_image_viewer_zoom_pan_and_1to1();
     test_file_viewer_url_jump_search_edit_and_save();
     test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit();
+    test_gpt_thinking_preview_and_markdown_norm();
     println("ui_regressions_test: all passed");
 }
 
@@ -873,4 +874,46 @@ fn test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit() {
     assert_true(big_sv.text_input(b"needle"), "10,000-row substring filter succeeds");
     assert_true(big_sv.view_rows.len() == 100, "10,000-row filter returns exact 100 matching rows");
     println("  ok test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit");
+}
+
+fn test_gpt_thinking_preview_and_markdown_norm() {
+    // 1. Separated GPT bold headings pick the latest heading without raw `**`.
+    assert_true(
+        ui_transcript::thinking_preview("**Framing tradeoffs**\n\n**Mapping context**\n\n**Scoping design**", 112) == "Scoping design",
+        "thinking_preview selects latest separated bold heading without asterisks"
+    );
+    // 2. Legacy glued GPT journals (`**A****B****C**`) still show only the latest clean heading.
+    assert_true(
+        ui_transcript::thinking_preview("**Framing performance tradeoffs****Mapping performance tradeoffs****Scoping design context**", 112) == "Scoping design context",
+        "thinking_preview handles legacy glued bold headings cleanly"
+    );
+    // 3. In-progress bold heading after prior headings stays on the last complete heading (no raw `**` flicker).
+    assert_true(
+        ui_transcript::thinking_preview("**Framing tradeoffs**\n\n**Defining separa", 112) == "Framing tradeoffs",
+        "thinking_preview holds previous complete bold heading while next bold heading streams"
+    );
+    // 4. First streaming bold heading before closing `**` strips raw `*` markers.
+    assert_true(
+        ui_transcript::thinking_preview("**Framing performance tradeoffs", 112) == "Framing performance tradeoffs",
+        "thinking_preview strips leading asterisks on first partial bold heading"
+    );
+    // 5. Plain prose reasoning picks the latest sentence and holds short unfinished tails.
+    assert_true(
+        ui_transcript::thinking_preview("Checked the old blocks. Now", 112) == "Checked the old blocks.",
+        "thinking_preview avoids flickering on short unfinished tail"
+    );
+    assert_true(
+        ui_transcript::thinking_preview("Checked the old blocks. Now inspecting the hydration window logic", 112) == "Now inspecting the hydration window logic",
+        "thinking_preview advances once unfinished tail reaches 6 words"
+    );
+    // 6. normalize_thinking_markdown splits glued `**A****B**` into paragraphs without harming normal bold.
+    assert_true(
+        ui_reading::normalize_thinking_markdown("**One****Two****Three**") == "**One**\n\n**Two**\n\n**Three**",
+        "normalize_thinking_markdown splits glued bold titles into separate paragraphs"
+    );
+    assert_true(
+        ui_reading::normalize_thinking_markdown("**One** and **Two**") == "**One** and **Two**",
+        "normalize_thinking_markdown leaves normal bold text unchanged"
+    );
+    println("  ok test_gpt_thinking_preview_and_markdown_norm");
 }

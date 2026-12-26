@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.1)
 
+- Fixed GPT / OpenAI Responses thinking display in both the daemon stream and UI: `prov_openai::ResponsesStream` now inserts `\n\n` between consecutive `reasoning_summary_part` items (matching `item_done` instead of gluing `**Title 1****Title 2**` together), `borg-ui` now uses a TUI-matching live `thinking_preview` (showing the latest bold section heading without raw `**` markers, or latest prose thought) and renders expanded/inspected Reasoning blocks as Markdown with legacy glued `****` heading normalization, and TUI `reasoning_lines` splits glued consecutive `**Title**` headings onto separate rows.
+
 ## 0.30.1 (2026-12-26)
 
 - Fixed Antigravity (`agy acp`) accidentally arming its native `/goal` stop hook (and re-injecting stale canonical replay prompts after compaction) whenever `/goal` or another built-in slash command appeared inside a prompt or serialized tool result: `prov_acp::defang_slash_commands` now neutralizes unintended slash-command tokens in `acp_dispatch_prompt` while leaving filesystem paths and Borg's own `/compact` intact.

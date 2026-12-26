@@ -751,7 +751,8 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
         return;
     }
     b := msg.text.bytes();
-    code := (msg.language.len() != 0) && !goal && !notice;
+    is_thinking_body := msg.language == "thinking";
+    code := (msg.language.len() != 0) && !goal && !notice && !is_thinking_body;
     body_start := rows.len();
     prose_wt: f64 = if !code && msg.user { 550.0 } else { 400.0 };
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: prose_wt, tabular: false };
@@ -818,7 +819,13 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
         }
         return;
     }
-    plain(rows, w, msg, first, end, style, width, code);
+    if is_thinking_body {
+        norm_th := normalize_thinking_markdown(&b[first..end].to_text_lossy());
+        tmp_th := ui_transcript::Message { block_id: msg.block_id, user: false, language: "", text: norm_th, streaming: false, .. };
+        plain(rows, w, &tmp_th, 0, tmp_th.text.len(), style, width, false);
+    } else {
+        plain(rows, w, msg, first, end, style, width, code);
+    }
     if pi_live_stream && rows.len() > body_start {
         emitted := rows.len() - body_start;
         if emitted > PI_PREVIEW_LINES {
@@ -1573,6 +1580,29 @@ fn append_inspector_mono(rows: &mut []Row, w: &mut ui_window::Window, block_id: 
     rows.push(Row { block: block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
 }
 
+// Split glued consecutive bold reasoning titles (`**Title 1****Title 2**`) into separate paragraphs.
+pub fn normalize_thinking_markdown(raw: &str) -> string {
+    b := raw.bytes();
+    if b.len() < 6 { return raw.to_string(); }
+    mut out := []u8::with_capacity(b.len() + 16);
+    mut i: u64 = 0;
+    while i < b.len() {
+        if i > 0 && i + 4 < b.len()
+            && b[i] == 42 && b[i + 1] == 42 && b[i + 2] == 42 && b[i + 3] == 42
+            && b[i - 1] != 42 && b[i - 1] != 10 && b[i - 1] != 13
+            && b[i + 4] != 42 && b[i + 4] != 10 && b[i + 4] != 13 {
+            out.push(42); out.push(42);
+            out.push(10); out.push(10);
+            out.push(42); out.push(42);
+            i += 4;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out.to_text_lossy()
+}
+
 fn append_inspector_prose(rows: &mut []Row, w: &mut ui_window::Window, block_id: u64, title: &str, body: &str, width: i64) {
     if body.len() == 0 { return; }
     rows.push(Row {
@@ -1582,29 +1612,9 @@ fn append_inspector_prose(rows: &mut []Row, w: &mut ui_window::Window, block_id:
     });
     rows.push(Row { block: block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 6, spacer: true, .. });
     style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
-    wrap_w := (width - 8).max(80).f64() * w.scale;
-    b := body.bytes();
-    mut at: u64 = 0;
-    while at <= b.len() {
-        mut stop := at;
-        while stop < b.len() && b[stop] != 10 && b[stop] != 13 { stop += 1; }
-        slice := b[at..stop];
-        if slice.len() == 0 {
-            rows.push(Row { code: false, block: block_id, start: 0, text: "".to_string(), heading: false, user: false, h: 12, spacer: true, .. });
-        } else {
-            lines := w.layout(false, slice, style, wrap_w);
-            if lines.len() == 0 {
-                rows.push(Row { code: false, block: block_id, start: 0, text: slice.to_text_lossy(), heading: false, user: false, h: 23, .. });
-            } else {
-                for l in lines {
-                    rows.push(Row { code: false, block: block_id, start: 0, text: slice[l.start..l.end].to_text_lossy(), heading: false, user: false, h: 23, .. });
-                }
-            }
-        }
-        if stop >= b.len() { break; }
-        at = stop + 1;
-        if b[stop] == 13 && at < b.len() && b[at] == 10 { at += 1; }
-    }
+    text := if title == "Reasoning" { normalize_thinking_markdown(body) } else { body.to_string() };
+    tmp := ui_transcript::Message { block_id, user: false, language: "", text, streaming: false, .. };
+    plain(rows, w, &tmp, 0, tmp.text.len(), style, (width - 8).max(80), false);
 }
 
 impl Reader {

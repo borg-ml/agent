@@ -648,6 +648,11 @@ fn live_reasoning_and_fullscreen_codemode(st: &mut Stats) {
         tui_render::thought_headline("Checked the old blocks. Now checking the hydration window logic".bytes()) == "Now checking the hydration window logic");
     check(st, "reasoning headline picks latest bold section title",
         tui_render::thought_headline("**Step 1**\nOld details\n\n**Step 2**\nNew details".bytes()) == "Step 2");
+    check(st, "reasoning headline picks latest glued bold section title",
+        tui_render::thought_headline("**Step 1****Step 2****Step 3**".bytes()) == "Step 3");
+    glued_rows := tui_markdown::reasoning_lines("**Step 1****Step 2**".bytes(), 40);
+    check(st, "reasoning_lines splits glued bold headings onto separate rows",
+        (glued_rows.len() == 3) && (glued_rows[0].plain() == "Step 1") && (glued_rows[2].plain() == "Step 2"));
 
     // Fullscreen Code Mode tool renders Output above Source so a long script cannot push live stdout off-screen.
     mut tv := tui_render::ToolCallView::new("Inspect state", "", "python", "print('hello')\nx = 1");

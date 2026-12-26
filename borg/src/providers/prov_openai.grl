@@ -485,7 +485,12 @@ pub struct ResponsesStream {
     terminal: bool,
     calls: []FunctionCall,
     emitted_reasoning: u64,
-    emitted_compaction: bool
+    emitted_compaction: bool,
+    has_reasoning_text: bool,
+    reasoning_item_id: string,
+    reasoning_summary_index: u64,
+    reasoning_part_pending_sep: bool,
+    reasoning_trailing_nl: u8
 }
 
 fn responses_usage(u: &json::Value) -> prov_types::UsageStats {
@@ -509,6 +514,11 @@ impl ResponsesStream {
             calls: []FunctionCall(),
             emitted_reasoning: 0,
             emitted_compaction: false,
+            has_reasoning_text: false,
+            reasoning_item_id: "".to_string(),
+            reasoning_summary_index: 0,
+            reasoning_part_pending_sep: false,
+            reasoning_trailing_nl: 0,
         }
     }
 
@@ -609,10 +619,64 @@ impl ResponsesStream {
                     out.push(.TextDelta(delta));
                 }
             },
+            "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+                if self.has_reasoning_text {
+                    self.reasoning_part_pending_sep = true;
+                }
+            },
             "response.reasoning_summary_text.delta" => {
                 delta := prov_types::text_of(&doc, "delta");
                 if delta.len() > 0 {
-                    out.push(.ThinkingDelta(delta));
+                    item_id := prov_types::text_of(&doc, "item_id");
+                    sidx := prov_types::uint_of(&doc, "summary_index");
+                    mut need_sep := self.reasoning_part_pending_sep;
+                    if self.has_reasoning_text {
+                        if item_id.len() > 0 && self.reasoning_item_id.len() > 0 && item_id != self.reasoning_item_id {
+                            need_sep = true;
+                        }
+                        if Some(si) := sidx {
+                            if si != self.reasoning_summary_index {
+                                need_sep = true;
+                            }
+                        }
+                    }
+                    mut chunk := "".to_string();
+                    if need_sep {
+                        db := delta.bytes();
+                        mut lead_nl: u8 = 0;
+                        while lead_nl < 2 && lead_nl.u64() < db.len() && db[lead_nl.u64()] == 10 {
+                            lead_nl += 1;
+                        }
+                        existing := self.reasoning_trailing_nl + lead_nl;
+                        if existing == 0 {
+                            chunk.append("\n\n");
+                        } else if existing == 1 {
+                            chunk.append("\n");
+                        }
+                    }
+                    chunk.append(&delta);
+                    self.has_reasoning_text = true;
+                    self.reasoning_part_pending_sep = false;
+                    if item_id.len() > 0 {
+                        self.reasoning_item_id = item_id;
+                    }
+                    if Some(si) := sidx {
+                        self.reasoning_summary_index = si;
+                    }
+                    cb := chunk.bytes();
+                    mut tnl: u8 = 0;
+                    mut k := cb.len();
+                    while k > 0 && tnl < 2 && cb[k - 1] == 10 {
+                        tnl += 1;
+                        k -= 1;
+                    }
+                    if k == 0 {
+                        tot := self.reasoning_trailing_nl + tnl;
+                        self.reasoning_trailing_nl = if tot > 2 { 2 } else { tot };
+                    } else {
+                        self.reasoning_trailing_nl = tnl;
+                    }
+                    out.push(.ThinkingDelta(chunk));
                 }
             },
             "response.output_item.done" => {
@@ -699,6 +763,9 @@ impl ResponsesStream {
     fn item_done(&mut self, item: &json::Value, index: u64, out: &mut []prov_types::ProviderEvent) {
         t := prov_types::text_of(item, "type");
         if t == "reasoning" {
+            if self.has_reasoning_text {
+                self.reasoning_part_pending_sep = true;
+            }
             encrypted := prov_types::text_of(item, "encrypted_content");
             id := prov_types::text_of(item, "id");
             mut summary := "".to_string();

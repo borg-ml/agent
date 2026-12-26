@@ -1770,6 +1770,33 @@ fn acp_resume_suite(t: &mut Suite) {
     t.check(c2.session_id == "conv-456", "acp_load: retains requested sessionId when result omits it");
 }
 
+fn openai_reasoning_summary_parts_suite(t: &mut Suite) {
+    // OpenAI Responses API emits multiple reasoning_summary_part items (`summary_index: 0, 1, 2...`).
+    // Streaming ThinkingDeltas must separate consecutive parts with `\n\n` just like `item_done`.
+    sse := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_r1\",\"model\":\"gpt-6.3-astra\"}}\n\n"
+        + "event: response.reasoning_summary_part.added\ndata: {\"type\":\"response.reasoning_summary_part.added\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n"
+        + "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":0,\"delta\":\"**Framing \"}\n\n"
+        + "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":0,\"delta\":\"tradeoffs**\"}\n\n"
+        + "event: response.reasoning_summary_part.done\ndata: {\"type\":\"response.reasoning_summary_part.done\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":0}\n\n"
+        + "event: response.reasoning_summary_part.added\ndata: {\"type\":\"response.reasoning_summary_part.added\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":1,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n"
+        + "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":1,\"delta\":\"**Mapping context**\"}\n\n"
+        + "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":2,\"delta\":\"\\n**Already newline**\"}\n\n"
+        + "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n";
+    evs := run_responses(&sse, sse.len() + 1);
+    mut joined := "".to_string();
+    for ev in &evs {
+        match ev {
+            .ThinkingDelta(s) => { joined.append(s); },
+            _ => {}
+        }
+    }
+    t.eq(
+        joined.bytes(),
+        b"**Framing tradeoffs**\n\n**Mapping context**\n\n**Already newline**",
+        "openai responses: separates reasoning_summary_parts with double newline without doubling existing newlines"
+    );
+}
+
 fn main() -> u64 {
     mut t := Suite { root: fixture_root(), passed: 0, failed: 0 };
     anthropic_suite(&mut t);
@@ -1780,6 +1807,7 @@ fn main() -> u64 {
     reasoning_compaction_cache_suite(&mut t);
     refusal_fallback_suite(&mut t);
     pre_tool_text_suite(&mut t);
+    openai_reasoning_summary_parts_suite(&mut t);
     println(f"providers_golden_test: {t.passed} passed, {t.failed} failed");
     if t.failed > 0 {
         return 1;

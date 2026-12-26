@@ -2261,23 +2261,23 @@ fn append_reasoning(src: &[u8], width: u64, out: &mut []StyledLine, pending_blan
             }
             continue;
         }
-        mut lead := []u8();
         mut rest := line;
-        if line.starts_with("**") {
-            if Some(e) := find_from(line, 2, "**") {
-                lead = line[2..e].trim().to_vec();
-                rest = line[e + 2..line.len()];
+        while rest.starts_with("**") {
+            Some(e) := find_from(rest, 2, "**") else {
+                break;
+            };
+            lead := rest[2..e].trim();
+            rest = rest[e + 2..rest.len()].trim_start();
+            if lead.len() != 0 {
+                if out.len() != 0 {
+                    pending_blank.* = true;
+                }
+                if pending_blank.* {
+                    out.push(StyledLine::empty());
+                    pending_blank.* = false;
+                }
+                reasoning_rows(lead, head, width, out);
             }
-        }
-        if lead.len() != 0 {
-            if out.len() != 0 {
-                pending_blank.* = true;
-            }
-            if pending_blank.* {
-                out.push(StyledLine::empty());
-                pending_blank.* = false;
-            }
-            reasoning_rows(&lead, head, width, out);
         }
         stripped := strip_bold_markers(rest);
         text := strip_bullet(&stripped);

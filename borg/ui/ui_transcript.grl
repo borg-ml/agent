@@ -808,13 +808,7 @@ pub fn format_hhmm(ms: u64, utc_offset_s: i64) -> string {
     f"{h_s}:{m_s}"
 }
 
-fn first_line_preview(raw: &str, limit: u64) -> string {
-    b := raw.bytes();
-    mut i: u64 = 0;
-    while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i += 1; }
-    mut end := i;
-    while end < b.len() && b[end] != 10 && b[end] != 13 { end += 1; }
-    mut slice := b[i..end];
+fn truncate_preview_bytes(slice: &[u8], limit: u64) -> string {
     if slice.len() > limit {
         mut cut := limit;
         while cut > 0 && (slice[cut] & 192) == 128 { cut -= 1; }
@@ -825,6 +819,140 @@ fn first_line_preview(raw: &str, limit: u64) -> string {
     slice.to_text_lossy()
 }
 
+fn first_line_preview(raw: &str, limit: u64) -> string {
+    b := raw.bytes();
+    mut i: u64 = 0;
+    while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i += 1; }
+    mut end := i;
+    while end < b.len() && b[end] != 10 && b[end] != 13 { end += 1; }
+    truncate_preview_bytes(b[i..end], limit)
+}
+
+// Live reasoning headline matching TUI's `thought_headline`: latest bold title (`**Title**`)
+// in the trailing 2 KB window (with `**` stripped), else the latest sentence of the latest
+// paragraph (stripping stray `*` markers and holding back unfinished <6-word tails).
+pub fn thinking_preview(raw: &str, limit: u64) -> string {
+    text := raw.bytes();
+    if text.len() == 0 { return "".to_string(); }
+    window_bytes: u64 = 2000;
+    min_live_words: u64 = 6;
+    mut win_start: u64 = if text.len() > window_bytes { text.len() - window_bytes } else { 0 };
+    while win_start < text.len() && (text[win_start] & 192) == 128 { win_start += 1; }
+    window := text[win_start..text.len()];
+
+    // Prefer the latest complete single-line bold title (`**Title**`) in the window.
+    mut last_bold := []u8();
+    mut i: u64 = 0;
+    while i + 1 < window.len() {
+        if window[i] == 42 && window[i + 1] == 42 {
+            mut j := i + 2;
+            mut found := false;
+            while j + 1 < window.len() {
+                if window[j] == 42 && window[j + 1] == 42 {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found { break; }
+            t := window[i + 2..j].trim();
+            if t.len() != 0 && t.find(b"\n").is_none() && t.find(b"\r").is_none() {
+                last_bold = t.to_vec();
+            }
+            i = j + 2;
+            continue;
+        }
+        i += 1;
+    }
+    if last_bold.len() != 0 {
+        return truncate_preview_bytes(&last_bold, limit);
+    }
+
+    // Isolate the latest non-empty paragraph (after the last blank line).
+    mut wend := window.len();
+    while wend > 0 && (window[wend - 1] == 32 || window[wend - 1] == 9 || window[wend - 1] == 10 || window[wend - 1] == 13) {
+        wend -= 1;
+    }
+    if wend == 0 { return "".to_string(); }
+    mut pstart: u64 = 0;
+    mut k := wend;
+    while k >= 2 {
+        k -= 1;
+        if window[k] == 10 && window[k - 1] == 10 {
+            cand := window[k + 1..wend].trim();
+            if cand.len() != 0 {
+                pstart = k + 1;
+                break;
+            }
+            wend = k - 1;
+            while wend > 0 && (window[wend - 1] == 32 || window[wend - 1] == 9 || window[wend - 1] == 10 || window[wend - 1] == 13) {
+                wend -= 1;
+            }
+            k = wend;
+        }
+    }
+    para := window[pstart..wend].trim();
+    if para.len() == 0 { return "".to_string(); }
+
+    // Collapse whitespace runs into single spaces and strip `*` markdown markers.
+    mut collapsed := []u8();
+    mut in_ws := false;
+    for b in para {
+        if b == 42 { continue; }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if !in_ws && collapsed.len() != 0 {
+                collapsed.push(32);
+                in_ws = true;
+            }
+        } else {
+            collapsed.push(b);
+            in_ws = false;
+        }
+    }
+    while collapsed.len() > 0 && collapsed[collapsed.len() - 1] == 32 { collapsed.pop(); }
+    if collapsed.len() == 0 { return "".to_string(); }
+
+    // Split into sentences at `. `, `? `, `! `.
+    mut s_starts := []u64();
+    mut s_ends := []u64();
+    mut st: u64 = 0;
+    mut pos: u64 = 0;
+    while pos < collapsed.len() {
+        b := collapsed[pos];
+        if (b == 46 || b == 63 || b == 33) && pos + 1 < collapsed.len() && collapsed[pos + 1] == 32 {
+            s_starts.push(st);
+            s_ends.push(pos + 1);
+            st = pos + 2;
+            pos += 2;
+            continue;
+        }
+        pos += 1;
+    }
+    if st < collapsed.len() {
+        s_starts.push(st);
+        s_ends.push(collapsed.len());
+    }
+    clipped := win_start > 0 && para.len() == window.trim().len();
+    mut first_sent: u64 = if clipped && s_starts.len() > 0 { 1 } else { 0 };
+    if first_sent >= s_starts.len() {
+        mut start_t := if collapsed.len() > limit { collapsed.len() - limit } else { 0 };
+        while start_t < collapsed.len() && (collapsed[start_t] & 192) == 128 { start_t += 1; }
+        mut tail := "…".to_string();
+        tail.append(&collapsed[start_t..collapsed.len()].to_text_lossy());
+        return tail;
+    }
+    last_idx := s_starts.len() - 1;
+    last_slice := collapsed[s_starts[last_idx]..s_ends[last_idx]];
+    last_b := last_slice[last_slice.len() - 1];
+    terminated := last_b == 46 || last_b == 63 || last_b == 33;
+    mut words: u64 = 1;
+    for ch in last_slice {
+        if ch == 32 { words += 1; }
+    }
+    chosen_idx := if !terminated && words < min_live_words && last_idx > first_sent { last_idx - 1 } else { last_idx };
+    truncate_preview_bytes(collapsed[s_starts[chosen_idx]..s_ends[chosen_idx]], limit)
+}
+
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
     if block.has_thinking() {
         th := block.thinking();
@@ -832,7 +960,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         if body.len() == 0 && !streaming { return None; }
         dms: u64 = if th.has_duration_ms() { th.duration_ms().u64() } else { 0 };
         dur := format_duration(dms);
-        preview := if body.len() > 0 { first_line_preview(&body, 112) } else { "".to_string() };
+        preview := if body.len() > 0 { thinking_preview(&body, 112) } else { "".to_string() };
         st := if streaming { borg_proto::TOOL_STATUS_RUNNING } else { borg_proto::TOOL_STATUS_SUCCEEDED };
         lbl := if streaming { "Reasoning".to_string() } else { "Reasoned".to_string() };
         mut title := lbl.to_string();
@@ -1515,7 +1643,7 @@ impl Transcript {
             self.rows[at].streaming = true;
             // The preview comes from the first commit, which may carry only the opening word.
             if self.rows[at].language == "thinking" {
-                preview := first_line_preview(&self.rows[at].text, 112);
+                preview := thinking_preview(&self.rows[at].text, 112);
                 mut title := "Reasoning".to_string();
                 if preview.len() > 0 { title.append(&f"  {preview}"); }
                 if self.rows[at].tool_meta.len() > 0 { title.append(&f" · {self.rows[at].tool_meta}"); }
