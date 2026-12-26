@@ -250,6 +250,7 @@ pub struct Browser {
     pub root_ultrafast: bool = false,
     pub root_running: bool = false,
     pub images: ui_images::Cache,
+    pub html_previews: ui_images::HtmlPreviewCache = ui_images::HtmlPreviewCache::new(),
     pub transcript: ui_transcript::Transcript,
     pub cursor: u64 = 0,
     pub active: borg_types::Uuid,
@@ -1248,6 +1249,18 @@ impl Browser {
                 self.dirty = true;
             }
         }
+    }
+
+    pub fn fetch_or_decode_image(&mut self, w: &ui_window::Window, blob: [32]u8) -> ui_window::Image? {
+        c := if self.online && self.live { self.client } else { 0 };
+        if Some(img) := self.images.fetch_or_decode(w, c, blob) {
+            return Some(img);
+        }
+        if self.images.range_tx_needed {
+            self.images.range_tx_needed = false;
+            if c != 0 { self.flush_tx(net_tunnel::now_ms()); }
+        }
+        None
     }
 
     pub fn active_needs_attention(&self) -> (bool, string) {
@@ -2915,9 +2928,9 @@ impl Browser {
 
     // Poll tightly during connect/sync/accounts RPCs (2ms), then relax to 80ms when idle.
     pub fn wait_ms(&self) -> i32 {
-        if self.pending_alert.is_some() { return 0; }
+        if self.pending_alert.is_some() || self.images.has_pending_decode() { return 0; }
         if !self.online { return if self.link.conn.fd() >= 0 { 2 } else { 25 }; }
-        if self.pending || (!self.active.is_nil() && !self.live) { return 2; }
+        if self.pending || self.images.fetching() || (!self.active.is_nil() && !self.live) { return 2; }
         if self.accounts.open && self.account_waiting { return 2; }
         now := net_tunnel::now_ms();
         if now < self.link.conn.last_rx_ms + 200 { return 4; }
@@ -2927,6 +2940,7 @@ impl Browser {
             rem := (self.alert_due_ms - now).min(50);
             return rem.max(1).i32();
         }
+        if self.html_previews.has_pending() { return 50; }
         80
     }
 

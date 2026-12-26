@@ -9,6 +9,8 @@ use ui_window;
 use ui_transcript;
 use ui_sessions;
 use net_tunnel;
+use sha256;
+use ui_images;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
@@ -96,6 +98,7 @@ struct Row {
     tool_meta: string = "".to_string(),
     src_map: []u64 = [],
     picture: bool = false,
+    html_preview: bool = false,
     inspect: bool = false,
     output: bool = false,
     source: bool = false,
@@ -795,9 +798,9 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             is_borg := !msg.user && msg.language.len() == 0;
             role := if !msg.user { "borg" } else if msg.tool_meta == "steering" { "user · steering" } else if msg.tool_meta.len() > 0 { "user · queued" } else { "user" };
             output := msg.language == "result";
-            title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
-                else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }
-                else if msg.language == "typescript" { "TypeScript" } else { role };
+            title: string = if output { "Cell output".to_string() } else if msg.language == "html" { extract_html_title(msg.text.bytes()) }
+                else if msg.language == "python" { "Python".to_string() } else if msg.language == "javascript" { "JavaScript".to_string() }
+                else if msg.language == "typescript" { "TypeScript".to_string() } else { role.to_string() };
             html := msg.language == "html";
             tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
@@ -812,12 +815,22 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 pm := prev_turn_meta(t, idx);
                 mchg = tm.len() > 0 && pm.len() > 0 && tm != pm;
             }
-            rows.push(Row { code, output, html, tint, source: code && !output, borg_badge: is_borg,
+            rows.push(Row { code: code && !(html && ui_images::html_preview_available()), output, html, tint,
+                source: code && !output && !(html && ui_images::html_preview_available()), borg_badge: is_borg,
                 streaming_badge: is_borg && msg.streaming, h: 24,
                 created_ms: msg.created_ms, turn_end_ms: tend,
                 turn_meta: tm, meta_changed: mchg,
-                block: msg.block_id, start: 0, text: title.to_text_lossy(), heading: true, user: msg.user, .. });
+                block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
         }
+    }
+    if msg.language == "html" && ui_images::html_preview_available() {
+        if part > 0 { return; }
+        preview_rows: u64 = 16;
+        for i in preview_rows {
+            rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".to_string(),
+                heading: false, user: false, html: true, html_preview: true, h: 24, .. });
+        }
+        return;
     }
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
@@ -1314,6 +1327,41 @@ pub fn parse_md_table_sep(line: &[u8]) -> []u8 {
 
 fn is_md_table_sep(line: &[u8]) -> bool {
     parse_md_table_sep(line).len() > 0
+}
+
+fn extract_html_title(b: &[u8]) -> string {
+    n := b.len();
+    if n < 15 { return "HTML".to_string(); }
+    mut i: u64 = 0;
+    while i + 7 < n {
+        if b[i] == 60 && (b[i + 1] == 116 || b[i + 1] == 84) && (b[i + 2] == 105 || b[i + 2] == 73)
+            && (b[i + 3] == 116 || b[i + 3] == 84) && (b[i + 4] == 108 || b[i + 4] == 76)
+            && (b[i + 5] == 101 || b[i + 5] == 69) && (b[i + 6] == 62 || b[i + 6] == 32) {
+            mut s := i + 6;
+            while s < n && b[s] != 62 { s += 1; }
+            if s >= n { break; }
+            s += 1;
+            mut e := s;
+            while e + 2 < n && !(b[e] == 60 && b[e + 1] == 47) { e += 1; }
+            mut out := []u8();
+            mut prev_sp := true;
+            for k in s..e {
+                c := b[k];
+                if c == 32 || c == 9 || c == 10 || c == 13 {
+                    if !prev_sp { out.push(32); prev_sp = true; }
+                } else {
+                    out.push(c);
+                    prev_sp = false;
+                }
+                if out.len() >= 72 { break; }
+            }
+            while out.len() > 0 && out[out.len() - 1] == 32 { _ := out.pop(); }
+            if out.len() > 0 { return out.to_text_lossy(); }
+            break;
+        }
+        i += 1;
+    }
+    "HTML".to_string()
 }
 
 fn line_bounds_at(b: &[u8], pos: u64) -> (u64, u64) {
@@ -2910,7 +2958,7 @@ impl Reader {
         if y < TOP_Y || y >= self.bottom() || x < left || x >= left + self.width { return false; }
         Some(i) := self.row_at_y(y) else { return false; };
         row := &self.rows[i];
-        !row.heading && !row.picture && !row.spacer && row.text.len() == row.line.end
+        !row.heading && !row.picture && !row.html_preview && !row.spacer && row.text.len() == row.line.end
     }
 
     pub fn select(&mut self, x: i64, y: i64, width: i64, start: bool) -> bool {
@@ -3046,7 +3094,7 @@ impl Reader {
         left := self.origin_x + (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
-        if self.rows[i].picture { return self.rows[i].block; }
+        if self.rows[i].picture || self.rows[i].html_preview { return self.rows[i].block; }
         if self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
@@ -3217,7 +3265,7 @@ impl Reader {
         Some(i) := self.row_at_y(y) else { return 0; };
         row := &self.rows[i];
         if row.group_row { return Self::hover_tag(2, row.block); }
-        if row.picture { return Self::hover_tag(3, row.block); }
+        if row.picture || row.html_preview { return Self::hover_tag(3, row.block); }
         if row.heading && (row.tool_row || row.borg_badge || row.user || row.code || row.inspect || row.toggle) {
             return Self::hover_tag(3, row.block);
         }
@@ -3969,7 +4017,7 @@ impl Reader {
             if self.follow && self.residual > 0.0 { self.residual = 0.0; }
             w.nudge(self.rubber.over - self.residual);
         }
-        w.clip_rows(0, bottom.max(1));
+        w.clip_rows(TOP_Y, (bottom - TOP_Y).max(1));
 
         // Pass 1: Track bounded scrollable action boxes (spanning expanded & Pi-stream rows too) & draw subtle Code/Output surfaces
         mut bi: u64 = 0;
@@ -4102,8 +4150,8 @@ impl Reader {
             } else { ti += 1; }
         }
 
-        // Pass 2a: Preceding scrolled rows above TOP_Y (desktop header glass refraction only; phones clip cleanly at TOP_Y)
-        if !ui_window::phone() && self.above.len() > 0 {
+        // Pass 2a: Kept clipped below TOP_Y so scrolled rows never overlap the top < back button or Restart UI button.
+        if false && !ui_window::phone() && self.above.len() > 0 {
             mut ay_top := TOP_Y - self.shift;
             mut ai := self.above.len();
             while ai > 0 {
@@ -4159,22 +4207,62 @@ impl Reader {
             w.set_text_alpha(1.0);
         }
 
-        // Pass 2b: Visible transcript rows (clipped cleanly below TOP_Y on phone)
-        if ui_window::phone() { w.clip_rows(TOP_Y, (bottom - TOP_Y).max(1)); }
+        // Pass 2b: Visible transcript rows (clipped cleanly below TOP_Y on desktop and phone)
+        w.clip_rows(TOP_Y, (bottom - TOP_Y).max(1));
         mut cur_y := TOP_Y - self.shift;
         for i in shown_n {
             row := &self.rows[i];
             row_top := cur_y;
             cur_y += row.h;
             if row.spacer { continue; }
+            if row.html_preview {
+                if (i == 0 || row.start == 1) && count < 12 {
+                    count += 1;
+                    Some(m) := app.transcript.get(app.transcript.locate(row.block)) else { continue; };
+                    top := row_top - (row.start.i64() - 1) * 24;
+                    box_h: i64 = 16 * 24;
+                    key := ui_images::html_key(m.text.bytes());
+                    img_opt := match app.html_previews.find(key) {
+                        Some(im) => Some(im),
+                        None => app.html_previews.request(w, m.text.bytes())
+                    };
+                    if Some(img) := img_opt {
+                        s := (width.f64() / img.width.f64().max(1.0)).min(box_h.f64() / img.height.f64().max(1.0)).min(1.0);
+                        dw := (img.width.f64() * s).round().i64().max(40);
+                        dh := (img.height.f64() * s).round().i64().max(40);
+                        w.card(ui_geometry::Rect { x: left - 1, y: top - 1, w: dw + 2, h: dh + 2 }, 8.0, 3.0, 1.0,
+                            0x1b1519, 0.50, 0x151014, 0.50, 0xffffff, 0.12);
+                        w.picture(img, left, top, width, box_h, TOP_Y, self.bottom());
+                    } else {
+                        ph_y := top.max(TOP_Y);
+                        ph_h := ((top + 72).min(self.bottom()) - ph_y).max(0);
+                        if ph_h > 20 {
+                            w.card(ui_geometry::Rect { x: left, y: ph_y, w: width.min(480), h: ph_h }, 10.0, 4.0, 1.0,
+                                0x1d171b, 0.62, 0x161115, 0.62, 0xffffff, 0.08);
+                            lbl := if app.html_previews.is_failed(key) { "HTML preview unavailable — click Open isolated view" } else { "Rendering HTML preview…" };
+                            w.label(left + 16, ph_y + (ph_h / 2) + 5, width.min(448), lbl, 0x9b9095, 13.5, 450.0);
+                        }
+                    }
+                }
+                continue;
+            }
             if row.picture {
                 if (i == 0 || row.start == 1) && count < 12 {
                     count += 1;
                     Some(m) := app.transcript.get(app.transcript.locate(row.block)) else { continue; };
-                    if Some(img) := app.images.find(m.blob) {
-                        top := row_top - (row.start.i64() - 1) * 24;
-                        w.picture(img, left, top, width, m.image_rows.i64() * 24, self.bottom());
-                    } else { app.fetch_image(m.blob); }
+                    top := row_top - (row.start.i64() - 1) * 24;
+                    img_h := m.image_rows.i64() * 24;
+                    if Some(img) := app.fetch_or_decode_image(w, m.blob) {
+                        w.picture(img, left, top, width, img_h, TOP_Y, self.bottom());
+                    } else {
+                        ph_y := top.max(TOP_Y);
+                        ph_h := ((top + img_h.min(96)).min(self.bottom()) - ph_y).max(0);
+                        if ph_h > 20 {
+                            w.card(ui_geometry::Rect { x: left, y: ph_y, w: width.min(420), h: ph_h }, 10.0, 4.0, 1.0,
+                                0x1d171b, 0.56, 0x161115, 0.56, 0xffffff, 0.07);
+                            w.label(left + 16, ph_y + (ph_h / 2) + 5, width.min(388), "Loading image…", 0x9b9095, 13.5, 450.0);
+                        }
+                    }
                 }
                 continue;
             }
@@ -4371,7 +4459,7 @@ impl Reader {
                     &row.links, &mut self.link_rects, &mut self.link_urls, has_ptr, ptr_x.i64(), ptr_y.i64());
             }
         }
-        if ui_window::phone() { w.unclip(); }
+        w.unclip();
         w.set_text_alpha(1.0);
         if ui_window::phone() { w.nudge(0.0); }
         w.unclip();

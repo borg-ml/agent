@@ -310,6 +310,11 @@ EOF
         fi
         install_atomic "$BORG_OUT_DIR/borg-ui" "borg-ui"
         install_gui_desktop "$prefix"
+        if [ -f "$BORG_DIR/ui/html/build.sh" ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --atleast-version=2.42 webkit2gtk-4.1 2>/dev/null; then
+          sh "$BORG_DIR/ui/html/build.sh" "$BORG_OUT_DIR"
+          install_atomic "$BORG_OUT_DIR/borg-html-gtk" "borg-html-gtk"
+          install_atomic "$BORG_OUT_DIR/borg-html" "borg-html"
+        fi
       elif [ "${BORG_REQUIRE_GUI:-0}" = "1" ]; then
         echo "error: BORG_REQUIRE_GUI=1 but borg-ui prerequisites missing ($gui_dir/src, $gfx_dir)" >&2
         exit 1
@@ -367,6 +372,14 @@ EOF
     install -m 0755 "$BORG_OUT_DIR/borg-ui" "$bindir/borg-ui.new"
     mv -f "$bindir/borg-ui.new" "$bindir/borg-ui"
     echo "Installed $bindir/borg-ui"
+    if [ -f "$BORG_DIR/ui/html/build.sh" ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --atleast-version=2.42 webkit2gtk-4.1 2>/dev/null; then
+      sh "$BORG_DIR/ui/html/build.sh" "$BORG_OUT_DIR"
+      install -m 0755 "$BORG_OUT_DIR/borg-html-gtk" "$bindir/borg-html-gtk.new"
+      mv -f "$bindir/borg-html-gtk.new" "$bindir/borg-html-gtk"
+      install -m 0755 "$BORG_OUT_DIR/borg-html" "$bindir/borg-html.new"
+      mv -f "$bindir/borg-html.new" "$bindir/borg-html"
+      echo "Installed $bindir/borg-html"
+    fi
     appdir="$prefix/share/applications"
     icondir512="$prefix/share/icons/hicolor/512x512/apps"
     icondirsvg="$prefix/share/icons/hicolor/scalable/apps"

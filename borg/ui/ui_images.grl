@@ -13,7 +13,7 @@ use ui_glass;
 use ui_motion;
 use ui_transcript;
 
-const RANGE_LEN: u64 = 262144;
+const RANGE_LEN: u64 = 2097152;
 const STALL_MS: u64 = 12000;
 const RETRY_COOLDOWN_MS: u64 = 2000;
 
@@ -312,6 +312,32 @@ impl Cache {
 
     pub fn has_cached(&self, blob: [32]u8) -> bool {
         load_disk(blob).is_some()
+    }
+
+    pub fn has_pending_decode(&self) -> bool {
+        self.id.len() > 0 && self.deadline == 0
+    }
+
+    pub fn fetching(&self) -> bool {
+        self.id.len() > 0 && self.deadline != 0
+    }
+
+    // Fast path: returns cached/disk-cached image on the same frame with zero extra round-trip.
+    pub fn fetch_or_decode(&mut self, w: &ui_window::Window, client: u64, blob: [32]u8) -> ui_window::Image? {
+        self.sync_renderer(w);
+        if Some(img) := self.find(blob) { return Some(img); }
+        if Some(cached) := load_disk(blob) {
+            if cached.len() > 0 && cached.sha256_digest() == blob[..] {
+                img := w.decode(&cached, false);
+                if w.drawable(img) {
+                    if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
+                    self.entries.push(Entry { blob, image: img });
+                    return Some(img);
+                }
+            }
+        }
+        self.fetch(client, blob);
+        None
     }
 
     pub fn fetch(&mut self, client: u64, blob: [32]u8) {
@@ -933,5 +959,159 @@ impl Cache {
             }
         }
         None
+    }
+}
+
+
+// ---- Sandboxed inline HTML preview cache (non-blocking `borg-html --preview` snapshots) ----
+
+fn html_cache_dir() -> []u8 { fs::join(&borg_paths::config_dir(), b"html-cache").bytes }
+
+pub fn html_key(html: &[u8]) -> [32]u8 {
+    d := html.sha256_digest();
+    mut out: [32]u8 = [0; 32];
+    for i in d.len().min(32) { out[i] = d[i]; }
+    out
+}
+
+fn html_png_path(key: [32]u8) -> []u8 {
+    mut name := net_tunnel::hex(key[..]);
+    name.append(b".png");
+    fs::join(&html_cache_dir(), &name).bytes
+}
+
+pub fn html_preview_available() -> bool {
+    @if target.env == .host && target.os != .windows {
+        path := borg_paths::sibling(b"borg-html");
+        return fs::path(&path).is_absolute() && fs::exists(&path);
+    } else {
+        return false;
+    }
+}
+
+struct HtmlEntry {
+    key: [32]u8,
+    image: ui_window::Image,
+    failed: bool,
+}
+
+pub struct HtmlPreviewCache {
+    entries: []HtmlEntry = [],
+    gen: u32 = 0,
+    child: ffi_sys::BorgProc? = None,
+    active_key: [32]u8 = [0; 32],
+    active_png: []u8 = [],
+    deadline: u64 = 0,
+}
+
+impl HtmlPreviewCache {
+    pub fn new() -> HtmlPreviewCache { HtmlPreviewCache { .. } }
+
+    fn sync_renderer(&mut self, w: &ui_window::Window) {
+        g := w.renderer_generation();
+        if self.gen != 0 && self.gen != g {
+            self.entries.clear();
+        }
+        self.gen = g;
+    }
+
+    pub fn has_pending(&self) -> bool { self.child.is_some() }
+
+    pub fn find(&self, key: [32]u8) -> ui_window::Image? {
+        for e in &self.entries {
+            if e.key == key && !e.failed && e.image.width > 0 { return Some(e.image); }
+        }
+        None
+    }
+
+    pub fn is_failed(&self, key: [32]u8) -> bool {
+        for e in &self.entries {
+            if e.key == key { return e.failed; }
+        }
+        false
+    }
+
+    fn store_entry(&mut self, key: [32]u8, image: ui_window::Image, failed: bool) {
+        for i in self.entries.len() {
+            if self.entries[i].key == key {
+                self.entries[i].image.release();
+                self.entries[i] = HtmlEntry { key, image, failed };
+                return;
+            }
+        }
+        if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
+        self.entries.push(HtmlEntry { key, image, failed });
+    }
+
+    pub fn request(&mut self, w: &ui_window::Window, html: &[u8]) -> ui_window::Image? {
+        self.sync_renderer(w);
+        if html.len() == 0 || !html_preview_available() { return None; }
+        key := html_key(html);
+        for e in &self.entries {
+            if e.key == key {
+                return if !e.failed && w.drawable(e.image) { Some(e.image) } else { None };
+            }
+        }
+        png_path := html_png_path(key);
+        if Ok(bytes) := fs::read(&png_path) {
+            if bytes.len() > 32 {
+                img := w.decode(&bytes, false);
+                if w.drawable(img) {
+                    self.store_entry(key, img, false);
+                    return Some(img);
+                }
+            }
+        }
+        @if target.env == .host && target.os != .windows {
+            if self.child.is_some() { return None; }
+            hdir := html_cache_dir();
+            unsafe { _ := ffi_sys::borg_fs_mkdir_p(cstring(&hdir).cstr(), 0o700); }
+            mut in_path := png_path.to_vec();
+            in_path.append(b".in.html");
+            if Err(_) := fs::write(&in_path, html) { return None; }
+            exe := borg_paths::sibling(b"borg-html");
+            script := b"\"$1\" --preview < \"$2\" > \"$3.tmp\" 2>/dev/null && [ -s \"$3.tmp\" ] && mv -f \"$3.tmp\" \"$3\"; rc=$?; rm -f \"$2\" \"$3.tmp\"; exit $rc";
+            argv := [][]u8[b"/bin/sh".to_vec(), b"-c".to_vec(), script.to_vec(), b"borg-html-preview".to_vec(), exe, in_path, png_path.to_vec()];
+            if Some(proc) := ffi_sys::spawn_feed(&argv, None, ffi_sys::pdeathsig_flag()) {
+                unsafe { ffi_sys::borg_fd_close(proc.stdin_fd); }
+                self.child = Some(proc);
+                self.active_key = key;
+                self.active_png = png_path;
+                self.deadline = net_tunnel::now_ms() + 14000;
+            }
+        }
+        None
+    }
+
+    pub fn poll(&mut self, w: &ui_window::Window) -> bool {
+        self.sync_renderer(w);
+        Some(p) := self.child.as_ref() else { return false; };
+        mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+        rc := unsafe { ffi_sys::borg_proc_try_wait(p.id, &mut status) };
+        now := net_tunnel::now_ms();
+        timed_out := self.deadline != 0 && now >= self.deadline;
+        done := rc != 0 || status.state != ffi_sys::BORG_PROC_RUNNING;
+        if !done && !timed_out { return false; }
+        if !done && timed_out {
+            unsafe { _ := ffi_sys::borg_proc_signal_group(p.id, p.pgid, 9); }
+        }
+        key := self.active_key;
+        png_path := self.active_png.to_vec();
+        self.child = None;
+        self.active_png.clear();
+        self.deadline = 0;
+        if done && rc == 0 && status.state == ffi_sys::BORG_PROC_EXITED && status.code == 0 {
+            if Ok(bytes) := fs::read(&png_path) {
+                if bytes.len() > 32 {
+                    img := w.decode(&bytes, false);
+                    if w.drawable(img) {
+                        self.store_entry(key, img, false);
+                        return true;
+                    }
+                }
+            }
+        }
+        self.store_entry(key, ui_window::Image::missing(), true);
+        true
     }
 }

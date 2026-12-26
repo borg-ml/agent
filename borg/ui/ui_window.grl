@@ -1682,7 +1682,7 @@ impl Window {
         mut rows := ffi_media::U32Out { val: 0 };
         unsafe {
             if ffi_media::borg_img_decode(bytes, &mut src) != 0 { return Image { .. }; }
-            rc := ffi_media::borg_img_fit(src, if !large { 1024 } else if phone() { 3072 } else { 4096 }, if !large { 480 } else if phone() { 3072 } else { 4096 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
+            rc := ffi_media::borg_img_fit(src, if !large { 1024 } else if phone() { 3072 } else { 4096 }, if !large { 768 } else if phone() { 3072 } else { 4096 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
             ffi_media::borg_img_free(&mut src);
             if rc != 0 { return Image { .. }; }
             width := fit.width;
@@ -1729,10 +1729,10 @@ impl Window {
         }
     }
 
-    pub fn picture(&self, image: Image, x: i64, y: i64, width: i64, height: i64, bottom: i64) {
+    pub fn picture(&self, image: Image, x: i64, y: i64, width: i64, height: i64, top_clip: i64, bottom: i64) {
         if image.texture == 0 { return; }
         s := (width.f64() / image.width.f64()).min(height.f64() / image.height.f64()).min(1.0);
-        top := y.max(64);
+        top := y.max(top_clip);
         end := (y.f64() + image.height.f64() * s).min(bottom.f64());
         if end <= top.f64() { return; }
         u0: f32 = 0.0;

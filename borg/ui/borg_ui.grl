@@ -894,6 +894,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if ui_window::take_net_changed() { app.woke("Network changed"); }
         }
         if !app.pump() { return false; }
+        if app.html_previews.poll(w) { app.dirty = true; }
         if Some(body) := app.take_alert() {
             mut title := "Borg".to_string();
             for r in &app.rows {
@@ -1324,7 +1325,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
                 w.present();
             }
-            app.dirty = false;
+            app.dirty = app.images.has_pending_decode();
         }
         // Keep animations silky at 60fps ONLY while actively settling, 0% CPU when idle!
         mut list_anim := false;

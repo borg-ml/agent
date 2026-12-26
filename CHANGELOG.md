@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.30.5)
 
+- Added automatic inline HTML previews and fixed inline image rendering in `borg-ui`:
+  - Updated `borg/ui/html/borg-html` to use `borg-display` cleanly on Wayland when `xvfb-run` is absent, and wired `borg/tools/build.sh` (`install` and `gui`) to build and install `borg-html` + `borg-html-gtk` alongside `borg-ui` when `webkit2gtk-4.1` is present.
+  - Added non-blocking, SHA-256 disk-cached `HtmlPreviewCache` (`borg/ui/ui_images.grl` + `ui_reading.grl`): `show_html` blocks now render inline inside the transcript automatically with their `<title>` header (no click required), while clicking opens the live interactive isolated WebKitGTK window.
+  - Accelerated inline image loading (`RANGE_LEN` raised from 256 KiB to 2 MiB, synchronous 0 ms same-frame disk-cache decode, immediate event-loop wakeup while fetching/decoding, and a subtle `Loading image…` placeholder).
+  - Fixed top-bar overlap and artificial `y = 64` image top cropping: transcript Pass 1 and Pass 2b now clip cleanly below `TOP_Y` on both desktop and phone so scrolled text, captions, and images never collide with the `<` back button or `Restart UI` pill.
 - Polished `borg-ui` composer, footer, and reasoning effort picker clarity:
   - Replaced `Steer this run…` / `Steer` with clearer `Send a follow-up…` / `Send now` wording in the composer placeholder, shortcut hints, and Settings.
   - Labeled the footer's account limits (`quota 5h XX% · wk YY%`) and session context (`context ZZ% left`) explicitly with a subtle vertical divider between them so the percentages are never confused.
