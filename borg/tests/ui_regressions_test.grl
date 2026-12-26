@@ -17,6 +17,7 @@ use ui_team;
 use ui_accounts;
 use ui_file;
 use ui_sheet;
+use ui_sidebar;
 use fs;
 
 fn assert_true(cond: bool, msg: &str) {
@@ -500,6 +501,7 @@ fn main() {
     test_sheet_viewer_csv_tsv_jsonl_sort_filter_edit();
     test_gpt_thinking_preview_and_markdown_norm();
     test_subscription_compact_limits_all_providers();
+    test_sidebar_grouping_collapse_and_responsive_width();
     println("ui_regressions_test: all passed");
 }
 
@@ -957,3 +959,77 @@ fn test_subscription_compact_limits_all_providers() {
 
     println("  ok test_subscription_compact_limits_all_providers");
 }
+
+fn test_sidebar_grouping_collapse_and_responsive_width() {
+    // 1. Responsive width rules: disabled, touch, narrow, and wide desktop
+    assert_true(ui_sidebar::effective_width(false, 1440, false) == 0, "disabled sidebar has 0 width");
+    assert_true(ui_sidebar::effective_width(true, 1440, true) == 0, "touch/phone hides desktop sidebar");
+    assert_true(ui_sidebar::effective_width(true, 720, false) == 0, "narrow window hides sidebar below threshold");
+    assert_true(ui_sidebar::effective_width(true, 760, false) == ui_sidebar::SIDEBAR_WIDTH, "wide desktop shows 256px sidebar");
+
+    // 2. Project grouping, ordering by recency, unread/attention rollup, and collapse/expand
+    mut r0 := ui_sessions::Row {
+        id: borg_types::Uuid { bytes: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+        title: "Fix   sidebar\nlayout".to_string(),
+        cwd: "/home/shulgin/agent".to_string(),
+        model: "gemini-4-neon".to_string(),
+        state: borg_proto::TURN_STATE_RUNNING,
+        unread: 0,
+        needs_attention: false,
+        ..
+    };
+    mut r1 := ui_sessions::Row {
+        id: borg_types::Uuid { bytes: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] },
+        title: "Grail IR pass".to_string(),
+        cwd: "/home/shulgin/grail".to_string(),
+        model: "gemini-4-neon".to_string(),
+        state: borg_proto::TURN_STATE_COMPLETED,
+        unread: 2,
+        needs_attention: true,
+        attention_reason: "Approve benchmark plan".to_string(),
+        ..
+    };
+    mut r2 := ui_sessions::Row {
+        id: borg_types::Uuid { bytes: [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3] },
+        title: "Release 0.30.3".to_string(),
+        cwd: "/home/shulgin/agent".to_string(),
+        model: "gemini-4-neon".to_string(),
+        state: borg_proto::TURN_STATE_COMPLETED,
+        unread: 1,
+        needs_attention: false,
+        ..
+    };
+    rows := []ui_sessions::Row[r0, r1, r2];
+
+    mut sb := ui_sidebar::new();
+    entries := ui_sidebar::build_entries(&rows, &sb.collapsed_cwds);
+    assert_true(entries.len() == 5, "2 groups + 3 threads = 5 sidebar entries");
+    assert_true(entries[0].kind == ui_sidebar::ENTRY_GROUP && entries[0].cwd == "/home/shulgin/agent" && entries[0].row_idx == 2, "first group is ~/agent with 2 threads");
+    assert_true(entries[0].running_count == 1 && entries[0].has_unread && !entries[0].has_attention, "~/agent group aggregates running + unread");
+    assert_true(entries[1].kind == ui_sidebar::ENTRY_THREAD && entries[1].row_idx == 0 && entries[1].label == "Fix sidebar layout", "thread title whitespace normalized");
+    assert_true(entries[2].kind == ui_sidebar::ENTRY_THREAD && entries[2].row_idx == 2 && entries[2].has_unread, "second thread in ~/agent grouped under first group");
+    assert_true(entries[3].kind == ui_sidebar::ENTRY_GROUP && entries[3].cwd == "/home/shulgin/grail" && entries[3].has_attention && entries[3].has_unread, "~/grail group aggregates needs_attention + unread");
+    assert_true(entries[4].kind == ui_sidebar::ENTRY_THREAD && entries[4].row_idx == 1 && entries[4].has_attention, "~/grail thread preserves needs_attention");
+
+    // Collapse ~/grail and verify group stays with its attention badge while hiding child row
+    sb.toggle_group("/home/shulgin/grail");
+    collapsed := ui_sidebar::build_entries(&rows, &sb.collapsed_cwds);
+    assert_true(collapsed.len() == 4, "collapsing ~/grail hides its 1 thread");
+    assert_true(collapsed[3].kind == ui_sidebar::ENTRY_GROUP && collapsed[3].collapsed && collapsed[3].has_attention, "collapsed group preserves attention rollup");
+
+    // Re-expand ~/grail
+    sb.toggle_group("/home/shulgin/grail");
+    reopened := ui_sidebar::build_entries(&rows, &sb.collapsed_cwds);
+    assert_true(reopened.len() == 5, "toggling ~/grail again expands its threads");
+
+    // Global prefs parsing of ui_sidebar
+    mut cfg := ui_sessions::SettingsState { .. };
+    assert_true(!cfg.ui_sidebar, "ui_sidebar defaults to false");
+    if Ok(doc) := json::parse("{\"ui_sidebar\":true}") {
+        ui_sessions::Browser::apply_global_prefs(&mut cfg, &doc);
+    }
+    assert_true(cfg.ui_sidebar, "apply_global_prefs loads ui_sidebar=true");
+
+    println("  ok test_sidebar_grouping_collapse_and_responsive_width");
+}
+

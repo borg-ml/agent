@@ -1741,6 +1741,7 @@ pub struct Preferences {
     pub horizontal_margin: u64,
     pub composer_max_height: u64,
     pub show_footer: bool,
+    pub ui_sidebar: bool,
     pub recent_directory_limit: u64,
     pub key_hints: bool,
     // 0 off, 1 when unfocused, 2 always.
@@ -1780,6 +1781,7 @@ impl Preferences {
             horizontal_margin: 0,
             composer_max_height: 8,
             show_footer: true,
+            ui_sidebar: false,
             recent_directory_limit: 5,
             key_hints: true,
             notifications: 1,
@@ -1829,6 +1831,7 @@ impl Preferences {
             horizontal_margin: bounded(root, "horizontal_margin", d.horizontal_margin, 0, 40)?,
             composer_max_height: bounded(root, "composer_max_height", d.composer_max_height, 3, 30)?,
             show_footer: flag(root, "", "show_footer", d.show_footer)?,
+            ui_sidebar: flag(root, "", "ui_sidebar", d.ui_sidebar)?,
             recent_directory_limit: bounded(root, "recent_directory_limit", d.recent_directory_limit, 0, 20)?,
             key_hints: flag(root, "", "key_hints", d.key_hints)?,
             notifications: choice(root, "", "notifications", &["off", "unfocused", "always"], d.notifications)?,
@@ -2747,7 +2750,7 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrit
             put(&mut out, "fast", Toml::Bool(i == 1));
             put(&mut out, "ultrafast", Toml::Bool(i == 2));
         },
-        "steer_active" | "streaming_word" | "auto_expand_tools" | "auto_expand_thinking" | "tool_click_inline" | "action_descriptors" | "stream_tool_calls" | "show_done_at" | "animations" | "show_footer" | "key_hints" | "auto_copy" => {
+        "steer_active" | "streaming_word" | "auto_expand_tools" | "auto_expand_thinking" | "tool_click_inline" | "action_descriptors" | "stream_tool_calls" | "show_done_at" | "animations" | "show_footer" | "ui_sidebar" | "key_hints" | "auto_copy" => {
             put(&mut out, &k, Toml::Bool(switch_of(&k, &v)?));
         },
         "auto_copy_selection" => { put(&mut out, "auto_copy", Toml::Bool(switch_of(&k, &v)?)); },

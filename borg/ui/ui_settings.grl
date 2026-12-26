@@ -206,6 +206,11 @@ impl Settings {
                 kind: 0, on: st.animations, ..
             });
             self.items.push(SettingItem {
+                id: s("ui_sidebar"), title: s("Left sidebar"),
+                desc: s("Show a collapsible workspace and session sidebar on the left (Ctrl+\\ or Ctrl+Shift+B)."),
+                kind: 0, on: st.ui_sidebar, ..
+            });
+            self.items.push(SettingItem {
                 id: s("show_footer"), title: s("Status footer"),
                 desc: s("Show bottom shortcut hints and status controls."),
                 kind: 0, on: st.show_footer, ..
@@ -402,6 +407,7 @@ impl Settings {
             else if id == "stream_tool_calls" { app.cfg.stream_tool_calls = next; }
             else if id == "show_action_done_at" { app.cfg.show_done_at = next; }
             else if id == "running_sweeps" { app.cfg.animations = next; }
+            else if id == "ui_sidebar" { app.cfg.ui_sidebar = next; }
             else if id == "show_footer" { app.cfg.show_footer = next; }
             else if id == "key_hints" { app.cfg.key_hints = next; }
             else if id == "auto_copy_selection" { app.cfg.auto_copy = next; }

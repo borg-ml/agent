@@ -25817,6 +25817,7 @@ impl Daemon {
             jm("cursor", jint(prefs.cursor)),
             jm("icons", jstr(prefs.icons.bytes())),
             jm("animations", jbool(prefs.animations)),
+            jm("ui_sidebar", jbool(prefs.ui_sidebar)),
             jm("refresh_fps", jint(prefs.refresh_fps)),
             jm("streaming_refresh_fps", jint(prefs.streaming_refresh_fps)),
             jm("horizontal_margin", jint(prefs.horizontal_margin)),

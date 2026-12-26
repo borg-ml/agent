@@ -188,6 +188,7 @@ pub struct Reader {
     start_x: f64 = 0.0,
     start_y: f64 = 0.0,
     panning: bool = false,
+    pub origin_x: i64 = 0,
     pub follow: bool = true,
     pub target: u64 = 0,
     pub focused_tool: u64 = 0,
@@ -2373,7 +2374,7 @@ impl Reader {
     }
 
     pub fn selectable(&self, x: i64, y: i64, width: i64) -> bool {
-        left := (width - self.width) / 2;
+        left := self.origin_x + (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left || x >= left + self.width { return false; }
         Some(i) := self.row_at_y(y) else { return false; };
         row := &self.rows[i];
@@ -2381,7 +2382,7 @@ impl Reader {
     }
 
     pub fn select(&mut self, x: i64, y: i64, width: i64, start: bool) -> bool {
-        left := (width - self.width) / 2;
+        left := self.origin_x + (width - self.width) / 2;
         if self.shown() == 0 || (start && !self.selectable(x, y, width)) { return false; }
         i := self.row_at_y(y) ?? (if y < TOP_Y { 0 } else { self.shown() - 1 });
         row := &self.rows[i];
@@ -2414,7 +2415,7 @@ impl Reader {
 
     pub fn select_clicks(&mut self, x: i64, y: i64, width: i64, clicks: u32) -> bool {
         if clicks <= 1 { return self.select(x, y, width, true); }
-        left := (width - self.width) / 2;
+        left := self.origin_x + (width - self.width) / 2;
         if self.shown() == 0 || !self.selectable(x, y, width) { return false; }
         Some(i) := self.row_at_y(y) else { return false; };
         row := &self.rows[i];
@@ -2504,7 +2505,7 @@ impl Reader {
 
     pub fn heading(&self, x: i64, y: i64, width: i64) -> u64 {
         if self.focused_tool != 0 { return 0; }
-        left := (width - self.width) / 2;
+        left := self.origin_x + (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
         if self.rows[i].picture { return self.rows[i].block; }
@@ -2513,7 +2514,7 @@ impl Reader {
     }
 
     pub fn group_at(&self, x: i64, y: i64, width: i64) -> u64 {
-        left := (width - self.width) / 2;
+        left := self.origin_x + (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
         if self.rows[i].group_row { return self.rows[i].block; }
@@ -2673,7 +2674,7 @@ impl Reader {
         if cp != 0 { return Self::hover_tag(1, cp); }
         li := self.link_index_at(x, y);
         if li != 0 { return Self::hover_tag(5, li); }
-        left := (width - self.width) / 2;
+        left := self.origin_x + (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
         row := &self.rows[i];
@@ -3277,7 +3278,7 @@ impl Reader {
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64, span: i64) {
         width := (span - 64).max(240);
-        left := (span - width) / 2;
+        left := self.origin_x + (span - width) / 2;
         height := bottom - TOP_Y;
         app.images.prepare(w);
         t := &app.transcript;
@@ -3750,7 +3751,7 @@ impl Reader {
             total_blks > 2 && (!self.follow || self.above.len() > 0)
         };
         if sb_show {
-            track_x := (span - 10).max(left + width + 15);
+            track_x := (self.origin_x + span - 10).max(left + width + 15);
             track_y := TOP_Y + 6;
             track_h := (bottom - track_y - 12).max(40);
             self.sb_track = ui_geometry::Rect { x: track_x, y: track_y, w: 4, h: track_h };
@@ -3786,7 +3787,7 @@ impl Reader {
             rise := ((1.0 - ease) * 6.0).round().i64();
             jlbl := "↓  Jump to bottom";
             jw := (w.label_width(jlbl, 12.0, 560.0) ?? 108) + 32;
-            jr := ui_geometry::Rect { x: (span - jw) / 2, y: bottom - 40 + rise, w: jw, h: 32 };
+            jr := ui_geometry::Rect { x: self.origin_x + (span - jw) / 2, y: bottom - 40 + rise, w: jw, h: 32 };
             if show_jump { self.jump_rect = jr; }
             jhov := w.glass_pill(jr, 0xf29a4b, ease);
             w.set_text_alpha(ease);

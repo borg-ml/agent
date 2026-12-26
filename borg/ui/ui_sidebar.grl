@@ -1,0 +1,502 @@
+// Toggleable t3-code-style left sidebar for workspaces, threads, unread/attention cues, and quick nav.
+module ui_sidebar;
+use borg_proto;
+use borg_types;
+use ui_composer;
+use ui_geometry;
+use ui_sessions;
+use ui_window;
+
+pub const SIDEBAR_WIDTH: i64 = 256;
+pub const SIDEBAR_MIN_WINDOW: i64 = 760;
+
+pub const ENTRY_GROUP: u8 = 0;
+pub const ENTRY_THREAD: u8 = 1;
+
+pub const ACT_NONE: u8 = 0;
+pub const ACT_SELECT: u8 = 1;
+pub const ACT_NEW_DEFAULT: u8 = 2;
+pub const ACT_NEW_IN_CWD: u8 = 3;
+pub const ACT_SEARCH: u8 = 4;
+pub const ACT_TOGGLE: u8 = 5;
+pub const ACT_ACCOUNTS: u8 = 6;
+pub const ACT_SETTINGS: u8 = 7;
+pub const ACT_TOGGLED_GROUP: u8 = 8;
+
+const HEADER_H: i64 = 48;
+const FOOTER_H: i64 = 44;
+const GROUP_H: i64 = 28;
+const GROUP_GAP: i64 = 8;
+const THREAD_H: i64 = 30;
+
+const TEXT: u32 = 0xf6ede8;
+const MUTED: u32 = 0xa89aa0;
+const DIM: u32 = 0x7a6f75;
+const ACCENT: u32 = 0xf27d24;
+const GOLD: u32 = 0xf0ad32;
+const UNREAD_RED: u32 = 0xff4d6d;
+const ATTN_CORAL: u32 = 0xff6b35;
+const CYAN: u32 = 0x7dd3fc;
+const ERR_RED: u32 = 0xff7b88;
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+pub fn effective_width(enabled: bool, window_w: i64, touch: bool) -> i64 {
+    if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { SIDEBAR_WIDTH } else { 0 }
+}
+
+pub struct SidebarEntry {
+    pub kind: u8,
+    pub cwd: string,
+    pub label: string,
+    pub row_idx: u64,
+    pub collapsed: bool,
+    pub has_attention: bool,
+    pub has_unread: bool,
+    pub running_count: u64
+}
+
+pub struct ClickResult {
+    pub action: u8 = ACT_NONE,
+    pub row_idx: u64 = 0,
+    pub cwd: string = "".to_string()
+}
+
+struct HitBox {
+    rect: ui_geometry::Rect,
+    action: u8,
+    row_idx: u64,
+    cwd: string,
+    key: u64
+}
+
+pub struct Sidebar {
+    pub scroll_y: i64 = 0,
+    pub max_scroll: i64 = 0,
+    pub collapsed_cwds: []string = [],
+    hits: []HitBox = []
+}
+
+pub fn new() -> Sidebar {
+    Sidebar { .. }
+}
+
+fn is_collapsed(collapsed_cwds: &[string], cwd: &str) -> bool {
+    for c in collapsed_cwds {
+        if c == cwd { return true; }
+    }
+    false
+}
+
+fn clean_title(title: &str) -> string {
+    mut out := []u8();
+    mut prev_sp := true;
+    for b in title.bytes() {
+        if b == b'\r' || b == b'\n' || b == b'\t' || b == b' ' {
+            if !prev_sp {
+                out.push(b' ');
+                prev_sp = true;
+            }
+        } else {
+            out.push(b);
+            prev_sp = false;
+        }
+    }
+    while out.len() > 0 && out[out.len() - 1] == b' ' { out.pop(); }
+    if out.len() == 0 { "Untitled".to_string() } else { out.to_text_lossy() }
+}
+
+fn short_age(now_ms: u64, updated_ms: u64) -> string {
+    if updated_ms == 0 || now_ms <= updated_ms { return "now".to_string(); }
+    secs := (now_ms - updated_ms) / 1000;
+    if secs < 60 { return "now".to_string(); }
+    mins := secs / 60;
+    if mins < 60 { return f"{mins}m"; }
+    hrs := mins / 60;
+    if hrs < 24 { return f"{hrs}h"; }
+    days := hrs / 24;
+    if days < 30 { return f"{days}d"; }
+    months := days / 30;
+    if months < 12 { return f"{months}mo"; }
+    f"{days / 365}y"
+}
+
+fn group_display_label(cwd: &str) -> string {
+    if cwd.len() == 0 { return "Local".to_string(); }
+    s := ui_composer::short_cwd(cwd);
+    if s.len() > 0 { s } else { cwd.to_string() }
+}
+
+/// Pure, deterministic project-grouped thread layout (ordered by each workspace's most recent thread).
+pub fn build_entries(rows: &[ui_sessions::Row], collapsed_cwds: &[string]) -> []SidebarEntry {
+    mut group_cwds := []string();
+    for r in rows {
+        mut found := false;
+        for g in &group_cwds {
+            if g == &r.cwd {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            group_cwds.push(r.cwd.to_string());
+        }
+    }
+    mut out := []SidebarEntry();
+    for g in &group_cwds {
+        mut count: u64 = 0;
+        mut has_attn := false;
+        mut has_unrd := false;
+        mut running: u64 = 0;
+        for r in rows {
+            if &r.cwd == g {
+                count += 1;
+                if r.needs_attention { has_attn = true; }
+                if r.unread > 0 { has_unrd = true; }
+                if r.state == borg_proto::TURN_STATE_RUNNING || r.state == borg_proto::TURN_STATE_QUEUED || r.state == borg_proto::TURN_STATE_CANCELLING {
+                    running += 1;
+                }
+            }
+        }
+        coll := is_collapsed(collapsed_cwds, g);
+        out.push(SidebarEntry {
+            kind: ENTRY_GROUP,
+            cwd: g.to_string(),
+            label: group_display_label(g),
+            row_idx: count,
+            collapsed: coll,
+            has_attention: has_attn,
+            has_unread: has_unrd,
+            running_count: running
+        });
+        if !coll {
+            for i in rows.len() {
+                if &rows[i].cwd == g {
+                    out.push(SidebarEntry {
+                        kind: ENTRY_THREAD,
+                        cwd: g.to_string(),
+                        label: clean_title(&rows[i].title),
+                        row_idx: i,
+                        collapsed: false,
+                        has_attention: rows[i].needs_attention,
+                        has_unread: rows[i].unread > 0,
+                        running_count: if rows[i].state == borg_proto::TURN_STATE_RUNNING || rows[i].state == borg_proto::TURN_STATE_CANCELLING { 1 } else { 0 }
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Sidebar {
+    pub fn toggle_group(&mut self, cwd: &str) {
+        mut idx: u64 = self.collapsed_cwds.len();
+        for i in self.collapsed_cwds.len() {
+            if self.collapsed_cwds[i] == cwd {
+                idx = i;
+                break;
+            }
+        }
+        if idx < self.collapsed_cwds.len() {
+            mut next := []string();
+            for i in self.collapsed_cwds.len() {
+                if i != idx { next.push(self.collapsed_cwds[i].to_string()); }
+            }
+            self.collapsed_cwds = next;
+        } else {
+            self.collapsed_cwds.push(cwd.to_string());
+        }
+    }
+
+    pub fn wheel(&mut self, delta: f64) -> bool {
+        if self.max_scroll <= 0 {
+            if self.scroll_y != 0 {
+                self.scroll_y = 0;
+                return true;
+            }
+            return false;
+        }
+        step := (delta * 34.0).round().i64();
+        next := (self.scroll_y + step).clamp(0, self.max_scroll);
+        if next == self.scroll_y { return false; }
+        self.scroll_y = next;
+        true
+    }
+
+    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+        // Reverse order so small inner buttons (like per-folder '+') win over full-width header rows.
+        mut i := self.hits.len();
+        while i > 0 {
+            i -= 1;
+            if ui_geometry::contains(self.hits[i].rect, x, y) {
+                return self.hits[i].key;
+            }
+        }
+        0
+    }
+
+    pub fn click(&mut self, x: i64, y: i64) -> ClickResult {
+        mut i := self.hits.len();
+        while i > 0 {
+            i -= 1;
+            if ui_geometry::contains(self.hits[i].rect, x, y) {
+                act := self.hits[i].action;
+                ridx := self.hits[i].row_idx;
+                cwd := self.hits[i].cwd.to_string();
+                if act == ACT_TOGGLED_GROUP {
+                    self.toggle_group(&cwd);
+                }
+                return ClickResult { action: act, row_idx: ridx, cwd };
+            }
+        }
+        ClickResult { .. }
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, sb_w: i64, height: i64, now_ms: u64) {
+        self.hits.clear();
+        if sb_w <= 0 || height <= 0 { return; }
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        mpx := px.i64();
+        mpy := py.i64();
+
+        // Frosted dark rail surface + 1px right hairline divider
+        w.fill_alpha(rect(0, 0, sb_w, height), 0x0c0a0f, 0.86);
+        w.fill_alpha(rect(sb_w - 1, 0, 1, height), 0xffffff, 0.08);
+
+        // ---- Top header (0..HEADER_H) ----
+        dot_col: u32 = if !app.online { ERR_RED } else if app.live { 0x4ade80 } else { GOLD };
+        w.pill(rect(14, 21, 6, 6), dot_col, 0.95, dot_col, 0.95, 0, 0.0);
+        w.label(26, 29, 72, "Borg", TEXT, 14.5, 640.0);
+
+        // Header right buttons: '+' (new), '⌕' (find), '«' (collapse)
+        btn_y: i64 = 11;
+        btn_s: i64 = 26;
+        coll_r := rect(sb_w - 10 - btn_s, btn_y, btn_s, btn_s);
+        find_r := rect(coll_r.x - 4 - btn_s, btn_y, btn_s, btn_s);
+        new_r := rect(find_r.x - 4 - btn_s, btn_y, btn_s, btn_s);
+
+        hov_new := app.online && !app.creating && has_ptr && ui_geometry::contains(new_r, mpx, mpy);
+        if hov_new { w.pill(new_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
+        nw_c := w.label_width("+", 17.0, 500.0) ?? 10;
+        w.label(new_r.x + (btn_s - nw_c) / 2, new_r.y + 19, nw_c + 4, "+", if !app.online { DIM } else if hov_new { 0xffffff } else { 0xd8ced2 }, 17.0, 500.0);
+        if app.online && !app.creating {
+            self.hits.push(HitBox { rect: new_r, action: ACT_NEW_DEFAULT, row_idx: 0, cwd: "".to_string(), key: 1 });
+        }
+        w.describe(.Button, "New thread", "", false, new_r.x, new_r.y, new_r.w, new_r.h);
+
+        hov_find := has_ptr && ui_geometry::contains(find_r, mpx, mpy);
+        if hov_find { w.pill(find_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
+        fw_c := w.label_width("⌕", 16.0, 500.0) ?? 10;
+        w.label(find_r.x + (btn_s - fw_c) / 2, find_r.y + 19, fw_c + 4, "⌕", if hov_find { 0xffffff } else { 0xbcb0b5 }, 16.0, 500.0);
+        self.hits.push(HitBox { rect: find_r, action: ACT_SEARCH, row_idx: 0, cwd: "".to_string(), key: 2 });
+        w.describe(.Button, "Find session (Ctrl+K)", "", false, find_r.x, find_r.y, find_r.w, find_r.h);
+
+        hov_coll := has_ptr && ui_geometry::contains(coll_r, mpx, mpy);
+        if hov_coll { w.pill(coll_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
+        cw_c := w.label_width("«", 16.0, 500.0) ?? 9;
+        w.label(coll_r.x + (btn_s - cw_c) / 2, coll_r.y + 18, cw_c + 4, "«", if hov_coll { 0xffffff } else { 0xbcb0b5 }, 16.0, 500.0);
+        self.hits.push(HitBox { rect: coll_r, action: ACT_TOGGLE, row_idx: 0, cwd: "".to_string(), key: 3 });
+        w.describe(.Button, "Collapse sidebar (Ctrl+\\)", "", false, coll_r.x, coll_r.y, coll_r.w, coll_r.h);
+
+        w.fill_alpha(rect(0, HEADER_H - 1, sb_w - 1, 1), 0xffffff, 0.06);
+
+        // ---- Scrollable grouped thread list ----
+        list_top: i64 = HEADER_H;
+        list_bot: i64 = (height - FOOTER_H).max(list_top);
+        list_h: i64 = list_bot - list_top;
+        entries := build_entries(&app.rows, &self.collapsed_cwds);
+
+        mut total_h: i64 = 6;
+        mut group_n: u64 = 0;
+        for e in &entries {
+            if e.kind == ENTRY_GROUP {
+                if group_n > 0 { total_h += GROUP_GAP; }
+                total_h += GROUP_H;
+                group_n += 1;
+            } else {
+                total_h += THREAD_H;
+            }
+        }
+        total_h += 10;
+        self.max_scroll = (total_h - list_h).max(0);
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
+
+        if list_h > 0 {
+            w.clip_rect(rect(0, list_top, sb_w - 1, list_h));
+            if entries.len() == 0 {
+                empty_lbl := if app.online { "No sessions yet" } else { "Connecting…" };
+                w.label(16, list_top + 28, sb_w - 32, empty_lbl, DIM, 12.5, 450.0);
+            } else {
+                mut cur_y: i64 = list_top + 6 - self.scroll_y;
+                mut seen_g: u64 = 0;
+                for ei in entries.len() {
+                    e := &entries[ei];
+                    if e.kind == ENTRY_GROUP {
+                        if seen_g > 0 { cur_y += GROUP_GAP; }
+                        seen_g += 1;
+                        gr := rect(6, cur_y, sb_w - 13, GROUP_H);
+                        plus_r := rect(sb_w - 30, cur_y + 3, 22, 22);
+                        if cur_y + GROUP_H >= list_top && cur_y <= list_bot {
+                            hov_g := has_ptr && mpy >= list_top && mpy < list_bot && ui_geometry::contains(gr, mpx, mpy);
+                            hov_p := app.online && !app.creating && has_ptr && mpy >= list_top && mpy < list_bot && ui_geometry::contains(plus_r, mpx, mpy);
+                            if hov_g && !hov_p {
+                                w.card(gr, 6.0, 3.0, 0.0, 0xffffff, 0.045, 0xffffff, 0.045, 0, 0.0);
+                            }
+                            chev := if e.collapsed { "›" } else { "▾" };
+                            w.label(12, cur_y + 18, 12, chev, if hov_g { TEXT } else { DIM }, 12.0, 600.0);
+
+                            // Reserve right space for '+' and optional collapsed badge
+                            mut right_pad: i64 = 34;
+                            if e.collapsed && (e.has_attention || e.has_unread || e.running_count > 0) {
+                                right_pad += 18;
+                            }
+                            max_gw := (sb_w - 26 - right_pad).max(40);
+                            g_show := ui_window::ellipsis(w, &e.label, max_gw, 11.5, 620.0);
+                            w.label(24, cur_y + 18, max_gw + 4, &g_show, if hov_g { 0xeae1e5 } else { MUTED }, 11.5, 620.0);
+
+                            if e.collapsed {
+                                bx := plus_r.x - 16;
+                                if e.has_attention {
+                                    br := rect(bx, cur_y + 7, 13, 13);
+                                    w.pill(br, ATTN_CORAL, 0.96, 0xff4f24, 0.96, 0xffc8b0, 0.45);
+                                    w.label(br.x + 4, br.y + 10, 6, "!", 0xffffff, 9.5, 760.0);
+                                } else if e.running_count > 0 {
+                                    w.spinner(bx + 6, cur_y + 14, 0xf29a4b, 0.90);
+                                } else if e.has_unread {
+                                    w.pill(rect(bx + 3, cur_y + 11, 6, 6), UNREAD_RED, 0.96, UNREAD_RED, 0.96, 0, 0.0);
+                                }
+                            }
+
+                            if hov_g || hov_p {
+                                if hov_p {
+                                    w.pill(plus_r, 0xffffff, 0.14, 0xffffff, 0.08, 0xffffff, 0.24);
+                                }
+                                pw := w.label_width("+", 14.0, 520.0) ?? 8;
+                                w.label(plus_r.x + (22 - pw) / 2, plus_r.y + 16, pw + 4, "+", if hov_p { 0xffffff } else { MUTED }, 14.0, 520.0);
+                            }
+
+                            self.hits.push(HitBox {
+                                rect: rect(gr.x, cur_y.max(list_top), gr.w, (cur_y + GROUP_H).min(list_bot) - cur_y.max(list_top)),
+                                action: ACT_TOGGLED_GROUP,
+                                row_idx: ei,
+                                cwd: e.cwd.to_string(),
+                                key: 100 + ei
+                            });
+                            if app.online && !app.creating {
+                                self.hits.push(HitBox {
+                                    rect: rect(plus_r.x, plus_r.y.max(list_top), plus_r.w, (plus_r.y + plus_r.h).min(list_bot) - plus_r.y.max(list_top)),
+                                    action: ACT_NEW_IN_CWD,
+                                    row_idx: ei,
+                                    cwd: e.cwd.to_string(),
+                                    key: 5000 + ei
+                                });
+                            }
+                        }
+                        cur_y += GROUP_H;
+                    } else {
+                        if e.row_idx < app.rows.len() {
+                            row := &app.rows[e.row_idx];
+                            rr := rect(8, cur_y + 1, sb_w - 17, THREAD_H - 2);
+                            if cur_y + THREAD_H >= list_top && cur_y <= list_bot {
+                                is_active := !app.active.is_nil() && (app.active.eq(&row.id) || (!app.root_session.is_nil() && app.root_session.eq(&row.id)));
+                                hov_t := has_ptr && mpy >= list_top && mpy < list_bot && ui_geometry::contains(rr, mpx, mpy);
+                                if is_active {
+                                    w.card(rr, 7.0, 3.0, 1.0, 0xffffff, 0.10, 0xffffff, 0.07, 0xffffff, 0.14);
+                                    w.card(rect(rr.x + 1, rr.y + 6, 2, rr.h - 12), 1.0, 2.0, 0.0, ACCENT, 0.95, ACCENT, 0.95, 0, 0.0);
+                                } else if hov_t {
+                                    w.card(rr, 7.0, 3.0, 0.0, 0xffffff, 0.055, 0xffffff, 0.04, 0, 0.0);
+                                }
+
+                                // Left status slot (18px wide at rr.x + 8)
+                                sx := rr.x + 9;
+                                sy := rr.y + rr.h / 2;
+                                has_approval := row.pending_approvals > 0 || app.first_approval(&row.id).is_some();
+                                is_running := row.state == borg_proto::TURN_STATE_RUNNING || row.state == borg_proto::TURN_STATE_CANCELLING;
+                                is_queued := row.state == borg_proto::TURN_STATE_QUEUED;
+                                is_failed := row.state == borg_proto::TURN_STATE_FAILED;
+
+                                if has_approval {
+                                    w.pill(rect(sx + 1, sy - 3, 7, 7), GOLD, 0.98, GOLD, 0.98, 0, 0.0);
+                                } else if row.needs_attention {
+                                    br := rect(sx - 2, sy - 6, 13, 13);
+                                    w.pill(br, ATTN_CORAL, 0.98, 0xff4f24, 0.98, 0xffc8b0, 0.50);
+                                    w.label(br.x + 4, br.y + 10, 6, "!", 0xffffff, 9.5, 760.0);
+                                } else if is_running {
+                                    w.spinner(sx + 4, sy, 0xf29a4b, 0.95);
+                                } else if is_queued {
+                                    w.hourglass_icon(sx + 4, sy, CYAN, 0.90);
+                                } else if is_failed {
+                                    w.pill(rect(sx + 1, sy - 3, 6, 6), ERR_RED, 0.95, ERR_RED, 0.95, 0, 0.0);
+                                } else if row.unread > 0 {
+                                    w.pill(rect(sx + 1, sy - 3, 6, 6), UNREAD_RED, 0.98, UNREAD_RED, 0.98, 0, 0.0);
+                                }
+
+                                // Relative age on right
+                                age := short_age(now_ms, row.updated_ms);
+                                age_w := w.label_width_tabular(&age, 11.0, 450.0) ?? 22;
+                                age_x := rr.x + rr.w - 8 - age_w;
+                                w.label_tabular(age_x, cur_y + 19, age_w + 4, &age, if is_active { MUTED } else { DIM }, 11.0, 450.0);
+
+                                // Thread title
+                                tx := sx + 16;
+                                tw := (age_x - tx - 6).max(32);
+                                t_emph := is_active || row.needs_attention || row.unread > 0 || has_approval;
+                                t_wt: f64 = if t_emph { 580.0 } else { 450.0 };
+                                t_col: u32 = if is_active || row.needs_attention { 0xffffff } else if row.unread > 0 || has_approval { 0xfaf4f1 } else if hov_t { 0xeae1e5 } else { 0xc3b7bc };
+                                t_show := ui_window::ellipsis(w, &e.label, tw, 12.5, t_wt);
+                                w.label(tx, cur_y + 19, tw + 2, &t_show, t_col, 12.5, t_wt);
+
+                                self.hits.push(HitBox {
+                                    rect: rect(rr.x, rr.y.max(list_top), rr.w, (rr.y + rr.h).min(list_bot) - rr.y.max(list_top)),
+                                    action: ACT_SELECT,
+                                    row_idx: e.row_idx,
+                                    cwd: "".to_string(),
+                                    key: 10000 + e.row_idx
+                                });
+                            }
+                        }
+                        cur_y += THREAD_H;
+                    }
+                }
+            }
+            // Subtle scrollbar thumb when list overflows
+            if self.max_scroll > 0 && list_h > 40 {
+                th := ((list_h * list_h) / total_h.max(1)).clamp(24, list_h / 2);
+                ty := list_top + ((list_h - th) * self.scroll_y) / self.max_scroll.max(1);
+                w.card(rect(sb_w - 5, ty, 3, th), 1.5, 2.0, 0.0, 0xffffff, 0.16, 0xffffff, 0.16, 0, 0.0);
+            }
+            w.unclip();
+        }
+
+        // ---- Bottom footer (height-FOOTER_H..height) ----
+        fy := height - FOOTER_H;
+        w.fill_alpha(rect(0, fy, sb_w - 1, 1), 0xffffff, 0.06);
+
+        set_r := rect(sb_w - 38, fy + 8, 28, 28);
+        hov_set := has_ptr && ui_geometry::contains(set_r, mpx, mpy);
+        if hov_set { w.pill(set_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
+        w.cog_icon(set_r.x.f64() + 14.0, set_r.y.f64() + 14.0, 7.0, if hov_set { 0xffffff } else { MUTED }, if hov_set { 0.96 } else { 0.84 });
+        self.hits.push(HitBox { rect: set_r, action: ACT_SETTINGS, row_idx: 0, cwd: "".to_string(), key: 4 });
+        w.describe(.Button, "Settings", "", false, set_r.x, set_r.y, set_r.w, set_r.h);
+
+        acc_r := rect(10, fy + 8, (set_r.x - 16).max(40), 28);
+        hov_acc := app.online && has_ptr && ui_geometry::contains(acc_r, mpx, mpy);
+        if hov_acc { w.pill(acc_r, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.20); }
+        ql := app.accounts.compact_limits(&app.provider, &app.model);
+        has_ql := ql.text.len() > 0;
+        acc_txt := if has_ql { ql.text.to_string() } else { "Accounts & usage".to_string() };
+        acc_col: u32 = if !app.online { DIM } else if hov_acc { 0xffffff } else if has_ql {
+            if ql.min_left <= 10 { ERR_RED } else if ql.min_left <= 20 { GOLD } else { 0xc9bec3 }
+        } else { MUTED };
+        acc_show := ui_window::ellipsis(w, &acc_txt, acc_r.w - 14, 12.0, 520.0);
+        w.label_tabular(acc_r.x + 8, fy + 26, acc_r.w - 10, &acc_show, acc_col, 12.0, 520.0);
+        if app.online {
+            self.hits.push(HitBox { rect: acc_r, action: ACT_ACCOUNTS, row_idx: 0, cwd: "".to_string(), key: 5 });
+        }
+        w.describe(.Button, "Accounts and usage", "", false, acc_r.x, acc_r.y, acc_r.w, acc_r.h);
+    }
+}

@@ -209,6 +209,7 @@ pub struct SettingsState {
     pub show_done_at: bool = false,
     pub animations: bool = true,
     pub show_footer: bool = true,
+    pub ui_sidebar: bool = false,
     pub key_hints: bool = false,
     pub cursor: u64 = 1,
     pub notifications: u64 = 1,
@@ -1785,21 +1786,29 @@ impl Browser {
     }
 
     pub fn create(&mut self) {
+        self.create_in("");
+    }
+
+    pub fn create_in(&mut self, dir: &str) {
         if self.pending || self.creating { return; }
         if !self.online || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
             self.fail("Not connected");
             return;
         }
         mut path := []u8();
-        @if target.env == .host {
-            path = match fs::current_dir() {
-                Ok(p) => borg_paths::slash(p.bytes),
-                Err(e) => { self.fail("Cannot read current directory"); return; }
-            };
-        }
-        @if target.env != .host {
-            // The folder is the computer's: the latest session's, else the daemon's own default.
-            if self.rows.len() != 0 { path = self.rows[0].cwd.bytes().to_vec(); }
+        if dir.len() > 0 {
+            path = borg_paths::slash(dir.bytes().to_vec());
+        } else {
+            @if target.env == .host {
+                path = match fs::current_dir() {
+                    Ok(p) => borg_paths::slash(p.bytes),
+                    Err(e) => { self.fail("Cannot read current directory"); return; }
+                };
+            }
+            @if target.env != .host {
+                // The folder is the computer's: the latest session's, else the daemon's own default.
+                if self.rows.len() != 0 { path = self.rows[0].cwd.bytes().to_vec(); }
+            }
         }
         if (path.len() == 0 && !ui_window::phone()) || !path.is_utf8() { self.fail("Invalid current directory"); return; }
         cwd := ffi_client::cstring(&path);
@@ -2197,6 +2206,7 @@ impl Browser {
         if Some(v) := result.get("show_done_at") { if Some(b) := v.as_bool() { cfg.show_done_at = b; } }
         if Some(v) := result.get("animations") { if Some(b) := v.as_bool() { cfg.animations = b; } }
         if Some(v) := result.get("show_footer") { if Some(b) := v.as_bool() { cfg.show_footer = b; } }
+        if Some(v) := result.get("ui_sidebar") { if Some(b) := v.as_bool() { cfg.ui_sidebar = b; } }
         if Some(v) := result.get("key_hints") { if Some(b) := v.as_bool() { cfg.key_hints = b; } }
         if Some(v) := result.get("cursor") { if Some(n) := v.as_i64() { cfg.cursor = n.max(0).u64(); } }
         if Some(v) := result.get("notifications") { if Some(n) := v.as_i64() { cfg.notifications = n.max(0).u64(); } }

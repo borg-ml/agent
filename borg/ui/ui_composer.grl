@@ -614,7 +614,7 @@ fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     w.label(bar.x + 24, bar.y + 23, room, &lbl, 0xf5d48a, 12.5, 560.0);
 }
 
-fn draw_cell_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, hits: &mut StripHits) {
+fn draw_cell_hints(w: &mut ui_window::Window, origin_x: i64, span: i64, y: i64, code: bool, hits: &mut StripHits) {
     mut keys := []string();
     mut labels := []string();
     mut ids := []u8();
@@ -625,7 +625,7 @@ fn draw_cell_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, hit
         keys.push("Ctrl+Shift+.".to_string()); labels.push("Stop cell".to_string()); ids.push(HINT_STOP_CELL);
         keys.push("F5".to_string()); labels.push("Edit cell".to_string()); ids.push(HINT_EDIT_CELL);
     }
-    draw_hint_bar_interactive(w, 0, span, span / 2, y, &keys, &labels, &ids, hits);
+    draw_hint_bar_interactive(w, origin_x, origin_x + span, origin_x + span / 2, y, &keys, &labels, &ids, hits);
 }
 
 // Centred in x0..x1, or absent when it does not fit.
@@ -716,6 +716,7 @@ pub struct Composer {
     display: []u8 = [],
     last_caret: u64 = 0,
     last_anchor: u64 = 0,
+    pub origin_x: i64 = 0,
     top: i64 = 0,
     left: i64 = 0,
     width: i64 = 0,
@@ -983,7 +984,7 @@ impl Composer {
 
     pub fn prepare(&mut self, w: &ui_window::Window, app: &ui_sessions::Browser, span: i64) -> i64 {
         width := (span - 64).max(240);
-        x := (span - width) / 2;
+        x := self.origin_x + (span - width) / 2;
         height := w.height;
         s := w.scale;
         code := self.runtime.len() > 0;
@@ -1091,7 +1092,7 @@ impl Composer {
         in_n := w.presence(ui_window::FADE_NOTICE, app.notice.len() > 0 && !has_app_bar);
         if in_n > 0.0 && !has_app_bar {
             nw := w.label_width(&self.notice, 12.0, 560.0) ?? 110;
-            nr := rect((span - (nw + 32)) / 2, dock_r.y - 62 + ((1.0 - in_n) * 6.0).round().i64(), nw + 32, 32);
+            nr := rect(self.origin_x + (span - (nw + 32)) / 2, dock_r.y - 62 + ((1.0 - in_n) * 6.0).round().i64(), nw + 32, 32);
             w.glass_pill(nr, 0xf29a4b, in_n);
             w.set_text_alpha(in_n);
             w.label(nr.x + 16, nr.y + 20, nw + 4, &self.notice, 0xf6ede8, 12.0, 560.0);
@@ -1299,9 +1300,9 @@ impl Composer {
         } else if self.rejected || self.lines.len() == 0 {
             msg := if code { "Invalid edit or over 16384 bytes" } else { "Invalid edit or over 1 MiB" };
             mw := w.label_width(msg, 12.5, 500.0) ?? 200;
-            w.label((span - mw) / 2, height - 13, span - 48, msg, 0xffb830, 12.5, 500.0);
+            w.label(self.origin_x + (span - mw) / 2, height - 13, span - 48, msg, 0xffb830, 12.5, 500.0);
         } else if code || app.transcript.running_cell() != 0 {
-            draw_cell_hints(w, span, height - 13, code, &mut self.hits);
+            draw_cell_hints(w, self.origin_x, span, height - 13, code, &mut self.hits);
         } else {
             draw_config_strip(w, app, dock_r, height - 13, &mut self.hits);
         }
