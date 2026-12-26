@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.6)
+## Unreleased (since 0.30.7)
+
+## 0.30.7 (2026-12-26)
 
 - Includes all unpublished `0.30.6` highlights (automatic inline `show_html` previews + `borg-html`, faster/unclipped inline images, multi-column Markdown tables, native macOS & Windows app icons, and composer/footer/reasoning-picker polish); moved Apple Silicon release runners from `macos-15` to `macos-26`.
 
