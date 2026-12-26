@@ -514,6 +514,8 @@ func dumpSessionSummary(_ r: SessionSummary) -> String {
     out.append("\"turnAtMs\":" + String(r.turnAtMs))
     out.append("\"effort\":" + (r.hasEffort ? js(r.effort) : "null"))
     out.append("\"speed\":" + (r.hasSpeed ? js(r.speed) : "null"))
+    out.append("\"needsAttention\":" + String(r.needsAttention))
+    out.append("\"attentionReason\":" + (r.hasAttentionReason ? js(r.attentionReason) : "null"))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpRenderBlockDelta(_ r: RenderBlockDelta) -> String {
@@ -1045,7 +1047,9 @@ let VECTORS: [Vector] = [
         try r.setTurnAtMs(17293822569525851514)
         try r.setEffort("effort \u{fc}\u{2713}\u{1f680} #749\u{a}\"q\"\\")
         try r.setSpeed("speed \u{fc}\u{2713}\u{1f680} #856\u{a}\"q\"\\")
-    }, json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u{fc}\u{2713}\u{1f680} #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u{fc}\u{2713}\u{1f680} #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \u{fc}\u{2713}\u{1f680} #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \u{fc}\u{2713}\u{1f680} #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \u{fc}\u{2713}\u{1f680} #856\\n\\\"q\\\"\\\\\"}"),
+        try r.setNeedsAttention(false)
+        try r.setAttentionReason("attentionReason \u{fc}\u{2713}\u{1f680} #998\u{a}\"q\"\\")
+    }, json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u{fc}\u{2713}\u{1f680} #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u{fc}\u{2713}\u{1f680} #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \u{fc}\u{2713}\u{1f680} #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \u{fc}\u{2713}\u{1f680} #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \u{fc}\u{2713}\u{1f680} #856\\n\\\"q\\\"\\\\\",\"needsAttention\":false,\"attentionReason\":\"attentionReason \u{fc}\u{2713}\u{1f680} #998\\n\\\"q\\\"\\\\\"}"),
     Vector(name: "RenderBlockDelta", kind: 66, build: { b in
         let r = try RenderBlockDeltaBuilder.initRoot(b)
         try r.setSessionId(hex("f0153a5f84a9cef3183d6287acd1f61b"))

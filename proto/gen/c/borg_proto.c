@@ -948,8 +948,9 @@ static const BorgFieldDesc borg_session_summary_fields[] = {
     {1, 1, 65535, 5, 0, 512, 0, 0, 0, NULL}, /* latestText */
     {1, 1, 65535, 6, 0, 32, 0, 0, 0, NULL}, /* effort */
     {1, 1, 65535, 7, 0, 32, 0, 0, 0, NULL}, /* speed */
+    {1, 1, 65535, 8, 0, 256, 0, 0, 0, NULL}, /* attentionReason */
 };
-const BorgStructDesc borg_session_summary_desc = {"SessionSummary", 4, 8, 0, 0, 8, borg_session_summary_fields};
+const BorgStructDesc borg_session_summary_desc = {"SessionSummary", 4, 9, 0, 0, 9, borg_session_summary_fields};
 static const BorgFieldDesc borg_render_block_delta_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
     {1, 1, 65535, 1, 0, 8192, 0, 0, 0, NULL}, /* text */

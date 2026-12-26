@@ -1077,7 +1077,7 @@ const D_UnsubscribeSession: StructDesc = { name: "UnsubscribeSession", dataWords
 const D_SearchSessions: StructDesc = { name: "SearchSessions", dataWords: 1, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_TokenRefresh: StructDesc = { name: "TokenRefresh", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_Welcome: StructDesc = { name: "Welcome", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
-const D_SessionSummary: StructDesc = { name: "SessionSummary", dataWords: 4, ptrCount: 8, hasUnion: false, discOffset: 0, fields: [] };
+const D_SessionSummary: StructDesc = { name: "SessionSummary", dataWords: 4, ptrCount: 9, hasUnion: false, discOffset: 0, fields: [] };
 const D_RenderBlockDelta: StructDesc = { name: "RenderBlockDelta", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
 const D_RenderBlockCommit: StructDesc = { name: "RenderBlockCommit", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_SnapshotBegin: StructDesc = { name: "SnapshotBegin", dataWords: 4, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
@@ -1350,6 +1350,7 @@ D_SessionSummary.fields = [
   { kind: 1, flags: 1, disc: 65535, slot: 5, minLen: 0, maxLen: 512, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
   { kind: 1, flags: 1, disc: 65535, slot: 6, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
   { kind: 1, flags: 1, disc: 65535, slot: 7, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 1, disc: 65535, slot: 8, minLen: 0, maxLen: 256, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_RenderBlockDelta.fields = [
   { kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: null },
@@ -4864,6 +4865,18 @@ export class SessionSummary {
   get speedBytes(): Uint8Array {
     return this._s.textBytes(7);
   }
+  get needsAttention(): boolean {
+    return this._s.bool(130);
+  }
+  get hasAttentionReason(): boolean {
+    return this._s.has(8);
+  }
+  get attentionReason(): string {
+    return this._s.text(8);
+  }
+  get attentionReasonBytes(): Uint8Array {
+    return this._s.textBytes(8);
+  }
 }
 
 export class SessionSummaryBuilder {
@@ -4872,7 +4885,7 @@ export class SessionSummaryBuilder {
     this._s = s;
   }
   static initRoot(b: Builder): SessionSummaryBuilder {
-    return new SessionSummaryBuilder(b.root(4, 8));
+    return new SessionSummaryBuilder(b.root(4, 9));
   }
   setSessionId(v: Uint8Array): this {
     this._s.setData(0, v);
@@ -4932,6 +4945,14 @@ export class SessionSummaryBuilder {
   }
   setSpeed(v: string | Uint8Array): this {
     this._s.setText(7, v);
+    return this;
+  }
+  setNeedsAttention(v: boolean): this {
+    this._s.setBool(130, v);
+    return this;
+  }
+  setAttentionReason(v: string | Uint8Array): this {
+    this._s.setText(8, v);
     return this;
   }
 }

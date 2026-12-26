@@ -270,6 +270,15 @@ static const char *const JOURNAL_SCHEMA =
     " position INTEGER NOT NULL, content TEXT NOT NULL,"
     " status TEXT NOT NULL CHECK(status IN ('pending','in_progress','blocked','awaiting_review','completed')),"
     " updated_ms INTEGER NOT NULL, PRIMARY KEY (session_id, item_id)) WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS session_attention ("
+    " session_id TEXT PRIMARY KEY REFERENCES sessions(session_id),"
+    " unread_count INTEGER NOT NULL DEFAULT 0,"
+    " last_response_ms INTEGER NOT NULL DEFAULT 0,"
+    " last_read_ms INTEGER NOT NULL DEFAULT 0,"
+    " needs_attention INTEGER NOT NULL DEFAULT 0,"
+    " attention_reason TEXT NOT NULL DEFAULT '',"
+    " attention_set_ms INTEGER NOT NULL DEFAULT 0,"
+    " updated_ms INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS leases ("
     " lease_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fence_token INTEGER NOT NULL,"
     " expires_ms INTEGER NOT NULL);"
@@ -304,7 +313,7 @@ enum {
     W_EFF_GET, W_EFF_INS, W_EFF_EXEC, W_EFF_SETTLE,
     W_UNDO_NEXT, W_UNDO_PRUNE, W_UNDO_INS, W_UNDO_GET, W_UNDO_ORDER, W_UNDO_MARK,
     W_BLOB_PUT, W_BLOB_UNREF, W_BLOB_DEL, W_BLOB_EXISTS,
-    W_PLAN_UPSERT, W_PLAN_DEL,
+    W_PLAN_UPSERT, W_PLAN_DEL, W_ATTENTION_UPSERT,
     W_LEASE_GET, W_LEASE_PUT,
     W_DEV_REVOKED, W_DEV_UPSERT, W_DEV_REVOKE,
     W_COUNT
@@ -381,6 +390,14 @@ static const char *const WRITER_SQL[W_COUNT] = {
         "position=excluded.position,content=excluded.content,status=excluded.status,"
         "updated_ms=excluded.updated_ms",
     [W_PLAN_DEL] = "DELETE FROM plan_items WHERE session_id=?1 AND item_id=?2",
+    [W_ATTENTION_UPSERT] =
+        "INSERT INTO session_attention(session_id,unread_count,last_response_ms,last_read_ms,"
+        "needs_attention,attention_reason,attention_set_ms,updated_ms) "
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_id) DO UPDATE SET "
+        "unread_count=excluded.unread_count,last_response_ms=excluded.last_response_ms,"
+        "last_read_ms=excluded.last_read_ms,needs_attention=excluded.needs_attention,"
+        "attention_reason=excluded.attention_reason,attention_set_ms=excluded.attention_set_ms,"
+        "updated_ms=excluded.updated_ms",
     [W_LEASE_GET] = "SELECT owner_id,fence_token,expires_ms FROM leases WHERE lease_key=?1",
     [W_LEASE_PUT] =
         "INSERT INTO leases(lease_key,owner_id,fence_token,expires_ms) VALUES(?1,?2,?3,?4) "
@@ -414,7 +431,7 @@ static const char *const WRITER_SQL[W_COUNT] = {
 
 enum {
     R_EVENTS, R_EVENT_KINDS, R_EVENT_KINDS_META, R_SESSION, R_SESSIONS, R_SNAPSHOT, R_INFLIGHT_ALL, R_INFLIGHT_SESSION,
-    R_UNDO_LIST, R_PLAN_LIST, R_DEVICE, R_DEVICES, R_BLOB_INFO, R_MAX_CATALOG,
+    R_UNDO_LIST, R_PLAN_LIST, R_ATTENTION_GET, R_ATTENTION_LIST, R_DEVICE, R_DEVICES, R_BLOB_INFO, R_MAX_CATALOG,
     R_FTS_CHANGED, R_FTS_EVENTS, R_COUNT
 };
 
@@ -438,6 +455,12 @@ static const char *const READER_SQL[R_COUNT] = {
                     "FROM undo_checkpoints WHERE session_id=?1 ORDER BY checkpoint_id",
     [R_PLAN_LIST] = "SELECT item_id,position,content,status,updated_ms FROM plan_items "
                     "WHERE session_id=?1 ORDER BY position,item_id",
+    [R_ATTENTION_GET] = "SELECT session_id,unread_count,last_response_ms,last_read_ms,"
+                        "needs_attention,attention_reason,attention_set_ms,updated_ms "
+                        "FROM session_attention WHERE session_id=?1",
+    [R_ATTENTION_LIST] = "SELECT session_id,unread_count,last_response_ms,last_read_ms,"
+                         "needs_attention,attention_reason,attention_set_ms,updated_ms "
+                         "FROM session_attention ORDER BY session_id",
     [R_DEVICE] = "SELECT " DEVICE_COLS " FROM devices WHERE device_id=?1",
     [R_DEVICES] = "SELECT " DEVICE_COLS " FROM devices WHERE (?1 OR revoked=0) ORDER BY device_id",
     [R_BLOB_INFO] = "SELECT raw_size,stored_size,codec,ref_count FROM blobs WHERE sha256=?1",
@@ -1751,6 +1774,31 @@ static int32_t op_plan_delete(BorgStore *st, void *arg) {
     int32_t e = run(st, s);
     if (e == BORG_OK && sqlite3_changes(st->wdb) == 0) e = BORG_ERR_NOT_FOUND;
     return e;
+}
+
+typedef struct {
+    const char *sid;
+    uint64_t unread_count;
+    uint64_t last_response_ms;
+    uint64_t last_read_ms;
+    int32_t needs_attention;
+    const char *reason;
+    uint64_t attention_set_ms;
+} AttentionArg;
+
+static int32_t op_attention_upsert(BorgStore *st, void *arg) {
+    AttentionArg *a = arg;
+    sqlite3_stmt *s = ws(st, W_ATTENTION_UPSERT);
+    bind_text(s, 1, a->sid);
+    bind_i64(s, 2, (int64_t)a->unread_count);
+    bind_i64(s, 3, (int64_t)a->last_response_ms);
+    bind_i64(s, 4, (int64_t)a->last_read_ms);
+    bind_i64(s, 5, a->needs_attention ? 1 : 0);
+    bind_text(s, 6, a->reason ? a->reason : "");
+    bind_i64(s, 7, (int64_t)a->attention_set_ms);
+    bind_i64(s, 8, wall_ms());
+    int32_t e = run(st, s);
+    return e == BORG_ERR_CONSTRAINT ? BORG_ERR_NOT_FOUND : e;
 }
 
 typedef struct {
@@ -3378,6 +3426,40 @@ int32_t borg_store_list_plan_items(BorgStore *st, const char *session_id, uint8_
         return BORG_ERR_INVALID;
     return pool_query(st, &st->jpool, R_PLAN_LIST, "SqSSq", false, 0, 0, out_buf, out_cap, out_len,
                       out_count, "t", session_id);
+}
+
+int32_t borg_store_set_attention(BorgStore *st, const char *session_id, uint64_t unread_count,
+                                 uint64_t last_response_ms, uint64_t last_read_ms,
+                                 int32_t needs_attention, const char *attention_reason,
+                                 uint64_t attention_set_ms) {
+    if (!st || !valid_id(session_id)) return BORG_ERR_INVALID;
+    AttentionArg a = {
+        .sid = session_id,
+        .unread_count = unread_count,
+        .last_response_ms = last_response_ms,
+        .last_read_ms = last_read_ms,
+        .needs_attention = needs_attention ? 1 : 0,
+        .reason = attention_reason ? attention_reason : "",
+        .attention_set_ms = attention_set_ms,
+    };
+    return submit(st, op_attention_upsert, NULL, &a, 1);
+}
+
+int32_t borg_store_get_attention(BorgStore *st, const char *session_id, uint8_t *out_buf,
+                                 size_t out_cap, size_t *out_len) {
+    if (!st || !valid_id(session_id) || !out_len || (!out_buf && out_cap))
+        return BORG_ERR_INVALID;
+    uint32_t n = 0;
+    return pool_query(st, &st->jpool, R_ATTENTION_GET, "SqqqbSqq", true, 0, 0, out_buf, out_cap,
+                      out_len, &n, "t", session_id);
+}
+
+int32_t borg_store_list_attention(BorgStore *st, uint8_t *out_buf, size_t out_cap,
+                                  size_t *out_len, uint32_t *out_count) {
+    if (!st || !out_len || !out_count || (!out_buf && out_cap))
+        return BORG_ERR_INVALID;
+    return pool_query(st, &st->jpool, R_ATTENTION_LIST, "SqqqbSqq", false, 0, 0, out_buf, out_cap,
+                      out_len, out_count, "");
 }
 
 int32_t borg_store_acquire_lease(BorgStore *st, const char *lease_key, const char *owner_id,

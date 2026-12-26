@@ -368,6 +368,30 @@ pub extern "C" lib "borg_store" fn borg_store_list_plan_items(
     out_count: &mut U32Out
 ) -> i32;
 
+// ---- ACID persistent unread & elevated needs-attention state
+pub extern "C" lib "borg_store" fn borg_store_set_attention(
+    st: u64,
+    session_id: CStr,
+    unread_count: u64,
+    last_response_ms: u64,
+    last_read_ms: u64,
+    needs_attention: i32,
+    attention_reason: CStr,
+    attention_set_ms: u64
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_get_attention(
+    st: u64,
+    session_id: CStr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_list_attention(
+    st: u64,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+
 // ---- Fenced leases
 pub extern "C" lib "borg_store" fn borg_store_acquire_lease(
     st: u64,

@@ -322,6 +322,20 @@ BORG_STORE_API int32_t borg_store_list_plan_items(BorgStore *st, const char *ses
                                                   uint8_t *out_buf, size_t out_cap,
                                                   size_t *out_len, uint32_t *out_count);
 
+/* ---- ACID persistent unread & elevated needs-attention state per session ------------- */
+/* Records: u32 sid_len, sid, u64 unread_count, u64 last_response_ms, u64 last_read_ms,
+ *          u8 needs_attention, u32 reason_len, reason, u64 attention_set_ms, u64 updated_ms. */
+BORG_STORE_API int32_t borg_store_set_attention(BorgStore *st, const char *session_id,
+                                                uint64_t unread_count, uint64_t last_response_ms,
+                                                uint64_t last_read_ms, int32_t needs_attention,
+                                                const char *attention_reason,
+                                                uint64_t attention_set_ms);
+BORG_STORE_API int32_t borg_store_get_attention(BorgStore *st, const char *session_id,
+                                                uint8_t *out_buf, size_t out_cap,
+                                                size_t *out_len);
+BORG_STORE_API int32_t borg_store_list_attention(BorgStore *st, uint8_t *out_buf, size_t out_cap,
+                                                 size_t *out_len, uint32_t *out_count);
+
 /* ---- Fenced leases (fence tokens are strictly monotonic per key, across restarts) --- */
 /* Grants the lease when free, expired or already held by owner_id (same token, extended).
  * A new grant increments the fence token. BORG_ERR_FENCED while another owner holds it. */

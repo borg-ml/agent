@@ -599,6 +599,8 @@ struct SessionSummary $kind(65) $lane(l2BgSummary) $direction(daemonToClient) {
   turnAtMs @12 :UInt64;
   effort @13 :Text $optional $maxLen(32);
   speed @14 :Text $optional $maxLen(32);
+  needsAttention @15 :Bool;
+  attentionReason @16 :Text $optional $maxLen(256);
 }
 
 struct RenderBlockDelta $kind(66) $lane(l1Focused) $direction(daemonToClient) {

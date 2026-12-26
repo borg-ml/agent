@@ -136,6 +136,8 @@ export interface SessionSummaryView {
   readonly preview?: string;
   readonly cwd?: string;
   readonly model?: string;
+  readonly needsAttention?: boolean;
+  readonly attentionReason?: string;
 }
 
 export interface ApprovalRequestView {

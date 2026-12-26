@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.2)
 
+- Added ACID persistent unread tracking and an elevated `request_attention` agent tool (`borg.request_attention(reason=..., clear=False)` in Code Mode): `borg_store` now persists per-session `unread_count`, `last_response_ms`, `last_read_ms`, `needs_attention`, `attention_reason`, and `attention_set_ms` in an ACID SQLite WAL `session_attention` table; `borgd` increments `unread` when a top-level turn finishes without an attached viewer, clears `unread` on focus / `session.mark_read`, preserves `needs_attention` until the user replies or dismisses via `session.clear_attention`, and propagates `needsAttention` + `attentionReason` over `SessionSummary` and `sessions.list`.
+
 ## 0.30.2 (2026-12-26)
 
 - Added `export_history_message` tool (`borg.export_history_message(...)` in Code Mode) to write the verbatim public visible text of an earlier user message or assistant reply from the durable journal (including compacted multipart Markdown/UTF-8 messages) directly to a workspace file without loading its contents into model context; supports `selector` (`last_assistant`, `previous_user`, `last_user` with optional `offset`) and exact `sequence`/`event_id`, strips hidden thinking/tool/system/synthetic parts, enforces workspace permissions, scout read-only rules, undo capture, and no silent overwrite (`overwrite` defaults to `false`), and returns a compact receipt (`path`, `bytes`, `sha256`, `created`, `session_id`, `event_id`, `sequence`, `actor`, `created_ms`, `text_parts`).

@@ -1588,7 +1588,7 @@ fn struct_desc(d: u64) -> StructDesc {
         return sd(3, 3, false, 0, 3);
     }
     if d == 48 {
-        return sd(4, 8, false, 0, 8);
+        return sd(4, 9, false, 0, 9);
     }
     if d == 49 {
         return sd(3, 3, false, 0, 3);
@@ -2219,6 +2219,9 @@ fn field_desc(d: u64, k: u64) -> FieldDesc {
         }
         if k == 7 {
             return fd(1, 1, 65535, 7, 0, 32, 0, 0, 0, 0);
+        }
+        if k == 8 {
+            return fd(1, 1, 65535, 8, 0, 256, 0, 0, 0, 0);
         }
     }
     if d == 49 {
@@ -5884,6 +5887,18 @@ impl<a> SessionSummary<a> {
     pub fn speed_bytes(&self) -> &a [u8] {
         return self.s.text_bytes(7);
     }
+    pub fn needs_attention(&self) -> bool {
+        return self.s.read_bool(130);
+    }
+    pub fn has_attention_reason(&self) -> bool {
+        return self.s.has(8);
+    }
+    pub fn attention_reason(&self) -> &a str {
+        return self.s.text(8);
+    }
+    pub fn attention_reason_bytes(&self) -> &a [u8] {
+        return self.s.text_bytes(8);
+    }
 }
 
 $copy pub struct SessionSummaryBuilder {
@@ -5892,7 +5907,7 @@ $copy pub struct SessionSummaryBuilder {
 
 impl SessionSummaryBuilder {
     pub fn init_root(b: &mut Builder) -> Status!SessionSummaryBuilder {
-        r := b.root(4, 8)?;
+        r := b.root(4, 9)?;
         return SessionSummaryBuilder { s: r };
     }
     pub fn set_session_id(&self, b: &mut Builder, v: &[u8]) -> Status!() {
@@ -5939,6 +5954,12 @@ impl SessionSummaryBuilder {
     }
     pub fn set_speed(&self, b: &mut Builder, v: &[u8]) -> Status!() {
         return self.s.set_text(b, 7, v);
+    }
+    pub fn set_needs_attention(&self, b: &mut Builder, v: bool) -> Status!() {
+        return self.s.set_bool(b, 130, v);
+    }
+    pub fn set_attention_reason(&self, b: &mut Builder, v: &[u8]) -> Status!() {
+        return self.s.set_text(b, 8, v);
     }
 }
 

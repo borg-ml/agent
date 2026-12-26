@@ -386,6 +386,40 @@ struct UndoSaved {
     pub seq: Seq
 }
 
+pub struct SessionAttention {
+    pub unread_count: u64 = 0,
+    pub last_response_ms: u64 = 0,
+    pub last_read_ms: u64 = 0,
+    pub needs_attention: bool = false,
+    pub attention_reason: string = "".to_string(),
+    pub attention_set_ms: u64 = 0,
+    pub updated_ms: u64 = 0
+}
+
+fn parse_attention_record(rec: &[u8]) -> BorgError!SessionAttention {
+    mut c := Cursor::new(rec);
+    _ := c.str();
+    unread_count := c.uint(8);
+    last_response_ms := c.uint(8);
+    last_read_ms := c.uint(8);
+    needs_attention := c.uint(1) != 0;
+    attention_reason := c.str();
+    attention_set_ms := c.uint(8);
+    updated_ms := c.uint(8);
+    if !c.done() {
+        return corrupt("ATTENTION");
+    }
+    SessionAttention {
+        unread_count,
+        last_response_ms,
+        last_read_ms,
+        needs_attention,
+        attention_reason,
+        attention_set_ms,
+        updated_ms
+    }
+}
+
 fn parse_session_record(rec: &[u8]) -> BorgError!SessionInfo {
     mut c := Cursor::new(rec);
     sid := c.blob();
@@ -725,6 +759,50 @@ impl DurableStore {
             return store_error("set_session_model", rc);
         }
         seq.val
+    }
+
+    pub fn set_attention(&self, session: &SessionId, a: &SessionAttention) -> BorgError!() {
+        sid := session_cs(session);
+        reason := cs(a.attention_reason.bytes());
+        rc := unsafe {
+            ffi_store::borg_store_set_attention(
+                self.handle,
+                sid.cstr(),
+                a.unread_count,
+                a.last_response_ms,
+                a.last_read_ms,
+                if a.needs_attention { 1 } else { 0 },
+                reason.cstr(),
+                a.attention_set_ms
+            )
+        };
+        if rc != ffi_store::BORG_OK {
+            return store_error("set_attention", rc);
+        }
+        ()
+    }
+
+    pub fn get_attention(&self, session: &SessionId) -> BorgError!SessionAttention {
+        sid := session_cs(session);
+        mut cap := INITIAL_CAP;
+        loop {
+            mut buf := []u8[0; cap];
+            mut len := ffi_store::SizeOut { val: 0 };
+            rc := unsafe { ffi_store::borg_store_get_attention(self.handle, sid.cstr(), &mut buf, &mut len) };
+            if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
+                cap = grow(cap, len.val + 4);
+                continue;
+            }
+            if rc != ffi_store::BORG_OK {
+                return store_error("get_attention", rc);
+            }
+            body := buf[0..len.val];
+            spans := records(body)?;
+            if spans.len() != 1 {
+                return corrupt("ATTENTION");
+            }
+            return parse_attention_record(body[spans[0].start..spans[0].end]);
+        }
     }
 
     pub fn get_session(&self, session: &SessionId) -> BorgError!SessionInfo {

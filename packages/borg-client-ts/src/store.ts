@@ -326,6 +326,8 @@ export function sessionSummaryView(m: P.SessionSummary): SessionSummaryView {
     preview: optText(m.hasPreview, m.preview),
     cwd: optText(m.hasCwd, m.cwd),
     model: optText(m.hasModel, m.model),
+    needsAttention: m.needsAttention ? true : undefined,
+    attentionReason: optText(m.hasAttentionReason, m.attentionReason),
   }) as SessionSummaryView;
 }
 

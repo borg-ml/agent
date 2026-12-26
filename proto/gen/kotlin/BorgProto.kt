@@ -1123,7 +1123,7 @@ object Desc {
     val D_SearchSessions: StructDesc = StructDesc("SearchSessions", 1, 2, false, 0)
     val D_TokenRefresh: StructDesc = StructDesc("TokenRefresh", 0, 1, false, 0)
     val D_Welcome: StructDesc = StructDesc("Welcome", 3, 3, false, 0)
-    val D_SessionSummary: StructDesc = StructDesc("SessionSummary", 4, 8, false, 0)
+    val D_SessionSummary: StructDesc = StructDesc("SessionSummary", 4, 9, false, 0)
     val D_RenderBlockDelta: StructDesc = StructDesc("RenderBlockDelta", 3, 3, false, 0)
     val D_RenderBlockCommit: StructDesc = StructDesc("RenderBlockCommit", 4, 2, false, 0)
     val D_SnapshotBegin: StructDesc = StructDesc("SnapshotBegin", 4, 1, false, 0)
@@ -1398,6 +1398,7 @@ object Desc {
             FieldDesc(1, 1, 65535, 5, 0, 512, 0, 0, 0, null),
             FieldDesc(1, 1, 65535, 6, 0, 32, 0, 0, 0, null),
             FieldDesc(1, 1, 65535, 7, 0, 32, 0, 0, 0, null),
+            FieldDesc(1, 1, 65535, 8, 0, 256, 0, 0, 0, null),
         )
         D_RenderBlockDelta.fields = arrayOf(
             FieldDesc(2, 0, 65535, 0, 0, 0, 16, 0, 0, null),
@@ -4240,11 +4241,15 @@ class SessionSummary(val _s: StructReader) {
     val hasSpeed: Boolean get() = _s.has(7)
     val speed: String get() = _s.text(7)
     val speedBytes: ByteBuffer get() = _s.textBytes(7)
+    val needsAttention: Boolean get() = _s.bool(130)
+    val hasAttentionReason: Boolean get() = _s.has(8)
+    val attentionReason: String get() = _s.text(8)
+    val attentionReasonBytes: ByteBuffer get() = _s.textBytes(8)
 }
 
 class SessionSummaryBuilder(val _s: StructBuilder) {
     companion object {
-        fun initRoot(b: Builder): SessionSummaryBuilder = SessionSummaryBuilder(b.root(4, 8))
+        fun initRoot(b: Builder): SessionSummaryBuilder = SessionSummaryBuilder(b.root(4, 9))
     }
 
     fun finish(): ByteBuffer = _s.b.finish(65)
@@ -4339,6 +4344,18 @@ class SessionSummaryBuilder(val _s: StructBuilder) {
     }
     fun setSpeed(v: ByteArray): SessionSummaryBuilder {
         _s.setText(7, v)
+        return this
+    }
+    fun setNeedsAttention(v: Boolean): SessionSummaryBuilder {
+        _s.setBool(130, v)
+        return this
+    }
+    fun setAttentionReason(v: String): SessionSummaryBuilder {
+        _s.setText(8, v)
+        return this
+    }
+    fun setAttentionReason(v: ByteArray): SessionSummaryBuilder {
+        _s.setText(8, v)
         return this
     }
 }

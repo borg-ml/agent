@@ -492,6 +492,8 @@ function dumpSessionSummary(r: P.SessionSummary): string {
   out.push(`"turnAtMs":` + String(r.turnAtMs));
   out.push(`"effort":` + (r.hasEffort ? JSON.stringify(r.effort) : "null"));
   out.push(`"speed":` + (r.hasSpeed ? JSON.stringify(r.speed) : "null"));
+  out.push(`"needsAttention":` + String(r.needsAttention));
+  out.push(`"attentionReason":` + (r.hasAttentionReason ? JSON.stringify(r.attentionReason) : "null"));
   return "{" + out.join(",") + "}";
 }
 function dumpRenderBlockDelta(r: P.RenderBlockDelta): string {
@@ -1185,8 +1187,10 @@ const VECTORS: Vector[] = [
       r.setTurnAtMs(17293822569525851514n);
       r.setEffort("effort ü✓🚀 #749\n\"q\"\\");
       r.setSpeed("speed ü✓🚀 #856\n\"q\"\\");
+      r.setNeedsAttention(false);
+      r.setAttentionReason("attentionReason ü✓🚀 #998\n\"q\"\\");
     },
-    json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title ü✓🚀 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd ü✓🚀 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText ü✓🚀 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort ü✓🚀 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed ü✓🚀 #856\\n\\\"q\\\"\\\\\"}",
+    json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title ü✓🚀 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd ü✓🚀 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText ü✓🚀 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort ü✓🚀 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed ü✓🚀 #856\\n\\\"q\\\"\\\\\",\"needsAttention\":false,\"attentionReason\":\"attentionReason ü✓🚀 #998\\n\\\"q\\\"\\\\\"}",
   },
   {
     name: "RenderBlockDelta",

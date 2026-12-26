@@ -1498,9 +1498,9 @@ static inline bool borg_welcome_has_resume_token(BorgWelcome r) { return borg_rd
 
 /* ---- SessionSummary (kind 65, l2BgSummary) */
 #define BORG_SESSION_SUMMARY_DATA_WORDS 4u
-#define BORG_SESSION_SUMMARY_POINTERS 8u
+#define BORG_SESSION_SUMMARY_POINTERS 9u
 static inline BorgSessionSummary borg_session_summary_root(const BorgMsg *m) { BorgSessionSummary r = {borg_msg_root(m)}; return r; }
-static inline BorgSessionSummaryBuilder borg_session_summary_init_root(BorgBuilder *b) { BorgSessionSummaryBuilder r = {borg_builder_root(b, 4, 8)}; return r; }
+static inline BorgSessionSummaryBuilder borg_session_summary_init_root(BorgBuilder *b) { BorgSessionSummaryBuilder r = {borg_builder_root(b, 4, 9)}; return r; }
 static inline BorgData borg_session_summary_session_id(BorgSessionSummary r) { return borg_rd_data(r.s, 0u); }
 static inline void borg_session_summary_set_session_id(BorgSessionSummaryBuilder b, const uint8_t *p, size_t n) { borg_wr_data(b.s, 0u, p, n); }
 static inline bool borg_session_summary_has_session_id(BorgSessionSummary r) { return borg_rd_has(r.s, 0u); }
@@ -1539,6 +1539,11 @@ static inline bool borg_session_summary_has_effort(BorgSessionSummary r) { retur
 static inline BorgText borg_session_summary_speed(BorgSessionSummary r) { return borg_rd_text(r.s, 7u); }
 static inline void borg_session_summary_set_speed(BorgSessionSummaryBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 7u, p, n); }
 static inline bool borg_session_summary_has_speed(BorgSessionSummary r) { return borg_rd_has(r.s, 7u); }
+static inline bool borg_session_summary_needs_attention(BorgSessionSummary r) { return borg_rd_bool(r.s, 130u); }
+static inline void borg_session_summary_set_needs_attention(BorgSessionSummaryBuilder b, bool v) { borg_wr_bool(b.s, 130u, v); }
+static inline BorgText borg_session_summary_attention_reason(BorgSessionSummary r) { return borg_rd_text(r.s, 8u); }
+static inline void borg_session_summary_set_attention_reason(BorgSessionSummaryBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 8u, p, n); }
+static inline bool borg_session_summary_has_attention_reason(BorgSessionSummary r) { return borg_rd_has(r.s, 8u); }
 
 /* ---- RenderBlockDelta (kind 66, l1Focused) */
 #define BORG_RENDER_BLOCK_DELTA_DATA_WORDS 3u

@@ -670,6 +670,7 @@ fn main() -> u64 {
     test_subagent_uncapped_returns_and_acp_step_separation(&mut t, &mock);
     test_acp_resume_and_history_tools(&mut t, &mock);
     test_export_history_message_e2e(&mut t, &mock);
+    test_acid_unread_and_request_attention(&mut t, &mock);
     mc.close(2000);
     check(&mut t, open_fds() == fds_before, f"no leaked descriptors ({open_fds()} vs {fds_before})");
     println(f"daemon_e2e_test: {t.passed} passed, {t.failed} failed");
@@ -3495,5 +3496,64 @@ fn test_export_history_message_e2e(t: &mut Tally, mock: &str) {
     }
 
     d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// Verifies ACID persistent unread tracking and elevated `request_attention` tool across daemon restart.
+fn test_acid_unread_and_request_attention(t: &mut Tally, mock: &str) {
+    root := f"/tmp/borg-e2e-attention-{now()}";
+    ws := f"{root}/ws";
+    fs::create_dir_all(ws.bytes()).expect("ws");
+    raw := [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8];
+
+    // Daemon 1: run a turn with no attached human viewer -> unread=1, then agent calls request_attention.
+    cfg1 := daemon_cfg(&root, mock);
+    mut d1 := rt_daemon::Daemon::start(cfg1).expect("d1 start");
+    si1 := d1.create_session(&raw, ws.bytes(), b"attention-test", b"claude", b"mock-model").expect("create");
+    d1.submit_prompt(si1, b"hello", false);
+    mut done1 := false;
+    dead1 := now() + 10000;
+    while now() < dead1 {
+        d1.step(10);
+        if !d1.session_busy(si1) { done1 = true; break; }
+    }
+    check(t, done1, "attn_e2e: turn 1 finished");
+    r_attn := d1.request_tool(si1, b"request_attention", b"{\"reason\":\"Approve prod migration?\"}");
+    check(t, r_attn.ok && contains(r_attn.content.bytes(), b"\"needs_attention\":true"), f"attn_e2e: request_attention tool succeeded ({r_attn.content})");
+    d1.shutdown();
+
+    // Daemon 2: restart against same SQLite WAL store -> BOTH unread and needs_attention survive ACID-ly!
+    cfg2 := daemon_cfg(&root, mock);
+    mut d2 := rt_daemon::Daemon::start(cfg2).expect("d2 start");
+    si2 := d2.session_index(&raw).expect("session restored");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d2, 10000), "attn_e2e: client online after restart");
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+    list1 := json::to_text(&rpc_call(&mut rpc, &mut c, &mut d2, 701, "sessions.list", json::parse("{\"include_subagents\":false}") ?? panic("p")));
+    check(t, contains(list1.bytes(), b"\"unread\":1"), f"attn_e2e: unread=1 survived daemon restart ({list1})");
+    check(t, contains(list1.bytes(), b"\"needs_attention\":true"), f"attn_e2e: needs_attention=true survived daemon restart ({list1})");
+    check(t, contains(list1.bytes(), b"Approve prod migration?"), f"attn_e2e: attention_reason survived daemon restart ({list1})");
+
+    // Marking read clears unread=0 while preserving elevated needs_attention=true!
+    sid_str := rt_daemon::uuid_text(&raw);
+    mr := json::to_text(&rpc_call(&mut rpc, &mut c, &mut d2, 702, "session.mark_read", json::parse(&f"{{\"session_id\":\"{sid_str}\"}}") ?? panic("p")));
+    check(t, contains(mr.bytes(), b"\"unread\":0") && contains(mr.bytes(), b"\"needs_attention\":true"),
+        f"attn_e2e: mark_read clears unread while keeping needs_attention ({mr})");
+
+    // Clear attention via RPC -> clears needs_attention=false!
+    ca := json::to_text(&rpc_call(&mut rpc, &mut c, &mut d2, 703, "session.clear_attention", json::parse(&f"{{\"session_id\":\"{sid_str}\"}}") ?? panic("p")));
+    check(t, contains(ca.bytes(), b"\"needs_attention\":false"), f"attn_e2e: clear_attention succeeded ({ca})");
+
+    // Re-arm via request_attention, then verify human reply auto-clears it!
+    r_attn2 := d2.request_tool(si2, b"request_attention", b"{\"reason\":\"Choose option A or B\"}");
+    check(t, r_attn2.ok, "attn_e2e: re-armed request_attention");
+    d2.submit_prompt(si2, b"Option A", false);
+    list2 := json::to_text(&rpc_call(&mut rpc, &mut c, &mut d2, 704, "sessions.list", json::parse("{\"include_subagents\":false}") ?? panic("p")));
+    check(t, contains(list2.bytes(), b"\"needs_attention\":false"), f"attn_e2e: human reply auto-cleared needs_attention ({list2})");
+    unsafe { ffi_sys::borg_fd_close(rpc.fd); }
+    c.free();
+    d2.shutdown();
+
     rm_rf(root.bytes());
 }

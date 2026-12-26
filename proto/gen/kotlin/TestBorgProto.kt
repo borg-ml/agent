@@ -469,6 +469,8 @@ fun dumpSessionSummary(r: SessionSummary): String {
     out.add("\"turnAtMs\":" + java.lang.Long.toUnsignedString(r.turnAtMs))
     out.add("\"effort\":" + (if (r.hasEffort) js(r.effort) else "null"))
     out.add("\"speed\":" + (if (r.hasSpeed) js(r.speed) else "null"))
+    out.add("\"needsAttention\":" + r.needsAttention.toString())
+    out.add("\"attentionReason\":" + (if (r.hasAttentionReason) js(r.attentionReason) else "null"))
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpRenderBlockDelta(r: RenderBlockDelta): String {
@@ -939,6 +941,8 @@ fun build32(b: Builder) {
     r.setTurnAtMs((-1152921504183700102L))
     r.setEffort("effort \u00fc\u2713\ud83d\ude80 #749\n\"q\"\\")
     r.setSpeed("speed \u00fc\u2713\ud83d\ude80 #856\n\"q\"\\")
+    r.setNeedsAttention(false)
+    r.setAttentionReason("attentionReason \u00fc\u2713\ud83d\ude80 #998\n\"q\"\\")
 }
 fun build33(b: Builder) {
     val r = RenderBlockDeltaBuilder.initRoot(b)
@@ -1429,7 +1433,7 @@ val VECTORS: List<Vec> = listOf(
     Vec("SearchSessions", 30, ::build29, "{\"requestId\":\"94b9de03284d7297bce1062b50759abf\",\"query\":\"query \u00fc\u2713\ud83d\ude80 #450\\n\\\"q\\\"\\\\\",\"limit\":2857789026}"),
     Vec("TokenRefresh", 31, ::build30, "{\"dpopToken\":\"dpopToken \u00fc\u2713\ud83d\ude80 #254\\n\\\"q\\\"\\\\\"}"),
     Vec("Welcome", 64, ::build31, "{\"protoVersion\":47544,\"serverVersion\":\"serverVersion \u00fc\u2713\ud83d\ude80 #314\\n\\\"q\\\"\\\\\",\"hostId\":\"44698eb3d8fd22476c91b6db00254a6f\",\"daemonEpoch\":17293822572452974125,\"heartbeatMs\":15000,\"initialCreditBytes\":2381676251,\"renderCaps\":3887434109,\"resumeToken\":\"30557a9fc4e90e33587d\"}"),
-    Vec("SessionSummary", 65, ::build32, "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u00fc\u2713\ud83d\ude80 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \u00fc\u2713\ud83d\ude80 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \u00fc\u2713\ud83d\ude80 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \u00fc\u2713\ud83d\ude80 #856\\n\\\"q\\\"\\\\\"}"),
+    Vec("SessionSummary", 65, ::build32, "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u00fc\u2713\ud83d\ude80 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \u00fc\u2713\ud83d\ude80 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \u00fc\u2713\ud83d\ude80 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \u00fc\u2713\ud83d\ude80 #856\\n\\\"q\\\"\\\\\",\"needsAttention\":false,\"attentionReason\":\"attentionReason \u00fc\u2713\ud83d\ude80 #998\\n\\\"q\\\"\\\\\"}"),
     Vec("RenderBlockDelta", 66, ::build33, "{\"sessionId\":\"f0153a5f84a9cef3183d6287acd1f61b\",\"blockId\":17293822572874351650,\"seq\":17293822572096888785,\"op\":3,\"text\":null,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u00fc\u2713\ud83d\ude80 #950\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u00fc\u2713\ud83d\ude80 #351\\n\\\"q\\\"\\\\\",\"version\":4269881126,\"contentType\":\"contentType \u00fc\u2713\ud83d\ude80 #192\\n\\\"q\\\"\\\\\",\"payload\":\"3f6489aed3f81d42678cb1\"}},\"hasToolStatus\":true,\"toolStatus\":1}"),
     Vec("RenderBlockCommit", 67, ::build34, "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774,\"meta\":\"meta \u00fc\u2713\ud83d\ude80 #125\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570103071209}"),
     Vec("SnapshotBegin", 68, ::build35, "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333,\"olderSeq\":17293822570557619040,\"older\":false}"),

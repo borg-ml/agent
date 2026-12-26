@@ -3169,7 +3169,7 @@
    "name": "SessionSummary",
    "id": "0xf399bf02f6abd0d0",
    "dataWords": 4,
-   "pointers": 8,
+   "pointers": 9,
    "annotations": {
     "kind": 65,
     "lane": 2,
@@ -3325,6 +3325,26 @@
      "annotations": {
       "optional": true,
       "maxLen": 32
+     }
+    },
+    {
+     "name": "needsAttention",
+     "ordinal": 15,
+     "offset": 130,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "attentionReason",
+     "ordinal": 16,
+     "offset": 8,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 256
      }
     }
    ]

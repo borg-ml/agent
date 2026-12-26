@@ -2027,6 +2027,11 @@ struct Session {
     acp: []prov_router::AcpProcess,
     secrets: []Secret,
     unread: u64,
+    last_response_ms: u64 = 0,
+    last_read_ms: u64 = 0,
+    needs_attention: bool = false,
+    attention_reason: string = "".to_string(),
+    attention_set_ms: u64 = 0,
     preview: string,
     // The last reply read back from the journal, and whether the journal was read for it.
     saved_reply: string,
@@ -2178,6 +2183,10 @@ fn enc_summary(s: &Session) -> borg_proto::Status![]u8 {
     spd := if s.ultrafast && offers_ultrafast { "ultrafast" } else if (s.fast || s.ultrafast) && offers_fast { "fast" } else { "" };
     if spd.len() > 0 {
         m.set_speed(&mut b, spd.bytes())?;
+    }
+    m.set_needs_attention(&mut b, s.needs_attention)?;
+    if s.attention_reason.len() > 0 {
+        m.set_attention_reason(&mut b, &trunc_text(s.attention_reason.bytes(), 240))?;
     }
     b.finish(kind_u(.SessionSummary))?;
     own(b.bytes())
@@ -3268,6 +3277,7 @@ fn builtin_tool_schemas() -> []rt_context::ToolSchema {
     t.push(rt_context::ToolSchema { name: "query_history".to_string(), description: "Search this session's lossless durable journal (including compacted/omitted messages and cleared tool outputs) with lexical/regex text, sequence range, event_id, actor, and kind filters; set all_sessions=true to search every session.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"lexical\",\"regex\"]},\"prefilter\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"},\"sequence\":{\"type\":\"integer\",\"minimum\":1},\"start_sequence\":{\"type\":\"integer\",\"minimum\":1},\"end_sequence\":{\"type\":\"integer\",\"minimum\":1},\"event_kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"actors\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"user\",\"assistant\",\"tool\",\"system\"]}},\"newest_first\":{\"type\":\"boolean\"},\"case_sensitive\":{\"type\":\"boolean\"},\"all_sessions\":{\"type\":\"boolean\"},\"session_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200},\"scan_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50000},\"expand_payloads\":{\"type\":\"boolean\"},\"max_payload_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":1048576}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "history_index".to_string(), description: "Read a bounded, sequence-cursored feed of normalized canonical journal documents for this session (or session_id). Resolve hits with query_history(event_id=..., expand_payloads=true) when full payload text is needed.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"after_sequence\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000},\"session_id\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "export_history_message".to_string(), description: "Write the verbatim public visible text of an earlier user message or assistant reply from the durable journal directly to a workspace file without loading its contents into context. Select by selector (last_assistant, previous_user, last_user, optional offset) or exact sequence/event_id; never exports thinking, system, or tool content; refuses to overwrite unless overwrite=true.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\",\"enum\":[\"last_assistant\",\"previous_user\",\"last_user\"]},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"sequence\":{\"type\":\"integer\",\"minimum\":1},\"event_id\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"},\"create_parent_dirs\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "request_attention".to_string(), description: "Flag this thread with an elevated needs-attention status icon in the user's Sessions menu and sidebar when you explicitly need their decision, answer, or review (pass clear=true to clear). Persisted ACID-ly across restarts and auto-cleared when the user replies.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"reason\":{\"type\":\"string\"},\"clear\":{\"type\":\"boolean\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_plan".to_string(), description: "Replace the ordered plan; reuse item ids to keep items.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"blocked\",\"awaiting_review\",\"completed\"]}},\"required\":[\"content\",\"status\"]}},\"expected_revision\":{\"type\":\"integer\"}},\"required\":[\"plan\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers and running background jobs (py-N/js-N cells, sh-N commands).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher, or kill a background job by its watch_id (py-N, js-N, sh-N).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
@@ -4294,6 +4304,10 @@ impl Daemon {
         was_running := (info.phase == "running") || (info.phase == "waiting") || (info.phase == "waiting_approval") || (info.phase == "queued");
         turn_state_inferred := has_saved_state || was_running || (info.head_seq.u64() == 0) || info.parent.is_none();
         effort = self.clamp_model_effort(info.provider.bytes(), info.model.bytes(), effort.bytes());
+        attn := match self.store.get_attention(&sid) {
+            Ok(a) => a,
+            Err(_) => rt_durable::SessionAttention { .. }
+        };
         Session {
             cells: tool_cells::Cells::new(),
             cell_block: 0,
@@ -4322,7 +4336,12 @@ impl Daemon {
             next_turn: info.head_seq.u64() + 1,
             acp: []prov_router::AcpProcess(),
             secrets: []Secret(),
-            unread: 0,
+            unread: attn.unread_count,
+            last_response_ms: attn.last_response_ms,
+            last_read_ms: attn.last_read_ms,
+            needs_attention: attn.needs_attention,
+            attention_reason: attn.attention_reason,
+            attention_set_ms: attn.attention_set_ms,
             preview: "".to_string(),
             saved_reply: "".to_string(),
             preview_loaded: false,
@@ -4418,6 +4437,20 @@ impl Daemon {
 
     // A session's effort, speed and permission mode outlive the daemon (the journal keeps only
     // its provider and model).
+    fn persist_attention(&self, si: u64) {
+        s := &self.sessions[si];
+        a := rt_durable::SessionAttention {
+            unread_count: s.unread,
+            last_response_ms: s.last_response_ms,
+            last_read_ms: s.last_read_ms,
+            needs_attention: s.needs_attention,
+            attention_reason: s.attention_reason.bytes().to_text_lossy(),
+            attention_set_ms: s.attention_set_ms,
+            updated_ms: wall_ms()
+        };
+        self.store.set_attention(&s.sid, &a) ?? ();
+    }
+
     fn save_session_prefs(&self, si: u64) {
         s := &self.sessions[si];
         usage_v := jobj([]json::Member[
@@ -7045,8 +7078,14 @@ impl Daemon {
             } else {
                 self.conns[i].focus = own(sid);
                 if Some(si) := self.find_session(sid) {
+                    was_unread := self.sessions[si].unread > 0;
                     self.sessions[si].unread = 0;
+                    self.sessions[si].last_read_ms = wall_ms();
                     self.mark_human_focus(si);
+                    if was_unread {
+                        self.persist_attention(si);
+                        self.broadcast_summary(si);
+                    }
                 }
             }
         } else if k == kind_u(.CreateSession) {
@@ -7599,10 +7638,23 @@ impl Daemon {
     fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, blobs: &[string], emit_blocks: bool, code: &[u8], shown: &[u8], team_msg_id: &[u8]) {
         prev_txt := trunc_text(text.trim(), PREVIEW_CHARS).to_text_lossy();
         self.sessions[si].preview = prev_txt.bytes().to_text_lossy();
-        if (code == b"user_prompt") && (prev_txt.len() > 0) {
-            self.sessions[si].latest_text = prev_txt;
-            self.sessions[si].latest_from_user = true;
-            self.sessions[si].turn_at_ms = wall_ms();
+        if code == b"user_prompt" {
+            now_u := wall_ms();
+            if prev_txt.len() > 0 {
+                self.sessions[si].latest_text = prev_txt;
+                self.sessions[si].latest_from_user = true;
+                self.sessions[si].turn_at_ms = now_u;
+            }
+            attn_changed := (self.sessions[si].unread > 0) || self.sessions[si].needs_attention;
+            self.sessions[si].unread = 0;
+            self.sessions[si].last_read_ms = now_u;
+            self.sessions[si].needs_attention = false;
+            self.sessions[si].attention_reason = "".to_string();
+            self.sessions[si].attention_set_ms = 0;
+            if attn_changed {
+                self.persist_attention(si);
+                self.broadcast_summary(si);
+            }
         }
         cur_t := self.sessions[si].title.bytes().to_lower();
         weak_t := (cur_t.len() == 0) || (cur_t == b"new session") || (cur_t == b"hi") || (cur_t == b"hello") || (cur_t == b"hey") || (cur_t == b"yo") || (cur_t == b"test");
@@ -12336,7 +12388,17 @@ impl Daemon {
         self.sessions[si].turn_state_inferred = true;
         self.sessions[si].done_gen += 1;
         self.save_session_prefs(si);
-        self.sessions[si].unread += 1;
+        if self.sessions[si].parent.len() == 0 {
+            now_done := wall_ms();
+            self.sessions[si].last_response_ms = now_done;
+            if self.attached_viewers(&self.sessions[si].raw) == 0 {
+                self.sessions[si].unread += 1;
+            } else {
+                self.sessions[si].unread = 0;
+                self.sessions[si].last_read_ms = now_done;
+            }
+            self.persist_attention(si);
+        }
         self.turns_completed += 1;
         mut parent_was_waiting := false;
         if self.sessions[si].parent.len() > 0 {
@@ -14784,6 +14846,45 @@ impl Daemon {
         }
     }
 
+    fn run_request_attention(&mut self, si: u64, args: &json::Value) -> (bool, string) {
+        clear := jget_bool(args, b"clear");
+        now := wall_ms();
+        if clear {
+            self.sessions[si].needs_attention = false;
+            self.sessions[si].attention_reason = "".to_string();
+            self.sessions[si].attention_set_ms = 0;
+            self.persist_attention(si);
+            self.broadcast_summary(si);
+            return (true, json::to_text(&jobj([]json::Member[
+                jm("ok", jbool(true)),
+                jm("needs_attention", jbool(false)),
+                jm("reason", jstr(b""))
+            ])));
+        }
+        raw_reason := jget_str(args, b"reason");
+        trimmed := raw_reason.bytes().trim();
+        reason := if trimmed.len() > 0 {
+            trunc_text(trimmed, 240).to_text_lossy()
+        } else {
+            "Needs your input".to_string()
+        };
+        self.sessions[si].needs_attention = true;
+        self.sessions[si].attention_reason = reason.bytes().to_text_lossy();
+        self.sessions[si].attention_set_ms = now;
+        if (self.sessions[si].parent.len() == 0) && (self.attached_viewers(&self.sessions[si].raw) == 0) && (self.sessions[si].unread == 0) {
+            self.sessions[si].unread = 1;
+            self.sessions[si].last_response_ms = now;
+        }
+        self.persist_attention(si);
+        self.broadcast_summary(si);
+        (true, json::to_text(&jobj([]json::Member[
+            jm("ok", jbool(true)),
+            jm("needs_attention", jbool(true)),
+            jm("reason", jstr(reason.bytes())),
+            jm("attention_set_ms", jint(now))
+        ])))
+    }
+
     fn run_export_history_message(&mut self, si: u64, args: &json::Value) -> (bool, string) {
         if self.ctx_store == 0 {
             return (false, "lossless session history is unavailable".to_string());
@@ -14872,6 +14973,10 @@ impl Daemon {
         }
         if name == "export_history_message" {
             (o, text) := self.run_export_history_message(si, args);
+            return Some((o, text, no_images));
+        }
+        if name == "request_attention" {
+            (o, text) := self.run_request_attention(si, args);
             return Some((o, text, no_images));
         }
         if is_coordination_tool(name.bytes()) {
@@ -22570,10 +22675,43 @@ impl Daemon {
                     jm("live", jbool(true)),
                     jm("top_level", jbool(parent_id.len() == 0)),
                     jm("busy", jbool(s.turn.active)),
-                    jm("updated_ms", jint(s.updated_ms))
+                    jm("updated_ms", jint(s.updated_ms)),
+                    jm("unread", jint(s.unread)),
+                    jm("last_response_ms", jint(s.last_response_ms)),
+                    jm("last_read_ms", jint(s.last_read_ms)),
+                    jm("needs_attention", jbool(s.needs_attention)),
+                    jm("attention_reason", jstr(s.attention_reason.bytes())),
+                    jm("attention_set_ms", jint(s.attention_set_ms))
                 ]));
             }
             return json::Value::Array(items);
+        }
+        if (method == b"session.mark_read") || (method == b"session.mark_unread") || (method == b"session.clear_attention") {
+            sid_s := jget_str(params, b"session_id");
+            raw_opt := if sid_s.len() > 0 { parse_uuid_text(sid_s.bytes()) } else { None };
+            Some(target_si) := (match raw_opt { Some(r) => self.find_session(&r), None => None }) else {
+                return jobj([]json::Member[jm("ok", jbool(false)), jm("error", jstr(b"session not found"))]);
+            };
+            now_a := wall_ms();
+            if method == b"session.mark_read" {
+                self.sessions[target_si].unread = 0;
+                self.sessions[target_si].last_read_ms = now_a;
+            } else if method == b"session.mark_unread" {
+                if self.sessions[target_si].unread == 0 {
+                    self.sessions[target_si].unread = 1;
+                }
+            } else {
+                self.sessions[target_si].needs_attention = false;
+                self.sessions[target_si].attention_reason = "".to_string();
+                self.sessions[target_si].attention_set_ms = 0;
+            }
+            self.persist_attention(target_si);
+            self.broadcast_summary(target_si);
+            return jobj([]json::Member[
+                jm("ok", jbool(true)),
+                jm("unread", jint(self.sessions[target_si].unread)),
+                jm("needs_attention", jbool(self.sessions[target_si].needs_attention))
+            ]);
         }
         if method == b"session.create" {
             raw := new_uuid();
@@ -29907,6 +30045,15 @@ fn tool_start_view(cwd: &[u8], name: &[u8], args: &json::Value, raw_args: &[u8])
             (diff, _, _) := synthesize_unified_diff(rel.bytes(), b"", content.bytes(), true);
             return (trunc_text(rel.bytes(), 240).to_text_lossy(), diff);
         }
+    } else if name == b"request_attention" {
+        if jget_bool(args, b"clear") {
+            return ("cleared".to_string(), "".to_string());
+        }
+        rsn := jget_str(args, b"reason");
+        if rsn.len() > 0 {
+            return (trunc_text(rsn.bytes(), 200).to_text_lossy(), "".to_string());
+        }
+        return ("needs input".to_string(), "".to_string());
     } else if name == b"export_history_message" {
         path := jget_str(args, b"path");
         if path.len() > 0 {
@@ -30478,7 +30625,7 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
     is_search := (raw_kind == b"search") || (raw_nm == b"search_files") || (raw_nm == b"grep") || (raw_nm == b"grep_search") || (raw_nm == b"find_by_name") || (raw_nm == b"glob");
     is_edit := (at.diff_path.len() > 0) || (raw_kind == b"edit") || (raw_kind == b"write") || (raw_nm == b"edit_file") || (raw_nm == b"write_file") || (raw_nm == b"replace_file_content") || (raw_nm == b"multi_replace_file_content") || (raw_nm == b"write_to_file");
     is_exec := (raw_kind == b"execute") || (raw_nm == b"run_command") || (raw_nm == b"exec") || (raw_nm == b"bash") || (raw_nm == b"shell");
-    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"send_user_message") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"list_models") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_code") || (raw_nm == b"show_html") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"query_history") || (raw_nm == b"history_index") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
+    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"send_user_message") || (raw_nm == b"request_attention") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"list_models") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_code") || (raw_nm == b"show_html") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"query_history") || (raw_nm == b"history_index") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
     mut eff_name := if is_borg_mcp { raw_nm.to_text_lossy() } else if (at.tool_name.len() > 0) && (raw_kind != b"other") && (raw_kind != b"tool") { at.tool_name.bytes().to_text_lossy() } else if raw_nm.len() > 0 { raw_nm.to_text_lossy() } else if at.tool_name.len() > 0 { at.tool_name.bytes().to_text_lossy() } else { "tool".to_string() };
     mut detail := at.title.bytes().to_text_lossy();
     mut outcome := "".to_string();
@@ -30724,7 +30871,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
         return .ReadOnly;
     }
     if (name == b"show_code") || (name == b"show_html") { return .ReadOnly; }
-    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"query_history") || (name == b"history_index") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_workflows") || (name == b"list_instances") || (name == b"get_message_status") {
+    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"request_attention") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"query_history") || (name == b"history_index") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_workflows") || (name == b"list_instances") || (name == b"get_message_status") {
         return .ReadOnly;
     }
     if tool_lsp::is_lsp_tool(name) || tool_mcp::is_mcp_exempt(name) {

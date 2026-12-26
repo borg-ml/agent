@@ -1273,7 +1273,7 @@ public enum Desc {
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 2, flags: 1, disc: 65535, slot: 2, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
-    public static let sessionSummary = StructDesc(name: "SessionSummary", dataWords: 4, ptrCount: 8, hasUnion: false, discOffset: 0, fields: [
+    public static let sessionSummary = StructDesc(name: "SessionSummary", dataWords: 4, ptrCount: 9, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 256, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 2, minLen: 0, maxLen: 512, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
@@ -1282,6 +1282,7 @@ public enum Desc {
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 5, minLen: 0, maxLen: 512, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 6, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 7, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 8, minLen: 0, maxLen: 256, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let renderBlockDelta = StructDesc(name: "RenderBlockDelta", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
@@ -3881,13 +3882,17 @@ public struct SessionSummary: ProtoStruct {
     public var hasSpeed: Bool { _s.has(7) }
     public var speed: String { _s.text(7) }
     public var speedBytes: Data { _s.textBytes(7) }
+    public var needsAttention: Bool { _s.bool(130) }
+    public var hasAttentionReason: Bool { _s.has(8) }
+    public var attentionReason: String { _s.text(8) }
+    public var attentionReasonBytes: Data { _s.textBytes(8) }
 }
 
 public struct SessionSummaryBuilder: ProtoStructBuilder {
     public let _s: StructBuilder
     public init(_ s: StructBuilder) { _s = s }
     public static func initRoot(_ b: MessageBuilder) throws -> SessionSummaryBuilder {
-        SessionSummaryBuilder(try b.root(dataWords: 4, ptrCount: 8))
+        SessionSummaryBuilder(try b.root(dataWords: 4, ptrCount: 9))
     }
     @discardableResult public func setSessionId(_ v: Data) throws -> SessionSummaryBuilder {
         try _s.setBlob(0, v)
@@ -3975,6 +3980,18 @@ public struct SessionSummaryBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setSpeed(_ v: Data) throws -> SessionSummaryBuilder {
         try _s.setText(7, bytes: v)
+        return self
+    }
+    @discardableResult public func setNeedsAttention(_ v: Bool) throws -> SessionSummaryBuilder {
+        try _s.setBool(130, v)
+        return self
+    }
+    @discardableResult public func setAttentionReason(_ v: String) throws -> SessionSummaryBuilder {
+        try _s.setText(8, v)
+        return self
+    }
+    @discardableResult public func setAttentionReason(_ v: Data) throws -> SessionSummaryBuilder {
+        try _s.setText(8, bytes: v)
         return self
     }
 }

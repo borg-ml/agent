@@ -1275,6 +1275,40 @@ static void test_mid_session_db_writer_failover(void) {
     printf("ok   mid-session DB writer error (RLIMIT_FSIZE) seamlessly fails over via sqlite3_backup to :memory:\n");
 }
 
+static void test_session_attention(void) {
+    BorgStore *st = open_store("attention");
+    uint64_t cat = 0;
+    CHECK(borg_store_upsert_session(st, "s-attn-1", NULL, "/root", "/ws", "claude", "opus", &cat) == BORG_OK);
+    CHECK(borg_store_set_attention(st, "s-attn-1", 3, 1000, 500, 1, "Need API key decision", 1010) == BORG_OK);
+    borg_store_close(st);
+
+    st = open_store("attention");
+
+    uint8_t buf[512];
+    size_t n = 0;
+    CHECK(borg_store_get_attention(st, "s-attn-1", buf, sizeof buf, &n) == BORG_OK);
+    CHECK(n > 0);
+    Cur c = {buf, n, 0};
+    size_t end = rd_rec(&c);
+    CHECK(str_eq(rd_str(&c), "s-attn-1"));
+    CHECK(rd_u64(&c) == 3);
+    CHECK(rd_u64(&c) == 1000);
+    CHECK(rd_u64(&c) == 500);
+    CHECK(rd_u8(&c) == 1);
+    CHECK(str_eq(rd_str(&c), "Need API key decision"));
+    CHECK(rd_u64(&c) == 1010);
+    CHECK(rd_u64(&c) > 0);
+    CHECK(c.off == end);
+
+    CHECK(borg_store_set_attention(st, "s-attn-1", 0, 1000, 1200, 1, "Need API key decision", 1010) == BORG_OK);
+    uint32_t cnt = 0;
+    CHECK(borg_store_list_attention(st, buf, sizeof buf, &n, &cnt) == BORG_OK);
+    CHECK(cnt == 1);
+    CHECK(borg_store_set_attention(st, "no-such-session", 1, 1, 0, 0, "", 0) == BORG_ERR_NOT_FOUND);
+    borg_store_close(st);
+    printf("ok   session_attention ACID persistence\n");
+}
+
 int main(int argc, char **argv) {
     const char *base = argc > 1 ? argv[1] : "./testdata";
     snprintf(g_root, sizeof g_root, "%s/run-%d", base, (int)getpid());
@@ -1291,6 +1325,7 @@ int main(int argc, char **argv) {
     test_undo_redo();
     test_blobs();
     test_plans_leases_devices();
+    test_session_attention();
     test_search();
     test_memory_only_store();
     test_mid_session_db_writer_failover();
