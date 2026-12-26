@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.7)
+## Unreleased (since 0.30.8)
+
+## 0.30.8 (2026-12-26)
 
 - Fixed Markdown table column clipping and orphan punctuation wrapping in `borg-ui`:
   - Added per-column unbreakable-token minimum widths and square-root concave slack distribution in `compute_table_col_widths_with_min`, so wide description columns no longer crush sibling title or commit-hash columns below a single word.
