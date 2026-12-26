@@ -504,6 +504,7 @@ fn main() {
     test_subscription_compact_limits_all_providers();
     test_sidebar_grouping_collapse_and_responsive_width();
     test_ui_switch_fuzzy_ranking();
+    test_markdown_table_parsing_bounds_and_layout();
     println("ui_regressions_test: all passed");
 }
 
@@ -1082,5 +1083,64 @@ fn test_ui_switch_fuzzy_ranking() {
 
     println("  ok test_ui_switch_fuzzy_ranking");
 }
+
+fn test_markdown_table_parsing_bounds_and_layout() {
+    // 1. Cell splitting: outer pipes, pipe-less GFM, inline code with `|`, escaped `\|`
+    c1 := ui_reading::split_md_table_cells(b"| `economy_progression_curve.grl` | Progression targets | ");
+    assert_true(c1.len() == 2 && c1[0] == "`economy_progression_curve.grl`" && c1[1] == "Progression targets", "split outer-piped table row");
+
+    c2 := ui_reading::split_md_table_cells(b"Name | Formula `a | b` | Escaped \\| pipe");
+    assert_true(c2.len() == 3 && c2[0] == "Name" && c2[1] == "Formula `a | b`" && c2[2] == "Escaped | pipe", "split respects backticks and escaped pipes");
+
+    // 2. Separator & alignment parsing
+    al1 := ui_reading::parse_md_table_sep(b"| :--- | :---: | ---: | --- |");
+    assert_true(al1.len() == 4 && al1[0] == 0 && al1[1] == 1 && al1[2] == 2 && al1[3] == 0, "parse left/center/right/default alignments");
+
+    al2 := ui_reading::parse_md_table_sep(b"--- | ---:");
+    assert_true(al2.len() == 2 && al2[0] == 0 && al2[1] == 2, "parse pipe-less GFM separator");
+
+    al_bad := ui_reading::parse_md_table_sep(b"foo | bar");
+    assert_true(al_bad.len() == 0, "reject non-separator row with pipe");
+
+    // 3. Cross-part table boundary detection (same bounds whether queried from row 0, middle row, or last row)
+    doc := "Intro line.\n\n| Existing infrastructure | What it gives us |\n| --- | --- |\n| `economy_progression_curve.grl` | Progression targets |\n| `economy_effort_solver.grl` | Recursive calculation |\n\nOutro line.";
+    db := doc.bytes();
+    // Line 0 ("Intro line.") is NOT a table
+    b_intro := ui_reading::find_md_table_bounds(db, 0);
+    assert_true(b_intro.0 == 0 && b_intro.1 == 0, "intro prose is not a table");
+    // Header row, separator, row 1, row 2 all resolve to the EXACT same (tbl_start, tbl_end)
+    hdr_off: u64 = 13;
+    mid_off: u64 = 100;
+    b_hdr := ui_reading::find_md_table_bounds(db, hdr_off);
+    b_mid := ui_reading::find_md_table_bounds(db, mid_off);
+    assert_true(b_hdr.1 > b_hdr.0 && b_hdr.0 == hdr_off && b_mid.0 == b_hdr.0 && b_mid.1 == b_hdr.1, "cross-part table lookup finds identical bounds");
+    // Outro line is NOT a table
+    b_outro := ui_reading::find_md_table_bounds(db, db.len() - 5);
+    assert_true(b_outro.0 == 0 && b_outro.1 == 0, "outro prose is not a table");
+
+    // Pipe-less GFM table detection
+    gfm := "Col A | Col B\n--- | ---:\nalpha | 42";
+    gb := gfm.bytes();
+    bg0 := ui_reading::find_md_table_bounds(gb, 0);
+    bg2 := ui_reading::find_md_table_bounds(gb, gb.len() - 2);
+    assert_true(bg0.0 == 0 && bg0.1 == gb.len() && bg2.0 == 0 && bg2.1 == gb.len(), "pipe-less GFM table bounds");
+
+    // 4. Water-filling column width allocation:
+    // Narrow filename col (240px) + wide description col (620px) inside 760px width (pad_x=10 -> budget=717):
+    // Col 0 (240 <= 358 fair share) MUST stay at its exact 240px (+20 pad = 260) so filenames don't wrap!
+    (cw_wf, tw_wf) := ui_reading::compute_table_col_widths(&[240i64, 620i64], 760, 10);
+    assert_true(cw_wf.len() == 2 && cw_wf[0] == 260 && cw_wf[1] == 497 && tw_wf == 760, "water-filling keeps narrow col intact and gives remainder to wide col");
+
+    // Compact table stays compact instead of stretching across 760px
+    (cw_sm, tw_sm) := ui_reading::compute_table_col_widths(&[60i64, 80i64], 760, 10);
+    assert_true(cw_sm.len() == 2 && tw_sm < 300, "compact small table does not over-stretch");
+
+    // Medium table (>=55% of width) smoothly fills full prose width
+    (cw_md, tw_md) := ui_reading::compute_table_col_widths(&[220i64, 280i64], 760, 10);
+    assert_true(cw_md.len() == 2 && tw_md == 760 && cw_md[0] >= 240 && cw_md[1] >= 300, "medium table fills full prose width cleanly");
+
+    println("  ok test_markdown_table_parsing_bounds_and_layout");
+}
+
 
 

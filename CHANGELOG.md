@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.5)
 
+- Replaced `borg-ui`'s flattened `·`-separated Markdown table fallback with a real multi-column GFM table renderer (`borg/ui/ui_reading.grl`): supports both outer-piped and pipe-less tables, column alignments (`:---`, `:---:`, `---:`), cross-part table boundary detection (keeping columns aligned across `msg.cuts` and emoji/RTL messages), water-filling column widths so narrow filename/status columns stay unwrapped while description columns wrap cleanly, full inline Markdown (code chips, bold, italic, clickable links) inside cells, rounded dark-glass table cards with elevated headers and subtle dividers, and drag-selection/copy.
+
 ## 0.30.5 (2026-12-26)
 
 - Fixed Windows cross-compilation in `borg_gtools::ensure_shims_on_path` (`@if target.os == .windows { ... } else { ... }`) so Windows x86_64/ARM64 release builds succeed cleanly alongside the Grail Agent-Tools and mobile launch-readiness updates.

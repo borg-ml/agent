@@ -19,6 +19,19 @@ const PI_PREVIEW_LINES: u64 = 10;
 // Rows of an expanded tool output shown at once; the rest scrolls inside its box.
 const TOOL_BODY_ROWS: u64 = 14;
 
+struct TableCellLine {
+    text: string,
+    code_in: bool = false,
+    code_out: bool = false,
+    style_in: u8 = 0,
+    links: []string = [],
+    vis_w: i64 = 0,
+}
+
+struct TableCell {
+    lines: []TableCellLine = [],
+}
+
 struct Row {
     stamp: u64 = 0, plain: bool = false,
     block: u64, start: u64, part: u64 = 0, part_row: u64 = 0, text: string, heading: bool, user: bool, code: bool,
@@ -27,6 +40,18 @@ struct Row {
     md_heading: bool = false,
     md_quote: bool = false,
     md_hr: bool = false,
+    md_table: bool = false,
+    table_id: u64 = 0,
+    table_hdr: bool = false,
+    table_first: bool = false,
+    table_last: bool = false,
+    table_even: bool = false,
+    table_w: i64 = 0,
+    table_pad_x: i64 = 10,
+    table_raw_len: u64 = 0,
+    table_cols: []i64 = [],
+    table_aligns: []u8 = [],
+    table_cells: []TableCell = [],
     compact_hdr: bool = false,
     compact_body: bool = false,
     plan_hdr: bool = false,
@@ -810,7 +835,21 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 plain(rows, w, msg, at, stop, style, width, false);
             } else {
                 sc := w.scale;
-                if in_f || line_has_md(line_b) || !special(rows, w, msg, at, line_b, style, width.f64() * sc) {
+                tb := if !in_f { find_md_table_bounds(b, at) } else { (0u64, 0u64) };
+                if tb.1 > tb.0 {
+                    // Advance across all lines of this table within [at, end] so it renders as one aligned table.
+                    mut tend := stop;
+                    while tend < end {
+                        mut nstart := tend + 1;
+                        if b[tend] == 13 && nstart < end && b[nstart] == 10 { nstart += 1; }
+                        if nstart >= tb.1 { break; }
+                        mut nstop := nstart;
+                        while nstop < end && b[nstop] != 10 && b[nstop] != 13 { nstop += 1; }
+                        tend = nstop;
+                    }
+                    plain(rows, w, msg, at, tend, style, width, false);
+                    stop = tend;
+                } else if in_f || line_has_md(line_b) || !special(rows, w, msg, at, line_b, style, width.f64() * sc) {
                     plain(rows, w, msg, at, stop, style, width, false);
                 }
             }
@@ -1156,25 +1195,578 @@ fn is_md_hr(line: &[u8]) -> bool {
     cnt >= 3
 }
 
+// Split a Markdown table row into trimmed cell strings, respecting backtick code spans and `\|` escapes.
+pub fn split_md_table_cells(line: &[u8]) -> []string {
+    mut s: u64 = 0;
+    mut e := line.len();
+    while s < e && (line[s] == 32 || line[s] == 9) { s += 1; }
+    while e > s && (line[e - 1] == 32 || line[e - 1] == 9) { e -= 1; }
+    if s < e && line[s] == 124 { s += 1; }
+    // Strip trailing unescaped `|`
+    if e > s && line[e - 1] == 124 {
+        mut bs: u64 = 0;
+        mut k := e - 1;
+        while k > s && line[k - 1] == 92 { bs += 1; k -= 1; }
+        if (bs & 1) == 0 { e -= 1; }
+    }
+    mut out := []string();
+    mut cur := []u8();
+    mut in_code := false;
+    mut i := s;
+    while i < e {
+        c := line[i];
+        if c == 96 {
+            in_code = !in_code;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_code && c == 92 && i + 1 < e && line[i + 1] == 124 {
+            cur.push(124);
+            i += 2;
+            continue;
+        }
+        if !in_code && c == 124 {
+            mut cs: u64 = 0;
+            mut ce := cur.len();
+            while cs < ce && (cur[cs] == 32 || cur[cs] == 9) { cs += 1; }
+            while ce > cs && (cur[ce - 1] == 32 || cur[ce - 1] == 9) { ce -= 1; }
+            out.push(cur[cs..ce].to_text_lossy());
+            cur = []u8();
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    mut cs: u64 = 0;
+    mut ce := cur.len();
+    while cs < ce && (cur[cs] == 32 || cur[cs] == 9) { cs += 1; }
+    while ce > cs && (cur[ce - 1] == 32 || cur[ce - 1] == 9) { ce -= 1; }
+    out.push(cur[cs..ce].to_text_lossy());
+    out
+}
+
+fn line_has_unescaped_pipe(line: &[u8]) -> bool {
+    mut in_code := false;
+    mut i: u64 = 0;
+    while i < line.len() {
+        c := line[i];
+        if c == 96 { in_code = !in_code; i += 1; continue; }
+        if !in_code && c == 92 && i + 1 < line.len() && line[i + 1] == 124 { i += 2; continue; }
+        if !in_code && c == 124 { return true; }
+        i += 1;
+    }
+    false
+}
+
 fn is_md_table_row(line: &[u8]) -> bool {
     mut s: u64 = 0;
-    while s < line.len() && line[s] == 32 { s += 1; }
+    while s < line.len() && (line[s] == 32 || line[s] == 9) { s += 1; }
     mut e := line.len();
-    while e > s && line[e - 1] == 32 { e -= 1; }
+    while e > s && (line[e - 1] == 32 || line[e - 1] == 9) { e -= 1; }
     if e < s + 3 || line[s] != 124 || line[e - 1] != 124 { return false; }
     mut pipes: u64 = 0;
     for k in s..e { if line[k] == 124 { pipes += 1; } }
     pipes >= 2
 }
 
-fn is_md_table_sep(line: &[u8]) -> bool {
-    if !is_md_table_row(line) { return false; }
-    mut dashes: u64 = 0;
-    for c in line {
-        if c == 45 { dashes += 1; }
-        else if c != 124 && c != 58 && c != 32 && c != 9 { return false; }
+// Parse a GFM table delimiter row (`|---|:---:|---:|` or `---|---`) into per-column alignments:
+// 0 = left, 1 = center, 2 = right. Returns empty vec if `line` is not a valid table separator.
+pub fn parse_md_table_sep(line: &[u8]) -> []u8 {
+    mut s: u64 = 0;
+    mut e := line.len();
+    while s < e && (line[s] == 32 || line[s] == 9) { s += 1; }
+    while e > s && (line[e - 1] == 32 || line[e - 1] == 9) { e -= 1; }
+    if e < s + 3 { return []; }
+    outer_piped := line[s] == 124 && line[e - 1] == 124;
+    mut has_pipe := false;
+    mut total_dashes: u64 = 0;
+    for k in s..e {
+        c := line[k];
+        if c == 124 { has_pipe = true; }
+        else if c == 45 { total_dashes += 1; }
+        else if c != 58 && c != 32 && c != 9 { return []; }
     }
-    dashes >= 2
+    if !has_pipe || total_dashes < 2 { return []; }
+    cells := split_md_table_cells(line[s..e]);
+    if cells.len() == 0 { return []; }
+    if !outer_piped && cells.len() < 2 { return []; }
+    mut aligns := []u8();
+    for cell in &cells {
+        cb := cell.bytes();
+        if cb.len() == 0 { return []; }
+        mut lo: u64 = 0;
+        mut hi := cb.len();
+        left_col := cb[lo] == 58;
+        if left_col { lo += 1; }
+        right_col := hi > lo && cb[hi - 1] == 58;
+        if right_col { hi -= 1; }
+        if hi <= lo { return []; }
+        for k in lo..hi {
+            if cb[k] != 45 { return []; }
+        }
+        al: u8 = if left_col && right_col { 1 } else if right_col { 2 } else { 0 };
+        aligns.push(al);
+    }
+    aligns
+}
+
+fn is_md_table_sep(line: &[u8]) -> bool {
+    parse_md_table_sep(line).len() > 0
+}
+
+fn line_bounds_at(b: &[u8], pos: u64) -> (u64, u64) {
+    mut s := pos;
+    while s > 0 && b[s - 1] != 10 && b[s - 1] != 13 { s -= 1; }
+    mut e := pos;
+    while e < b.len() && b[e] != 10 && b[e] != 13 { e += 1; }
+    (s, e)
+}
+
+fn next_line_start(b: &[u8], line_end: u64) -> u64 {
+    if line_end >= b.len() { return b.len(); }
+    mut n := line_end + 1;
+    if b[line_end] == 13 && n < b.len() && b[n] == 10 { n += 1; }
+    n
+}
+
+fn prev_line_start(b: &[u8], line_start: u64) -> u64? {
+    if line_start == 0 { return None; }
+    mut p := line_start - 1;
+    if p > 0 && b[p] == 10 && b[p - 1] == 13 { p -= 1; }
+    while p > 0 && b[p - 1] != 10 && b[p - 1] != 13 { p -= 1; }
+    Some(p)
+}
+
+// Find the full contiguous Markdown table `(tbl_start, tbl_end)` in message buffer `b` containing line `at`.
+// Returns `(0, 0)` if the line at `at` is not part of a valid Markdown table.
+pub fn find_md_table_bounds(b: &[u8], at: u64) -> (u64, u64) {
+    if at >= b.len() { return (0, 0); }
+    cur := line_bounds_at(b, at);
+    cur_line := b[cur.0..cur.1];
+    if cur.0 == cur.1 || is_fence_delim(cur_line) || !line_has_unescaped_pipe(cur_line) {
+        return (0, 0);
+    }
+    // Walk backward across contiguous pipe-containing non-empty lines
+    mut cand_start := cur.0;
+    loop {
+        Some(ps) := prev_line_start(b, cand_start) else { break; };
+        pb := line_bounds_at(b, ps);
+        pline := b[pb.0..pb.1];
+        if pb.0 == pb.1 || is_fence_delim(pline) || !line_has_unescaped_pipe(pline) { break; }
+        cand_start = pb.0;
+    }
+    // Walk forward across contiguous pipe-containing non-empty lines
+    mut cand_end := cur.1;
+    mut scan := cur.1;
+    loop {
+        if scan >= b.len() { break; }
+        ns := next_line_start(b, scan);
+        if ns >= b.len() { break; }
+        nb := line_bounds_at(b, ns);
+        nline := b[nb.0..nb.1];
+        if nb.0 == nb.1 || is_fence_delim(nline) || !line_has_unescaped_pipe(nline) { break; }
+        cand_end = nb.1;
+        scan = nb.1;
+    }
+    // Collect line spans in [cand_start, cand_end] and verify a real table exists covering `cur.0`.
+    mut starts := []u64();
+    mut ends := []u64();
+    mut p := cand_start;
+    while p <= cand_end {
+        lb := line_bounds_at(b, p);
+        starts.push(lb.0);
+        ends.push(lb.1);
+        if lb.1 >= cand_end { break; }
+        p = next_line_start(b, lb.1);
+    }
+    if starts.len() == 0 { return (0, 0); }
+    // Look for a GFM separator row at index >= 1
+    mut sep_idx: u64 = 0;
+    mut found_sep := false;
+    for idx in 1..starts.len() {
+        if is_md_table_sep(b[starts[idx]..ends[idx]]) {
+            sep_idx = idx;
+            found_sep = true;
+            break;
+        }
+    }
+    if found_sep {
+        // Table starts at header row `sep_idx - 1` (unless earlier lines are also strict outer-piped rows)
+        mut tbl_first_idx := sep_idx - 1;
+        if tbl_first_idx > 0 {
+            mut all_strict := true;
+            for k in 0..tbl_first_idx {
+                if !is_md_table_row(b[starts[k]..ends[k]]) { all_strict = false; break; }
+            }
+            if all_strict { tbl_first_idx = 0; }
+        }
+        ts := starts[tbl_first_idx];
+        if cur.0 < ts { return (0, 0); }
+        return (ts, cand_end);
+    }
+    // Fallback without separator row: require outer pipes `|...|` on this line (and at least 2 lines, or streaming single row)
+    if is_md_table_row(cur_line) && starts.len() >= 2 {
+        mut strict_count: u64 = 0;
+        for idx in starts.len() {
+            if is_md_table_row(b[starts[idx]..ends[idx]]) { strict_count += 1; }
+        }
+        if strict_count >= 2 {
+            return (cand_start, cand_end);
+        }
+    }
+    (0, 0)
+}
+
+// Water-filling column width allocation:
+// Preserves narrow columns (filenames, counts, status tags) at their full natural width so they never
+// wrap awkwardly while wide description columns share the remaining width proportionally.
+// Returns `(col_outer_widths, total_table_width)` where each `col_outer_widths[c]` includes `2 * pad_x`.
+pub fn compute_table_col_widths(nat_w: &[i64], max_table_w: i64, pad_x: i64) -> ([]i64, i64) {
+    ncols := nat_w.len();
+    if ncols == 0 { return ([], 0); }
+    nc := ncols.i64();
+    overhead := (nc + 1) + nc * 2 * pad_x;
+    min_floor: i64 = 24;
+    budget := (max_table_w - overhead).max(nc * min_floor);
+
+    mut wanted := []i64();
+    mut sum_nat: i64 = 0;
+    for c in ncols {
+        nw := nat_w[c].max(min_floor);
+        wanted.push(nw);
+        sum_nat += nw;
+    }
+
+    mut col_text := []i64();
+    for _ in ncols { col_text.push(0); }
+
+    if sum_nat <= budget {
+        // Every column fits on a single line!
+        // For medium/wide tables (>= 55% of prose width), smoothly fill to `max_table_w` so tables align with prose.
+        // For small compact tables (e.g. Key | Value), stay compact with comfortable +10px breathing room per column.
+        if sum_nat * 100 >= budget * 55 {
+            slack := budget - sum_nat;
+            mut used: i64 = 0;
+            mut widest_c: u64 = 0;
+            for c in ncols {
+                if wanted[c] > wanted[widest_c] { widest_c = c; }
+                extra := if sum_nat > 0 { (slack * wanted[c]) / sum_nat } else { slack / nc };
+                col_text[c] = wanted[c] + extra;
+                used += col_text[c];
+            }
+            if budget > used { col_text[widest_c] += budget - used; }
+        } else {
+            mut rem_slack := budget - sum_nat;
+            for c in ncols {
+                bump: i64 = (10i64).min(rem_slack / (nc - c.i64()).max(1));
+                col_text[c] = wanted[c] + bump;
+                rem_slack -= bump;
+            }
+        }
+    } else {
+        // Water-filling: lock columns that fit within the running fair share at their exact natural width.
+        mut locked := []bool();
+        for _ in ncols { locked.push(false); }
+        mut rem_budget := budget;
+        mut rem_cols := nc;
+        loop {
+            if rem_cols <= 0 { break; }
+            fair := rem_budget / rem_cols;
+            mut locked_any := false;
+            for c in ncols {
+                if !locked[c] && wanted[c] <= fair {
+                    locked[c] = true;
+                    col_text[c] = wanted[c];
+                    rem_budget -= wanted[c];
+                    rem_cols -= 1;
+                    locked_any = true;
+                }
+            }
+            if !locked_any { break; }
+        }
+        if rem_cols > 0 {
+            mut rem_nat: i64 = 0;
+            mut widest_u: u64 = 0;
+            mut first_u := true;
+            for c in ncols {
+                if !locked[c] {
+                    rem_nat += wanted[c];
+                    if first_u || wanted[c] > wanted[widest_u] { widest_u = c; first_u = false; }
+                }
+            }
+            col_min := (rem_budget / rem_cols).min(56).max(min_floor);
+            mut assigned: i64 = 0;
+            for c in ncols {
+                if !locked[c] {
+                    share := if rem_nat > 0 { (rem_budget * wanted[c]) / rem_nat } else { rem_budget / rem_cols };
+                    w_c := share.max(col_min);
+                    col_text[c] = w_c;
+                    assigned += w_c;
+                }
+            }
+            // Rebalance rounding / floor overflow so total matches `rem_budget` cleanly
+            if assigned < rem_budget {
+                col_text[widest_u] += rem_budget - assigned;
+            } else if assigned > rem_budget {
+                mut excess := assigned - rem_budget;
+                for c in ncols {
+                    if !locked[c] && excess > 0 && col_text[c] > col_min {
+                        cut := (col_text[c] - col_min).min(excess);
+                        col_text[c] -= cut;
+                        excess -= cut;
+                    }
+                }
+            }
+        }
+    }
+
+    mut col_outer := []i64();
+    mut total_w: i64 = 1;
+    for c in ncols {
+        ow := col_text[c] + 2 * pad_x;
+        col_outer.push(ow);
+        total_w += ow + 1;
+    }
+    (col_outer, total_w)
+}
+
+// Measure the exact painted pixel width of one formatted inline markdown line (with code chips, bold, links).
+fn measure_inline_line_width(w: &mut ui_window::Window, clean: &[u8], base_size: f64, base_wt: f64, code_in: bool, style_in: u8) -> i64 {
+    if clean.len() == 0 { return 0; }
+    mut cx: i64 = 0;
+    mut i: u64 = 0;
+    mut in_code := code_in;
+    mut cur_st := style_in;
+    while i < clean.len() {
+        if !in_code && cur_st != 0 {
+            end_m: u8 = cur_st + 1;
+            mut j := i;
+            while j < clean.len() && clean[j] != end_m && clean[j] != 96 && clean[j] != 8 && clean[j] != 2 && clean[j] != 3 && clean[j] != 4 && clean[j] != 5 && clean[j] != 6 && clean[j] != 7 { j += 1; }
+            seg := clean[i..j].to_str() ?? "";
+            if seg.len() > 0 {
+                wt := if cur_st == 4 { 620.0 } else if cur_st == 2 { 450.0 } else { base_wt };
+                cx += w.label_width(seg, base_size, wt) ?? 0;
+            }
+            if j < clean.len() && clean[j] == end_m { cur_st = 0; i = j + 1; }
+            else if j < clean.len() && clean[j] == 96 { in_code = true; i = j + 1; }
+            else if j < clean.len() && clean[j] == 8 {
+                wt2 := if cur_st == 4 { 620.0 } else { base_wt };
+                cx += w.label_width("`", base_size, wt2) ?? 0;
+                i = j + 1;
+            } else if j < clean.len() && (clean[j] == 2 || clean[j] == 4 || clean[j] == 6) {
+                cur_st = clean[j]; i = j + 1;
+            } else if j < clean.len() && (clean[j] == 3 || clean[j] == 5 || clean[j] == 7) {
+                cur_st = 0; i = j + 1;
+            } else { i = j; }
+            continue;
+        }
+        if in_code {
+            mut j := i;
+            mut has_esc := false;
+            while j < clean.len() && clean[j] != 96 {
+                if clean[j] == 8 { has_esc = true; }
+                j += 1;
+            }
+            mut decoded := []u8();
+            if has_esc {
+                for k in i..j { decoded.push(if clean[k] == 8 { 96u8 } else { clean[k] }); }
+            }
+            code_str := if has_esc { decoded[..].to_str() ?? "" } else { clean[i..j].to_str() ?? "" };
+            if code_str.len() > 0 {
+                cw := (w.code_width(code_str) ?? 0).max(6);
+                next_b := if j + 1 < clean.len() { clean[j + 1] } else { 0 };
+                gap: i64 = if next_b == 39 { 2 } else { 0 };
+                cx += cw + 8 + gap;
+            }
+            if j < clean.len() && clean[j] == 96 { in_code = false; i = j + 1; } else { i = j; }
+            continue;
+        }
+        c := clean[i];
+        if c == 96 { in_code = true; i += 1; continue; }
+        if c == 8 {
+            cx += w.label_width("`", base_size, base_wt) ?? 0;
+            i += 1; continue;
+        }
+        if c == 2 || c == 4 || c == 6 { cur_st = c; i += 1; continue; }
+        if c == 3 || c == 5 || c == 7 { i += 1; continue; }
+        mut next := i + 1;
+        while next < clean.len() && clean[next] != 2 && clean[next] != 3 && clean[next] != 4 && clean[next] != 5 && clean[next] != 6 && clean[next] != 7 && clean[next] != 8 && clean[next] != 96 {
+            next += 1;
+        }
+        seg := clean[i..next].to_str() ?? "";
+        if seg.len() > 0 { cx += w.label_width(seg, base_size, base_wt) ?? 0; }
+        i = next;
+    }
+    cx
+}
+
+// Lay out a single Markdown table block `b[tbl_start..tbl_end]` across the entire message buffer `b`,
+// emitting aligned `md_table` Rows only for logical table rows whose start offset falls in `[part_first, part_end]`.
+fn emit_md_table(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Message,
+                 b: &[u8], tbl_start: u64, tbl_end: u64, part_first: u64, part_end: u64, width: i64) {
+    // 1. Scan all lines in the full table block `b[tbl_start..tbl_end]`
+    mut line_starts := []u64();
+    mut line_ends := []u64();
+    mut p := tbl_start;
+    while p <= tbl_end {
+        lb := line_bounds_at(b, p);
+        line_starts.push(lb.0);
+        line_ends.push(lb.1);
+        if lb.1 >= tbl_end { break; }
+        p = next_line_start(b, lb.1);
+    }
+    if line_starts.len() == 0 { return; }
+
+    // 2. Identify separator row (if any), column alignments, and logical rows (header + body)
+    mut sep_idx: u64 = 0;
+    mut has_sep := false;
+    mut aligns := []u8();
+    for idx in 1..line_starts.len() {
+        al := parse_md_table_sep(b[line_starts[idx]..line_ends[idx]]);
+        if al.len() > 0 {
+            sep_idx = idx;
+            has_sep = true;
+            aligns = al;
+            break;
+        }
+    }
+
+    mut row_starts := []u64();
+    mut row_lens := []u64();
+    mut row_is_hdr := []bool();
+    mut parsed_cells := [][]string();
+    mut ncols: u64 = aligns.len();
+    for idx in line_starts.len() {
+        if has_sep && idx == sep_idx { continue; }
+        ls := line_starts[idx];
+        le := line_ends[idx];
+        cells := split_md_table_cells(b[ls..le]);
+        if cells.len() > ncols { ncols = cells.len(); }
+        row_starts.push(ls);
+        row_lens.push(le - ls);
+        row_is_hdr.push(has_sep && idx < sep_idx);
+        parsed_cells.push(cells);
+    }
+    if ncols == 0 || row_starts.len() == 0 { return; }
+    while aligns.len() < ncols { aligns.push(0); }
+
+    // 3. Measure natural single-line pixel width per column across ALL rows of the table
+    table_font_px: f64 = 13.5;
+    mut nat_w := []i64();
+    for _ in ncols { nat_w.push(28); }
+    for ri in parsed_cells.len() {
+        wt: f64 = if row_is_hdr[ri] { 600.0 } else { 400.0 };
+        cells := &parsed_cells[ri];
+        for ci in cells.len() {
+            if cells[ci].len() == 0 { continue; }
+            (cclean, _, _, _) := format_md_line(cells[ci].bytes());
+            cw := measure_inline_line_width(w, &cclean, table_font_px, wt, false, 0) + 6;
+            if cw > nat_w[ci] { nat_w[ci] = cw; }
+        }
+    }
+
+    pad_x: i64 = if width < 420 { 7 } else { 10 };
+    (col_widths, table_w) := compute_table_col_widths(&nat_w, width, pad_x);
+    n_rows := row_starts.len();
+    line_h: i64 = 22;
+    mut body_idx: u64 = 0;
+
+    for ri in n_rows {
+        rs := row_starts[ri];
+        rlen := row_lens[ri];
+        is_hdr := row_is_hdr[ri];
+        is_even := !is_hdr && ((body_idx & 1) == 1);
+        if !is_hdr { body_idx += 1; }
+
+        // Only emit rows belonging to this message part `[part_first, part_end]`
+        if rs < part_first || rs > part_end || (rs == part_end && part_first != part_end) {
+            continue;
+        }
+        is_first := ri == 0;
+        is_last := ri + 1 == n_rows;
+
+        // Breathing room before the first row of a table
+        if is_first && rows.len() > 0 && !rows[rows.len() - 1].spacer && !rows[rows.len() - 1].heading && rows[rows.len() - 1].text.len() > 0 {
+            rows.push(Row { code: false, block: msg.block_id, start: rs + 1, text: "".to_string(), heading: false, user: msg.user, spacer: true, h: 6, .. });
+        }
+
+        wt: f64 = if is_hdr { 600.0 } else { 400.0 };
+        mut tcells := []TableCell();
+        mut max_lines: u64 = 1;
+        mut plain_summary := []u8();
+        for ci in ncols {
+            raw_cell := if ci < parsed_cells[ri].len() { parsed_cells[ri][ci].to_string() } else { "".to_string() };
+            if ci > 0 { plain_summary.push(9); }
+            plain_summary.append(raw_cell.bytes());
+            inner_w := (col_widths[ci] - 2 * pad_x).max(20);
+            mut cell_lines := []TableCellLine();
+            if raw_cell.len() > 0 {
+                (cclean, _, _, clinks) := format_md_line(raw_cell.bytes());
+                cspans := wrap_prose_with_code(w, &cclean, inner_w, table_font_px, wt);
+                mut copen := false;
+                mut cst: u8 = 0;
+                mut cli: u64 = 0;
+                mut clink_cur: u64 = 0;
+                mut clink_act: u64 = 0;
+                for sp in cspans {
+                    mut s0 := sp.0;
+                    e0 := sp.1;
+                    if cli > 0 && s0 < e0 && cclean[s0] == 32 { s0 += 1; }
+                    rin := copen;
+                    rst := cst;
+                    mut row_links := []string();
+                    if rst == 2 && clink_act < clinks.len() { row_links.push(clinks[clink_act].to_string()); }
+                    for k in s0..e0 {
+                        ch := cclean[k];
+                        if ch == 96 { copen = !copen; }
+                        else if !copen {
+                            if ch == 2 {
+                                cst = 2;
+                                clink_act = clink_cur;
+                                if clink_cur < clinks.len() { row_links.push(clinks[clink_cur].to_string()); }
+                                clink_cur += 1;
+                            } else if ch == 4 || ch == 6 { cst = ch; }
+                            else if ch == 3 || ch == 5 || ch == 7 { cst = 0; }
+                        }
+                    }
+                    rout := copen;
+                    vis_w := measure_inline_line_width(w, &cclean[s0..e0], table_font_px, wt, rin, rst);
+                    cell_lines.push(TableCellLine {
+                        text: cclean[s0..e0].to_text_lossy(),
+                        code_in: rin, code_out: rout, style_in: rst, links: row_links, vis_w,
+                    });
+                    cli += 1;
+                }
+            }
+            if cell_lines.len() > max_lines { max_lines = cell_lines.len(); }
+            tcells.push(TableCell { lines: cell_lines });
+        }
+
+        pad_y: i64 = if is_hdr { 8 } else { 7 };
+        row_h := pad_y * 2 + max_lines.i64() * line_h;
+        summary_s := plain_summary.to_text_lossy();
+        tl := ui_type::Line { start: 0, end: summary_s.len(), advance: table_w.f64() * w.scale, clusters: [] };
+        mut cw_copy := []i64();
+        for ci in col_widths.len() { cw_copy.push(col_widths[ci]); }
+        mut al_copy := []u8();
+        for ci in aligns.len() { al_copy.push(aligns[ci]); }
+
+        rows.push(Row {
+            code: false, block: msg.block_id, start: rs + 1, text: summary_s,
+            heading: false, user: msg.user, h: row_h,
+            md_table: true, table_id: tbl_start + 1, table_hdr: is_hdr,
+            table_first: is_first, table_last: is_last, table_even: is_even,
+            table_w, table_pad_x: pad_x, table_raw_len: rlen,
+            table_cols: cw_copy, table_aligns: al_copy, table_cells: tcells,
+            line: tl, ..
+        });
+
+        if is_last && tbl_end < b.len() {
+            rows.push(Row { code: false, block: msg.block_id, start: rs + rlen + 1, text: "".to_string(), heading: false, user: msg.user, spacer: true, h: 6, .. });
+        }
+    }
 }
 
 fn line_has_md(line: &[u8]) -> bool {
@@ -1313,74 +1905,13 @@ fn plain(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Messa
             rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: "".to_string(), heading: false, user: msg.user, h: 12, .. });
         } else if is_md_hr(raw_line) {
             rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: "".to_string(), heading: false, user: msg.user, h: 14, md_hr: true, .. });
-        } else if is_md_table_sep(raw_line) {
-            // Skip raw |---|---| separator rows cleanly
-        } else if is_md_table_row(raw_line) {
-            // Convert `| col1 | col2 |` into clean readable cells preserving inline markdown (`code`, **bold**, links)
-            mut cells := []u8();
-            mut ts: u64 = 0;
-            mut te := raw_line.len();
-            while ts < te && (raw_line[ts] == 32 || raw_line[ts] == 124) { ts += 1; }
-            while te > ts && (raw_line[te - 1] == 32 || raw_line[te - 1] == 124) { te -= 1; }
-            mut ci := ts;
-            mut first_cell := true;
-            while ci < te {
-                mut cj := ci;
-                while cj < te && raw_line[cj] != 124 { cj += 1; }
-                mut cs := ci;
-                mut ce := cj;
-                while cs < ce && raw_line[cs] == 32 { cs += 1; }
-                while ce > cs && raw_line[ce - 1] == 32 { ce -= 1; }
-                if !first_cell {
-                    cells.push(32); cells.push(32);
-                    cells.push(0xc2); cells.push(0xb7);
-                    cells.push(32); cells.push(32);
-                }
-                first_cell = false;
-                for k in cs..ce { cells.push(raw_line[k]); }
-                ci = if cj < te { cj + 1 } else { te };
-            }
-            (tclean, _, _, tlinks) := format_md_line(&cells);
-            tspans := wrap_prose_with_code(w, &tclean, (width - 14).max(80), 14.0, 420.0);
-            mut topen := false;
-            mut tst: u8 = 0;
-            mut tli: u64 = 0;
-            mut tlink_cur: u64 = 0;
-            mut tlink_act: u64 = 0;
-            for sp in tspans {
-                mut s0 := sp.0;
-                e0 := sp.1;
-                if tli > 0 && s0 < e0 && tclean[s0] == 32 { s0 += 1; }
-                rin := topen;
-                rst := tst;
-                mut row_links := []string();
-                if rst == 2 && tlink_act < tlinks.len() { row_links.push(tlinks[tlink_act].to_string()); }
-                for k in s0..e0 {
-                    ch := tclean[k];
-                    if ch == 96 { topen = !topen; }
-                    else if !topen {
-                        if ch == 2 {
-                            tst = 2;
-                            tlink_act = tlink_cur;
-                            if tlink_cur < tlinks.len() { row_links.push(tlinks[tlink_cur].to_string()); }
-                            tlink_cur += 1;
-                        } else if ch == 4 || ch == 6 { tst = ch; }
-                        else if ch == 3 || ch == 5 || ch == 7 { tst = 0; }
-                    }
-                }
-                rout := topen;
-                tshape := w.layout(false, &tclean[s0..e0], ui_type::Style { px: 14.0 * w.scale, weight: 420.0, tabular: false }, 4096.0 * w.scale);
-                mut tl := ui_type::Line { start: 0, end: e0 - s0, advance: 0.0, clusters: [] };
-                for sh in tshape { tl = sh; break; }
-                localize(&mut tl);
-                rows.push(Row {
-                    code: false, block: msg.block_id, start: at + 1, text: tclean[s0..e0].to_text_lossy(),
-                    heading: false, user: msg.user, md_quote: true, h: 22,
-                    code_in: rin, code_out: rout, style_in: rst, links: row_links, line: tl, ..
-                });
-                tli += 1;
-            }
         } else {
+            tb := find_md_table_bounds(b, at);
+            if tb.1 > tb.0 {
+                emit_md_table(rows, w, msg, b, tb.0, tb.1, at, end, width);
+                // Advance `stop` past all lines of this table within `end`
+                stop = tb.1.min(end);
+            } else {
             // Detect blockquote (`> `) and unordered bullet lists (`- ` / `* ` / `+ `)
             mut line_off: u64 = 0;
             mut is_quote := false;
@@ -1501,6 +2032,7 @@ fn plain(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Messa
                         li += 1;
                     }
                 }
+            }
             }
         }
         if stop == end { break; }
@@ -2405,7 +2937,13 @@ impl Reader {
             hit.click(&row.line, dx, false);
             caret = hit.caret();
         }
-        src_off := disp_to_src(row, caret);
+        src_off := if row.md_table {
+            tw_px := row.table_w.max(1).f64() * self.scale;
+            frac := (dx / tw_px).clamp(0.0, 1.0);
+            (frac * row.table_raw_len.f64()).round().u64().min(row.table_raw_len)
+        } else {
+            disp_to_src(row, caret)
+        };
         p := Point { block: row.block, byte: row.start - 1 + src_off };
         if start { self.fixed = p; self.dragging = true; }
         moved := p.block != self.head.block || p.byte != self.head.byte;
@@ -3107,11 +3645,78 @@ impl Reader {
                          md_heading: bool, user_prompt: bool, code_in: bool, code_out: bool, style_in: u8, fade: f64,
                          row_links: &[string], out_rects: &mut []ui_geometry::Rect, out_urls: &mut []string,
                          has_ptr: bool, ptr_x: i64, ptr_y: i64) {
-        b := text.bytes();
-        if b.len() == 0 { return; }
         base_size: f64 = if md_heading { 16.0 } else { 15.0 };
         base_wt: f64 = if md_heading { 600.0 } else if user_prompt { 550.0 } else { 400.0 };
         base_rgb: u32 = if md_heading { 0xf5efee } else { rgb };
+        Reader::draw_prose_inline_sized(w, x, y, width, text, base_rgb, base_size, base_wt,
+            code_in, code_out, style_in, fade, row_links, out_rects, out_urls, has_ptr, ptr_x, ptr_y);
+    }
+
+    fn draw_table_row(w: &mut ui_window::Window, left: i64, row_top: i64, row: &Row, fade: f64, in_above: bool,
+                      out_rects: &mut []ui_geometry::Rect, out_urls: &mut []string,
+                      has_ptr: bool, ptr_x: i64, ptr_y: i64) {
+        tw := row.table_w;
+        if tw <= 2 || row.table_cols.len() == 0 { return; }
+        if in_above {
+            w.fill_alpha(ui_geometry::Rect { x: left, y: row_top, w: tw, h: row.h }, 0x1b1519, 0.52 * fade);
+            w.fill_alpha(ui_geometry::Rect { x: left, y: row_top, w: 1, h: row.h }, 0xffffff, 0.08 * fade);
+            w.fill_alpha(ui_geometry::Rect { x: left + tw - 1, y: row_top, w: 1, h: row.h }, 0xffffff, 0.08 * fade);
+        }
+        top_inset: i64 = if row.table_first { 1 } else { 0 };
+        bot_inset: i64 = if row.table_last { 1 } else { 0 };
+        if row.table_hdr {
+            w.fill_alpha(ui_geometry::Rect { x: left + 1, y: row_top + top_inset, w: (tw - 2).max(1), h: (row.h - top_inset - bot_inset).max(1) },
+                0xffffff, 0.052 * fade);
+        } else if row.table_even {
+            w.fill_alpha(ui_geometry::Rect { x: left + 1, y: row_top + top_inset, w: (tw - 2).max(1), h: (row.h - top_inset - bot_inset).max(1) },
+                0xffffff, 0.018 * fade);
+        }
+        if !row.table_last {
+            div_a: f64 = if row.table_hdr { 0.14 * fade } else { 0.06 * fade };
+            w.fill_alpha(ui_geometry::Rect { x: left + 1, y: row_top + row.h - 1, w: (tw - 2).max(1), h: 1 }, 0xffffff, div_a);
+        }
+        pad_x := row.table_pad_x;
+        pad_top: i64 = if row.table_hdr { 8 } else { 7 };
+        line_h: i64 = 22;
+        cell_rgb: u32 = if row.table_hdr { 0xf5efee } else if row.user { 0xdceeff } else { 0xe6dedd };
+        cell_wt: f64 = if row.table_hdr { 600.0 } else { 400.0 };
+        mut col_x := left + 1;
+        ncols := row.table_cols.len();
+        for ci in ncols {
+            cw := row.table_cols[ci];
+            if ci > 0 {
+                w.fill_alpha(ui_geometry::Rect { x: col_x - 1, y: row_top + top_inset, w: 1, h: (row.h - top_inset - bot_inset).max(1) },
+                    0xffffff, 0.055 * fade);
+            }
+            if ci < row.table_cells.len() {
+                inner_w := (cw - 2 * pad_x).max(12);
+                align: u8 = if ci < row.table_aligns.len() { row.table_aligns[ci] } else { 0 };
+                cell := &row.table_cells[ci];
+                for li in cell.lines.len() {
+                    cl := &cell.lines[li];
+                    ax: i64 = if align == 1 {
+                        col_x + pad_x + ((inner_w - cl.vis_w) / 2).max(0)
+                    } else if align == 2 {
+                        col_x + pad_x + (inner_w - cl.vis_w).max(0)
+                    } else {
+                        col_x + pad_x
+                    };
+                    ly := row_top + pad_top + li.i64() * line_h + 15;
+                    avail_w := (col_x + pad_x + inner_w - ax).max(8);
+                    Reader::draw_prose_inline_sized(w, ax, ly, avail_w, &cl.text, cell_rgb, 13.5, cell_wt,
+                        cl.code_in, cl.code_out, cl.style_in, fade, &cl.links, out_rects, out_urls, has_ptr, ptr_x, ptr_y);
+                }
+            }
+            col_x += cw + 1;
+        }
+    }
+
+    fn draw_prose_inline_sized(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, base_rgb: u32,
+                               base_size: f64, base_wt: f64, code_in: bool, code_out: bool, style_in: u8, fade: f64,
+                               row_links: &[string], out_rects: &mut []ui_geometry::Rect, out_urls: &mut []string,
+                               has_ptr: bool, ptr_x: i64, ptr_y: i64) {
+        b := text.bytes();
+        if b.len() == 0 { return; }
 
         mut has_special := code_in || code_out || style_in != 0;
         for k in b.len() {
@@ -3432,6 +4037,21 @@ impl Reader {
                 bi = gj;
                 continue;
             }
+            if r0.md_table {
+                tbl_blk := r0.block;
+                tbl_id := r0.table_id;
+                tw := r0.table_w;
+                mut bj := bi + 1;
+                while bj < shown_n && self.rows[bj].md_table && self.rows[bj].block == tbl_blk && self.rows[bj].table_id == tbl_id {
+                    bj += 1;
+                }
+                ty0 := self.row_y(bi);
+                ty1 := self.row_y(bj - 1) + self.rows[bj - 1].h;
+                w.card(ui_geometry::Rect { x: left, y: ty0, w: tw.max(40), h: (ty1 - ty0).max(24) },
+                    8.0, 4.0, 1.0, 0x1e181c, 0.56, 0x171216, 0.56, 0xffffff, 0.09);
+                bi = bj;
+                continue;
+            }
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);
             if !is_code_blk { bi += 1; continue; }
             blk := r0.block;
@@ -3512,6 +4132,8 @@ impl Reader {
                     w.label(left + ((width - cw) / 2).max(12), ay, width - 24, &ar.text, if ar.tint != 0 { ar.tint } else { 0x8c8288 }, 12.5, 400.0);
                 } else if ar.md_hr {
                     w.fill_alpha(ui_geometry::Rect { x: left, y: ay_top + 7, w: width, h: 1 }, 0xffffff, 0.08 * fade);
+                } else if ar.md_table {
+                    Reader::draw_table_row(w, left, ay_top, ar, fade, true, &mut self.link_rects, &mut self.link_urls, has_ptr, ptr_x.i64(), ptr_y.i64());
                 } else if ar.tool_row {
                     Reader::draw_tool_row(w, left, ay, width, ar, fade, app.cfg.animations);
                 } else if ar.borg_badge {
@@ -3570,23 +4192,32 @@ impl Reader {
             if row.block >= a.block && row.block <= b.block && (a.block != b.block || a.byte != b.byte) {
                 if !row.heading && !row.picture {
                     first := row.start - 1;
-                    row_src_end := first + disp_to_src(row, row.line.end);
-                    sel_lo := if a.block == row.block { a.byte } else { first };
-                    sel_hi := if b.block == row.block { b.byte } else { row_src_end };
-                    if sel_hi > first && sel_lo < row_src_end {
-                        lo := src_to_disp(row, sel_lo.max(first) - first);
-                        hi := src_to_disp(row, sel_hi.min(row_src_end) - first);
-                        if Some(v) := &row.visual {
-                            for c in &v.clusters {
-                                if c.start >= hi || c.end <= lo { continue; }
-                                sx := (c.x / w.scale).round().i64();
-                                send := ((c.x + c.advance) / w.scale).round().i64().min(width);
+                    if row.md_table {
+                        row_src_end := first + row.table_raw_len;
+                        sel_lo := if a.block == row.block { a.byte } else { first };
+                        sel_hi := if b.block == row.block { b.byte } else { row_src_end };
+                        if sel_hi > first && sel_lo < row_src_end && row.table_w > 2 {
+                            w.fill_alpha(ui_geometry::Rect { x: left + 1, y: row_top, w: row.table_w - 2, h: row.h }, 0x6b4156, 0.45 * fade);
+                        }
+                    } else {
+                        row_src_end := first + disp_to_src(row, row.line.end);
+                        sel_lo := if a.block == row.block { a.byte } else { first };
+                        sel_hi := if b.block == row.block { b.byte } else { row_src_end };
+                        if sel_hi > first && sel_lo < row_src_end {
+                            lo := src_to_disp(row, sel_lo.max(first) - first);
+                            hi := src_to_disp(row, sel_hi.min(row_src_end) - first);
+                            if Some(v) := &row.visual {
+                                for c in &v.clusters {
+                                    if c.start >= hi || c.end <= lo { continue; }
+                                    sx := (c.x / w.scale).round().i64();
+                                    send := ((c.x + c.advance) / w.scale).round().i64().min(width);
+                                    if send > sx { w.fill(ui_geometry::Rect { x: left + sx, y: y - 16, w: send - sx, h: 22 }, 0x432b38); }
+                                }
+                            } else {
+                                sx := edge(&row.line, lo, w.scale);
+                                send := edge(&row.line, hi, w.scale).min(width);
                                 if send > sx { w.fill(ui_geometry::Rect { x: left + sx, y: y - 16, w: send - sx, h: 22 }, 0x432b38); }
                             }
-                        } else {
-                            sx := edge(&row.line, lo, w.scale);
-                            send := edge(&row.line, hi, w.scale).min(width);
-                            if send > sx { w.fill(ui_geometry::Rect { x: left + sx, y: y - 16, w: send - sx, h: 22 }, 0x432b38); }
                         }
                     }
                 }
@@ -3718,6 +4349,8 @@ impl Reader {
                 w.label(left + ((width - cw) / 2).max(12), y, width - 24, &row.text, if row.tint != 0 { row.tint } else { 0x8c8288 }, 12.5, 400.0);
             } else if row.md_hr {
                 w.fill_alpha(ui_geometry::Rect { x: left, y: row_top + 7, w: width, h: 1 }, 0xffffff, 0.08 * fade);
+            } else if row.md_table {
+                Reader::draw_table_row(w, left, row_top, row, fade, false, &mut self.link_rects, &mut self.link_urls, has_ptr, ptr_x.i64(), ptr_y.i64());
             } else if row.code {
                 if row.inspector_body {
                     w.code(left + 16, y, (width - 32).max(40), &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
