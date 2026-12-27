@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.30.8)
 
+- Fixed mobile and desktop `borg-ui` app crash/exit when clicking a thread in the Sessions list (`ui_sessions.grl`, `borg_ui.grl`):
+  - `Browser::resume` and `focus_subagent` no longer return fatal errors when `borg_client_sync_state` returns `NOT_FOUND` for a newly-loaded/cached thread, when `borg_client_unsubscribe` returns `NOT_FOUND` after a reconnect/offline detach, when the target thread is already subscribed (`state != DETACHED`), or when `self.client == 0` while offline.
+  - `borg_ui.grl` now handles a failed thread open gracefully with a toast instead of exiting the main event loop.
 - Replaced the Settings `Left sidebar` toggle with a dedicated top-left Liquid Glass sidebar button right next to the `<` back button whenever the desktop window is wide enough (`>= 760 px`), paired with a matching macOS/T3 Code panel icon on both the expand button and the sidebar's collapse button (`borg_ui.grl`, `ui_sidebar.grl`, `ui_settings.grl`).
 - Fixed Android ANR (“Borg isn’t responding”) and out-of-bounds crash when syncing long chats or tapping **Jump to bottom** in `borg-ui`:
   - Fixed an infinite loop in `ui_reading::clip_ellipsis` (when multi-byte UTF-8 punctuation such as `—`, `·`, `…`, or emoji straddled the narrow phone truncation boundary, `lo = cut` made zero progress) and out-of-bounds `b[b.len()]` indexing across all five UTF-8 truncation helpers (`ui_window::ellipsis`, `ui_reading::clip_ellipsis`, `ui_team::clip_str`, `ui_bg::clip_ellipsis`, `ui_composer::truncate_cwd`, plus fixing a trailing continuation-byte bug in `truncate_cwd`) via a shared bounds-safe `ui_window::utf8_floor` helper.

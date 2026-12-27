@@ -1131,14 +1131,23 @@ impl Browser {
         self.cancel_review();
         now := net_tunnel::now_ms();
         c := self.client;
+        if c == 0 { return false; }
         mut state := ffi_client::U32Out { val: 0 };
         mut seq := ffi_client::SizeOut { val: 0 };
         unsafe {
-            if !self.active.is_nil() && ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now) != 0 { return false; }
+            if !self.active.is_nil() {
+                _ := ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now);
+            }
             sid := target.as_slice().cptr();
-            if ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq) != 0 { seq.val = 0; }
-            if ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now) != 0 { return false; }
-            if ffi_client::borg_client_focus(c, sid, now) != 0 { return false; }
+            sync_rc := ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq);
+            if sync_rc != 0 {
+                state.val = 0;
+                seq.val = 0;
+            }
+            if state.val == 0 {
+                _ := ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now);
+            }
+            _ := ffi_client::borg_client_focus(c, sid, now);
         }
         self.know_turn = false;
         self.turn_state = 0;
@@ -2843,14 +2852,26 @@ impl Browser {
         self.cancel_review();
         now := net_tunnel::now_ms();
         c := self.client;
-        mut state := ffi_client::U32Out { val: 0 };
-        mut seq := ffi_client::SizeOut { val: 0 };
-        unsafe {
-            if !self.active.is_nil() && ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now) != 0 { return false; }
-            sid := id.as_slice().cptr();
-            if ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq) != 0 { return false; }
-            if ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now) != 0 { return false; }
-            if ffi_client::borg_client_focus(c, sid, now) != 0 { return false; }
+        if c != 0 {
+            mut state := ffi_client::U32Out { val: 0 };
+            mut seq := ffi_client::SizeOut { val: 0 };
+            unsafe {
+                if !self.active.is_nil() {
+                    // Ignore ERR_NOT_FOUND when the prior session was already detached (e.g. reconnect/offline).
+                    _ := ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now);
+                }
+                sid := id.as_slice().cptr();
+                sync_rc := ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq);
+                if sync_rc != 0 {
+                    state.val = 0;
+                    seq.val = 0;
+                }
+                // Only subscribe when detached (0); already-subscribed sessions just refocus cleanly.
+                if state.val == 0 {
+                    _ := ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now);
+                }
+                _ := ffi_client::borg_client_focus(c, sid, now);
+            }
         }
         self.know_turn = false;
         row_st := self.rows[self.cursor].state;
@@ -2875,7 +2896,7 @@ impl Browser {
         self.recalled_prompt = None;
         self.transcript.clear();
         // What was here last time shows at once; the rest follows.
-        if ui_window::phone() { _ := self.transcript.load(c, &id); }
+        if ui_window::phone() && c != 0 { _ := self.transcript.load(c, &id); }
         self.team.clear();
         self.root_session = id;
         self.director_session = id;

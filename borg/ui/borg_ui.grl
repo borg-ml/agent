@@ -1036,7 +1036,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             plan_pop.close();
             bg_pop.close();
             team_pop.close();
-            if !app.resume() { return false; }
+            if !app.resume() {
+                reading = false;
+                app.toast("Could not open thread");
+                app.dirty = true;
+                continue;
+            }
             reader = ui_reading::new();
             draft = drafts.len();
             for i in drafts.len() {
