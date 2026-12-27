@@ -198,11 +198,36 @@ BORG_CLIENT_API int borg_client_transport_connected(BorgClient *c, uint64_t link
 BORG_CLIENT_API int borg_client_transport_recv(BorgClient *c, uint64_t link_gen, const uint8_t *data, size_t len,
                                                uint64_t now_ms);
 typedef enum BorgTransportError {
-    BORG_TRANSPORT_IO = 0,       /* refused, reset, EOF, unreachable */
+    BORG_TRANSPORT_IO = 0,          /* refused, reset, EOF, unreachable */
     BORG_TRANSPORT_TIMEOUT = 1,
-    BORG_TRANSPORT_AUTH = 2      /* relay/TLS refused our credentials -> AUTH_BLOCKED */
+    BORG_TRANSPORT_AUTH = 2,        /* host/TLS refused our credentials -> AUTH_BLOCKED */
+    BORG_TRANSPORT_RELAY_AUTH = 3   /* relay HTTP 401/403 -> route-local retryable failure */
 } BorgTransportError;
 BORG_CLIENT_API int borg_client_transport_failed(BorgClient *c, uint64_t link_gen, uint32_t error, uint64_t now_ms);
+
+/* Opt-in recovery policy bits (default 0 preserves legacy C ABI behavior). */
+#define BORG_POLICY_CONFIRMED_RESUME    1u  /* on_welcome requests snapshot fence + obeys page cap */
+#define BORG_POLICY_AUTH_REVOKE_BLOCKS  2u  /* fatal UNAUTHORIZED (no cmd_id) -> AUTH_BLOCKED */
+#define BORG_POLICY_SOFT_NET_CHANGE     4u  /* coalesce dial restarts, RTT-aware probes, flap cooldown */
+#define BORG_POLICY_ALL                 7u
+
+typedef enum BorgWakeKind {
+    BORG_WAKE_BRIEF_RESUME = 0,
+    BORG_WAKE_LONG_RESUME = 1,
+    BORG_WAKE_NET_CHANGE = 2,
+    BORG_WAKE_MANUAL_RETRY = 3
+} BorgWakeKind;
+
+BORG_CLIENT_API int borg_client_set_recovery_policy(BorgClient *c, uint32_t flags);
+BORG_CLIENT_API int borg_client_set_preferred_route(BorgClient *c, uint32_t route);
+BORG_CLIENT_API int borg_client_notify_wake(BorgClient *c, uint32_t wake_kind, uint64_t bg_ms, uint64_t now_ms);
+/* Generation-checked fresh DPoP token for a hedged relay candidate without mutating c->route. */
+BORG_CLIENT_API int borg_client_mint_relay_token(BorgClient *c, uint64_t link_gen, char *out, size_t cap,
+                                                 size_t *out_len);
+/* Atomically commits the actual winning route of a raced transport before starting Noise handshake. */
+BORG_CLIENT_API int borg_client_transport_connected_on(BorgClient *c, uint64_t link_gen, uint32_t actual_route,
+                                                       uint64_t now_ms);
+BORG_CLIENT_API uint32_t borg_client_relay_auth_failures(const BorgClient *c);
 
 /* Emits at most one wire unit (handshake record or one sealed frame, highest
  * priority lane first). OK with *out_len set, IDLE if nothing is sendable,
@@ -409,6 +434,10 @@ typedef struct BorgCachedBlock {
  * borg_client_cached_blocks call). */
 BORG_CLIENT_API int borg_client_cached_blocks(BorgClient *c, const uint8_t *session_id, const BorgCachedBlock **out,
                                               size_t *count, uint64_t *last_applied_seq);
+/* Bounded tail read of at most max_blocks newest cached blocks (0 = all), also reporting total cached count. */
+BORG_CLIENT_API int borg_client_cached_blocks_window(BorgClient *c, const uint8_t *session_id, size_t max_blocks,
+                                                     const BorgCachedBlock **out, size_t *count,
+                                                     size_t *total_count, uint64_t *last_applied_seq);
 
 #ifdef __cplusplus
 }

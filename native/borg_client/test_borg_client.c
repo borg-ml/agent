@@ -2279,6 +2279,231 @@ static void test_focus_session(const Keys *k) {
     printf("ok  FocusSession: queued before Welcome, sent live, replayed on reconnect, NULL clears, never persisted\n");
 }
 
+
+static void test_remote_reliability_v03010(const Keys *k) {
+    /* 1. RelayAuth (HTTP 401/403 on relay) is route-local & retryable, NEVER AUTH_BLOCKED */
+    {
+        BorgClientConfig cfg = base_cfg(k, ":memory:");
+        BorgClient *c = client_new(&cfg);
+        OK(borg_client_set_recovery_policy(c, BORG_POLICY_ALL));
+        OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+        OK(borg_client_set_route(c, BORG_ROUTE_THIN_RELAY, 1));
+        OK(borg_client_set_preferred_route(c, BORG_ROUTE_THIN_RELAY));
+        uint64_t now = 10000;
+        OK(borg_client_start(c, now));
+        /* Cold start honors preferred route (THIN_RELAY) */
+        CHECK(borg_client_link_state(c) == BORG_LINK_DIALING && borg_client_route(c) == BORG_ROUTE_THIN_RELAY);
+        /* Relay HTTP 401 -> RelayAuth fails over to DIRECT_LAN (never AUTH_BLOCKED!) */
+        OK(borg_client_transport_failed(c, borg_client_link_gen(c), BORG_TRANSPORT_RELAY_AUTH, now));
+        CHECK(borg_client_link_state(c) == BORG_LINK_DIALING && borg_client_route(c) == BORG_ROUTE_DIRECT_LAN);
+        CHECK(borg_client_relay_auth_failures(c) == 1);
+        /* Even if all routes fail, RelayAuth stays in BACKOFF, not AUTH_BLOCKED */
+        OK(borg_client_transport_failed(c, borg_client_link_gen(c), BORG_TRANSPORT_IO, now));
+        CHECK(borg_client_link_state(c) == BORG_LINK_BACKOFF);
+        borg_client_free(c);
+    }
+
+    /* 2. Opt-in AUTH_REVOKE_BLOCKS: authenticated fatal UNAUTHORIZED -> AUTH_BLOCKED, MANUAL_RETRY recovers */
+    {
+        BorgClientConfig cfg = base_cfg(k, ":memory:");
+        BorgClient *c = client_new(&cfg);
+        OK(borg_client_set_recovery_policy(c, BORG_POLICY_ALL));
+        OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+        Srv s; srv_init(&s, k);
+        Pipe p;
+        uint64_t now = 20000;
+        go_online(c, &s, &p, now, false);
+        BorgBuilder b; borg_builder_init(&b, NULL, 0);
+        BorgProtocolErrorBuilder pe = borg_protocol_error_init_root(&b);
+        borg_protocol_error_set_code(pe, BORG_ERROR_CODE_UNAUTHORIZED);
+        borg_protocol_error_set_fatal(pe, true);
+        borg_protocol_error_set_message(pe, "device revoked", 14);
+        Buf msg = {0};
+        finish(&b, BORG_KIND_PROTOCOL_ERROR, &msg);
+        srv_send(&s, BORG_KIND_PROTOCOL_ERROR, &msg);
+        CHECK_RC(deliver(c, &s, now + 10), BORG_CLIENT_ERR_PROTOCOL);
+        CHECK(borg_client_link_state(c) == BORG_LINK_AUTH_BLOCKED);
+        /* Passive net-change stays AUTH_BLOCKED; explicit MANUAL_RETRY transitions cleanly to DIALING */
+        OK(borg_client_notify_wake(c, BORG_WAKE_NET_CHANGE, 0, now + 20));
+        CHECK(borg_client_link_state(c) == BORG_LINK_AUTH_BLOCKED);
+        OK(borg_client_notify_wake(c, BORG_WAKE_MANUAL_RETRY, 0, now + 30));
+        CHECK(borg_client_link_state(c) == BORG_LINK_DIALING);
+        buf_free(&msg); pipe_close(&p); srv_free(&s); borg_client_free(c);
+    }
+
+    /* 3. Partial-success route trap: crypto ONLINE fails before Welcome -> advances to next untried route */
+    {
+        BorgClientConfig cfg = base_cfg(k, ":memory:");
+        BorgClient *c = client_new(&cfg);
+        OK(borg_client_set_recovery_policy(c, BORG_POLICY_ALL));
+        OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+        OK(borg_client_set_route(c, BORG_ROUTE_THIN_RELAY, 1));
+        Srv s; srv_init(&s, k);
+        s.auto_welcome = false; /* completes Noise -> ONLINE, never sends Welcome */
+        Pipe p;
+        uint64_t now = 30000;
+        OK(borg_client_start(c, now));
+        CHECK(borg_client_route(c) == BORG_ROUTE_DIRECT_LAN);
+        pipe_open(&p);
+        OK(borg_client_transport_connected(c, borg_client_link_gen(c), now));
+        pump(c, &s, &p, now + 10);
+        CHECK(borg_client_link_state(c) == BORG_LINK_ONLINE && !borg_client_ready(c));
+        /* Pre-Welcome drop legally enters BACKOFF with retry_at == now and preserves tried mask */
+        OK(borg_client_transport_failed(c, borg_client_link_gen(c), BORG_TRANSPORT_IO, now + 20));
+        CHECK(borg_client_link_state(c) == BORG_LINK_BACKOFF && borg_client_retry_at_ms(c) == now + 20);
+        OK(borg_client_tick(c, now + 20));
+        CHECK(borg_client_link_state(c) == BORG_LINK_DIALING && borg_client_route(c) == BORG_ROUTE_THIN_RELAY);
+        pipe_close(&p); srv_free(&s); borg_client_free(c);
+    }
+
+    /* 4. Hedged relay token minting + transport_connected_on winning-route commit + soft net-change no-starve */
+    {
+        BorgClientConfig cfg = base_cfg(k, ":memory:");
+        BorgClient *c = client_new(&cfg);
+        OK(borg_client_set_recovery_policy(c, BORG_POLICY_ALL));
+        OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+        OK(borg_client_set_route(c, BORG_ROUTE_TAILSCALE, 1));
+        OK(borg_client_set_route(c, BORG_ROUTE_THIN_RELAY, 1));
+        uint64_t now = 40000;
+        OK(borg_client_start(c, now));
+        uint64_t gen = borg_client_link_gen(c);
+        CHECK(borg_client_route(c) == BORG_ROUTE_DIRECT_LAN);
+        /* 100 noisy network-change events during DIALING must NOT abort/reset link_gen */
+        for (int i = 0; i < 100; i++) {
+            OK(borg_client_notify_network_change(c, now + (uint64_t)i * 10));
+        }
+        CHECK(borg_client_link_gen(c) == gen && borg_client_link_state(c) == BORG_LINK_DIALING);
+        /* Mint hedged relay DPoP token without mutating c->route */
+        char tok[BORG_DPOP_MAX_TOKEN_LEN + 1];
+        size_t tlen = 0;
+        OK(borg_client_mint_relay_token(c, gen, tok, sizeof(tok), &tlen));
+        CHECK(tlen > 0 && borg_client_route(c) == BORG_ROUTE_DIRECT_LAN);
+        /* Hedged relay wins the transport race and atomically commits THIN_RELAY */
+        OK(borg_client_transport_connected_on(c, gen, BORG_ROUTE_THIN_RELAY, now + 1000));
+        CHECK(borg_client_route(c) == BORG_ROUTE_THIN_RELAY && borg_client_link_state(c) == BORG_LINK_HANDSHAKING);
+        borg_client_free(c);
+    }
+
+    /* 5. Fresh probe nonce correlation: pre-wake buffered SessionSummary does NOT satisfy wake probe */
+    {
+        BorgClientConfig cfg = base_cfg(k, ":memory:");
+        BorgClient *c = client_new(&cfg);
+        OK(borg_client_set_recovery_policy(c, BORG_POLICY_ALL));
+        OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+        Srv s; srv_init(&s, k);
+        Pipe p;
+        uint64_t now = 50000;
+        go_online(c, &s, &p, now, false);
+        /* Queue a wake probe (LONG_RESUME -> 3000 ms window) */
+        OK(borg_client_notify_wake(c, BORG_WAKE_LONG_RESUME, 15000, now + 100));
+        /* Feed a pre-sleep buffered SessionSummary (NOT the matching Pong!) */
+        BorgBuilder b; borg_builder_init(&b, NULL, 0);
+        BorgSessionSummaryBuilder ss = borg_session_summary_init_root(&b);
+        borg_session_summary_set_session_id(ss, s.sid, 16);
+        borg_session_summary_set_title(ss, "stale", 5);
+        Buf sm = {0};
+        finish(&b, BORG_KIND_SESSION_SUMMARY, &sm);
+        srv_send(&s, BORG_KIND_SESSION_SUMMARY, &sm);
+        OK(deliver(c, &s, now + 500));
+        /* Probe deadline MUST still expire at now + 100 + 3000 because no matching Pong arrived */
+        OK(borg_client_tick(c, now + 3100));
+        CHECK(borg_client_link_state(c) == BORG_LINK_BACKOFF);
+        buf_free(&sm); pipe_close(&p); srv_free(&s); borg_client_free(c);
+    }
+
+    /* 6. Snapshot no-progress watchdog (12 s) -> escalates to fresh-page from_seq=0; older_wait timeout preserves LIVE */
+    {
+        BorgClientConfig cfg = base_cfg(k, ":memory:");
+        BorgClient *c = client_new(&cfg);
+        OK(borg_client_set_recovery_policy(c, BORG_POLICY_ALL));
+        OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+        Srv s; srv_init(&s, k);
+        Pipe p;
+        uint64_t now = 60000;
+        go_online(c, &s, &p, now, false);
+        srv_put(&s, 1, "one");
+        srv_put(&s, 2, "two");
+        OK(borg_client_subscribe(c, s.sid, 1, 0, now));
+        pump(c, &s, &p, now + 10);
+        uint32_t st = 0; uint64_t seq = 0;
+        OK(borg_client_sync_state(c, s.sid, &st, &seq));
+        CHECK(st == BORG_SYNC_LIVE && seq == 2);
+        /* Request snapshot from seq=2, suppress server reply (while link stays healthy) */
+        s.auto_snapshot = false;
+        OK(borg_client_request_snapshot(c, s.sid, 2, now + 100));
+        pump(c, &s, &p, now + 110);
+        OK(borg_client_sync_state(c, s.sid, &st, &seq));
+        CHECK(st == BORG_SYNC_SNAPSHOT_SYNC);
+        /* Keep link alive with Ping/Pong at +5.5 s and +11 s while snapshot makes zero progress for 12 s */
+        OK(borg_client_tick(c, now + 5600));
+        pump(c, &s, &p, now + 5650);
+        OK(borg_client_tick(c, now + 11100));
+        pump(c, &s, &p, now + 11150);
+        CHECK(borg_client_link_state(c) == BORG_LINK_ONLINE);
+        OK(borg_client_sync_state(c, s.sid, &st, &seq));
+        CHECK(st == BORG_SYNC_SNAPSHOT_SYNC);
+        /* At +12 s of zero snapshot progress, watchdog escalates to fresh-page from_seq == 0 */
+        s.auto_snapshot = true;
+        OK(borg_client_tick(c, now + 100 + 12000));
+        pump(c, &s, &p, now + 100 + 12050);
+        /* Watchdog escalated to fresh-page from_seq == 0 and recovered to LIVE! */
+        CHECK(s.last_want && s.last_from == 0);
+        OK(borg_client_sync_state(c, s.sid, &st, &seq));
+        CHECK(st == BORG_SYNC_LIVE && seq == 2);
+        /* Bounded window read returns newest 1 block while reporting total_count == 2 */
+        const BorgCachedBlock *blks = NULL;
+        size_t cnt = 0, total = 0; uint64_t lseq = 0;
+        OK(borg_client_cached_blocks_window(c, s.sid, 1, &blks, &cnt, &total, &lseq));
+        CHECK(cnt == 1 && total == 2 && blks[0].block_id == 2 && lseq == 2);
+        /* Outbound-idle keepalive: continuous inbound summaries for >30s still trigger client Ping */
+        uint64_t t_idle = now + 100 + 12050;
+        for (int step = 1; step <= 6; step++) {
+            t_idle += 5500;
+            BorgBuilder b2; borg_builder_init(&b2, NULL, 0);
+            BorgSessionSummaryBuilder ss2 = borg_session_summary_init_root(&b2);
+            borg_session_summary_set_session_id(ss2, s.sid, 16);
+            borg_session_summary_set_title(ss2, "alive", 5);
+            Buf sm2 = {0};
+            finish(&b2, BORG_KIND_SESSION_SUMMARY, &sm2);
+            srv_send(&s, BORG_KIND_SESSION_SUMMARY, &sm2);
+            OK(deliver(c, &s, t_idle));
+            buf_free(&sm2);
+            OK(borg_client_tick(c, t_idle));
+        }
+        static uint8_t u[BORG_CLIENT_MAX_UNIT];
+        size_t ulen = 0;
+        OK(borg_client_poll_transmit(c, t_idle, u, sizeof(u), &ulen));
+        CHECK(u[1] == BORG_LANE_L0_CONTROL && u[2] == BORG_KIND_PING);
+        pipe_close(&p); srv_free(&s); borg_client_free(c);
+    }
+
+    /* 7. Wall-clock suspend jump detection arms wake probe automatically */
+    {
+        BorgClientConfig cfg = base_cfg(k, ":memory:");
+        BorgClient *c = client_new(&cfg);
+        OK(borg_client_set_recovery_policy(c, BORG_POLICY_ALL));
+        OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+        Srv s; srv_init(&s, k);
+        Pipe p;
+        uint64_t now = 100000;
+        go_online(c, &s, &p, now, false);
+        borg_client_set_wall_ms(c, 1700000000000ULL);
+        /* Simulate 60 s OS sleep where CLOCK_MONOTONIC advanced 0 ms while wall clock jumped +60 s */
+        borg_client_set_wall_ms(c, 1700000060000ULL);
+        /* Probe should have queued a Ping and expire in 3000 ms if unanswered */
+        static uint8_t u[BORG_CLIENT_MAX_UNIT];
+        size_t ulen = 0;
+        OK(borg_client_poll_transmit(c, now, u, sizeof(u), &ulen));
+        CHECK(u[2] == BORG_KIND_PING);
+        OK(borg_client_tick(c, now + 3000));
+        CHECK(borg_client_link_state(c) == BORG_LINK_BACKOFF);
+        pipe_close(&p); srv_free(&s); borg_client_free(c);
+    }
+
+    printf("ok  v0.30.10 remote reliability: RelayAuth failover, opt-in revocation, pre-Welcome route advance, "
+           "hedged token/route commit, soft net-change, nonce probe, snapshot watchdog, window read, outbound keepalive, suspend jump\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     Keys k;
@@ -2297,6 +2522,7 @@ int main(void) {
     test_shared_db_concurrency_and_outbox(&k);
     test_disk_full_fallback(&k);
     test_focus_session(&k);
+    test_remote_reliability_v03010(&k);
     for (size_t i = 0; i < EVS_MAX; i++) buf_free(&g_ev.capnp[i]);
     keys_free(&k);
     printf("all borg_client tests passed\n");

@@ -57,6 +57,16 @@ const BORG_SYNC_NEEDS_RESYNC: u32 = 3;
 
 const BORG_TRANSPORT_TIMEOUT: u32 = 1;
 const BORG_TRANSPORT_AUTH: u32 = 2;
+const BORG_TRANSPORT_RELAY_AUTH: u32 = 3;
+
+const BORG_POLICY_CONFIRMED_RESUME: u32 = 1;
+const BORG_POLICY_AUTH_REVOKE_BLOCKS: u32 = 2;
+const BORG_POLICY_SOFT_NET_CHANGE: u32 = 4;
+
+const BORG_WAKE_BRIEF_RESUME: u32 = 0;
+const BORG_WAKE_LONG_RESUME: u32 = 1;
+const BORG_WAKE_NET_CHANGE: u32 = 2;
+const BORG_WAKE_MANUAL_RETRY: u32 = 3;
 
 const BORG_EV_LINK_STATE: u32 = 1;
 const BORG_EV_DIAL: u32 = 2;
@@ -87,6 +97,15 @@ const PING_IDLE_MS: u32 = 5000;
 const HEARTBEAT_MIN_MS: u32 = 1000;
 const LIVENESS_MIN_MS: u64 = 12000;
 const PROBE_MS: u64 = 2500;
+const MOBILE_PROBE_MIN_MS: u64 = 4000;
+const MOBILE_PROBE_MAX_MS: u64 = 8000;
+const LONG_RESUME_PROBE_MS: u64 = 3000;
+const STABLE_SESSION_MS: u64 = 10000;
+const ROUTE_FLAP_COOLDOWN_MS: u64 = 15000;
+const SNAP_NO_PROGRESS_MS: u64 = 12000;
+const SNAP_HARD_CAP_MS: u64 = 60000;
+const OLDER_WAIT_TIMEOUT_MS: u64 = 12000;
+const OUTBOUND_IDLE_PING_MS: u64 = 30000;
 const DPOP_REFRESH_EARLY_MS: u64 = 60000;
 const ZSTD_MIN_LEN: u64 = 512;
 const CREDIT_WINDOW_MAX: u32 = 67108864;
@@ -240,8 +259,11 @@ struct Session {
     snap_base: u64,
     snap: []SnapBlock,
     snap_bytes: u64,
+    snap_started_ms: u64,
+    snap_progress_ms: u64,
     // The page before the cached blocks: asked for, arriving, and known not to exist.
     older_wait: bool,
+    older_wait_since_ms: u64,
     snap_older: bool,
     snap_older_seq: u64,
     older_done: bool
@@ -316,8 +338,10 @@ struct Client {
     deadline: u64,
     retry_at: u64,
     last_rx: u64,
+    last_tx: u64,
     ping_sent: u64,
     ping_nonce: u64,
+    probe_nonce: u64,
     probe_deadline: u64,
     srtt: u64,
     epoch_started: u64,
@@ -328,14 +352,23 @@ struct Client {
     pt: []u8,
     scratch: []u8,
     token: []u8,
+    hedged_token: []u8,
     token_exp: u64,
     token_refresh_at: u64,
     wall_now: u64,
+    wall_online_wall: u64,
+    wall_online_mono: u64,
     has_wall_clock: bool,
+    policy: u32,
+    welcomed_at: u64,
+    preserve_tried: bool,
+    route_cooldown_until: [5]u64,
+    relay_auth_failures: u32,
 
     // application session
     welcomed: bool,
     peer_fatal: bool,
+    peer_revoked: bool,
     heartbeat: u32,
     window: u32,
     daemon_epoch: u64,
@@ -992,7 +1025,10 @@ fn sess_add_idx(c: &mut Client, id: &[u8]) -> u64 {
         snap_base: 0,
         snap: []SnapBlock(),
         snap_bytes: 0,
+        snap_started_ms: 0,
+        snap_progress_ms: 0,
         older_wait: false,
+        older_wait_since_ms: 0,
         snap_older: false,
         snap_older_seq: 0,
         older_done: false
@@ -1012,6 +1048,11 @@ fn snap_reset(s: &mut Session) {
 fn sync_set(c: &mut Client, sidx: u64, to: u32, status: i32) -> i32 {
     snap_reset(&mut c.sess[sidx]);
     c.sess[sidx].older_wait = false;
+    c.sess[sidx].older_wait_since_ms = 0;
+    if to != BORG_SYNC_SNAPSHOT_SYNC {
+        c.sess[sidx].snap_started_ms = 0;
+        c.sess[sidx].snap_progress_ms = 0;
+    }
     cur := c.sess[sidx].state;
     if cur == to {
         return BORG_CLIENT_OK;
@@ -1083,19 +1124,26 @@ fn push_built(c: &mut Client, b: &mut borg_proto::Builder, kind: u8) -> i32 {
     lane_push(c, kind, b.bytes(), true)
 }
 
-fn queue_ping(c: &mut Client) {
+fn queue_ping_with_nonce(c: &mut Client) -> u64 {
     c.ping_nonce += 1;
+    nonce := c.ping_nonce;
     mut b := borg_proto::Builder::new();
     match borg_proto::PingBuilder::init_root(&mut b) {
         Ok(p) => {
-            p.set_nonce(&mut b, c.ping_nonce).ignore();
+            p.set_nonce(&mut b, nonce).ignore();
             p.set_sent_at_ms(&mut b, c.now).ignore();
             if push_built(c, &mut b, borg_proto::Kind::Ping.u8()) == BORG_CLIENT_OK {
                 c.ping_sent = c.now;
+                return nonce;
             }
         },
         Err(_) => {}
     }
+    0
+}
+
+fn queue_ping(c: &mut Client) {
+    _ := queue_ping_with_nonce(c);
 }
 
 fn queue_hello(c: &mut Client) -> i32 {
@@ -1144,7 +1192,12 @@ fn send_subscribe(c: &mut Client, sidx: u64, want_snapshot: bool, from_seq: u64)
         return rc;
     }
     target := if want_snapshot { BORG_SYNC_SNAPSHOT_SYNC } else { BORG_SYNC_LIVE };
-    sync_set(c, sidx, target, 0)
+    s_rc := sync_set(c, sidx, target, 0);
+    if (s_rc == BORG_CLIENT_OK) && want_snapshot {
+        c.sess[sidx].snap_started_ms = c.now;
+        c.sess[sidx].snap_progress_ms = c.now;
+    }
+    s_rc
 }
 
 fn send_focus(c: &mut Client) -> i32 {
@@ -1311,9 +1364,18 @@ fn teardown(c: &mut Client) {
         e := ev_new(c, BORG_EV_CLOSE_TRANSPORT);
         ev_push(c, e, "".bytes());
     }
+    if c.welcomed && ((c.policy & BORG_POLICY_SOFT_NET_CHANGE) != 0) && (c.route < BORG_ROUTE_COUNT) {
+        if c.now.saturating_sub(c.welcomed_at) < STABLE_SESSION_MS {
+            c.route_cooldown_until[c.route.u64()] = c.now + ROUTE_FLAP_COOLDOWN_MS;
+        }
+    }
     c.gen_live = false;
     c.welcomed = false;
+    c.welcomed_at = 0;
+    c.wall_online_wall = 0;
+    c.wall_online_mono = 0;
     c.peer_fatal = false;
+    c.peer_revoked = false;
     if c.hs != 0 {
         unsafe { ffi_crypto::borg_handshake_free(c.hs); }
         c.hs = 0;
@@ -1325,6 +1387,7 @@ fn teardown(c: &mut Client) {
     c.pending = []u8();
     c.rx = []u8();
     c.probe_deadline = 0;
+    c.probe_nonce = 0;
     c.ping_sent = 0;
     c.frame_credit = 0;
     for i in 4 {
@@ -1335,12 +1398,18 @@ fn teardown(c: &mut Client) {
         c.rx_frames[i] = 0;
     }
     for i in c.sess.len() {
+        c.sess[i].resync_retry_ms = 0;
+        c.sess[i].snap_started_ms = 0;
+        c.sess[i].snap_progress_ms = 0;
+        c.sess[i].older_wait_since_ms = 0;
         if c.sess[i].state != BORG_SYNC_DETACHED {
             _ := sync_set(c, i, BORG_SYNC_DETACHED, 0);
         }
     }
     wipe_vec(&mut c.token);
     c.token = []u8();
+    wipe_vec(&mut c.hedged_token);
+    c.hedged_token = []u8();
 }
 
 fn backoff_delay(c: &mut Client) -> u64 {
@@ -1357,14 +1426,35 @@ fn backoff_delay(c: &mut Client) -> u64 {
     (d / 2) + (r % (d / 2 + 1))
 }
 
+fn has_untried_route(c: &Client) -> bool {
+    mut r: u32 = 0;
+    while r < BORG_ROUTE_COUNT {
+        bit: u8 = (1 << r.u64()).wrap_u8();
+        if ((c.routes & bit) != 0) && ((c.tried & bit) == 0) {
+            return true;
+        }
+        r += 1;
+    }
+    false
+}
+
 fn enter_backoff_mode(c: &mut Client, cause: i32, immediate_if_first: bool) -> i32 {
-    immediate := immediate_if_first && (c.link == BORG_LINK_ONLINE) && c.welcomed && (c.attempt == 0);
+    // Pre-Welcome failure while ONLINE (TLS/crypto succeeded but host never sent Welcome):
+    // legally transition ONLINE -> BACKOFF with 0 ms delay while preserving `c.tried` so remaining
+    // untried routes get tried in the same round instead of retrying the broken route forever.
+    pre_welcome_continue := (c.link == BORG_LINK_ONLINE) && !c.welcomed && has_untried_route(c);
+    immediate := pre_welcome_continue || (immediate_if_first && (c.link == BORG_LINK_ONLINE) && c.welcomed && (c.attempt == 0));
     teardown(c);
     c.retry_at = if immediate { c.now } else { c.now + backoff_delay(c) };
-    if c.attempt < 64 {
-        c.attempt += 1;
+    if pre_welcome_continue {
+        c.preserve_tried = true;
+    } else {
+        c.preserve_tried = false;
+        if c.attempt < 64 {
+            c.attempt += 1;
+        }
+        c.tried = 0;
     }
-    c.tried = 0;
     if c.link == BORG_LINK_BACKOFF {
         return BORG_CLIENT_OK;
     }
@@ -1410,22 +1500,39 @@ fn mint_token(c: &mut Client) -> i32 {
 }
 
 fn dial(c: &mut Client, cause: i32) -> i32 {
+    c.preserve_tried = false;
     mut r: u32 = BORG_ROUTE_COUNT;
-    // Try the last working route first on reconnects (when not fresh and not after a network change).
+    // Try the last working route first if not currently in flap cooldown.
     if c.last_good_route < BORG_ROUTE_COUNT {
         lbit: u8 = (1 << c.last_good_route.u64()).wrap_u8();
-        if ((c.routes & lbit) != 0) && ((c.tried & lbit) == 0) {
+        cooling := c.route_cooldown_until[c.last_good_route.u64()] > c.now;
+        if ((c.routes & lbit) != 0) && ((c.tried & lbit) == 0) && !cooling {
             r = c.last_good_route;
         }
     }
+    // First pass: prefer untried enabled routes that are not in flap cooldown.
     if r == BORG_ROUTE_COUNT {
-        r = 0;
-        while r < BORG_ROUTE_COUNT {
-            bit: u8 = (1 << r.u64()).wrap_u8();
-            if ((c.routes & bit) != 0) && ((c.tried & bit) == 0) {
+        mut cand: u32 = 0;
+        while cand < BORG_ROUTE_COUNT {
+            bit: u8 = (1 << cand.u64()).wrap_u8();
+            cooling := c.route_cooldown_until[cand.u64()] > c.now;
+            if ((c.routes & bit) != 0) && ((c.tried & bit) == 0) && !cooling {
+                r = cand;
                 break;
             }
-            r += 1;
+            cand += 1;
+        }
+    }
+    // Second pass: if all remaining untried routes are cooling down, still allow trying them.
+    if r == BORG_ROUTE_COUNT {
+        mut cand: u32 = 0;
+        while cand < BORG_ROUTE_COUNT {
+            bit: u8 = (1 << cand.u64()).wrap_u8();
+            if ((c.routes & bit) != 0) && ((c.tried & bit) == 0) {
+                r = cand;
+                break;
+            }
+            cand += 1;
         }
     }
     if r == BORG_ROUTE_COUNT {
@@ -1465,8 +1572,10 @@ fn link_fail(c: &mut Client, cause: i32) -> i32 {
 }
 
 fn on_online(c: &mut Client) -> i32 {
-    c.tried = 0;
+    // Keep c.tried until Welcome confirms this route actually speaks Borg; otherwise a
+    // partial-success route (TLS+Noise OK, Welcome hangs/drops) would monopolize reconnects.
     c.last_rx = c.now;
+    c.last_tx = c.now;
     c.epoch_started = c.now;
     c.srtt = 0;
     c.heartbeat = PING_IDLE_MS;
@@ -1519,7 +1628,9 @@ fn resync(c: &mut Client, sidx: u64, reason: i32, capnp: &[u8]) -> i32 {
     }
     rsid := c.sess[sidx].id;
     _ := flush_pending_session(c, &rsid);
-    lseq := c.sess[sidx].last_seq;
+    // Escalate after any failed incremental snapshot to a bounded fresh-page replacement
+    // (from_seq = 0) while preserving the existing local cache until the replacement commits.
+    lseq := if c.sess[sidx].snap_failures >= 1 { 0 } else { c.sess[sidx].last_seq };
     send_subscribe(c, sidx, true, lseq)
 }
 
@@ -1564,6 +1675,11 @@ fn on_snapshot_begin<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
     c.sess[sidx].snap_base = r.base_seq();
     c.sess[sidx].snap_older = r.older();
     c.sess[sidx].snap_older_seq = r.older_seq();
+    if !r.older() {
+        c.sess[sidx].snap_progress_ms = c.now;
+    } else {
+        c.sess[sidx].older_wait_since_ms = c.now;
+    }
     BORG_CLIENT_OK
 }
 
@@ -1589,6 +1705,11 @@ fn on_snapshot_chunk<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
     });
     c.sess[sidx].snap_next += 1;
     c.sess[sidx].snap_bytes += blen;
+    if !c.sess[sidx].snap_older {
+        c.sess[sidx].snap_progress_ms = c.now;
+    } else {
+        c.sess[sidx].older_wait_since_ms = c.now;
+    }
     if c.sess[sidx].snap_bytes > c.snap_max.u64() {
         return snapshot_failed(c, sidx);
     }
@@ -1598,6 +1719,7 @@ fn on_snapshot_chunk<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
 // Adds the page before the cached blocks. A block that is cached already is the newer version.
 fn on_older_end(c: &mut Client, sidx: u64) -> i32 {
     c.sess[sidx].older_wait = false;
+    c.sess[sidx].older_wait_since_ms = 0;
     sid := c.sess[sidx].id;
     if c.sess[sidx].snap_next != c.sess[sidx].snap_count {
         snap_reset(&mut c.sess[sidx]);
@@ -2217,8 +2339,19 @@ fn on_welcome<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i3
         c.resume_token.append(tok);
     }
     c.welcomed = true;
+    c.welcomed_at = c.now;
+    c.tried = 0;
+    c.preserve_tried = false;
+    c.relay_auth_failures = 0;
     c.last_good_route = c.route;
-    c.attempt = 0;
+    // Under SOFT_NET_CHANGE, a route currently in flap cooldown does not reset backoff
+    // until it stays online for STABLE_SESSION_MS (verified in borg_client_tick).
+    route_cooling := ((c.policy & BORG_POLICY_SOFT_NET_CHANGE) != 0)
+        && (c.route < BORG_ROUTE_COUNT)
+        && (c.route_cooldown_until[c.route.u64()] > c.now);
+    if !route_cooling {
+        c.attempt = 0;
+    }
     mut e := ev_new(c, BORG_EV_WELCOME);
     e.heartbeat_ms = c.heartbeat;
     e.initial_credit = c.window;
@@ -2226,12 +2359,21 @@ fn on_welcome<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i3
     e.kind = borg_proto::Kind::Welcome.u8().u32();
     ev_push(c, e, capnp);
     mut rc := outbox_refill(c);
+    confirmed_resume := (c.policy & BORG_POLICY_CONFIRMED_RESUME) != 0;
     mut i: u64 = 0;
     while (rc == BORG_CLIENT_OK) && (i < c.sess.len()) {
         c.sess[i].snap_failures = 0;
+        c.sess[i].resync_retry_ms = 0;
         if c.sess[i].subscribed {
             lseq := c.sess[i].last_seq;
-            rc = send_subscribe(c, i, lseq == 0, lseq);
+            if confirmed_resume {
+                sid := c.sess[i].id;
+                oversized := (c.page_blocks != 0) && (blocks_cached(c, &sid) > c.page_blocks.u64() * 4);
+                req_from := if oversized { 0 } else { lseq };
+                rc = send_subscribe(c, i, true, req_from);
+            } else {
+                rc = send_subscribe(c, i, lseq == 0, lseq);
+            }
         }
         i += 1;
     }
@@ -2289,6 +2431,13 @@ fn on_event<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8
         }
         if r.fatal() {
             c.peer_fatal = true;
+            if ((c.policy & BORG_POLICY_AUTH_REVOKE_BLOCKS) != 0)
+                && c.welcomed
+                && !r.has_client_cmd_id()
+                && (r.code().u16() == borg_proto::ERROR_CODE_UNAUTHORIZED)
+            {
+                c.peer_revoked = true;
+            }
         }
     }
     ev_push(c, e, capnp);
@@ -2301,6 +2450,10 @@ fn on_pong<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
     if (r.nonce() == c.ping_nonce) && (t <= c.now) {
         rtt := c.now - t;
         c.srtt = if c.srtt != 0 { (7 * c.srtt + rtt) / 8 } else { rtt };
+    }
+    if (c.probe_deadline != 0) && (c.probe_nonce != 0) && (r.nonce() == c.probe_nonce) {
+        c.probe_deadline = 0;
+        c.probe_nonce = 0;
     }
     BORG_CLIENT_OK
 }
@@ -2554,7 +2707,8 @@ fn rx_process(c: &mut Client) -> i32 {
                 return rc;
             }
             c.last_rx = c.now;
-            c.probe_deadline = 0;
+            // Do not clear c.probe_deadline on arbitrary inbound frames (which can be pre-sleep
+            // buffered traffic): only a matching post-wake Pong in on_pong() satisfies a wake probe.
             mut body := []u8();
             body.append(c.pt[0..plen.val]);
             rc = handle_frame(c, hdr.lane, hdr.kind, hdr.flags, body[..]);
@@ -2562,7 +2716,11 @@ fn rx_process(c: &mut Client) -> i32 {
                 if (rc == BORG_CLIENT_ERR_PROTOCOL) && !c.peer_fatal {
                     local_violation(c, rc, hdr.kind, hdr.lane);
                 }
-                _ := link_fail(c, rc);
+                if c.peer_revoked {
+                    _ := auth_block(c, BORG_CLIENT_ERR_AUTH);
+                } else {
+                    _ := link_fail(c, rc);
+                }
                 return rc;
             }
         } else {
@@ -3180,8 +3338,10 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         deadline: 0,
         retry_at: 0,
         last_rx: 0,
+        last_tx: 0,
         ping_sent: 0,
         ping_nonce: 0,
+        probe_nonce: 0,
         probe_deadline: 0,
         srtt: 0,
         epoch_started: 0,
@@ -3192,12 +3352,21 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         pt,
         scratch,
         token: []u8(),
+        hedged_token: []u8(),
         token_exp: 0,
         token_refresh_at: 0,
         wall_now: 0,
+        wall_online_wall: 0,
+        wall_online_mono: 0,
         has_wall_clock: false,
+        policy: 0,
+        welcomed_at: 0,
+        preserve_tried: false,
+        route_cooldown_until: [0; 5],
+        relay_auth_failures: 0,
         welcomed: false,
         peer_fatal: false,
+        peer_revoked: false,
         heartbeat: PING_IDLE_MS,
         window: 0,
         daemon_epoch: 0,
@@ -3423,25 +3592,197 @@ pub extern "C" as "borg_client_stop" fn borg_client_stop(c_addr: u64, now_ms: u6
     link_set(c, BORG_LINK_DISCONNECTED, 0)
 }
 
-pub extern "C" as "borg_client_notify_network_change" fn borg_client_notify_network_change(c_addr: u64, now_ms: u64) -> i32 {
+fn arm_wake_probe(c: &mut Client, now_ms: u64, window_ms: u64) {
+    if c.probe_deadline != 0 {
+        // Never extend an already-running probe deadline; a stricter wake may only tighten it.
+        if now_ms + window_ms < c.probe_deadline {
+            c.probe_deadline = now_ms + window_ms;
+        }
+        return;
+    }
+    nonce := queue_ping_with_nonce(c);
+    if nonce != 0 {
+        c.probe_nonce = nonce;
+        c.probe_deadline = now_ms + window_ms;
+    }
+}
+
+pub extern "C" as "borg_client_set_recovery_policy" fn borg_client_set_recovery_policy(c_addr: u64, flags: u32) -> i32 {
     if c_addr == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
+    c.policy = flags;
+    BORG_CLIENT_OK
+}
+
+pub extern "C" as "borg_client_set_preferred_route" fn borg_client_set_preferred_route(c_addr: u64, route: u32) -> i32 {
+    if (c_addr == 0) || ((route >= BORG_ROUTE_COUNT) && (route != BORG_ROUTE_NONE)) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.last_good_route = route;
+    BORG_CLIENT_OK
+}
+
+pub extern "C" as "borg_client_notify_wake" fn borg_client_notify_wake(c_addr: u64, wake_kind: u32, bg_ms: u64, now_ms: u64) -> i32 {
+    if (c_addr == 0) || (wake_kind > BORG_WAKE_MANUAL_RETRY) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
     c.now = now_ms;
-    if (c.link == BORG_LINK_BACKOFF) || (c.link == BORG_LINK_DIALING) || (c.link == BORG_LINK_HANDSHAKING) {
-        c.attempt = 0;
+    soft := (c.policy & BORG_POLICY_SOFT_NET_CHANGE) != 0;
+    if c.link == BORG_LINK_AUTH_BLOCKED {
+        if wake_kind == BORG_WAKE_MANUAL_RETRY {
+            teardown(c);
+            _ := link_set(c, BORG_LINK_DISCONNECTED, 0);
+            c.attempt = 0;
+            c.tried = 0;
+            for i in 5 { c.route_cooldown_until[i] = 0; }
+            return dial(c, 0);
+        }
+        return BORG_CLIENT_OK;
+    }
+    if c.link == BORG_LINK_BACKOFF {
+        if (wake_kind == BORG_WAKE_NET_CHANGE) || (wake_kind == BORG_WAKE_MANUAL_RETRY) {
+            c.attempt = 0;
+            for i in 5 { c.route_cooldown_until[i] = 0; }
+        }
         c.tried = 0;
-        // Network changed (e.g. LTE -> Wi-Fi): re-evaluate best route priority from scratch.
-        c.last_good_route = BORG_ROUTE_NONE;
+        if (wake_kind == BORG_WAKE_NET_CHANGE) && !soft {
+            c.last_good_route = BORG_ROUTE_NONE;
+        }
         return dial(c, 0);
     }
+    if (c.link == BORG_LINK_DIALING) || (c.link == BORG_LINK_HANDSHAKING) {
+        // Manual retry always restarts cleanly; under SOFT_NET_CHANGE, network/resume signals
+        // do NOT abort an active progressing dial (prevents 5G roaming starvation livelock).
+        if (wake_kind == BORG_WAKE_MANUAL_RETRY) || ((wake_kind == BORG_WAKE_NET_CHANGE) && !soft) {
+            c.attempt = 0;
+            c.tried = 0;
+            for i in 5 { c.route_cooldown_until[i] = 0; }
+            if wake_kind == BORG_WAKE_NET_CHANGE {
+                c.last_good_route = BORG_ROUTE_NONE;
+            }
+            return dial(c, 0);
+        }
+        return BORG_CLIENT_OK;
+    }
     if c.link == BORG_LINK_ONLINE {
-        queue_ping(c);
-        c.probe_deadline = now_ms + PROBE_MS;
+        win := if wake_kind == BORG_WAKE_MANUAL_RETRY {
+            PROBE_MS
+        } else if (wake_kind == BORG_WAKE_LONG_RESUME) || (bg_ms >= 10000) {
+            LONG_RESUME_PROBE_MS
+        } else if soft {
+            rtt_w := c.srtt * 4;
+            if rtt_w < MOBILE_PROBE_MIN_MS {
+                MOBILE_PROBE_MIN_MS
+            } else if rtt_w > MOBILE_PROBE_MAX_MS {
+                MOBILE_PROBE_MAX_MS
+            } else {
+                rtt_w
+            }
+        } else {
+            PROBE_MS
+        };
+        arm_wake_probe(c, now_ms, win);
     }
     BORG_CLIENT_OK
+}
+
+pub extern "C" as "borg_client_notify_network_change" fn borg_client_notify_network_change(c_addr: u64, now_ms: u64) -> i32 {
+    borg_client_notify_wake(c_addr, BORG_WAKE_NET_CHANGE, 0, now_ms)
+}
+
+pub extern "C" as "borg_client_mint_relay_token" fn borg_client_mint_relay_token(c_addr: u64, link_gen: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
+    if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (cap != 0)) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    rc := check_gen(c, link_gen);
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    if !c.has_relay_host {
+        return BORG_CLIENT_ERR_NOT_FOUND;
+    }
+    iat := if c.has_wall_clock { c.wall_now } else { c.now };
+    ttl := c.dpop_ttl.u64();
+    exp := iat + ttl;
+    mut buf := []u8();
+    for _ in ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN + 1 {
+        buf.push(0);
+    }
+    mut n_out := ffi_crypto::SizeOut { val: 0 };
+    drc := unsafe {
+        ffi_crypto::borg_dpop_sign(
+            c.self_id,
+            c.relay_host.cptr(),
+            iat,
+            exp,
+            CMutPtr::null(),
+            &mut buf[..],
+            &mut n_out
+        )
+    };
+    if drc != ffi_crypto::BORG_CRYPTO_OK {
+        wipe_vec(&mut buf);
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    tlen := n_out.val;
+    c_write_u64(out_len_addr, tlen);
+    if cap <= tlen {
+        wipe_vec(&mut buf);
+        return BORG_CLIENT_ERR_BUFFER;
+    }
+    wipe_vec(&mut c.hedged_token);
+    c.hedged_token = []u8();
+    c.hedged_token.append(buf[0..tlen]);
+    mut tmp := buf[0..tlen].to_vec();
+    tmp.push(0);
+    c_write_bytes(out_addr, tmp[..]);
+    wipe_vec(&mut buf);
+    wipe_vec(&mut tmp);
+    BORG_CLIENT_OK
+}
+
+pub extern "C" as "borg_client_transport_connected_on" fn borg_client_transport_connected_on(c_addr: u64, link_gen: u64, actual_route: u32, now_ms: u64) -> i32 {
+    if (c_addr == 0) || (actual_route >= BORG_ROUTE_COUNT) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    rc := check_gen(c, link_gen);
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    if c.link != BORG_LINK_DIALING {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    c.route = actual_route;
+    c.tried = c.tried | (1 << actual_route.u64()).wrap_u8();
+    if actual_route == BORG_ROUTE_THIN_RELAY {
+        if c.hedged_token.len() > 0 {
+            wipe_vec(&mut c.token);
+            c.token = c.hedged_token.clone();
+            wipe_vec(&mut c.hedged_token);
+            c.hedged_token = []u8();
+        }
+        ttl := c.dpop_ttl.u64();
+        lead := if ttl > DPOP_REFRESH_EARLY_MS { ttl - DPOP_REFRESH_EARLY_MS } else { 0 };
+        c.token_refresh_at = now_ms + lead;
+    }
+    borg_client_transport_connected(c_addr, link_gen, now_ms)
+}
+
+pub extern "C" as "borg_client_relay_auth_failures" fn borg_client_relay_auth_failures(c_addr: u64) -> u32 {
+    if c_addr == 0 { return 0; }
+    anchor: u64 = 0;
+    client_ref(&anchor, c_addr).relay_auth_failures
 }
 
 pub extern "C" as "borg_client_transport_connected" fn borg_client_transport_connected(c_addr: u64, link_gen: u64, now_ms: u64) -> i32 {
@@ -3513,7 +3854,7 @@ pub extern "C" as "borg_client_transport_recv" fn borg_client_transport_recv(c_a
 }
 
 pub extern "C" as "borg_client_transport_failed" fn borg_client_transport_failed(c_addr: u64, link_gen: u64, error: u32, now_ms: u64) -> i32 {
-    if (c_addr == 0) || (error > BORG_TRANSPORT_AUTH) {
+    if (c_addr == 0) || (error > BORG_TRANSPORT_RELAY_AUTH) {
         return BORG_CLIENT_ERR_ARG;
     }
     anchor: u64 = 0;
@@ -3528,6 +3869,13 @@ pub extern "C" as "borg_client_transport_failed" fn borg_client_transport_failed
     c.now = now_ms;
     if error == BORG_TRANSPORT_AUTH {
         return auth_block(c, BORG_CLIENT_ERR_AUTH);
+    }
+    if error == BORG_TRANSPORT_RELAY_AUTH {
+        c.relay_auth_failures += 1;
+        if c.link == BORG_LINK_ONLINE {
+            return enter_backoff_mode(c, BORG_CLIENT_ERR_AUTH, false);
+        }
+        return dial(c, BORG_CLIENT_ERR_AUTH);
     }
     cause := if error == BORG_TRANSPORT_TIMEOUT { BORG_CLIENT_ERR_LIMIT } else { BORG_CLIENT_ERR_PROTOCOL };
     if c.link == BORG_LINK_ONLINE {
@@ -3593,6 +3941,7 @@ pub extern "C" as "borg_client_poll_transmit" fn borg_client_poll_transmit(c_add
         }
         c_write_bytes(out_addr, sealed[0..n_out.val]);
         c_write_u64(out_len_addr, n_out.val);
+        c.last_tx = now_ms;
         c.stats.frames_tx[lane] += 1;
         c.lanes[lane].bytes -= mlen;
         c.lanes[lane].items[idx].data = []u8();
@@ -3646,19 +3995,42 @@ pub extern "C" as "borg_client_tick" fn borg_client_tick(c_addr: u64, now_ms: u6
         _ := flush_pending_all(c);
     }
     if c.link == BORG_LINK_ONLINE {
-        // Retry sessions whose resync previously failed, once their backoff expires.
         if c.welcomed {
+            // Once a route has remained welcomed for STABLE_SESSION_MS, clear its flap cooldown & backoff.
+            if (c.welcomed_at != 0) && (now_ms.saturating_sub(c.welcomed_at) >= STABLE_SESSION_MS) {
+                if c.route < BORG_ROUTE_COUNT {
+                    c.route_cooldown_until[c.route.u64()] = 0;
+                }
+                c.attempt = 0;
+            }
+            // Retry sessions whose resync previously failed, enforce snapshot no-progress/hard watchdogs,
+            // and expire stalled older-page requests without disturbing the LIVE thread.
             for i in c.sess.len() {
                 if (c.sess[i].state == BORG_SYNC_NEEDS_RESYNC) && c.sess[i].subscribed && (c.sess[i].resync_retry_ms != 0) && (now_ms >= c.sess[i].resync_retry_ms) {
                     c.sess[i].resync_retry_ms = 0;
-                    retry_seq := c.sess[i].last_seq;
-                    _ := send_subscribe(c, i, true, retry_seq);
+                    retry_seq := if c.sess[i].snap_failures >= 1 { 0 } else { c.sess[i].last_seq };
+                    if send_subscribe(c, i, true, retry_seq) != BORG_CLIENT_OK {
+                        c.sess[i].resync_retry_ms = now_ms + 2000;
+                    }
+                } else if (c.sess[i].state == BORG_SYNC_SNAPSHOT_SYNC) && c.sess[i].subscribed && (c.sess[i].snap_progress_ms != 0) {
+                    no_prog := now_ms.saturating_sub(c.sess[i].snap_progress_ms) >= SNAP_NO_PROGRESS_MS;
+                    hard_cap := (c.sess[i].snap_started_ms != 0) && (now_ms.saturating_sub(c.sess[i].snap_started_ms) >= SNAP_HARD_CAP_MS);
+                    if no_prog || hard_cap {
+                        _ := snapshot_failed(c, i);
+                    }
+                }
+                if c.sess[i].older_wait && (c.sess[i].older_wait_since_ms != 0) && (now_ms.saturating_sub(c.sess[i].older_wait_since_ms) >= OLDER_WAIT_TIMEOUT_MS) {
+                    c.sess[i].older_wait = false;
+                    c.sess[i].older_wait_since_ms = 0;
+                    if c.sess[i].snap_older {
+                        snap_reset(&mut c.sess[i]);
+                    }
                 }
             }
         }
         // Crypto completion alone does not open the outbox. Bound the entire startup
         // through Welcome, even if non-fatal protocol notices keep last_rx fresh.
-        // When a wake/network probe is active, give the probe its 2.5 s window even if
+        // When a wake/network probe is active, give the probe its window even if
         // the device slept longer than liveness_ms.
         liveness_dead := if c.probe_deadline != 0 {
             now_ms >= c.probe_deadline
@@ -3668,7 +4040,9 @@ pub extern "C" as "borg_client_tick" fn borg_client_tick(c_addr: u64, now_ms: u6
         if (!c.welcomed && (now_ms >= c.deadline)) || liveness_dead {
             return enter_backoff_mode(c, BORG_CLIENT_ERR_LIMIT, liveness_dead);
         }
-        if (now_ms.saturating_sub(c.last_rx) >= c.heartbeat.u64()) && (now_ms.saturating_sub(c.ping_sent) >= c.heartbeat.u64()) {
+        rx_idle := now_ms.saturating_sub(c.last_rx) >= c.heartbeat.u64();
+        tx_idle := c.welcomed && (now_ms.saturating_sub(c.last_tx) >= OUTBOUND_IDLE_PING_MS);
+        if (rx_idle || tx_idle) && (now_ms.saturating_sub(c.ping_sent) >= c.heartbeat.u64()) {
             queue_ping(c);
         }
         if now_ms.saturating_sub(c.epoch_started) >= c.rekey_interval.u64() {
@@ -3691,6 +4065,23 @@ pub extern "C" as "borg_client_set_wall_ms" fn borg_client_set_wall_ms(c_addr: u
     if c_addr == 0 { return; }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
+    // Portable system-suspend detection: CLOCK_MONOTONIC freezes across OS sleep while wall clock
+    // advances. Under SOFT_NET_CHANGE, a >= 10 s wall-vs-monotonic jump while ONLINE arms a probe.
+    if (c.link == BORG_LINK_ONLINE) && c.welcomed {
+        if (c.wall_online_wall != 0) && ((c.policy & BORG_POLICY_SOFT_NET_CHANGE) != 0) {
+            wall_dt := wall_ms.saturating_sub(c.wall_online_wall);
+            mono_dt := c.now.saturating_sub(c.wall_online_mono);
+            if wall_dt >= mono_dt + 10000 {
+                cur_now := c.now;
+                arm_wake_probe(c, cur_now, LONG_RESUME_PROBE_MS);
+            }
+        }
+        c.wall_online_wall = wall_ms;
+        c.wall_online_mono = c.now;
+    } else {
+        c.wall_online_wall = 0;
+        c.wall_online_mono = 0;
+    }
     c.wall_now = wall_ms;
     c.has_wall_clock = true;
 }
@@ -3718,6 +4109,13 @@ pub extern "C" as "borg_client_next_deadline_ms" fn borg_client_next_deadline_ms
             idle = pnext;
         }
         t = min_u64(t, idle);
+        if c.welcomed {
+            mut out_idle := c.last_tx.wrap_add(OUTBOUND_IDLE_PING_MS);
+            if pnext > out_idle {
+                out_idle = pnext;
+            }
+            t = min_u64(t, out_idle);
+        }
         if c.probe_deadline != 0 {
             t = min_u64(t, c.probe_deadline);
         }
@@ -3728,6 +4126,15 @@ pub extern "C" as "borg_client_next_deadline_ms" fn borg_client_next_deadline_ms
         for i in c.sess.len() {
             if (c.sess[i].state == BORG_SYNC_NEEDS_RESYNC) && (c.sess[i].resync_retry_ms != 0) {
                 t = min_u64(t, c.sess[i].resync_retry_ms);
+            }
+            if (c.sess[i].state == BORG_SYNC_SNAPSHOT_SYNC) && (c.sess[i].snap_progress_ms != 0) {
+                t = min_u64(t, c.sess[i].snap_progress_ms.wrap_add(SNAP_NO_PROGRESS_MS));
+                if c.sess[i].snap_started_ms != 0 {
+                    t = min_u64(t, c.sess[i].snap_started_ms.wrap_add(SNAP_HARD_CAP_MS));
+                }
+            }
+            if c.sess[i].older_wait && (c.sess[i].older_wait_since_ms != 0) {
+                t = min_u64(t, c.sess[i].older_wait_since_ms.wrap_add(OLDER_WAIT_TIMEOUT_MS));
             }
         }
         return t;
@@ -4328,7 +4735,10 @@ pub extern "C" as "borg_client_load_older" fn borg_client_load_older(c_addr: u64
     r.set_max_blocks(&mut b, c.page_blocks).ignore();
     r.set_before_seq(&mut b, before).ignore();
     rc := push_built(c, &mut b, borg_proto::Kind::SubscribeSession.u8());
-    if rc == BORG_CLIENT_OK { c.sess[sidx].older_wait = true; }
+    if rc == BORG_CLIENT_OK {
+        c.sess[sidx].older_wait = true;
+        c.sess[sidx].older_wait_since_ms = now_ms;
+    }
     rc
 }
 
@@ -4473,25 +4883,25 @@ pub extern "C" as "borg_client_cached_sessions" fn borg_client_cached_sessions(c
     BORG_CLIENT_OK
 }
 
-pub extern "C" as "borg_client_cached_blocks" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_addr: u64, count_addr: u64, last_seq_addr: u64) -> i32 {
-    if (c_addr == 0) || (session_id == 0) || (out_addr == 0) || (count_addr == 0) {
-        return BORG_CLIENT_ERR_ARG;
-    }
-    anchor: u64 = 0;
-    mut c := client_mut(&anchor, c_addr);
+fn cached_blocks_impl(c: &mut Client, session_id: u64, explicit_limit: u64, has_explicit_limit: bool, out_addr: u64, count_addr: u64, total_count_addr: u64, last_seq_addr: u64) -> i32 {
     c.view_blocks_raw = []u8();
     c.view_blocks_data = []u8();
     c_write_u64(out_addr, 0);
     c_write_u64(count_addr, 0);
+    if total_count_addr != 0 {
+        c_write_u64(total_count_addr, 0);
+    }
 
     sid_v := c_read_bytes(session_id, 16);
     sid := id16_from_slice(sid_v[..]);
     _ := flush_pending_session(c, &sid);
-    // When paged sync is active and the session is not yet LIVE (e.g., instant preview on
-    // mobile while a fresh snapshot is in flight or offline), only load the newest tail blocks
-    // via a reverse PK scan instead of materializing thousands of accumulated blocks on the UI thread.
+    if total_count_addr != 0 {
+        c_write_u64(total_count_addr, blocks_cached(c, &sid));
+    }
     mut tail_limit: u64 = 0;
-    if c.page_blocks != 0 {
+    if has_explicit_limit {
+        tail_limit = explicit_limit;
+    } else if c.page_blocks != 0 {
         is_live := match sess_find_idx(c, sid_v[..]) {
             Some(sidx) => c.sess[sidx].state == BORG_SYNC_LIVE,
             None => false
@@ -4607,4 +5017,22 @@ pub extern "C" as "borg_client_cached_blocks" fn borg_client_cached_blocks(c_add
         c_write_u64(last_seq_addr, lseq);
     }
     BORG_CLIENT_OK
+}
+
+pub extern "C" as "borg_client_cached_blocks" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_addr: u64, count_addr: u64, last_seq_addr: u64) -> i32 {
+    if (c_addr == 0) || (session_id == 0) || (out_addr == 0) || (count_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    cached_blocks_impl(c, session_id, 0, false, out_addr, count_addr, 0, last_seq_addr)
+}
+
+pub extern "C" as "borg_client_cached_blocks_window" fn borg_client_cached_blocks_window(c_addr: u64, session_id: u64, max_blocks: u64, out_addr: u64, count_addr: u64, total_count_addr: u64, last_seq_addr: u64) -> i32 {
+    if (c_addr == 0) || (session_id == 0) || (out_addr == 0) || (count_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    cached_blocks_impl(c, session_id, max_blocks, true, out_addr, count_addr, total_count_addr, last_seq_addr)
 }

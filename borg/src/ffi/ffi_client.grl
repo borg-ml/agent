@@ -73,7 +73,20 @@ pub enum BorgSyncState: u32 {
 pub enum BorgTransportError: u32 {
     Io = 0,
     Timeout = 1,
-    Auth = 2
+    Auth = 2,
+    RelayAuth = 3
+}
+
+pub const BORG_POLICY_CONFIRMED_RESUME: u32 = 1;
+pub const BORG_POLICY_AUTH_REVOKE_BLOCKS: u32 = 2;
+pub const BORG_POLICY_SOFT_NET_CHANGE: u32 = 4;
+pub const BORG_POLICY_ALL: u32 = 7;
+
+pub enum BorgWakeKind: u32 {
+    BriefResume = 0,
+    LongResume = 1,
+    NetChange = 2,
+    ManualRetry = 3
 }
 
 pub enum BorgEventType: u32 {
@@ -253,6 +266,27 @@ pub extern "C" lib "borg_client" fn borg_client_transport_failed(
     error: u32,
     now_ms: u64
 ) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_set_recovery_policy(c: u64, flags: u32) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_set_preferred_route(c: u64, route: u32) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_notify_wake(
+    c: u64,
+    wake_kind: u32,
+    bg_ms: u64,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_mint_relay_token(
+    c: u64,
+    link_gen: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_transport_connected_on(
+    c: u64,
+    link_gen: u64,
+    actual_route: u32,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_relay_auth_failures(c: u64) -> u32;
 pub extern "C" lib "borg_client" fn borg_client_poll_transmit(
     c: u64,
     now_ms: u64,
@@ -437,6 +471,15 @@ pub extern "C" lib "borg_client" fn borg_client_cached_blocks(
     session_id: CPtr,
     out: &mut CPtr,
     count: &mut SizeOut,
+    last_applied_seq: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_cached_blocks_window(
+    c: u64,
+    session_id: CPtr,
+    max_blocks: u64,
+    out: &mut CPtr,
+    count: &mut SizeOut,
+    total_count: &mut SizeOut,
     last_applied_seq: &mut SizeOut
 ) -> i32;
 
