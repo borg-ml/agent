@@ -6,6 +6,7 @@ use mem;
 use strings;
 use ui_bg;
 use ui_goal;
+use ui_question;
 use ui_team;
 use fs;
 use json;
@@ -336,6 +337,7 @@ pub struct Browser {
     status_id: [16]u8 = [0; 16],
     status_due: u64 = 0,
     pub goal: ui_goal::State = ui_goal::empty(),
+    pub question: ui_question::State = ui_question::empty(),
     goal_rpc_id: [16]u8 = [0; 16],
     goal_rpc_buf: []u8 = [],
     goal_rpc_total: u64 = 0,
@@ -963,6 +965,7 @@ impl Browser {
         self.plan_steps.clear();
         self.plan_done = 0;
         self.plan_hydrated = false;
+        self.question.clear();
         self.alert_due_ms = 0;
         self.alert_turn_id = 0;
         self.pending_alert = None;
@@ -970,6 +973,35 @@ impl Browser {
         self.watches_count = 0;
         self.shells.clear();
         self.watchers.clear();
+    }
+
+    fn sync_question_from_transcript(&mut self) {
+        if Some(raw) := self.transcript.latest_question_json() {
+            if self.question.apply_notice_text(&raw) {
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn answer_question(&mut self, use_recommended: bool, cancelled: bool) -> bool {
+        if !self.question.active() { return false; }
+        if !self.online || self.link.conn.failed || self.active.is_nil() {
+            return self.fail("Not connected");
+        }
+        sid := self.active.format();
+        payload := self.question.build_answer_payload(&sid, use_recommended, cancelled);
+        if !self.invoke_control("question.answer", &payload, "question.answer") {
+            return false;
+        }
+        self.question.clear();
+        self.status_due = 0;
+        self.dirty = true;
+        if cancelled {
+            self.toast("Dismissed question");
+        } else if use_recommended {
+            self.toast("Sent recommended answer");
+        }
+        true
     }
 
     fn sync_plan_from_transcript(&mut self) {
@@ -2537,6 +2569,9 @@ impl Browser {
                 }
             }
         }
+        if Some(pq) := result.get("pending_question") {
+            if self.question.apply_json(pq) { self.dirty = true; }
+        }
         bval := match result.get("turn_billing") { Some(x) => Some(x), None => result.get("next_billing") };
         if Some(lv) := bval {
             if Some(label) := lv.as_str() {
@@ -2943,6 +2978,7 @@ impl Browser {
         self.show_waiting();
         self.transcript.reconcile_compactions(self.running && self.compacting);
         self.sync_plan_from_transcript();
+        self.sync_question_from_transcript();
         if !self.plan_hydrated { self.refresh_plan(); }
         self.goal_due = 0;
         self.hydrated_live = true;
@@ -3652,6 +3688,7 @@ impl Browser {
                             }
                         } else if n > 0 && self.transcript.language(n - 1) == "plan" {
                             self.sync_plan_from_transcript();
+        self.sync_question_from_transcript();
                         }
                     }
                 }

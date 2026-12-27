@@ -30,6 +30,7 @@ use ui_switch;
 use ui_switch::Action;
 use ui_composer;
 use ui_picker;
+use ui_question;
 use ui_settings;
 use ui_sidebar;
 use ui_review;
@@ -835,6 +836,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     w.resize();
     mut team_pop := ui_team::Popover { .. };
     mut team_eat_text := false;
+    mut question_eat_text := false;
     mut picker := ui_picker::new();
     mut goal_pop := ui_goal::new();
     mut plan_pop := ui_plan::new();
@@ -1235,6 +1237,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if sb_w > 0 {
                     sidebar.paint(w, app, sb_w, height, net_tunnel::wall_ms(), ui_switch::hint(keys.find));
                 }
+                if chat > 0 && !editing && app.question.active() && !team_pop.open() && !picker.open() && !search.open && !app.accounts.open && consent.serial == 0 {
+                    has_app := app.first_approval(&app.active).is_some();
+                    app.question.paint(w, drafts[draft].dock_rect, has_app, (height - 190).max(160));
+                }
                 if show_back_pill {
                     back_rect = if pill_t_show.len() > 0 && (in_tool || app.focused_subagent) {
                         rect(hdr_r.x + 4, 15, back_btn_w - 4, 30)
@@ -1594,8 +1600,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         if sk != 0 { shape = .Hand; hkey = 40000 + sk; }
                     } else if chat > 0 && x >= sb_w {
                         app.set_row_order_frozen(false);
+                        qk := if !editing && app.question.active() { app.question.hover_key(x, y) } else { 0 };
                         ck := drafts[draft].hover_key(app, x, y);
-                        if ck != 0 {
+                        if qk != 0 {
+                            shape = .Hand;
+                            hkey = 35000 + qk;
+                        } else if ck != 0 {
                             shape = .Hand;
                             hkey = 9000 + ck;
                         } else {
@@ -2101,6 +2111,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if e.code == 63 && e.repeat == 0 && (mods & 0xfc3) == 0 { action = Action::Team; }
                 if e.code == 41 && e.repeat == 0 && (mods & 0xfc3) == 0 {
                     if team_pop.open() { action = Action::Team; }
+                    else if app.question.active() {
+                        _ := app.answer_question(false, true);
+                        app.dirty = true;
+                        continue;
+                    }
                     else if reader.focused_tool != 0 { action = Action::Back; }
                     else if reader.target != 0 { action = Action::Back; }
                     else if app.running {
@@ -2301,7 +2316,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             sb_w := ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone());
             chat := w.width - sb_w;
-            if e.kind != 0x303 && e.kind != 0x302 { team_eat_text = false; }
+            if e.kind != 0x303 && e.kind != 0x302 { team_eat_text = false; question_eat_text = false; }
             if team_pop.pinned && e.kind == 0x300 && !drafts[draft].composing() {
                 mods := e.y.to_bits();
                 if (mods & 0xfc3) == 0 {
@@ -2326,6 +2341,62 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                 }
             }
+            if app.question.active() && !team_pop.pinned && e.kind == 0x300 && !drafts[draft].composing() && !app.pending {
+                qmods := e.y.to_bits();
+                q_nomod := (qmods & 0xfc3) == 0;
+                q_shift := (qmods & 3) != 0 && (qmods & 0xfc0) == 0;
+                q_ctrl := (qmods & 0xc0) != 0 && (qmods & 0xf03) == 0;
+                q_empty := drafts[draft].text().trim().len() == 0 && !drafts[draft].has_image();
+                if e.code == 40 && (q_shift || q_ctrl) && q_empty && app.question.all_have_recommended() {
+                    _ := app.answer_question(true, false);
+                    app.dirty = true;
+                    continue;
+                }
+                if q_empty {
+                    if e.code >= 30 && e.code <= 38 && q_nomod {
+                        opt_i := (e.code - 30).u64();
+                        if opt_i < app.question.active_option_count() {
+                            question_eat_text = true;
+                            if app.question.pick_option(opt_i) == ui_question::ACT_SUBMIT {
+                                _ := app.answer_question(false, false);
+                            }
+                            app.dirty = true;
+                            continue;
+                        }
+                    }
+                    if e.code == 40 && q_nomod {
+                        if app.question.accept_focused() == ui_question::ACT_SUBMIT {
+                            _ := app.answer_question(false, false);
+                        }
+                        app.dirty = true;
+                        continue;
+                    }
+                    if e.code == 82 && q_nomod {
+                        app.question.move_focus(-1);
+                        app.dirty = true;
+                        continue;
+                    }
+                    if e.code == 81 && q_nomod {
+                        app.question.move_focus(1);
+                        app.dirty = true;
+                        continue;
+                    }
+                    if e.code == 43 && (q_nomod || q_shift) && app.question.questions.len() > 1 {
+                        app.question.cycle_tab(if q_shift { -1 } else { 1 });
+                        app.dirty = true;
+                        continue;
+                    }
+                } else if e.code == 40 && q_nomod && !drafts[draft].has_image() {
+                    custom_reply := drafts[draft].text().to_text_lossy();
+                    act := app.question.apply_custom_text(&custom_reply);
+                    drafts[draft].clear_text();
+                    if act == ui_question::ACT_SUBMIT {
+                        _ := app.answer_question(false, false);
+                    }
+                    app.dirty = true;
+                    continue;
+                }
+            }
             if e.kind == 0x1000 {
                 if reader.target == 0 { drafts[draft].attach_many(app, &w.drop_path(e)); }
                 continue;
@@ -2333,6 +2404,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.kind == 0x303 || e.kind == 0x302 {
                 if team_eat_text {
                     team_eat_text = false;
+                    continue;
+                }
+                if question_eat_text {
+                    question_eat_text = false;
                     continue;
                 }
                 reader.clear_selection();
@@ -2584,6 +2659,28 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     app.dirty = true;
                     continue;
+                }
+
+                // 1b. Interactive quick-pick question card clicks
+                if app.question.active() && !drafts[draft].composing() {
+                    (qhk, qhi) := app.question.hit_test(cx, cy);
+                    if qhk != ui_question::HIT_NONE {
+                        if qhk == ui_question::HIT_TAB {
+                            app.question.set_tab(qhi);
+                        } else if qhk == ui_question::HIT_OPTION {
+                            if app.question.pick_option(qhi) == ui_question::ACT_SUBMIT {
+                                _ := app.answer_question(false, false);
+                            }
+                        } else if qhk == ui_question::HIT_USE_REC {
+                            _ := app.answer_question(true, false);
+                        } else if qhk == ui_question::HIT_SUBMIT {
+                            _ := app.answer_question(false, false);
+                        } else if qhk == ui_question::HIT_DISMISS {
+                            _ := app.answer_question(false, true);
+                        }
+                        app.dirty = true;
+                        continue;
+                    }
                 }
 
                 // 2. Bottom telemetry strip, inline approval bar, attach, error dismiss, and hint chips

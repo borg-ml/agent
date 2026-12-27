@@ -5,8 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.11)
 
+- Added Borg’s native `ask_user` interactive quick-pick tool across direct providers, Code Mode (`borg.ask_user`), and the `borg_agent` MCP server, with a calm Liquid Glass question card in `borg-ui` and matching docked quick-pick panel in `borg` TUI (1-click and `1`–`9` selection, auto-advancing multi-question tabs, one-click `Use recommended` / `Shift+Enter` / `r`, custom replies straight from the composer, `Esc` dismiss, chat-message fallback, and active-goal pause so durable goals never auto-answer open questions).
 - Redesigned the desktop sessions sidebar into a flat recency-first list with subtle per-row directory tags, an understated selection highlight (removing the left accent bar), hover Archive/Unarchive buttons, and a collapsible Archived section. Live activity sorts sessions by most recent action while pausing re-sorting whenever the pointer hovers the sidebar or Resume is open.
-
 - Fixed stale model names in thread headers after mid-turn model switches, `[models] fallback`, live config updates, or compaction: `borgd` now updates the active turn’s stamped attribution on route/effort/speed changes and every step launch, and `borg-ui` splits assistant headers and highlights the change when a turn switches models mid-flight.
 - Added subtle vertical divider bars between items on the composer’s top status strip (`idle | 4 inactive | goal`, `waiting | 1 subagent | goal | to-dos | watcher`) matching the footer dividers.
 - Restored inline `[Image #1]`, `[Image #2]`, `[Image #3]` tokens inside the GUI composer and sent messages (matching TUI) so both you and the AI see exact image order and references in prose, with subtle token highlights, matching numbered attachment chips, atomic Backspace/Delete/Cut removal, Ctrl+Z undo restoration, history-navigation stashing, and `StartBlobUpload` name labels.

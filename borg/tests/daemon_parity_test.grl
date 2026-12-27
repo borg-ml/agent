@@ -2163,7 +2163,7 @@ fn test_agent_mcp_bridge(t: &mut Tally, mock: &str) {
     // 1. agent_mcp.tools exposes compact Code Mode surface (`runtime_exec` + `send_user_message`).
     tr := sub(&rpc(&mut r, &mut d, 1, "agent_mcp.tools", &f"{{\"session_id\":\"{parent_key}\"}}"), b"result");
     tr_txt := json::to_text(&tr);
-    check(t, contains(tr_txt.bytes(), b"\"runtime_exec\"") && contains(tr_txt.bytes(), b"\"send_user_message\""), "agent_mcp.tools exposes runtime_exec and send_user_message");
+    check(t, contains(tr_txt.bytes(), b"\"runtime_exec\"") && contains(tr_txt.bytes(), b"\"send_user_message\"") && contains(tr_txt.bytes(), b"\"ask_user\""), "agent_mcp.tools exposes runtime_exec, send_user_message, and ask_user");
     check(t, !contains(tr_txt.bytes(), b"\"read_file\"") && !contains(tr_txt.bytes(), b"\"exec\"") && !contains(tr_txt.bytes(), b"\"spawn_agent\""), "agent_mcp.tools omits flat tools to stay within ACP budget");
 
     // 2. agent_mcp.call executes send_user_message cleanly.
@@ -2662,6 +2662,95 @@ fn test_acp_thinking_duration(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+
+fn test_ask_user_bridge_and_goal_pause(t: &mut Tally, mock: &str) {
+    root := f"/tmp/borg-parity-ask-{rt_daemon::self_pid()}";
+    rm_rf(root.bytes());
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "openai".to_string();
+    cfg.model = "gpt-5.4".to_string();
+    dr := rt_daemon::Daemon::start(cfg);
+    Ok(d_val) := dr else {
+        check(t, false, "ask_user daemon start failed");
+        rm_rf(root.bytes());
+        return;
+    };
+    mut d := d_val;
+    sraw := rt_daemon::new_uuid();
+    skey := rt_daemon::uuid_text(&sraw);
+    match d.create_session(&sraw, f"{root}/ws".bytes(), b"ask-user-test", b"openai", b"gpt-5.4") {
+        Ok(si) => { _ := si; },
+        Err(e) => {
+            check(t, false, &f"ask_user session created: {e.message}");
+            d.shutdown();
+            rm_rf(root.bytes());
+            return;
+        }
+    }
+    mut r_mcp := rpc_open(&f"{root}/run/borgd.sock");
+    mut r_ui := rpc_open(&f"{root}/run/borgd.sock");
+
+    // 1. Start ask_user via borg_agent MCP bridge (non-blocking park).
+    ask_req := f"{{\"id\":101,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"questions\":[{{\"id\":\"ord\",\"header\":\"Ordering\",\"question\":\"How should sessions be ordered?\",\"options\":[\"(Recommended) Sort by most recent\",\"Frozen\"]}},{{\"id\":\"lay\",\"header\":\"Layout\",\"question\":\"Flat or grouped?\",\"options\":[{{\"label\":\"Flat with tags\",\"recommended\":true}},{{\"label\":\"Grouped\"}}]}}]}}}}}}\n";
+    unsafe { ffi_sys::borg_tty_write_all(r_mcp.fd, ask_req.bytes()); }
+    for _ in 12 { d.step(5); }
+
+    // 2. Both question.get and settings.get expose the normalized pending_question.
+    qg := sub(&rpc(&mut r_ui, &mut d, 1, "question.get", &f"{{\"session_id\":\"{skey}\"}}"), b"result");
+    qg_txt := json::to_text(&qg);
+    check(t, contains(qg_txt.bytes(), b"\"question_id\"") && contains(qg_txt.bytes(), b"\"Sort by most recent\"") && !contains(qg_txt.bytes(), b"(Recommended)"),
+        &f"question.get returns normalized pending_question ({qg_txt})");
+    sg := sub(&rpc(&mut r_ui, &mut d, 2, "settings.get", &f"{{\"session_id\":\"{skey}\",\"compact\":true}}"), b"result");
+    sg_txt := json::to_text(&sg);
+    check(t, contains(sg_txt.bytes(), b"\"pending_question\"") && contains(sg_txt.bytes(), b"\"Flat with tags\""),
+        &f"settings.get hydrates pending_question ({sg_txt})");
+
+    // 3. Active durable goal MUST NOT auto-continue or clear a pending question.
+    _ := rpc(&mut r_ui, &mut d, 3, "goal.control", &f"{{\"session_id\":\"{skey}\",\"action\":\"set\",\"objective\":\"Finish sidebar polish\"}}");
+    for _ in 15 { d.step(5); }
+    qg2 := sub(&rpc(&mut r_ui, &mut d, 4, "question.get", &f"{{\"session_id\":\"{skey}\"}}"), b"result");
+    check(t, contains(json::to_text(&qg2).bytes(), b"\"question_id\""), "active durable goal does not auto-answer pending question");
+
+    // 4. Answering with use_recommended=true clears pending_question and delivers structured JSON to MCP caller.
+    ans := sub(&rpc(&mut r_ui, &mut d, 5, "question.answer", &f"{{\"session_id\":\"{skey}\",\"use_recommended\":true}}"), b"result");
+    check(t, rt_daemon::jget_bool(&ans, b"resolved") && contains(text_at(&ans, b"summary").bytes(), b"Sort by most recent") && contains(text_at(&ans, b"summary").bytes(), b"Flat with tags"),
+        &f"question.answer resolves both recommended choices ({json::to_text(&ans)})");
+    mcp_res := sub(&rpc_read(&mut r_mcp, &mut d, 101), b"result");
+    mcp_content := text_at(&mcp_res, b"content");
+    check(t, !rt_daemon::jget_bool(&mcp_res, b"is_error") && contains(mcp_content.bytes(), b"\"Sort by most recent\"") && contains(mcp_content.bytes(), b"\"Flat with tags\""),
+        &f"MCP bridge receives resolved structured answers ({mcp_content})");
+    qg_after := sub(&rpc(&mut r_ui, &mut d, 6, "question.get", &f"{{\"session_id\":\"{skey}\"}}"), b"result");
+    check(t, contains(json::to_text(&qg_after).bytes(), b"\"pending_question\":null"),
+        &f"pending_question cleared after answer ({json::to_text(&qg_after)})");
+
+    // 5. Chat message fallback resolves an open question cleanly with via_chat=true.
+    ask2 := f"{{\"id\":102,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Pick release timing?\",\"options\":[\"Now\",\"Later\"]}}}}}}\n";
+    unsafe { ffi_sys::borg_tty_write_all(r_mcp.fd, ask2.bytes()); }
+    for _ in 10 { d.step(5); }
+    d.submit_prompt(0, b"Wait until tomorrow morning", false);
+    mcp_res2 := sub(&rpc_read(&mut r_mcp, &mut d, 102), b"result");
+    mcp_c2 := text_at(&mcp_res2, b"content");
+    check(t, !rt_daemon::jget_bool(&mcp_res2, b"is_error") && contains(mcp_c2.bytes(), b"Wait until tomorrow morning") && contains(mcp_c2.bytes(), b"\"via_chat\":true"),
+        &f"regular chat prompt resolves parked ask_user via_chat ({mcp_c2})");
+
+    // 6. Dismissing a question resolves cleanly with cancelled=true.
+    ask3 := f"{{\"id\":103,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Cancel test?\",\"options\":[\"Yes\",\"No\"]}}}}}}\n";
+    unsafe { ffi_sys::borg_tty_write_all(r_mcp.fd, ask3.bytes()); }
+    for _ in 10 { d.step(5); }
+    can := sub(&rpc(&mut r_ui, &mut d, 7, "question.answer", &f"{{\"session_id\":\"{skey}\",\"cancelled\":true}}"), b"result");
+    check(t, rt_daemon::jget_bool(&can, b"cancelled"), "question.answer cancelled=true acknowledged");
+    mcp_res3 := sub(&rpc_read(&mut r_mcp, &mut d, 103), b"result");
+    mcp_c3 := text_at(&mcp_res3, b"content");
+    check(t, !rt_daemon::jget_bool(&mcp_res3, b"is_error") && contains(mcp_c3.bytes(), b"\"cancelled\":true"),
+        &f"MCP bridge receives cancelled=true cleanly ({mcp_c3})");
+
+    rpc_close(&r_mcp);
+    rpc_close(&r_ui);
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -2684,6 +2773,7 @@ fn main() -> u64 {
     test_login_choice(&mut t);
     test_multi_account_switching_and_quota(&mut t);
     test_agent_mcp_bridge(&mut t, &mock);
+    test_ask_user_bridge_and_goal_pause(&mut t, &mock);
     test_sota_compaction_reasoning_diff_and_warming(&mut t, &mock);
     test_background_compaction(&mut t, &mock);
     test_usage_limit_auto_resume(&mut t, &mock);

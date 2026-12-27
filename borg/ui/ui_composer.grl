@@ -604,8 +604,13 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if ui_window::phone() {
         // No keys to name.
     } else if app.running {
-        keys.push("Esc".to_string()); labels.push("Interrupt".to_string()); ids.push(HINT_STOP);
-        keys.push("Enter".to_string()); labels.push(if app.cfg.steer_active { "Send now".to_string() } else { "Queue".to_string() }); ids.push(HINT_NONE);
+        if app.question.active() {
+            keys.push("Esc".to_string()); labels.push("Dismiss".to_string()); ids.push(HINT_NONE);
+            keys.push("Enter".to_string()); labels.push("Pick".to_string()); ids.push(HINT_NONE);
+        } else {
+            keys.push("Esc".to_string()); labels.push("Interrupt".to_string()); ids.push(HINT_STOP);
+            keys.push("Enter".to_string()); labels.push(if app.cfg.steer_active { "Send now".to_string() } else { "Queue".to_string() }); ids.push(HINT_NONE);
+        }
     } else {
         keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
     }
@@ -778,6 +783,7 @@ pub struct Composer {
     history_stash_next_image: u32 = 1,
     history_loaded: bool = false,
     pub hits: StripHits = StripHits { .. },
+    pub dock_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub team_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
 }
 
@@ -1377,6 +1383,12 @@ impl Composer {
             bot = bot.min(self.top - 40 - rows_n * 32);
         }
         if !code && app.first_approval(&app.active).is_some() { bot = bot.min(self.top - 94); }
+        if !code && app.question.active() {
+            dock_w := (span - 48).max(240);
+            qh := app.question.desired_height(dock_w);
+            extra_y: i64 = if app.first_approval(&app.active).is_some() { 94 } else { 52 };
+            bot = bot.min(self.top - extra_y - qh - 10);
+        }
         bot
     }
 
@@ -1414,6 +1426,7 @@ impl Composer {
         ly := dock_r.y.f64() + dock_r.h.f64() * 0.5 + (py - (dock_r.y.f64() + dock_r.h.f64() * 0.5)) * 0.35;
         dock_r_px: f64 = if count == 1 { 25.0 } else { 20.0 };
         dock_n: f64 = if count == 1 { 2.0 } else { 4.0 };
+        self.dock_rect = dock_r;
         w.glass(dock_r, dock_r_px, dock_n, ui_glass::dock(), lx, ly, if hover_dock { 0.36 } else { 0.0 });
 
         // Switch to Layer 1: crisp typography, TUI-inspired clickable telemetry status strip, & controls above Liquid Glass
@@ -1522,6 +1535,7 @@ impl Composer {
         tw_max := if code { (width - 108).max(120) } else { (width - 132).max(120) };
         if display.len() == 0 {
             ph := if code { "Enter code…" }
+                else if app.question.active() { "Or type a custom reply and press Enter…" }
                 else if app.running { if app.cfg.steer_active { "Send a follow-up…" } else { "Queue next message…" } }
                 else { "Ask Borg anything…" };
             w.label(tx, self.top + 16, tw_max, ph, 0x9b9095, 15.0, 400.0);
@@ -2040,6 +2054,13 @@ impl Composer {
             if ui_geometry::contains(self.hits.image_removes[i], x, y) { return Some(i); }
         }
         None
+    }
+
+    pub fn clear_text(&mut self) {
+        self.reset_history_nav();
+        self.editor = ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
+        self.editor.history(true);
+        self.rejected = false;
     }
 
     pub fn submit_now(&mut self, app: &mut ui_sessions::Browser) {

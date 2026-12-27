@@ -1,0 +1,659 @@
+// Interactive quick-pick question card docked above the composer for Borg's `ask_user` tool.
+module ui_question;
+use json;
+use ui_geometry;
+use ui_window;
+
+pub const ACT_NONE: u8 = 0;
+pub const ACT_UPDATED: u8 = 1;
+pub const ACT_SUBMIT: u8 = 2;
+
+pub const HIT_NONE: u8 = 0;
+pub const HIT_CARD: u8 = 1;
+pub const HIT_TAB: u8 = 2;
+pub const HIT_OPTION: u8 = 3;
+pub const HIT_USE_REC: u8 = 4;
+pub const HIT_SUBMIT: u8 = 5;
+pub const HIT_DISMISS: u8 = 6;
+
+pub struct OptionItem {
+    pub label: string = "",
+    pub description: string = "",
+    pub recommended: bool = false
+}
+
+pub struct QuestionItem {
+    pub id: string = "",
+    pub header: string = "",
+    pub question: string = "",
+    pub multi_select: bool = false,
+    pub allow_other: bool = true,
+    pub options: []OptionItem = [],
+    pub selected: []u64 = [],
+    pub custom_text: string = "",
+    pub focused: u64 = 0
+}
+
+pub struct HitMap {
+    pub card: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub tabs: []ui_geometry::Rect = [],
+    pub options: []ui_geometry::Rect = [],
+    pub use_rec: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub submit: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub dismiss: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+pub struct State {
+    pub question_id: string = "",
+    pub detached: bool = false,
+    pub questions: []QuestionItem = [],
+    pub active_idx: u64 = 0,
+    pub hits: HitMap = HitMap { .. }
+}
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+fn jstr_of(v: &json::Value, key: &str) -> string {
+    if Some(f) := v.get(key) {
+        if Some(s) := f.as_str() { return s.to_string(); }
+    }
+    "".to_string()
+}
+
+fn jbool_of(v: &json::Value, key: &str, fallback: bool) -> bool {
+    if Some(f) := v.get(key) {
+        if Some(b) := f.as_bool() { return b; }
+    }
+    fallback
+}
+
+fn strip_rec_prefix(raw: &str) -> (bool, string) {
+    t := raw.bytes().trim();
+    low := t.to_lower();
+    if low.starts_with(b"(recommended)") || low.starts_with(b"[recommended]") {
+        rest := t[13..].trim();
+        if rest.len() > 0 { return (true, rest.to_text_lossy()); }
+        return (true, t.to_text_lossy());
+    }
+    (false, t.to_text_lossy())
+}
+
+fn wrap_two_lines(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, weight: f64) -> (string, string) {
+    full_w := w.label_width(text, size, weight) ?? 0;
+    if full_w <= max_w || max_w <= 60 {
+        return (ui_window::ellipsis(w, text, max_w, size, weight), "".to_string());
+    }
+    b := text.bytes();
+    mut split: u64 = 0;
+    mut i: u64 = 0;
+    while i < b.len() {
+        if b[i] == b' ' {
+            cand := b[0..i].to_text_lossy();
+            cw := w.label_width(&cand, size, weight) ?? 0;
+            if cw <= max_w {
+                split = i;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if split == 0 {
+        return (ui_window::ellipsis(w, text, max_w, size, weight), "".to_string());
+    }
+    l1 := b[0..split].trim().to_text_lossy();
+    rest := b[split..].trim().to_text_lossy();
+    l2 := ui_window::ellipsis(w, &rest, max_w, size, weight);
+    (l1, l2)
+}
+
+pub fn empty() -> State {
+    State { .. }
+}
+
+impl QuestionItem {
+    pub fn has_answer(&self) -> bool {
+        self.selected.len() > 0 || self.custom_text.bytes().trim().len() > 0
+    }
+
+    pub fn recommended_index(&self) -> u64? {
+        for i in self.options.len() {
+            if self.options[i].recommended { return Some(i); }
+        }
+        None
+    }
+
+    pub fn is_selected(&self, idx: u64) -> bool {
+        for k in self.selected.len() {
+            if self.selected[k] == idx { return true; }
+        }
+        false
+    }
+}
+
+impl State {
+    pub fn clear(&mut self) {
+        self.question_id = "".to_string();
+        self.detached = false;
+        self.questions.clear();
+        self.active_idx = 0;
+        self.hits = HitMap { .. };
+    }
+
+    pub fn active(&self) -> bool {
+        self.question_id.len() > 0 && self.questions.len() > 0
+    }
+
+    pub fn active_option_count(&self) -> u64 {
+        if !self.active() || self.active_idx >= self.questions.len() { return 0; }
+        self.questions[self.active_idx].options.len()
+    }
+
+    pub fn all_have_recommended(&self) -> bool {
+        if !self.active() { return false; }
+        for i in self.questions.len() {
+            if self.questions[i].recommended_index().is_none() { return false; }
+        }
+        true
+    }
+
+    pub fn can_submit(&self) -> bool {
+        if !self.active() { return false; }
+        for i in self.questions.len() {
+            if !self.questions[i].has_answer() { return false; }
+        }
+        true
+    }
+
+    pub fn apply_notice_text(&mut self, raw: &str) -> bool {
+        v := json::parse(raw.bytes()) ?? return false;
+        if Some(pq) := v.get("pending_question") {
+            return self.apply_json(pq);
+        }
+        self.apply_json(&v)
+    }
+
+    pub fn apply_json(&mut self, v: &json::Value) -> bool {
+        qid := jstr_of(v, "question_id");
+        if qid.len() == 0 {
+            if self.active() {
+                self.clear();
+                return true;
+            }
+            return false;
+        }
+        det := jbool_of(v, "detached", false);
+        if qid == self.question_id && self.questions.len() > 0 {
+            changed := self.detached != det;
+            self.detached = det;
+            return changed;
+        }
+        mut qs := []QuestionItem();
+        if Some(qv) := v.get("questions") {
+            if Some(arr) := qv.as_array() {
+                for qi in arr.len().min(8) {
+                    q := &arr[qi];
+                    qtext := jstr_of(q, "question").bytes().trim().to_text_lossy();
+                    if qtext.len() == 0 { continue; }
+                    mut id := jstr_of(q, "id").bytes().trim().to_text_lossy();
+                    if id.len() == 0 { id = f"q{qi + 1}"; }
+                    header := jstr_of(q, "header").bytes().trim().to_text_lossy();
+                    multi := jbool_of(q, "multi_select", false) || jbool_of(q, "is_multi_select", false);
+                    allow_other := jbool_of(q, "allow_other", true);
+                    mut opts := []OptionItem();
+                    mut rec_focus: u64 = 0;
+                    mut found_rec := false;
+                    if Some(ov) := q.get("options") {
+                        if Some(oarr) := ov.as_array() {
+                            for oi in oarr.len().min(9) {
+                                o := &oarr[oi];
+                                mut lbl := "".to_string();
+                                mut desc := "".to_string();
+                                mut rec := false;
+                                if Some(s) := o.as_str() {
+                                    (rf, clean) := strip_rec_prefix(s);
+                                    lbl = clean;
+                                    rec = rf;
+                                } else {
+                                    raw_l := jstr_of(o, "label");
+                                    (rf, clean) := strip_rec_prefix(&raw_l);
+                                    lbl = clean;
+                                    desc = jstr_of(o, "description").bytes().trim().to_text_lossy();
+                                    rec = jbool_of(o, "recommended", rf);
+                                }
+                                if lbl.len() == 0 { continue; }
+                                if rec && !found_rec {
+                                    rec_focus = opts.len();
+                                    found_rec = true;
+                                }
+                                opts.push(OptionItem { label: lbl, description: desc, recommended: rec });
+                            }
+                        }
+                    }
+                    if opts.len() == 0 { continue; }
+                    qs.push(QuestionItem {
+                        id, header, question: qtext, multi_select: multi, allow_other,
+                        options: opts, selected: [], custom_text: "".to_string(), focused: rec_focus
+                    });
+                }
+            }
+        }
+        if qs.len() == 0 {
+            if self.active() { self.clear(); return true; }
+            return false;
+        }
+        self.question_id = qid;
+        self.detached = det;
+        self.questions = qs;
+        self.active_idx = 0;
+        self.hits = HitMap { .. };
+        true
+    }
+
+    pub fn set_tab(&mut self, idx: u64) {
+        if idx < self.questions.len() { self.active_idx = idx; }
+    }
+
+    pub fn cycle_tab(&mut self, delta: i64) {
+        n := self.questions.len();
+        if n <= 1 { return; }
+        next := ((self.active_idx.i64() + delta) % n.i64() + n.i64()) % n.i64();
+        self.active_idx = next.u64();
+    }
+
+    pub fn move_focus(&mut self, delta: i64) {
+        if !self.active() || self.active_idx >= self.questions.len() { return; }
+        n := self.questions[self.active_idx].options.len();
+        if n == 0 { return; }
+        cur := self.questions[self.active_idx].focused.i64();
+        next := ((cur + delta) % n.i64() + n.i64()) % n.i64();
+        self.questions[self.active_idx].focused = next.u64();
+    }
+
+    fn advance_unanswered(&mut self) -> bool {
+        n := self.questions.len();
+        for off in 1..n {
+            idx := (self.active_idx + off) % n;
+            if !self.questions[idx].has_answer() {
+                self.active_idx = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn pick_option(&mut self, opt_idx: u64) -> u8 {
+        if !self.active() || self.active_idx >= self.questions.len() { return ACT_NONE; }
+        qi := self.active_idx;
+        if opt_idx >= self.questions[qi].options.len() { return ACT_NONE; }
+        self.questions[qi].focused = opt_idx;
+        if self.questions[qi].multi_select {
+            mut k: u64 = 0;
+            mut removed := false;
+            while k < self.questions[qi].selected.len() {
+                if self.questions[qi].selected[k] == opt_idx {
+                    _ := self.questions[qi].selected.remove(k);
+                    removed = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !removed {
+                self.questions[qi].selected.push(opt_idx);
+            }
+            return ACT_UPDATED;
+        }
+        self.questions[qi].selected.clear();
+        self.questions[qi].selected.push(opt_idx);
+        self.questions[qi].custom_text = "".to_string();
+        if self.questions.len() == 1 || self.can_submit() {
+            return ACT_SUBMIT;
+        }
+        _ := self.advance_unanswered();
+        ACT_UPDATED
+    }
+
+    pub fn accept_focused(&mut self) -> u8 {
+        if !self.active() || self.active_idx >= self.questions.len() { return ACT_NONE; }
+        qi := self.active_idx;
+        if !self.questions[qi].multi_select {
+            f := self.questions[qi].focused;
+            return self.pick_option(f);
+        }
+        if !self.questions[qi].has_answer() && self.questions[qi].focused < self.questions[qi].options.len() {
+            f := self.questions[qi].focused;
+            self.questions[qi].selected.push(f);
+        }
+        if self.can_submit() { return ACT_SUBMIT; }
+        _ := self.advance_unanswered();
+        ACT_UPDATED
+    }
+
+    pub fn apply_custom_text(&mut self, raw: &str) -> u8 {
+        if !self.active() || self.active_idx >= self.questions.len() { return ACT_NONE; }
+        t := raw.bytes().trim().to_text_lossy();
+        if t.len() == 0 { return ACT_NONE; }
+        qi := self.active_idx;
+        if !self.questions[qi].multi_select {
+            self.questions[qi].selected.clear();
+        }
+        self.questions[qi].custom_text = t;
+        if self.questions.len() == 1 || self.can_submit() {
+            return ACT_SUBMIT;
+        }
+        _ := self.advance_unanswered();
+        ACT_UPDATED
+    }
+
+    pub fn build_answer_payload(&self, session_id: &str, use_recommended: bool, cancelled: bool) -> string {
+        mut ms := []json::Member[
+            json::Member { key: "session_id".to_string(), value: json::Value::Str(session_id.to_string()) },
+            json::Member { key: "question_id".to_string(), value: json::Value::Str(self.question_id.to_string()) }
+        ];
+        if cancelled {
+            ms.push(json::Member { key: "cancelled".to_string(), value: json::Value::Bool(true) });
+            return json::to_text(&json::Value::Object(ms));
+        }
+        if use_recommended {
+            ms.push(json::Member { key: "use_recommended".to_string(), value: json::Value::Bool(true) });
+            return json::to_text(&json::Value::Object(ms));
+        }
+        mut arr := []json::Value();
+        for qi in self.questions.len() {
+            q := &self.questions[qi];
+            mut am := []json::Member[
+                json::Member { key: "id".to_string(), value: json::Value::Str(q.id.to_string()) }
+            ];
+            if q.selected.len() > 0 {
+                mut ivs := []json::Value();
+                for k in q.selected.len() {
+                    ivs.push(json::Value::Int(q.selected[k].i64()));
+                }
+                am.push(json::Member { key: "index".to_string(), value: json::Value::Int(q.selected[0].i64()) });
+                am.push(json::Member { key: "indices".to_string(), value: json::Value::Array(ivs) });
+            }
+            if q.custom_text.len() > 0 {
+                am.push(json::Member { key: "text".to_string(), value: json::Value::Str(q.custom_text.to_string()) });
+            }
+            arr.push(json::Value::Object(am));
+        }
+        ms.push(json::Member { key: "answers".to_string(), value: json::Value::Array(arr) });
+        json::to_text(&json::Value::Object(ms))
+    }
+
+    pub fn desired_height(&self, card_w: i64) -> i64 {
+        if !self.active() || self.active_idx >= self.questions.len() { return 0; }
+        q := &self.questions[self.active_idx];
+        // Header (30) + divider/gap (10) + question prompt (24 or 42 if likely 2 lines)
+        est_two := q.question.len().i64() * 8 > (card_w - 36).max(120);
+        q_h: i64 = if est_two { 44 } else { 24 };
+        mut h: i64 = 12 + 28 + 10 + q_h + 8;
+        for oi in q.options.len() {
+            row_h: i64 = if q.options[oi].description.len() > 0 { 46 } else { 34 };
+            h += row_h + 4;
+        }
+        if q.custom_text.len() > 0 { h += 24; }
+        h += 22; // bottom hint + padding
+        h.min(360)
+    }
+
+    pub fn hit_test(&self, x: i64, y: i64) -> (u8, u64) {
+        if !self.active() || self.hits.card.w <= 0 { return (HIT_NONE, 0); }
+        if !ui_geometry::contains(self.hits.card, x, y) { return (HIT_NONE, 0); }
+        if self.hits.dismiss.w > 0 && ui_geometry::contains(self.hits.dismiss, x, y) { return (HIT_DISMISS, 0); }
+        if self.hits.use_rec.w > 0 && ui_geometry::contains(self.hits.use_rec, x, y) { return (HIT_USE_REC, 0); }
+        if self.hits.submit.w > 0 && ui_geometry::contains(self.hits.submit, x, y) { return (HIT_SUBMIT, 0); }
+        for ti in self.hits.tabs.len() {
+            if self.hits.tabs[ti].w > 0 && ui_geometry::contains(self.hits.tabs[ti], x, y) {
+                return (HIT_TAB, ti);
+            }
+        }
+        for oi in self.hits.options.len() {
+            if self.hits.options[oi].w > 0 && ui_geometry::contains(self.hits.options[oi], x, y) {
+                return (HIT_OPTION, oi);
+            }
+        }
+        (HIT_CARD, 0)
+    }
+
+    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+        (kind, idx) := self.hit_test(x, y);
+        if kind == HIT_NONE || kind == HIT_CARD { return 0; }
+        kind.u64() * 64 + idx + 1
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, dock_r: ui_geometry::Rect, has_approval_bar: bool, max_h: i64) {
+        self.hits = HitMap { .. };
+        if !self.active() || self.active_idx >= self.questions.len() || dock_r.w < 180 { return; }
+        qi := self.active_idx;
+        q_count := self.questions.len();
+        all_rec := self.all_have_recommended();
+        ready_submit := self.can_submit();
+        q_multi := self.questions[qi].multi_select;
+        q_header := self.questions[qi].header.to_string();
+        q_prompt := self.questions[qi].question.to_string();
+        q_custom := self.questions[qi].custom_text.to_string();
+        q_focused := self.questions[qi].focused;
+        opt_n := self.questions[qi].options.len();
+
+        pad_x: i64 = 14;
+        inner_w := (dock_r.w - pad_x * 2).max(120);
+        (ql1, ql2) := wrap_two_lines(w, &q_prompt, inner_w, 14.0, 600.0);
+        q_lines_h: i64 = if ql2.len() > 0 { 42 } else { 22 };
+
+        mut opts_h: i64 = 0;
+        for oi in opt_n {
+            rh_i: i64 = if self.questions[qi].options[oi].description.len() > 0 { 46 } else { 34 };
+            opts_h += rh_i + 4;
+        }
+        custom_h: i64 = if q_custom.len() > 0 { 24 } else { 0 };
+        hint_h: i64 = 20;
+        mut card_h := 11 + 28 + 11 + q_lines_h + 8 + opts_h + custom_h + hint_h + 6;
+        if max_h > 140 && card_h > max_h { card_h = max_h; }
+        anchor_off: i64 = if has_approval_bar { 74 } else { 34 };
+        anchor_bottom := dock_r.y - anchor_off;
+        card_y := (anchor_bottom - card_h).max(56);
+        card_r := rect(dock_r.x, card_y, dock_r.w, card_h);
+        self.hits.card = card_r;
+
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        mx := px.i64();
+        my := py.i64();
+
+        // Calm translucent dark Liquid Glass card (matches Borg surface language)
+        w.card(card_r, 16.0, 4.0, 1.0, 0x17151b, 0.94, 0x111015, 0.96, 0xffffff, 0.14);
+        w.fill_alpha(rect(card_r.x + 18, card_r.y + 1, (card_r.w - 36).max(0), 1), 0xffffff, 0.11);
+
+        // ---- Header row (right controls laid out right-to-left) ----
+        hy := card_r.y + 10;
+        mut rx := card_r.x + card_r.w - pad_x;
+
+        // Dismiss × button
+        r_dis := rect(rx - 24, hy + 1, 24, 24);
+        self.hits.dismiss = r_dis;
+        h_dis := has_ptr && ui_geometry::contains(r_dis, mx, my);
+        w.pill(r_dis, 0xffffff, if h_dis { 0.13 } else { 0.05 }, 0xffffff, if h_dis { 0.08 } else { 0.03 }, 0xffffff, if h_dis { 0.28 } else { 0.10 });
+        xw := w.label_width("×", 14.0, 500.0) ?? 9;
+        w.label(r_dis.x + (24 - xw) / 2, r_dis.y + 16, 16, "×", if h_dis { 0xfaf4f1 } else { 0x9b939b }, 14.0, 500.0);
+        rx -= 30;
+
+        // Send / Next button (shown for multi-select or when all multi-question steps are filled)
+        show_submit := q_multi || (q_count > 1 && ready_submit);
+        if show_submit {
+            slbl := if ready_submit { "Send" } else { "Next" };
+            sw := (w.label_width(slbl, 12.0, 600.0) ?? 36) + 20;
+            r_sub := rect(rx - sw, hy + 1, sw, 24);
+            self.hits.submit = r_sub;
+            h_sub := has_ptr && ui_geometry::contains(r_sub, mx, my);
+            if ready_submit {
+                w.pill(r_sub, 0xf27d24, if h_sub { 0.38 } else { 0.24 }, 0xdc6418, if h_sub { 0.24 } else { 0.15 }, 0xffb570, if h_sub { 0.75 } else { 0.50 });
+                w.label(r_sub.x + 10, r_sub.y + 16, sw - 12, slbl, 0xfdf5ef, 12.0, 600.0);
+            } else {
+                w.pill(r_sub, 0xffffff, if h_sub { 0.16 } else { 0.08 }, 0xffffff, if h_sub { 0.10 } else { 0.05 }, 0xffffff, if h_sub { 0.30 } else { 0.16 });
+                w.label(r_sub.x + 10, r_sub.y + 16, sw - 12, slbl, 0xeae2e6, 12.0, 560.0);
+            }
+            rx -= sw + 6;
+        }
+
+        // One-click "Use recommended" button
+        if all_rec {
+            rlbl := if card_r.w < 460 { "Recommended" } else if q_count > 1 { "Use recommended (all)" } else { "Use recommended" };
+            rw := (w.label_width(rlbl, 12.0, 580.0) ?? 108) + 20;
+            if rx - rw > card_r.x + pad_x + 90 {
+                r_rec := rect(rx - rw, hy + 1, rw, 24);
+                self.hits.use_rec = r_rec;
+                h_rec := has_ptr && ui_geometry::contains(r_rec, mx, my);
+                w.pill(r_rec, 0x9fcb67, if h_rec { 0.24 } else { 0.14 }, 0x6ea83b, if h_rec { 0.15 } else { 0.08 }, 0x9fcb67, if h_rec { 0.60 } else { 0.38 });
+                w.label(r_rec.x + 10, r_rec.y + 16, rw - 12, rlbl, if h_rec { 0xf4fce8 } else { 0xdbf2ba }, 12.0, 580.0);
+                rx -= rw + 8;
+            }
+        }
+
+        // Left header: question title or multi-question step tabs
+        mut lx := card_r.x + pad_x;
+        avail_left := (rx - lx).max(40);
+        if q_count == 1 {
+            w.pill(rect(lx, hy + 10, 6, 6), 0xf29a4b, 0.95, 0xf29a4b, 0.95, 0, 0.0);
+            lx += 12;
+            hdr_lbl := if q_header.len() > 0 { q_header } else { "Question".to_string() };
+            hw := w.label_width(&hdr_lbl, 12.5, 600.0) ?? 56;
+            w.label(lx, hy + 17, (avail_left - 12).max(30), &hdr_lbl, 0xe4dbe0, 12.5, 600.0);
+            if avail_left - hw > 170 {
+                hint_hdr := if q_multi { "Select one or more" } else { "1–N to pick · Enter for recommended" };
+                w.label(lx + hw + 10, hy + 17, avail_left - hw - 24, hint_hdr, 0x8e868e, 11.5, 450.0);
+            }
+        } else {
+            max_tab_w := ((avail_left - (q_count.i64() - 1) * 6) / q_count.i64()).max(54).min(176);
+            for ti in q_count {
+                thdr := if self.questions[ti].header.len() > 0 {
+                    self.questions[ti].header.to_string()
+                } else {
+                    f"Q{ti + 1}"
+                };
+                answered := self.questions[ti].has_answer();
+                tab_raw := if answered { f"✓ {ti + 1}. {thdr}" } else { f"{ti + 1}. {thdr}" };
+                tab_txt := ui_window::ellipsis(w, &tab_raw, max_tab_w - 16, 12.0, 560.0);
+                tw := (w.label_width(&tab_txt, 12.0, 560.0) ?? 44) + 16;
+                if lx + tw > rx {
+                    self.hits.tabs.push(rect(0, 0, 0, 0));
+                    continue;
+                }
+                tr := rect(lx, hy + 1, tw, 24);
+                self.hits.tabs.push(tr);
+                ht := has_ptr && ui_geometry::contains(tr, mx, my);
+                is_cur := ti == qi;
+                if is_cur {
+                    w.pill(tr, 0xffffff, 0.13, 0xffffff, 0.08, 0xffffff, 0.26);
+                } else if ht {
+                    w.pill(tr, 0xffffff, 0.07, 0xffffff, 0.04, 0xffffff, 0.14);
+                }
+                tcol: u32 = if is_cur { 0xfaf4f1 } else if answered { 0xbfe291 } else if ht { 0xe6dde1 } else { 0x978f97 };
+                w.label(tr.x + 8, tr.y + 16, tw - 12, &tab_txt, tcol, 12.0, if is_cur { 600.0 } else { 520.0 });
+                lx += tw + 6;
+            }
+        }
+
+        // Subtle divider below header
+        div_y := hy + 30;
+        w.fill_alpha(rect(card_r.x + pad_x, div_y, inner_w, 1), 0xffffff, 0.08);
+
+        // ---- Question prompt (1-2 clean wrapped lines) ----
+        mut cur_y := div_y + 11;
+        w.label(card_r.x + pad_x, cur_y + 15, inner_w, &ql1, 0xf7f0ec, 14.0, 600.0);
+        cur_y += 20;
+        if ql2.len() > 0 {
+            w.label(card_r.x + pad_x, cur_y + 15, inner_w, &ql2, 0xf7f0ec, 14.0, 600.0);
+            cur_y += 20;
+        }
+        cur_y += 7;
+
+        // ---- Option rows ----
+        w.clip_rect(rect(card_r.x + 4, cur_y, card_r.w - 8, (card_r.y + card_r.h - cur_y - hint_h - 4).max(0)));
+        for oi in opt_n {
+            has_desc := self.questions[qi].options[oi].description.len() > 0;
+            row_h: i64 = if has_desc { 46 } else { 34 };
+            or_r := rect(card_r.x + pad_x, cur_y, inner_w, row_h);
+            self.hits.options.push(or_r);
+            hov := has_ptr && ui_geometry::contains(or_r, mx, my);
+            sel := self.questions[qi].is_selected(oi);
+            foc := oi == q_focused;
+            is_rec := self.questions[qi].options[oi].recommended;
+
+            if sel {
+                w.card(or_r, 10.0, 3.0, 1.0, 0xf27d24, if hov { 0.22 } else { 0.16 }, 0xdc6418, if hov { 0.14 } else { 0.10 }, 0xffb570, 0.46);
+            } else if hov {
+                w.card(or_r, 10.0, 3.0, 1.0, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22);
+            } else if foc {
+                w.card(or_r, 10.0, 3.0, 1.0, 0xffffff, 0.06, 0xffffff, 0.04, 0xffffff, 0.15);
+            } else {
+                w.card(or_r, 10.0, 3.0, 1.0, 0xffffff, 0.025, 0xffffff, 0.015, 0xffffff, 0.07);
+            }
+
+            // Keycap badge [1..9] (or ✓ when selected in multi-select)
+            kc_y := or_r.y + (row_h - 22) / 2;
+            kc_r := rect(or_r.x + 8, kc_y, 22, 22);
+            if sel {
+                w.pill(kc_r, 0xf27d24, 0.90, 0xdc6418, 0.85, 0xffb570, 0.55);
+            } else if hov || foc {
+                w.pill(kc_r, 0xffffff, 0.16, 0xffffff, 0.10, 0xffffff, 0.28);
+            } else {
+                w.pill(kc_r, 0xffffff, 0.07, 0xffffff, 0.04, 0xffffff, 0.14);
+            }
+            num_txt := if sel && q_multi { "✓".to_string() } else { f"{oi + 1}" };
+            num_w := w.label_width_tabular(&num_txt, 12.0, 620.0) ?? 8;
+            num_col: u32 = if sel { 0xfff8f2 } else if hov || foc { 0xfaf4f1 } else { 0xb9b1b8 };
+            w.label_tabular(kc_r.x + (22 - num_w) / 2, kc_r.y + 15, 18, &num_txt, num_col, 12.0, 620.0);
+
+            // Right-side Recommended badge
+            mut right_limit := or_r.x + or_r.w - 10;
+            if is_rec {
+                rec_lbl := "Recommended";
+                rw := (w.label_width(rec_lbl, 11.0, 560.0) ?? 72) + 14;
+                if right_limit - rw > or_r.x + 120 {
+                    rr := rect(right_limit - rw, or_r.y + (row_h - 20) / 2, rw, 20);
+                    w.pill(rr, 0x9fcb67, 0.13, 0x6ea83b, 0.08, 0x9fcb67, 0.34);
+                    w.label(rr.x + 7, rr.y + 14, rw - 10, rec_lbl, 0xd4efb0, 11.0, 560.0);
+                    right_limit = rr.x - 10;
+                }
+            }
+
+            // Option label + optional description
+            tx := or_r.x + 38;
+            tw := (right_limit - tx).max(40);
+            lbl_show := ui_window::ellipsis(w, &self.questions[qi].options[oi].label, tw, 13.5, if sel || hov || foc { 580.0 } else { 500.0 });
+            lbl_col: u32 = if sel || hov { 0xfdf7f3 } else if foc { 0xf3ece8 } else { 0xe3dbe0 };
+            if has_desc {
+                w.label(tx, or_r.y + 19, tw, &lbl_show, lbl_col, 13.5, if sel || hov || foc { 580.0 } else { 500.0 });
+                desc_show := ui_window::ellipsis(w, &self.questions[qi].options[oi].description, tw, 12.0, 400.0);
+                w.label(tx, or_r.y + 37, tw, &desc_show, 0x9a9299, 12.0, 400.0);
+            } else {
+                w.label(tx, or_r.y + 22, tw, &lbl_show, lbl_col, 13.5, if sel || hov || foc { 580.0 } else { 500.0 });
+            }
+            cur_y += row_h + 4;
+        }
+        w.unclip();
+
+        // Custom text preview if user already entered a custom reply for this question
+        if q_custom.len() > 0 && cur_y + 18 < card_r.y + card_r.h - hint_h {
+            c_txt := ui_window::ellipsis(w, &f"Custom reply: {q_custom}", inner_w, 12.0, 520.0);
+            w.label(card_r.x + pad_x + 4, cur_y + 15, inner_w - 8, &c_txt, 0xffc694, 12.0, 520.0);
+        }
+
+        // Bottom subtle micro-hint
+        foot_y := card_r.y + card_r.h - 9;
+        foot := if q_multi {
+            "1–N toggle  ·  Enter or Send to confirm  ·  Type below for custom  ·  Esc dismiss"
+        } else if q_count > 1 && all_rec {
+            "1–N pick & advance  ·  Shift+Enter all recommended  ·  Tab switch  ·  Type below for custom"
+        } else if q_count > 1 {
+            "1–N pick & advance  ·  Tab switch questions  ·  Type below for custom  ·  Esc dismiss"
+        } else {
+            "Click or 1–N to pick  ·  Enter recommended  ·  Type below for custom reply  ·  Esc dismiss"
+        };
+        foot_show := ui_window::ellipsis(w, foot, inner_w, 11.5, 440.0);
+        w.label(card_r.x + pad_x + 2, foot_y, inner_w - 4, &foot_show, 0x878087, 11.5, 440.0);
+    }
+}

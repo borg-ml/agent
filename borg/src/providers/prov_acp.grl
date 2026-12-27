@@ -1393,7 +1393,7 @@ pub fn call_rpc_timeout_ms(name: &[u8], arguments: &json::Value) -> u64 {
         }
         return clamped + MCP_RPC_GRACE_MS;
     }
-    if (name == b"runtime_exec") || (name == b"python") || (name == b"wait_agent") || (name == b"await_watchers") {
+    if (name == b"runtime_exec") || (name == b"python") || (name == b"wait_agent") || (name == b"await_watchers") || (name == b"ask_user") {
         return MCP_LONG_RPC_TIMEOUT_MS + MCP_RPC_GRACE_MS;
     }
     MCP_DEFAULT_RPC_TIMEOUT_MS

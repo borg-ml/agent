@@ -14,6 +14,7 @@ use borg_types;
 use json;
 use ui_geometry;
 use ui_goal;
+use ui_question;
 use ui_team;
 use ui_accounts;
 use ui_file;
@@ -533,6 +534,7 @@ fn main() {
     test_inactive_subagents_ordered_by_recency();
     test_mid_turn_model_switch_headers();
     test_composer_inline_image_tokens();
+    test_question_card_state_and_transcript_filtering();
     println("ui_regressions_test: all passed");
 }
 
@@ -1573,4 +1575,61 @@ fn test_composer_inline_image_tokens() {
 
     app.close();
     println("  ok test_composer_inline_image_tokens");
+}
+
+
+fn test_question_card_state_and_transcript_filtering() {
+    // 1. Parse multi-question notice (mixing object + string "(Recommended)" options)
+    mut q := ui_question::empty();
+    notice := "{\"pending_question\":{\"question_id\":\"q-100\",\"detached\":false,\"questions\":[{\"id\":\"ordering\",\"header\":\"Ordering\",\"question\":\"How should sessions be ordered?\",\"multi_select\":false,\"allow_other\":true,\"options\":[\"(Recommended) Sort by most recent\",\"Always live\",\"Frozen\"]},{\"id\":\"layout\",\"header\":\"Layout\",\"question\":\"Flat or grouped?\",\"multi_select\":false,\"allow_other\":true,\"options\":[{\"label\":\"Flat list with folder tags\",\"description\":\"Shows repo name\",\"recommended\":true},{\"label\":\"Grouped by directory\",\"recommended\":false}]}]}}";
+    assert_true(q.apply_notice_text(notice), "apply_notice_text hydrates pending question");
+    assert_true(q.active() && q.questions.len() == 2, "two questions hydrated");
+    assert_true(q.all_have_recommended(), "both questions detect recommended option");
+    assert_true(q.questions[0].options[0].recommended && q.questions[0].options[0].label == "Sort by most recent",
+        f"string (Recommended) prefix stripped, got {q.questions[0].options[0].label}");
+
+    // 2. Picking Q1 option auto-advances to Q2 without submitting yet; re-poll preserves state
+    assert_true(q.pick_option(1) == ui_question::ACT_UPDATED, "Q1 pick returns ACT_UPDATED");
+    assert_true(q.active_idx == 1, f"auto-advanced to Q2, got {q.active_idx}");
+    assert_true(!q.apply_notice_text(notice), "identical question_id re-poll is a no-op");
+    assert_true(q.active_idx == 1 && q.questions[0].is_selected(1), "re-poll preserves Q1 answer & active tab");
+
+    // 3. Picking Q2 option completes all questions and returns ACT_SUBMIT
+    assert_true(q.pick_option(0) == ui_question::ACT_SUBMIT, "final question pick returns ACT_SUBMIT");
+    payload := q.build_answer_payload("sid-1", false, false);
+    assert_true(payload.find("\"question_id\":\"q-100\"").is_some() && payload.find("\"index\":1").is_some() && payload.find("\"index\":0").is_some(),
+        f"answer payload encodes both selections: {payload}");
+
+    // 4. One-click use_recommended & dismiss payloads
+    rec_p := q.build_answer_payload("sid-1", true, false);
+    assert_true(rec_p.find("\"use_recommended\":true").is_some(), f"use_recommended payload: {rec_p}");
+    can_p := q.build_answer_payload("sid-1", false, true);
+    assert_true(can_p.find("\"cancelled\":true").is_some(), f"cancelled payload: {can_p}");
+
+    // 5. Multi-select toggles & custom text answer
+    mut qm := ui_question::empty();
+    m_json := "{\"pending_question\":{\"question_id\":\"q-200\",\"questions\":[{\"id\":\"c\",\"question\":\"Pick checks\",\"multi_select\":true,\"options\":[{\"label\":\"Unit\",\"recommended\":true},{\"label\":\"E2E\"}]}]}}";
+    assert_true(qm.apply_notice_text(m_json), "multi-select hydrated");
+    assert_true(qm.pick_option(0) == ui_question::ACT_UPDATED, "multi-select does not auto-submit on first click");
+    assert_true(qm.pick_option(1) == ui_question::ACT_UPDATED, "multi-select adds second option");
+    assert_true(qm.questions[0].selected.len() == 2, "two options selected");
+    assert_true(qm.pick_option(0) == ui_question::ACT_UPDATED && qm.questions[0].selected.len() == 1, "clicking again untoggles");
+    assert_true(qm.apply_custom_text("run release check too") == ui_question::ACT_SUBMIT, "custom reply submits single question");
+    cp := qm.build_answer_payload("sid-2", false, false);
+    assert_true(cp.find("run release check too").is_some(), f"custom text preserved: {cp}");
+
+    // 6. Null pending_question clears card cleanly
+    assert_true(qm.apply_notice_text("{\"pending_question\":null}"), "null notice clears active question");
+    assert_true(!qm.active(), "card inactive after clear");
+
+    // 7. Transcript stores latest_question_json without disrupting assistant headers
+    mut rows := []ui_transcript::Message();
+    rows.push(ui_transcript::Message { block_id: 1, user: true, language: "", text: "help".to_string(), streaming: false, created_ms: 1000, .. });
+    rows.push(ui_transcript::Message { block_id: 2, user: false, language: "question", text: notice.to_string(), streaming: false, created_ms: 2000, .. });
+    rows.push(ui_transcript::Message { block_id: 3, user: false, language: "", text: "Got it.".to_string(), meta: "gemini-3.5-pro xhigh".to_string(), streaming: false, created_ms: 3000, .. });
+    tr := ui_transcript::Transcript::from_rows(rows);
+    assert_true(tr.latest_question_json().is_some(), "latest_question_json finds question block");
+    assert_true(!tr.view(1).is_inspectable(), "question control block is not inspectable");
+    assert_true(ui_reading::needs_borg_header(&tr, 2), "silent question block does not suppress assistant header");
+    println("  ok test_question_card_state_and_transcript_filtering");
 }

@@ -638,6 +638,8 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
         } else if n.code_bytes() == "cell.result.v1" {
             it.label = n.code_bytes().to_vec();
             it.text = n.text_bytes().to_vec();
+        } else if n.code_bytes() == "question" {
+            return None;
         } else if n.code_bytes() == "plan" {
             it = plan_item_from_bytes(block_id, n.text_bytes());
         } else if n.code_bytes() == "goal" {
@@ -2914,6 +2916,7 @@ impl AppController {
         self.model.watch_rows.clear();
         self.model.shell_rows.clear();
         self.model.pending_prompts.clear();
+        self.model.pending_question.clear();
         self.model.pending_expanded = true;
         self.model.todo_status_expanded = false;
         self.turn_id = 0;
@@ -5881,6 +5884,62 @@ impl AppController {
             self.edited(.WordBreak);
             return;
         }
+        if self.model.pending_question.active() && !self.model.popup_open() && self.model.find.is_none() && (tag == 0) && self.state.composer.is_empty() {
+            if !ctrl && !alt {
+                match k.code {
+                    .Char(c) => {
+                        if (c >= 49) && (c <= 57) {
+                            opt_i := (c - 49).u64();
+                            act := self.model.pending_question.pick_option(opt_i);
+                            if act == tui_widgets::Q_ACT_SUBMIT {
+                                self.answer_pending_question(false, false);
+                            } else if act == tui_widgets::Q_ACT_UPDATED {
+                                self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+                            }
+                            if act != tui_widgets::Q_ACT_NONE { return; }
+                        } else if ((c == 114) || (c == 82)) && self.model.pending_question.all_have_recommended() {
+                            self.answer_pending_question(true, false);
+                            return;
+                        }
+                    },
+                    .Enter => {
+                        if shift && self.model.pending_question.all_have_recommended() {
+                            self.answer_pending_question(true, false);
+                            return;
+                        }
+                        act := self.model.pending_question.accept_focused();
+                        if act == tui_widgets::Q_ACT_SUBMIT {
+                            self.answer_pending_question(false, false);
+                        } else if act == tui_widgets::Q_ACT_UPDATED {
+                            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+                        }
+                        return;
+                    },
+                    .Up => {
+                        self.model.pending_question.move_focus(-1);
+                        self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                        return;
+                    },
+                    .Down => {
+                        self.model.pending_question.move_focus(1);
+                        self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                        return;
+                    },
+                    .Tab => {
+                        if self.model.pending_question.questions.len() > 1 {
+                            self.model.pending_question.cycle_tab(if shift { -1 } else { 1 });
+                            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+                            return;
+                        }
+                    },
+                    .Esc => {
+                        self.answer_pending_question(false, true);
+                        return;
+                    },
+                    _ => {}
+                }
+            }
+        }
         match k.code {
             .Enter => { self.submit(); },
             .Esc => {
@@ -6349,6 +6408,18 @@ impl AppController {
                 self.notice("Not sent — waiting for the new session. Draft kept.", true);
                 return;
             }
+        }
+        if self.model.pending_question.active() && !line.starts_with("/") && (self.state.composer.attachments.len() == 0) {
+            custom := self.state.composer.text.clone();
+            self.state.composer.clear();
+            self.state.composer_sel.clear();
+            act := self.model.pending_question.apply_custom_text(&custom);
+            if act == tui_widgets::Q_ACT_SUBMIT {
+                self.answer_pending_question(false, false);
+            } else {
+                self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_COMPOSER);
+            }
+            return;
         }
         self.state.composer_sel.clear();
         if self.model.popup_open() {
@@ -6866,6 +6937,119 @@ impl AppController {
                 self.apply_recalled_prompt(&txt, &blobs);
             }
         }
+    }
+
+
+    pub fn apply_question_notice_bytes(&mut self, raw: &[u8]) {
+        doc := json::parse(raw) ?? return;
+        match doc.get("pending_question") {
+            Some(pq) => { self.apply_pending_question_json(pq); },
+            None => { self.apply_pending_question_json(&doc); }
+        }
+    }
+
+    fn apply_pending_question_json(&mut self, v: &json::Value) {
+        qid := text_of(v, "question_id");
+        if qid.len() == 0 {
+            if self.model.pending_question.active() {
+                self.model.pending_question.clear();
+                self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+            }
+            return;
+        }
+        det := opt_bool(v, "detached") ?? false;
+        if (qid == self.model.pending_question.question_id) && (self.model.pending_question.questions.len() > 0) {
+            self.model.pending_question.detached = det;
+            return;
+        }
+        mut qs := []tui_widgets::PendingQuestionItem();
+        if Some(qv) := v.get("questions") {
+            if Some(arr) := qv.as_array() {
+                for qi in arr.len().min(8) {
+                    q := &arr[qi];
+                    qtxt := text_of(q, "question");
+                    if qtxt.trim().len() == 0 { continue; }
+                    mut id := text_of(q, "id");
+                    if id.len() == 0 { id = f"q{qi + 1}".bytes().to_vec(); }
+                    hdr := text_of(q, "header");
+                    multi := (opt_bool(q, "multi_select") ?? false) || (opt_bool(q, "is_multi_select") ?? false);
+                    allow_other := opt_bool(q, "allow_other") ?? true;
+                    mut opts := []tui_widgets::PendingQuestionOption();
+                    mut rec_focus: u64 = 0;
+                    mut found_rec := false;
+                    if Some(ov) := q.get("options") {
+                        if Some(oarr) := ov.as_array() {
+                            for oi in oarr.len().min(9) {
+                                o := &oarr[oi];
+                                lbl := text_of(o, "label");
+                                if lbl.trim().len() == 0 { continue; }
+                                desc := text_of(o, "description");
+                                rec := opt_bool(o, "recommended") ?? false;
+                                if rec && !found_rec {
+                                    rec_focus = opts.len();
+                                    found_rec = true;
+                                }
+                                opts.push(tui_widgets::PendingQuestionOption { label: lbl, description: desc, recommended: rec });
+                            }
+                        }
+                    }
+                    if opts.len() == 0 { continue; }
+                    qs.push(tui_widgets::PendingQuestionItem {
+                        id, header: hdr, question: qtxt, multi_select: multi, allow_other,
+                        options: opts, selected: []u64(), custom_text: []u8(), focused: rec_focus
+                    });
+                }
+            }
+        }
+        if qs.len() == 0 {
+            if self.model.pending_question.active() {
+                self.model.pending_question.clear();
+                self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+            }
+            return;
+        }
+        self.model.pending_question = tui_widgets::PendingQuestionState {
+            question_id: qid, detached: det, questions: qs, active_idx: 0
+        };
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_COMPOSER);
+    }
+
+    pub fn answer_pending_question(&mut self, use_recommended: bool, cancelled: bool) {
+        if !self.model.pending_question.active() { return; }
+        mut ms := []json::Member[
+            jm("question_id", js(&self.model.pending_question.question_id))
+        ];
+        if self.session_id.len() == 16 {
+            ms.push(jm("session_id", js(&net_tunnel::hex(&self.session_id))));
+        }
+        if cancelled {
+            ms.push(jm("cancelled", json::Value::Bool(true)));
+        } else if use_recommended {
+            ms.push(jm("use_recommended", json::Value::Bool(true)));
+        } else {
+            mut arr := []json::Value();
+            for qi in self.model.pending_question.questions.len() {
+                q := &self.model.pending_question.questions[qi];
+                mut am := []json::Member[jm("id", js(&q.id))];
+                if q.selected.len() > 0 {
+                    mut ivs := []json::Value();
+                    for k in q.selected.len() {
+                        ivs.push(json::Value::Int(q.selected[k].i64()));
+                    }
+                    am.push(jm("index", json::Value::Int(q.selected[0].i64())));
+                    am.push(jm("indices", json::Value::Array(ivs)));
+                }
+                if q.custom_text.len() > 0 {
+                    am.push(jm("text", js(&q.custom_text)));
+                }
+                arr.push(json::Value::Object(am));
+            }
+            ms.push(jm("answers", json::Value::Array(arr)));
+        }
+        params := json::Value::Object(ms);
+        self.call_rpc("question.answer", json::to_text(&params).bytes());
+        self.model.pending_question.clear();
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_COMPOSER);
     }
 
     fn apply_pending_prompts(&mut self, v: &json::Value) {
@@ -7479,6 +7663,10 @@ impl AppController {
         }
         match v.get("pending_prompts") {
             Some(pp) => { self.apply_pending_prompts(pp); },
+            None => {}
+        }
+        match v.get("pending_question") {
+            Some(pq) => { self.apply_pending_question_json(pq); },
             None => {}
         }
         match opt_texts(v, "models") {
@@ -10374,6 +10562,12 @@ impl AppController {
         }
         if w == borg_proto::RENDER_BLOCK_WHICH_DICTATION_STATUS {
             return;
+        }
+        if w == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
+            if rb.system_notice().code_bytes() == "question" {
+                self.apply_question_notice_bytes(rb.system_notice().text_bytes());
+                return;
+            }
         }
         match item_from_block(rb, block_id, at_ms) {
             Some(it) => { self.upsert_item(it); },

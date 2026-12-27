@@ -4569,6 +4569,41 @@ fn pre_tool_text_renders_as_a_message(st: &mut Stats) {
     check(st, "pre-tool reply sits between the team message and the next call", (team != 0) && (team < badge) && (badge < first) && (last < call));
 }
 
+
+fn pending_question_quick_pick_and_render(st: &mut Stats) {
+    mut app := tui_app::AppController::new(110, 32);
+    app.model.items.push(tui_widgets::Item::message(.User, 1, "fix sidebar"));
+    app.model.items.push(tui_widgets::Item::message(.Assistant, 2, "Choose below."));
+    q_json := "{\"pending_question\":{\"question_id\":\"tui-q-1\",\"detached\":false,\"questions\":[{\"id\":\"ord\",\"header\":\"Ordering\",\"question\":\"How should sessions be ordered?\",\"multi_select\":false,\"allow_other\":true,\"options\":[{\"label\":\"Most recent (hover-paused)\",\"description\":\"Calm hover\",\"recommended\":true},{\"label\":\"Frozen\",\"description\":\"\",\"recommended\":false}]},{\"id\":\"lay\",\"header\":\"Layout\",\"question\":\"Flat or grouped?\",\"multi_select\":false,\"allow_other\":true,\"options\":[{\"label\":\"Flat with tags\",\"description\":\"\",\"recommended\":true},{\"label\":\"Grouped\",\"description\":\"\",\"recommended\":false}]}]}}";
+    app.apply_question_notice_bytes(q_json.bytes());
+    check(st, "tui pending_question hydrated from notice", app.model.pending_question.active() && (app.model.pending_question.questions.len() == 2) && app.model.pending_question.all_have_recommended());
+    frame(&mut app, 1000);
+    check(st, "tui question panel reserves rows above composer", app.model.layout.question_h >= 5);
+    check(st, "tui renders Question header and Use recommended shortcut", find_row(&app, "Question").is_some() && find_row(&app, "Use recommended").is_some());
+    check(st, "tui renders numbered options with Recommended tag", find_row(&app, "[1] Most recent (hover-paused) (Recommended)").is_some() && find_row(&app, "[2] Frozen").is_some());
+
+    // Press '1' with empty composer -> selects Q1 opt 0 and auto-advances to Q2
+    app.handle_key(tui_term::key(.Char(49), 0));
+    check(st, "tui pressing 1 advances multi-question to Q2 without typing into composer", app.model.pending_question.active() && (app.model.pending_question.active_idx == 1) && app.state.composer.is_empty());
+    frame(&mut app, 1000);
+    check(st, "tui Q2 renders after auto-advance", find_row(&app, "Flat or grouped?").is_some() && find_row(&app, "[1] Flat with tags (Recommended)").is_some());
+
+    // Press '2' on Q2 -> completes & clears pending_question (submits question.answer RPC)
+    app.handle_key(tui_term::key(.Char(50), 0));
+    check(st, "tui pressing 2 on final question submits and clears card", !app.model.pending_question.active());
+
+    // Re-open and test 1-keystroke 'r' (Use recommended all)
+    app.apply_question_notice_bytes(q_json.bytes());
+    check(st, "tui re-hydrated for r shortcut", app.model.pending_question.active());
+    app.handle_key(tui_term::key(.Char(114), 0));
+    check(st, "tui pressing r submits recommended for all and clears card", !app.model.pending_question.active());
+
+    // Re-open and test Esc dismiss
+    app.apply_question_notice_bytes(q_json.bytes());
+    app.handle_key(tui_term::key(.Esc, 0));
+    check(st, "tui Esc dismisses pending question", !app.model.pending_question.active());
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -4617,6 +4652,7 @@ fn main() -> u64 {
     subagent_controls_and_targeting_regressions(&mut st);
     compaction_start_end_and_resume_regressions(&mut st);
     pre_tool_text_renders_as_a_message(&mut st);
+    pending_question_quick_pick_and_render(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

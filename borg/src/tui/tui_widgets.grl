@@ -466,6 +466,180 @@ pub struct PendingPromptRow {
 
 // The frame's geometry. `x0`/`w` are the content column inside the horizontal margin; on the
 // launch screen `composer_*` is the centered composer and the transcript is empty.
+
+pub const Q_ACT_NONE: u8 = 0;
+pub const Q_ACT_UPDATED: u8 = 1;
+pub const Q_ACT_SUBMIT: u8 = 2;
+
+pub struct PendingQuestionOption {
+    pub label: []u8,
+    pub description: []u8,
+    pub recommended: bool
+}
+
+pub struct PendingQuestionItem {
+    pub id: []u8,
+    pub header: []u8,
+    pub question: []u8,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    pub options: []PendingQuestionOption,
+    pub selected: []u64,
+    pub custom_text: []u8,
+    pub focused: u64
+}
+
+pub struct PendingQuestionState {
+    pub question_id: []u8,
+    pub detached: bool,
+    pub questions: []PendingQuestionItem,
+    pub active_idx: u64
+}
+
+impl PendingQuestionItem {
+    pub fn has_answer(&self) -> bool {
+        (self.selected.len() > 0) || (self.custom_text.trim().len() > 0)
+    }
+
+    pub fn is_selected(&self, idx: u64) -> bool {
+        for k in self.selected.len() {
+            if self.selected[k] == idx { return true; }
+        }
+        false
+    }
+
+    pub fn has_recommended(&self) -> bool {
+        for i in self.options.len() {
+            if self.options[i].recommended { return true; }
+        }
+        false
+    }
+}
+
+impl PendingQuestionState {
+    pub fn empty() -> PendingQuestionState {
+        PendingQuestionState { question_id: []u8(), detached: false, questions: []PendingQuestionItem(), active_idx: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.question_id.clear();
+        self.detached = false;
+        self.questions.clear();
+        self.active_idx = 0;
+    }
+
+    pub fn active(&self) -> bool {
+        (self.question_id.len() > 0) && (self.questions.len() > 0)
+    }
+
+    pub fn all_have_recommended(&self) -> bool {
+        if !self.active() { return false; }
+        for i in self.questions.len() {
+            if !self.questions[i].has_recommended() { return false; }
+        }
+        true
+    }
+
+    pub fn can_submit(&self) -> bool {
+        if !self.active() { return false; }
+        for i in self.questions.len() {
+            if !self.questions[i].has_answer() { return false; }
+        }
+        true
+    }
+
+    pub fn move_focus(&mut self, delta: i64) {
+        if !self.active() || (self.active_idx >= self.questions.len()) { return; }
+        n := self.questions[self.active_idx].options.len();
+        if n == 0 { return; }
+        cur := self.questions[self.active_idx].focused.i64();
+        next := ((cur + delta) % n.i64() + n.i64()) % n.i64();
+        self.questions[self.active_idx].focused = next.u64();
+    }
+
+    pub fn cycle_tab(&mut self, delta: i64) {
+        n := self.questions.len();
+        if n <= 1 { return; }
+        next := ((self.active_idx.i64() + delta) % n.i64() + n.i64()) % n.i64();
+        self.active_idx = next.u64();
+    }
+
+    fn advance_unanswered(&mut self) -> bool {
+        n := self.questions.len();
+        for off in 1..n {
+            idx := (self.active_idx + off) % n;
+            if !self.questions[idx].has_answer() {
+                self.active_idx = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn pick_option(&mut self, opt_idx: u64) -> u8 {
+        if !self.active() || (self.active_idx >= self.questions.len()) { return Q_ACT_NONE; }
+        qi := self.active_idx;
+        if opt_idx >= self.questions[qi].options.len() { return Q_ACT_NONE; }
+        self.questions[qi].focused = opt_idx;
+        if self.questions[qi].multi_select {
+            mut k: u64 = 0;
+            mut removed := false;
+            while k < self.questions[qi].selected.len() {
+                if self.questions[qi].selected[k] == opt_idx {
+                    _ := self.questions[qi].selected.remove(k);
+                    removed = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !removed {
+                self.questions[qi].selected.push(opt_idx);
+            }
+            return Q_ACT_UPDATED;
+        }
+        self.questions[qi].selected.clear();
+        self.questions[qi].selected.push(opt_idx);
+        self.questions[qi].custom_text.clear();
+        if (self.questions.len() == 1) || self.can_submit() {
+            return Q_ACT_SUBMIT;
+        }
+        _ := self.advance_unanswered();
+        Q_ACT_UPDATED
+    }
+
+    pub fn accept_focused(&mut self) -> u8 {
+        if !self.active() || (self.active_idx >= self.questions.len()) { return Q_ACT_NONE; }
+        qi := self.active_idx;
+        if !self.questions[qi].multi_select {
+            f := self.questions[qi].focused;
+            return self.pick_option(f);
+        }
+        if !self.questions[qi].has_answer() && (self.questions[qi].focused < self.questions[qi].options.len()) {
+            f := self.questions[qi].focused;
+            self.questions[qi].selected.push(f);
+        }
+        if self.can_submit() { return Q_ACT_SUBMIT; }
+        _ := self.advance_unanswered();
+        Q_ACT_UPDATED
+    }
+
+    pub fn apply_custom_text(&mut self, text: &[u8]) -> u8 {
+        if !self.active() || (self.active_idx >= self.questions.len()) { return Q_ACT_NONE; }
+        t := text.trim();
+        if t.len() == 0 { return Q_ACT_NONE; }
+        qi := self.active_idx;
+        if !self.questions[qi].multi_select {
+            self.questions[qi].selected.clear();
+        }
+        self.questions[qi].custom_text = t.to_vec();
+        if (self.questions.len() == 1) || self.can_submit() {
+            return Q_ACT_SUBMIT;
+        }
+        _ := self.advance_unanswered();
+        Q_ACT_UPDATED
+    }
+}
+
 $copy pub struct Layout {
     pub cols: u16,
     pub rows: u16,
@@ -476,6 +650,9 @@ $copy pub struct Layout {
     pub transcript_h: u16,
     // Transcript text columns (the 2-col scrollbar gutter is to their right).
     pub text_w: u16,
+    // Interactive quick-pick question strip above pending input & status bar.
+    pub question_y: u16,
+    pub question_h: u16,
     // Pending Input strip positioned between the transcript and the status bar.
     pub pending_y: u16,
     pub pending_h: u16,
@@ -659,7 +836,8 @@ pub struct Model {
     composer_cache: ComposerLayout,
     pub pending_prompts: []PendingPromptRow,
     pub pending_expanded: bool,
-    pub todo_status_expanded: bool
+    pub todo_status_expanded: bool,
+    pub pending_question: PendingQuestionState
 }
 
 impl Model {
@@ -696,7 +874,7 @@ impl Model {
             home: []u8(),
             now_ms: 0,
             wall_ms: 0,
-            layout: Layout { cols: 0, rows: 0, launch: false, x0: 0, w: 0, transcript_y: 0, transcript_h: 0, text_w: 0, pending_y: 0, pending_h: 0, status_y: 0, composer_x: 0, composer_w: 0, composer_y: 0, composer_h: 0, footer_y: 0, footer_h: 0, hero_y: 0, controls_y: 0 },
+            layout: Layout { cols: 0, rows: 0, launch: false, x0: 0, w: 0, transcript_y: 0, transcript_h: 0, text_w: 0, question_y: 0, question_h: 0, pending_y: 0, pending_h: 0, status_y: 0, composer_x: 0, composer_w: 0, composer_y: 0, composer_h: 0, footer_y: 0, footer_h: 0, hero_y: 0, controls_y: 0 },
             rendered: tui_render::RenderedTranscript { lines: []tui_markdown::StyledLine(), meta: []tui_render::LineMeta(), links: []tui_render::LinkSpan(), rows: []tui_render::RowRange(), runs: []tui_render::ToolRunRange() },
             render_key: 0,
             entry_items: []u64(),
@@ -767,7 +945,8 @@ impl Model {
             composer_cache: ComposerLayout { lines: [][]u8(), starts: []u64(), cursor_row: 0, cursor_col: 0 },
             pending_prompts: []PendingPromptRow(),
             pending_expanded: true,
-            todo_status_expanded: false
+            todo_status_expanded: false,
+            pending_question: PendingQuestionState::empty()
         }
     }
 
@@ -988,6 +1167,7 @@ fn human_tool_name(raw: &[u8]) -> []u8 {
         "define_subagent" => { return "Define agent".bytes().to_vec(); },
         "update_steps" => { return "Update steps".bytes().to_vec(); },
         "ask_question" => { return "Ask".bytes().to_vec(); },
+        "ask_user" => { return "Ask".bytes().to_vec(); },
         "schedule" => { return "Schedule".bytes().to_vec(); },
         "other" | "tool" => { return "Call tool".bytes().to_vec(); },
         _ => {
@@ -2461,7 +2641,7 @@ fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) 
     x0 := (c - w.min(c)) / 2;
     max_lines := m.settings.values.composer_max_height.max(1);
     footer_h: u64 = if m.settings.values.show_footer && (r > 4) { 1 } else { 0 };
-    launch := (m.items.len() == 0) && !m.focused_subagent && (m.pending_prompts.len() == 0);
+    launch := (m.items.len() == 0) && !m.focused_subagent && (m.pending_prompts.len() == 0) && !m.pending_question.active();
     if launch {
         lw := tui_chrome::responsive_launch_width(w.u16()).u64().min(w);
         content := composer_content_lines_cached(m, &s.composer.text, s.composer.cursor, launch_text_w(lw), max_lines);
@@ -2474,6 +2654,7 @@ fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) 
         return Layout {
             cols, rows, launch: true, x0: x0.u16(), w: w.u16(),
             transcript_y: 0, transcript_h: 0, text_w: w.u16(),
+            question_y: area_h.u16(), question_h: 0,
             pending_y: area_h.u16(), pending_h: 0,
             status_y: area_h.u16(), composer_x: lx.u16(), composer_w: lw.u16(), composer_y: (ly + 7).u16(), composer_h: ch.u16(),
             footer_y: sub(r, footer_h).u16(), footer_h: footer_h.u16(), hero_y: ly.u16(), controls_y: (ly + 7 + ch + 1).u16()
@@ -2489,11 +2670,15 @@ fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) 
     raw_ph := pending_input_height(&m.pending_prompts, w, m.pending_expanded);
     ph := if (raw_ph > 0) && (avail_above > 1) { raw_ph.min(sub(avail_above, 1)) } else { 0 };
     pending_y := sub(avail_above, ph);
-    transcript_h := if ph > 0 { pending_y } else if status_y >= 2 { status_y - 1 } else { status_y };
+    raw_qh := pending_question_height(&m.pending_question);
+    qh := if (raw_qh > 0) && (pending_y > 2) { raw_qh.min(sub(pending_y, 2)) } else { 0 };
+    question_y := sub(pending_y, qh);
+    transcript_h := if qh > 0 { question_y } else if ph > 0 { pending_y } else if status_y >= 2 { status_y - 1 } else { status_y };
     tw := if m.overflows && (w > 4) { w - 2 } else { w };
     Layout {
         cols, rows, launch: false, x0: x0.u16(), w: w.u16(),
         transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
+        question_y: question_y.u16(), question_h: qh.u16(),
         pending_y: pending_y.u16(), pending_h: ph.u16(),
         status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
         footer_y: footer_y.u16(), footer_h: footer_h.u16(), hero_y: 0, controls_y: 0
@@ -3065,6 +3250,118 @@ fn push_pill_hits(m: &Model, s: &mut tui_state::TuiState) {
     }
     if !m.layout.launch && (m.layout.pending_h > 0) {
         s.viewport.push_hit(tui_term::Rect { x: m.layout.x0, y: m.layout.pending_y, w: m.layout.w, h: 1 }, .PendingHeader);
+    }
+}
+
+
+fn pending_question_height(q: &PendingQuestionState) -> u64 {
+    if !q.active() || (q.active_idx >= q.questions.len()) { return 0; }
+    // header rule (1) + question prompt (1) + options (n) + hint footer (1) + bottom gap (1)
+    (q.questions[q.active_idx].options.len().min(9) + 4).min(13)
+}
+
+fn draw_pending_question(grid: &mut tui_term::CellGrid, m: &Model) {
+    lay := m.layout;
+    if lay.launch || (lay.question_h == 0) || !m.pending_question.active() { return; }
+    qi := m.pending_question.active_idx;
+    if qi >= m.pending_question.questions.len() { return; }
+    q := &m.pending_question.questions[qi];
+    grid.fill(0, lay.question_y, lay.cols, lay.question_h, tui_term::PLAIN);
+    max_x := lay.x0 + lay.w;
+    mut y := lay.question_y;
+    end_y := lay.question_y + lay.question_h;
+
+    // Header row: tabs/title on left, [r] Use recommended + Esc on right
+    mut hx := lay.x0;
+    hdr_bg := tui_term::fg_attrs(tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+    hx = grid.put_text(hx, y, max_x, "─ Question ", hdr_bg);
+    if m.pending_question.questions.len() > 1 {
+        for ti in m.pending_question.questions.len() {
+            it := &m.pending_question.questions[ti];
+            mut lbl := []u8();
+            if it.has_answer() { lbl.append("✓ ".bytes()); }
+            tui_term::push_dec(&mut lbl, ti + 1);
+            if it.header.len() > 0 {
+                lbl.append(". ".bytes());
+                lbl.append(&it.header);
+            }
+            sty := if ti == qi {
+                st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD)
+            } else if it.has_answer() {
+                tui_term::fg(tui_term::LIGHT_GREEN)
+            } else {
+                tui_term::fg(tui_term::GRAY)
+            };
+            hx = grid.put_text(hx, y, max_x, " ", tui_term::PLAIN);
+            hx = grid.put_text(hx, y, max_x, &lbl, sty);
+            hx = grid.put_text(hx, y, max_x, " ", tui_term::PLAIN);
+        }
+    } else if q.header.len() > 0 {
+        hx = grid.put_text(hx, y, max_x, "· ", tui_term::fg(tui_term::DARK_GRAY));
+        hx = grid.put_text(hx, y, max_x, &q.header, tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD));
+        hx = grid.put_text(hx, y, max_x, " ", tui_term::PLAIN);
+    }
+    if m.pending_question.all_have_recommended() && (hx + 22 < max_x) {
+        hx = grid.put_text(hx, y, max_x, " [r] Use recommended ", st(tui_term::LIGHT_GREEN, tui_term::RESET, tui_term::ATTR_BOLD));
+    }
+    while hx < max_x {
+        hx = grid.put_text(hx, y, max_x, "─", tui_term::fg(tui_term::DARK_GRAY));
+    }
+    y += 1;
+    if y >= end_y { return; }
+
+    // Question prompt
+    _ := grid.put_text(lay.x0 + 1, y, max_x, &q.question, tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD));
+    y += 1;
+
+    // Options
+    for oi in q.options.len().min(9) {
+        if y + 1 >= end_y { break; }
+        opt := &q.options[oi];
+        foc := oi == q.focused;
+        sel := q.is_selected(oi);
+        mut cx := lay.x0 + 1;
+        ptr := if foc { "▸ " } else { "  " };
+        cx = grid.put_text(cx, y, max_x, ptr, tui_term::fg_attrs(tui_term::BORG_ORANGE, tui_term::ATTR_BOLD));
+        mut num := []u8();
+        num.push(b'[');
+        if sel && q.multi_select {
+            num.push(b'x');
+        } else {
+            tui_term::push_dec(&mut num, oi + 1);
+        }
+        num.push(b']');
+        num.push(b' ');
+        nst := if sel {
+            st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD)
+        } else if foc {
+            tui_term::fg_attrs(tui_term::BORG_ORANGE, tui_term::ATTR_BOLD)
+        } else {
+            tui_term::fg(tui_term::GRAY)
+        };
+        cx = grid.put_text(cx, y, max_x, &num, nst);
+        lst := if sel || foc { tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD) } else { tui_term::fg(tui_term::GRAY) };
+        cx = grid.put_text(cx, y, max_x, &opt.label, lst);
+        if opt.recommended {
+            cx = grid.put_text(cx, y, max_x, " (Recommended)", tui_term::fg(tui_term::LIGHT_GREEN));
+        }
+        if (opt.description.len() > 0) && (cx + 4 < max_x) {
+            cx = grid.put_text(cx, y, max_x, " — ", tui_term::fg(tui_term::DARK_GRAY));
+            _ := grid.put_text(cx, y, max_x, &opt.description, tui_term::fg(tui_term::GRAY));
+        }
+        y += 1;
+    }
+
+    // Hint footer row
+    if y < end_y {
+        hint := if q.multi_select {
+            "1-9 toggle · ↑↓ move · Enter confirm · type below for custom · Esc dismiss"
+        } else if m.pending_question.questions.len() > 1 {
+            "1-9 pick & advance · r all recommended · Tab switch · type below for custom · Esc dismiss"
+        } else {
+            "1-9 pick · Enter recommended · type below for custom · Esc dismiss"
+        };
+        _ := grid.put_text(lay.x0 + 1, y, max_x, hint, tui_term::fg(tui_term::DARK_GRAY));
     }
 }
 
@@ -4524,7 +4821,7 @@ fn tooltip_clear_regions(r: tui_term::Rect, lay: Layout) -> u8 {
     if (r_y0 < tr_y1) && (r_y1 > tr_y0) {
         bits = bits | tui_state::DIRTY_TRANSCRIPT;
     }
-    st_y0 := if lay.pending_h > 0 { lay.pending_y.u64() } else { sub(lay.status_y.u64(), 1) };
+    st_y0 := if lay.question_h > 0 { lay.question_y.u64() } else if lay.pending_h > 0 { lay.pending_y.u64() } else { sub(lay.status_y.u64(), 1) };
     st_y1 := lay.status_y.u64() + 1;
     if (r_y0 < st_y1) && (r_y1 > st_y0) {
         bits = bits | tui_state::DIRTY_STATUS;
@@ -4600,6 +4897,7 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         if d.has(tui_state::DIRTY_STATUS) || (jump != m.drawn_jump) {
             m.drawn_jump = jump;
             input := status_input(m, s);
+            draw_pending_question(grid, m);
             draw_pending_input(grid, m, s);
             draw_status_row(grid, m, &input);
             draw_footer_row(grid, m, &input);

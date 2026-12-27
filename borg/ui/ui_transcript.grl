@@ -62,7 +62,7 @@ impl Message {
     // Only the unfinished tail can change on append. Prefer a hard break,
     // keeping CRLF together. Never split a UTF-8 code point.
     fn index_tail(&mut self) {
-        if self.image_rows != 0 || self.language == "plan" { return; }
+        if self.image_rows != 0 || self.language == "plan" || self.language == "question" { return; }
         b := self.text.bytes();
         mut start := self.cuts.last().map_or(0, |cut| cut.*);
         // Keep short paragraphs near the viewport. A long unbroken line
@@ -116,7 +116,7 @@ impl Message {
 
     pub fn is_inspectable(&self) -> bool {
         if self.detail.len() == 0 { return false; }
-        if self.language == "goal" || self.language == "notice" || self.language == "plan" || self.language == "compaction" { return false; }
+        if self.language == "goal" || self.language == "notice" || self.language == "plan" || self.language == "question" || self.language == "compaction" { return false; }
         if self.is_running_tool() { return true; }
         self.tool_input.len() > 0 || self.tool_output.len() > 0 || self.text.len() > 0
     }
@@ -1212,6 +1212,13 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
                 status: st, level, streaming: st == COMPACT_RUNNING, ..
             });
         }
+        if code == "question" {
+            return Some(Message {
+                block_id: id, user: false, language: "question",
+                text: notice.text().to_string(), detail: "".to_string(),
+                streaming: false, ..
+            });
+        }
         if code == "plan" {
             (ok, steps) := parse_plan_bytes(notice.text().bytes());
             if ok {
@@ -1584,6 +1591,15 @@ impl Transcript {
         while k > 0 {
             k -= 1;
             if self.rows[k].language == "plan" { return Some(k); }
+        }
+        None
+    }
+
+    pub fn latest_question_json(&self) -> string? {
+        mut k := self.rows.len();
+        while k > 0 {
+            k -= 1;
+            if self.rows[k].language == "question" { return Some(self.rows[k].text.to_string()); }
         }
         None
     }

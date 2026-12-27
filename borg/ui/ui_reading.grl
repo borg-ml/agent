@@ -333,7 +333,7 @@ pub fn sweep_row_span(start_x: i64, end_x: i64) -> i64 {
 }
 
 fn is_tool_msg(m: &ui_transcript::Message) -> bool {
-    m.detail.len() > 0 && m.language != "goal" && m.language != "notice" && m.language != "compaction" && m.language != "plan"
+    m.detail.len() > 0 && m.language != "goal" && m.language != "notice" && m.language != "compaction" && m.language != "plan" && m.language != "question"
 }
 
 // True when block `i` belongs to a user turn (a user prompt or attached user image block).
@@ -353,7 +353,7 @@ fn is_user_block(t: &ui_transcript::Transcript, i: u64) -> bool {
 }
 
 fn is_turn_preamble(m: &ui_transcript::Message) -> bool {
-    m.language == "goal" || m.language == "notice" || m.language == "plan"
+    m.language == "goal" || m.language == "notice" || m.language == "plan" || m.language == "question"
 }
 
 fn block_pretty_meta(m: &ui_transcript::Message) -> string {
@@ -563,6 +563,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
         }
         return;
     }
+    if msg.language == "question" { return; }
     if msg.language == "plan" {
         if part != 0 { return; }
         if idx > 0 {
