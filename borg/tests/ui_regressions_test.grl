@@ -1,4 +1,5 @@
 module ui_regressions_test;
+use ui_type;
 use ui_window;
 use ui_reading;
 use ui_sessions;
@@ -522,6 +523,7 @@ fn main() {
     test_sidebar_grouping_collapse_and_responsive_width();
     test_ui_switch_fuzzy_ranking();
     test_markdown_table_parsing_bounds_and_layout();
+    test_clearstem_optical_stem_darkening();
     println("ui_regressions_test: all passed");
 }
 
@@ -1179,6 +1181,24 @@ fn test_markdown_table_parsing_bounds_and_layout() {
     assert_true(cw_s[1] > cw_s[0] * 2, f"middle description col still gets majority share (mid={cw_s[1]} vs left={cw_s[0]})");
 
     println("  ok test_markdown_table_parsing_bounds_and_layout");
+}
+
+fn test_clearstem_optical_stem_darkening() {
+    // Verify Clearstem auto-tapering stem darkening curve:
+    // full ~0.246 px horizontal / ~0.164 px vertical at 1x 14 px Regular,
+    // tapering smoothly on bold weights and 2x Retina, zero at 3x / large / tiny sizes.
+    (x14, y14) := ui_type::stem_darkening(14.0, 400.0);
+    (x28, y28) := ui_type::stem_darkening(28.0, 400.0);
+    (x42, y42) := ui_type::stem_darkening(42.0, 400.0);
+    (x14b, _) := ui_type::stem_darkening(14.0, 700.0);
+    (x_tiny, _) := ui_type::stem_darkening(3.0, 400.0);
+    assert_true(x14 > 0.24 && x14 < 0.255, f"14px Regular horizontal darkening should be ~0.246 px (got {x14})");
+    assert_true((y14 - x14 * (2.0 / 3.0)).abs() < 1e-6, "vertical darkening is 2/3 of horizontal");
+    assert_true(x28 > 0.06 && x28 < 0.08 && y28 > 0.04, f"28px Retina darkening tapers gently (got {x28})");
+    assert_true(x42 == 0.0 && y42 == 0.0, "42px / 3x display tapers to zero");
+    assert_true(x14b < x14 && x14b > 0.15, f"700 Bold tapers below Regular (got {x14b})");
+    assert_true(x_tiny == 0.0, "sub-4px glyphs skip darkening");
+    println("  ok test_clearstem_optical_stem_darkening");
 }
 
 

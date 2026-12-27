@@ -5,8 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.30.8)
 
-## Unreleased (since 0.30.8)
-
+- Upgraded `borg-ui` typography with Clearstem / macOS CoreText-grade text rendering across all platforms (paired with `grail-ui` `8e858e4`):
+  - Enabled auto-tapering optical stem darkening (`ui_type::stem_darkening` via `hb_font_set_synthetic_bold` in-place + `hb_font_set_ppem`), adding crisp CoreText stem weight at 1x desktop sizes (`~0.25 px` horizontal, `~0.16 px` vertical at 14 px Regular) while preserving glyph advances bit-for-bit, skipping color emoji, and tapering smoothly to zero on Retina/3x displays and heavy/large text.
+  - Added dual-polarity `SkMaskGamma` (`gamma = 1.8`, `contrast = 0.25`) coverage compensation (`clearstem_glyph_cov`) in `ui_quad.frag` for both linear HDR Layer 0 (transcript) and UNORM sRGB Layers 1–3 (sidebar, composer, modals), unifying glyph weight across all layers and eliminating dark-mode OLED bloom and light-mode washout.
 - Fixed unread indicators not clearing when opening or reading a thread in `borg-ui`:
   - `Browser::resume` now always clears unread state (including when re-opening the previously active thread from the Sessions list), sends both `FocusSession` and `session.mark_read` immediately, and records the thread's read `updated_ms` watermark so stale cached `SessionSummary` or in-flight `sessions.list` refreshes cannot re-light the unread dot until a genuinely newer message arrives.
   - Exiting a thread back to Sessions now sends `FocusSession(nil)` via `Browser::unfocus`, and `ui_sidebar.grl` never paints an unread dot on the active thread.
