@@ -142,8 +142,8 @@ fn goal_notice(raw: &[u8]) -> (string, string) {
     }
     mut label := kind.to_string();
     if kind == "active" { label = "▶ active".to_string(); }
-    else if kind == "paused" { label = "▮▮ paused".to_string(); }
-    else if kind == "blocked" { label = "▮▮ blocked".to_string(); }
+    else if kind == "paused" { label = "paused".to_string(); }
+    else if kind == "blocked" { label = "blocked".to_string(); }
     else if kind == "complete" { label = "complete".to_string(); }
     else if kind == "cleared" { label = "cleared".to_string(); }
     mut objective := raw.to_text_lossy();
