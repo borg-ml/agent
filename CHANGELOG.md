@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.12)
 
+- Fixed clicking archived sessions in the desktop sidebar so `select_row` and `resume` open and display archived chats cleanly.
+
 ## 0.30.12 (2026-12-27)
 
 - Added Borg’s native `ask_user` interactive quick-pick tool across direct providers, Code Mode (`borg.ask_user`), and the `borg_agent` MCP server, with a calm Liquid Glass question card in `borg-ui` and matching docked quick-pick panel in `borg` TUI (1-click and `1`–`9` selection, auto-advancing multi-question tabs, one-click `Use recommended` / `Shift+Enter` / `r`, custom replies straight from the composer, `Esc` dismiss, chat-message fallback, and active-goal pause so durable goals never auto-answer open questions).
