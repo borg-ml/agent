@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.8)
+## Unreleased (since 0.30.9)
+
+## 0.30.9 (2026-12-27)
 
 - Replaced the Settings `Left sidebar` toggle with a dedicated top-left Liquid Glass sidebar button right next to the `<` back button whenever the desktop window is wide enough (`>= 760 px`), paired with a matching macOS/T3 Code panel icon on both the expand button and the sidebar's collapse button (`borg_ui.grl`, `ui_sidebar.grl`, `ui_settings.grl`).
 - Fixed Android ANR (“Borg isn’t responding”) and out-of-bounds crash when syncing long chats or tapping **Jump to bottom** in `borg-ui`:
