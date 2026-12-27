@@ -22,6 +22,7 @@ use borg_types;
 use net_http;
 use net_tunnel;
 use net_push;
+use client_link;
 use prov_types;
 use prov_router;
 extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
@@ -679,6 +680,7 @@ fn main() -> u64 {
     test_acp_resume_and_history_tools(&mut t, &mock);
     test_export_history_message_e2e(&mut t, &mock);
     test_acid_unread_and_request_attention(&mut t, &mock);
+    test_remote_reliability_e2e(&mut t, &mock);
     mc.close(2000);
     check(&mut t, open_fds() == fds_before, f"no leaked descriptors ({open_fds()} vs {fds_before})");
     println(f"daemon_e2e_test: {t.passed} passed, {t.failed} failed");
@@ -3567,5 +3569,151 @@ fn test_acid_unread_and_request_attention(t: &mut Tally, mock: &str) {
     c.free();
     d2.shutdown();
 
+    rm_rf(root.bytes());
+}
+
+fn test_remote_reliability_e2e(t: &mut Tally, mock: &str) {
+    root := tmp_root("remote-rel");
+    mut relay := relay_main::RelayServer::new(relay_cfg()).expect("relay new");
+    ca := f"{root}/relay-ca.pem";
+    fs::write(ca.bytes(), &relay.cert_pem) ?? ();
+    addr := f"127.0.0.1:{relay.port()}";
+    relay_url := f"wss://{addr}";
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.relay_url = relay_url.bytes().to_text_lossy();
+    cfg.relay_ca = ca.bytes().to_text_lossy();
+    mut d := rt_daemon::Daemon::start(cfg).expect("daemon start");
+    mut deadline := now() + 10000;
+    while !d.relay_online() && (now() < deadline) {
+        d.step(5);
+        relay.step(5);
+    }
+    check(t, d.relay_online() && (relay.hosts_online() == 1), "remote_rel: daemon registered with relay");
+
+    // 1) Verify remote.status exposes relay watchdog liveness fields.
+    mut dummy_c := client_local(&f"{root}/cfg", &f"{root}/local.db", &f"{root}/run/borgd.sock");
+    dummy_c.start();
+    check(t, spin_until_ready(&mut dummy_c, &mut d, 10000), "remote_rel: local client ready");
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+    st_json := json::to_text(&rpc_call(&mut rpc, &mut dummy_c, &mut d, 901, "remote.status", rt_daemon::jobj([]json::Member())));
+    check(t, contains(st_json.bytes(), b"\"relay_verified\":true"), f"remote_rel: remote.status reports relay_verified=true ({st_json})");
+    check(t, contains(st_json.bytes(), b"\"relay_connecting\":false"), f"remote_rel: remote.status reports relay_connecting=false ({st_json})");
+    check(t, contains(st_json.bytes(), b"\"relay_last_verified_age_ms\":"), f"remote_rel: remote.status exposes relay_last_verified_age_ms ({st_json})");
+    unsafe { ffi_sys::borg_fd_close(rpc.fd); }
+    dummy_c.free();
+
+    // 2) Pair a phone device over relay first so we have a paired credential set.
+    pu := d.create_pairing_uri(relay_url.bytes(), 300).expect("pair uri");
+    mut info: ffi_push::BorgPairInfo;
+    mut rc: i32 = 0;
+    unsafe { rc = ffi_push::borg_pair_decode_uri(pu.uri.bytes(), &mut info); }
+    host_id := own(&info.host_id);
+    root_sha := own(&info.root_pubkey_sha256);
+    psk := own(&info.psk);
+    unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
+    check(t, rc == 0, "remote_rel: decoded pairing URI");
+
+    phone_id := rt_daemon::new_identity();
+    phone_priv := identity_private(phone_id);
+    rt_daemon::free_identity(phone_id);
+    cctx := net_tunnel::tls_client_ctx(ca.bytes(), b"").expect("tls ctx");
+    mut p := rclient_open(&f"{root}/pair.db", &phone_priv, &psk, &host_id, &root_sha, addr.bytes(), cctx);
+    p.start();
+    deadline = now() + 15000;
+    while !p.ready() && (now() < deadline) {
+        spin3(&mut p, &mut d, &mut relay);
+    }
+    check(t, p.ready(), "remote_rel: initial pairing over relay succeeded");
+    host_pub := read_cfg(&f"{root}/cfg", "host.pub");
+    p.free();
+    net_tunnel::tls_client_ctx_free(cctx);
+    check(t, host_pub.len() > 0, "remote_rel: captured host public key");
+
+    // 3) Falsifiable delayed relay hedge test:
+    // Target 0 is a blackholed Tailscale direct listener that accepts TCP and never speaks TLS.
+    // Target 1 is the real Relay. With BORG_POLICY_ALL, the 600ms delayed relay hedge MUST win
+    // well before the direct route's 8000ms timeout!
+    mut hole := net_tunnel::TcpListener::bind(b"127.0.0.1:0").expect("blackhole bind");
+    mut hole_accepted: net_tunnel::TcpStream? = None;
+    host_hex := net_tunnel::hex(&host_id);
+    t_direct_u := f"tls://127.0.0.1:{hole.port}";
+    mut t_direct := client_link::parse_connect_target(t_direct_u.bytes(), b"", &host_hex).expect("parse direct");
+    t_direct.tailscale = true;
+    t_relay := client_link::parse_connect_target(relay_url.bytes(), b"", &host_hex).expect("parse relay");
+    targets := []client_link::ConnectTarget[t_direct, t_relay];
+
+    mut out := ffi_client::PtrOut { val: 0 };
+    mut ccfg := ffi_client::BorgClientConfig { platform: borg_proto::PLATFORM_ANDROID, .. };
+    db_path := ffi_client::cstring(f"{root}/hedge.db".bytes());
+    ccfg.identity_private_len = phone_priv.len();
+    ccfg.server_identity_public_len = host_pub.len();
+    rc = unsafe {
+        ccfg.db_path = db_path.cptr();
+        ccfg.client_version = b"borg-e2e\0".cptr();
+        ccfg.identity_private = phone_priv.cptr();
+        ccfg.server_identity_public = host_pub.cptr();
+        ccfg.psk = psk.cptr();
+        ccfg.relay_host_id = host_id.cptr();
+        ffi_client::borg_client_new(ccfg, &mut out)
+    };
+    check(t, rc == 0 && out.val != 0, "remote_rel: created paired borg_client for hedge test");
+    c := out.val;
+    unsafe {
+        ffi_client::borg_client_set_wall_ms(c, wclock());
+        _ := ffi_client::borg_client_set_recovery_policy(c, ffi_client::BORG_POLICY_ALL);
+        _ := ffi_client::borg_client_set_route(c, ffi_client::BorgRoute::Tailscale.u32(), 1);
+        _ := ffi_client::borg_client_set_route(c, ffi_client::BorgRoute::ThinRelay.u32(), 1);
+        _ := ffi_client::borg_client_set_preferred_route(c, ffi_client::BorgRoute::Tailscale.u32());
+        _ := ffi_client::borg_client_start(c, now());
+    }
+    mut link := client_link::Link::new(c, targets, ca.bytes());
+    start_ms := now();
+    deadline = start_ms + 5000;
+    mut won_ms: u64 = 0;
+    mut ev := ffi_client::BorgClientEvent {
+        link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0,
+        daemon_epoch: 0, capnp: CPtr::null(), capnp_len: 0, type: 0, state: 0,
+        prev_state: 0, route: 0, status: 0, kind: 0, lane: 0,
+        risk: 0, ack_status: 0, has_error_code: 0, error_code: 0, heartbeat_ms: 0,
+        initial_credit: 0, reserved: 0, session_id: [0; 16], cmd_id: [0; 16], approval_id: [0; 16],
+        result_id: [0; 16]
+    };
+    while unsafe { ffi_client::borg_client_ready(c) } != 1 && (now() < deadline) {
+        tnow := now();
+        unsafe {
+            ffi_client::borg_client_set_wall_ms(c, wclock());
+            link.recv(tnow);
+            _ := ffi_client::borg_client_tick(c, tnow);
+            while ffi_client::borg_client_poll_event(c, &mut ev) == 0 {
+                if ev.type == ffi_client::BorgEventType::Dial.u32() {
+                    link.dial(ev.link_gen, ev.route, tnow);
+                } else if ev.type == ffi_client::BorgEventType::CloseTransport.u32() {
+                    link.close();
+                }
+            }
+        }
+        link.transmit(tnow);
+        if hole_accepted.is_none() {
+            if Some(a) := hole.accept() { hole_accepted = Some(a); }
+        }
+        d.step(5);
+        relay.step(5);
+        if unsafe { ffi_client::borg_client_ready(c) } == 1 {
+            won_ms = now() - start_ms;
+            break;
+        }
+    }
+    ready := unsafe { ffi_client::borg_client_ready(c) } == 1;
+    won_route := unsafe { ffi_client::borg_client_route(c) };
+    check(t, ready, f"remote_rel: delayed relay hedge reached ONLINE despite blackholed direct route (elapsed={won_ms}ms, err={link.last_error})");
+    check(t, won_route == ffi_client::BorgRoute::ThinRelay.u32(), f"remote_rel: winning route committed as ThinRelay (got {won_route})");
+    check(t, won_ms < 5000, f"remote_rel: hedge won faster than 8s direct timeout ({won_ms}ms)");
+
+    link.destroy();
+    unsafe { ffi_client::borg_client_free(c); }
+    if Some(mut ha) := hole_accepted { ha.close(); }
+    hole.close();
+    d.shutdown();
+    relay.shutdown();
     rm_rf(root.bytes());
 }

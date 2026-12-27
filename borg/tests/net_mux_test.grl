@@ -216,6 +216,29 @@ fn congested_summaries_coalesce() {
     assert(s.queued_frames(net_mux::L0_CONTROL) == 2);
 }
 
+fn has_runnable_respects_credits() {
+    l1 := net_mux::L1_FOCUSED_LIVE;
+    mut s := net_mux::Scheduler::new(4000, 1 << 20);
+    assert(!s.has_runnable());
+    s.enqueue(l1, kind(.RenderBlockCommit), 1, 0, bytes_of(3000, 1)).expect("enqueue 1");
+    s.enqueue(l1, kind(.RenderBlockCommit), 1, 0, bytes_of(3000, 2)).expect("enqueue 2");
+    assert(s.has_runnable());
+    assert(s.dequeue_next().is_some());
+    // One 3000B L1 frame remains queued, but only 1000B tx_window remains -> NOT runnable (prevents POLLOUT busy-spin).
+    assert(s.queued_frames(l1) == 1);
+    assert(!s.has_runnable());
+    // L0 control bypasses credit windows and immediately makes the scheduler runnable.
+    s.enqueue(net_mux::L0_CONTROL, kind(.Ping), 1, 0, bytes_of(8, 3)).expect("enqueue L0");
+    assert(s.has_runnable());
+    assert(s.dequeue_next().is_some());
+    assert(!s.has_runnable());
+    // Granting L1 credit restores runnability cleanly.
+    s.grant_tx(l1, 3000);
+    assert(s.has_runnable());
+    assert(s.dequeue_next().is_some());
+    assert(!s.has_runnable());
+}
+
 fn main() {
     control_preempts_bulk_flood();
     lane_rules_and_bulk_cap();
@@ -223,5 +246,6 @@ fn main() {
     window_accounting_and_backpressure();
     l1_l2_fairness_is_bounded();
     congested_summaries_coalesce();
-    println("net_mux_test: 6 tests passed");
+    has_runnable_respects_credits();
+    println("net_mux_test: 7 tests passed");
 }

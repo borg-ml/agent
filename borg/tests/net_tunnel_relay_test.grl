@@ -6,6 +6,7 @@ module net_tunnel_relay_test;
 
 use strings;
 use fs;
+use time;
 use ffi_crypto;
 use ffi_tls;
 use ffi_sys;
@@ -1191,6 +1192,77 @@ fn test_push(t: &mut Tally) {
     free_host(&host);
 }
 
+fn test_async_dns_open(t: &mut Tally) {
+    mut ls := net_tunnel::TcpListener::bind(b"127.0.0.1:0").expect("bind");
+    port := ls.port;
+
+    // 1) Numeric IP fast path via Conn::open_async.
+    addr1 := f"127.0.0.1:{port}";
+    mut c1 := net_tunnel::Conn::open_async(addr1.bytes(), 0, b"").expect("open_async numeric");
+    mut s1: net_tunnel::TcpStream? = None;
+    mut deadline := net_tunnel::now_ms() + 5000;
+    while (!c1.established() || s1.is_none()) && !c1.failed && (net_tunnel::now_ms() < deadline) {
+        _ := c1.pump();
+        if s1.is_none() {
+            if Some(a) := ls.accept() { s1 = Some(a); }
+        }
+        if !c1.established() || s1.is_none() {
+            time::sleep_ms(5);
+        }
+    }
+    check(t, c1.established() && s1.is_some(), "async_dns: numeric IPv4 open_async connects cleanly");
+    if Some(mut srv) := s1 {
+        _ := srv.write(b"hello-num");
+        mut got := []u8();
+        deadline = net_tunnel::now_ms() + 2000;
+        while got.len() < 9 && net_tunnel::now_ms() < deadline {
+            _ := c1.pump();
+            chunk := c1.take_rx();
+            if chunk.len() > 0 { got.append(&chunk); }
+            if got.len() < 9 { time::sleep_ms(5); }
+        }
+        check(t, got == b"hello-num", "async_dns: numeric IPv4 byte roundtrip");
+        srv.close();
+    }
+    c1.close();
+
+    // 2) Hostname async DNS resolution path (`localhost:<port>`).
+    addr2 := f"localhost:{port}";
+    mut c2 := net_tunnel::Conn::open_async(addr2.bytes(), 0, b"").expect("open_async localhost");
+    mut s2: net_tunnel::TcpStream? = None;
+    deadline = net_tunnel::now_ms() + 5000;
+    while (!c2.established() || s2.is_none()) && !c2.failed && (net_tunnel::now_ms() < deadline) {
+        _ := c2.pump();
+        if s2.is_none() {
+            if Some(a) := ls.accept() { s2 = Some(a); }
+        }
+        if !c2.established() || s2.is_none() {
+            time::sleep_ms(5);
+        }
+    }
+    check(t, c2.established() && s2.is_some(), "async_dns: localhost open_async resolves and connects cleanly");
+    if Some(mut srv) := s2 {
+        _ := srv.write(b"hello-dns");
+        mut got := []u8();
+        deadline = net_tunnel::now_ms() + 2000;
+        while got.len() < 9 && net_tunnel::now_ms() < deadline {
+            _ := c2.pump();
+            chunk := c2.take_rx();
+            if chunk.len() > 0 { got.append(&chunk); }
+            if got.len() < 9 { time::sleep_ms(5); }
+        }
+        check(t, got == b"hello-dns", "async_dns: localhost byte roundtrip");
+        srv.close();
+    }
+    c2.close();
+
+    // 3) Cancelling/closing immediately while resolution is in flight leaks no fds.
+    mut c3 := net_tunnel::Conn::open_async(b"localhost:1", 0, b"").expect("open_async cancel");
+    c3.close();
+    check(t, true, "async_dns: immediate close during resolve is safe");
+    ls.close();
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1199,6 +1271,7 @@ fn main() -> u64 {
     test_direct(&mut t);
     test_relay(&mut t);
     test_push(&mut t);
+    test_async_dns_open(&mut t);
     check(&mut t, open_fds() == fds_before, "no leaked descriptors");
     println(f"net_tunnel_relay_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

@@ -22,6 +22,10 @@ use ui_sidebar;
 use ui_switch;
 use ui_picker;
 use fs;
+use client_link;
+use client_host;
+use ffi_client;
+use ffi_crypto;
 
 fn assert_true(cond: bool, msg: &str) {
     if !cond {
@@ -525,6 +529,7 @@ fn main() {
     test_markdown_table_parsing_bounds_and_layout();
     test_clearstem_optical_stem_darkening();
     test_utf8_ellipsis_floor_and_termination();
+    test_remote_ui_sync_reconciliation_and_diagnostics();
     println("ui_regressions_test: all passed");
 }
 
@@ -1246,4 +1251,89 @@ fn test_utf8_ellipsis_floor_and_termination() {
         }
     }
     println("  ok test_utf8_ellipsis_floor_and_termination");
+}
+
+fn test_remote_ui_sync_reconciliation_and_diagnostics() {
+    // 1) Privacy-safe route label redaction: hide raw LAN/Tailscale IPs, preserve public relay host.
+    host_hex := b"00112233445566778899aabbccddeeff";
+    mut t_ts := client_link::parse_connect_target(b"tls://100.64.12.34:443", b"", host_hex).expect("ts");
+    t_ts.tailscale = true;
+    t_lan := client_link::parse_connect_target(b"tls://192.168.1.50:8443", b"", host_hex).expect("lan");
+    t_rel := client_link::parse_connect_target(b"wss://relay.borg.app/ws/client/00112233445566778899aabbccddeeff", b"", host_hex).expect("rel");
+    red_ts := client_link::Link::redacted_route_label(&t_ts);
+    red_lan := client_link::Link::redacted_route_label(&t_lan);
+    red_rel := client_link::Link::redacted_route_label(&t_rel);
+    assert_true(red_ts.bytes().find(b"100.64.12.34").is_none(), f"tailscale IP must be redacted ({red_ts})");
+    assert_true(red_lan.bytes().find(b"192.168.1.50").is_none(), f"LAN IP must be redacted ({red_lan})");
+    assert_true(red_rel.bytes().find(b"Relay").is_some() && red_rel.bytes().find(b"00112233445566778899aabbccddeeff").is_none(), f"relay label redacted without host_id ({red_rel})");
+
+    // 2) Real in-memory Browser: verify link_state_label on Sessions list vs thread, auth_blocked guard,
+    //    and redacted diagnostics_text().
+    mut dev_id := ffi_crypto::PtrOut { val: 0 };
+    mut srv_id := ffi_crypto::PtrOut { val: 0 };
+    mut dev_priv := []u8[0; ffi_crypto::BORG_IDENTITY_PRIVATE_LEN];
+    mut srv_pub := []u8[0; ffi_crypto::BORG_IDENTITY_PUBLIC_MAX_LEN];
+    mut dn := ffi_crypto::SizeOut { val: 0 };
+    mut sn := ffi_crypto::SizeOut { val: 0 };
+    mut out := ffi_client::PtrOut { val: 0 };
+    psk := []u8[0x5a; 32];
+    db := ffi_client::cstring(b":memory:");
+    unsafe {
+        assert_true(ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut dev_id) == 0, "gen dev");
+        assert_true(ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut srv_id) == 0, "gen srv");
+        assert_true(ffi_crypto::borg_identity_serialize_private(dev_id.val, &mut dev_priv, &mut dn) == 0, "ser dev");
+        assert_true(ffi_crypto::borg_identity_serialize_public(srv_id.val, &mut srv_pub, &mut sn) == 0, "ser srv");
+        ffi_crypto::borg_identity_free(dev_id.val);
+        ffi_crypto::borg_identity_free(srv_id.val);
+        mut cfg := ffi_client::BorgClientConfig { platform: borg_proto::PLATFORM_ANDROID, .. };
+        cfg.db_path = db.cptr();
+        cfg.client_version = b"borg-test\0".cptr();
+        cfg.identity_private = dev_priv.cptr();
+        cfg.identity_private_len = dn.val;
+        cfg.server_identity_public = srv_pub.cptr();
+        cfg.server_identity_public_len = sn.val;
+        cfg.psk = psk.cptr();
+        nrc := ffi_client::borg_client_new(cfg, &mut out);
+        assert_true(nrc == 0 && out.val != 0, "borg_client_new");
+        _ := ffi_client::borg_client_set_recovery_policy(out.val, ffi_client::BORG_POLICY_ALL);
+    }
+    host := client_host::Attached {
+        client: out.val,
+        targets: []client_link::ConnectTarget[t_ts, t_lan, t_rel],
+        label: "workstation".to_string(),
+        pending: None
+    };
+    mut b := ui_sessions::Browser::attached(host);
+    // On Sessions list (`viewing == false`), online must NEVER label as "Syncing".
+    b.online = true;
+    b.viewing = false;
+    b.live = false;
+    assert_true(b.link_state_label() == "Connected", f"Sessions list while online must show Connected, got {b.link_state_label()}");
+
+    // Viewing an active non-live thread shows "Syncing", then "Connected" once live.
+    b.active = borg_types::Uuid { bytes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] };
+    b.viewing = true;
+    assert_true(b.link_state_label() == "Syncing", f"Non-live active thread must show Syncing, got {b.link_state_label()}");
+    b.live = true;
+    assert_true(b.link_state_label() == "Connected", f"Live active thread must show Connected, got {b.link_state_label()}");
+
+    // Reconcile on a detached engine session cleanly updates `live = false` (no stale UI mismatch).
+    assert_true(b.reconcile_active_session(1000), "reconcile_active_session returns ok");
+    assert_true(!b.live, "reconcile_active_session aligns UI live with engine Detached/SnapshotSync state");
+
+    // Diagnostics output is structured and never leaks raw LAN/Tailscale IPs.
+    b.link.active_route_label = client_link::Link::route_label(&b.link.targets[0]);
+    diag := b.diagnostics_text();
+    assert_true(diag.bytes().find(b"100.64.12.34").is_none(), f"diagnostics must redact Tailscale IP ({diag})");
+    assert_true(diag.bytes().find(b"192.168.1.50").is_none(), f"diagnostics must redact LAN IP ({diag})");
+    assert_true(diag.bytes().find(b"Catalog:").is_some() && diag.bytes().find(b"Stats:").is_some(), "diagnostics includes Catalog and Stats");
+
+    // auth_blocked must NEVER be swallowed by pump().
+    b.auth_blocked = true;
+    assert_true(!b.pump(), "pump() must return false when auth_blocked is set");
+    b.retry_now();
+    assert_true(!b.auth_blocked, "retry_now() clears auth_blocked for manual recovery");
+
+    b.close();
+    println("  ok test_remote_ui_sync_reconciliation_and_diagnostics");
 }
