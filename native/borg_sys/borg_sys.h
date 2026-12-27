@@ -230,6 +230,30 @@ BORG_API int borg_keychain_delete(const char *service, const char *account);
 BORG_API int borg_sleep_inhibit_begin(uint32_t flags, const char *reason, uint64_t *out_handle);
 BORG_API int borg_sleep_inhibit_end(uint64_t handle);
 
+/* ----------------------------------------------------- async DNS resolver */
+/* Non-blocking hostname resolution with bounded worker concurrency and
+ * neutral fixed-width address records (family: 4 = IPv4, 6 = IPv6).
+ * Results interleave address families (RFC 8305 style) so a broken first
+ * family fails over rapidly to the alternate family. */
+#define BORG_RESOLVE_MAX_ADDRS 16u
+typedef struct BorgResolvedAddr {
+    uint8_t  family;    /* 4 = IPv4 (ip[0..3]), 6 = IPv6 (ip[0..15]) */
+    uint8_t  _pad;
+    uint16_t port;      /* host byte order */
+    uint8_t  ip[16];
+    uint32_t scope_id;  /* IPv6 sin6_scope_id */
+} BorgResolvedAddr;
+
+/* Starts an async DNS lookup. Returns 0 and sets *out_handle (> 0), or
+ * -EINVAL on bad input, -EAGAIN when the bounded worker pool is saturated. */
+BORG_API int borg_sys_resolve_start(const char *host, uint16_t port, uint64_t *out_handle);
+/* Non-blocking poll: returns 0 if still pending, 1 if complete (writing up to
+ * cap entries into out and setting *out_count), or negative errno on failure. */
+BORG_API int borg_sys_resolve_poll(uint64_t handle, BorgResolvedAddr *out,
+                                   uint32_t cap, uint32_t *out_count);
+/* Cancels/releases a resolver handle without blocking the caller. Safe with 0. */
+BORG_API void borg_sys_resolve_free(uint64_t handle);
+
 #ifdef __cplusplus
 }
 #endif

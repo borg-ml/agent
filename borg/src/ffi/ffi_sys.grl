@@ -177,6 +177,21 @@ pub const BORG_SLEEP_INHIBIT_LID: u32 = 2;
 pub extern "C" lib "borg_sys" fn borg_sleep_inhibit_begin(flags: u32, reason: CStr, out_handle: &mut PtrOut) -> i32;
 pub extern "C" lib "borg_sys" fn borg_sleep_inhibit_end(handle: u64) -> i32;
 
+// ---- Non-blocking DNS resolver
+pub const BORG_RESOLVE_MAX_ADDRS: u32 = 16;
+
+pub $c struct BorgResolvedAddr {
+    pub family: u8,
+    pub _pad: u8,
+    pub port: u16,
+    pub ip: [16]u8,
+    pub scope_id: u32
+}
+
+pub extern "C" lib "borg_sys" fn borg_sys_resolve_start(host: CStr, port: u16, out_handle: &mut PtrOut) -> i32;
+pub extern "C" lib "borg_sys" fn borg_sys_resolve_poll(handle: u64, out: CMutPtr, cap: u32, out_count: &mut U32Out) -> i32;
+pub extern "C" lib "borg_sys" fn borg_sys_resolve_free(handle: u64);
+
 extern "C" lib "c" as "poll" fn c_sys_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_sys_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_sys_write(fd: i32, buf: &[u8]) -> i64;

@@ -42,6 +42,8 @@ const SOCK_CLOEXEC: i32 = 524288;
 const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
 const SO_ERROR: i32 = 4;
+const SO_KEEPALIVE: i32 = 9;
+const ADDR_FALLBACK_STAGGER_MS: u64 = 1500;
 @if target.os == .linux {
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
@@ -313,6 +315,87 @@ pub fn split_host_port(addr: &[u8]) -> ([]u8, []u8)? {
 
 // Resolves numeric or DNS `host:port` through getaddrinfo (IPv4 and IPv6). An empty host or `*`
 // with `passive` is the wildcard bind address.
+fn parse_port_u16(port: &[u8]) -> u16? {
+    if (port.len() == 0) || (port.len() > 5) {
+        return None;
+    }
+    mut v: u64 = 0;
+    for b in port {
+        if (b < b'0') || (b > b'9') {
+            return None;
+        }
+        v = v * 10 + (b - b'0').u64();
+    }
+    if (v == 0) || (v > 65535) {
+        return None;
+    }
+    Some(v.wrap_u16())
+}
+
+fn sockaddr_from_ip(addr: &ip::Ip, port: u16) -> SockAddr {
+    match addr {
+        .V4(v4) => {
+            mut b := []u8[0; 16];
+            b[0] = AF_INET.wrap_u8();
+            b[2] = ((port >> 8) & 255).wrap_u8();
+            b[3] = (port & 255).wrap_u8();
+            b[4] = ((v4.bits >> 24) & 255).wrap_u8();
+            b[5] = ((v4.bits >> 16) & 255).wrap_u8();
+            b[6] = ((v4.bits >> 8) & 255).wrap_u8();
+            b[7] = (v4.bits & 255).wrap_u8();
+            SockAddr { family: AF_INET, bytes: b }
+        },
+        .V6(v6) => {
+            mut b := []u8[0; 28];
+            b[0] = AF_INET6.wrap_u8();
+            b[2] = ((port >> 8) & 255).wrap_u8();
+            b[3] = (port & 255).wrap_u8();
+            for k in 8 {
+                shift := (7 - k) * 8;
+                b[8 + k] = ((v6.hi >> shift) & 255).wrap_u8();
+                b[16 + k] = ((v6.lo >> shift) & 255).wrap_u8();
+            }
+            b[24] = (v6.zone & 255).wrap_u8();
+            b[25] = ((v6.zone >> 8) & 255).wrap_u8();
+            b[26] = ((v6.zone >> 16) & 255).wrap_u8();
+            b[27] = ((v6.zone >> 24) & 255).wrap_u8();
+            SockAddr { family: AF_INET6, bytes: b }
+        }
+    }
+}
+
+fn sockaddr_from_resolved_bytes(raw: &[u8], off: u64) -> SockAddr? {
+    if off + 24 > raw.len() {
+        return None;
+    }
+    fam := raw[off];
+    port := raw[off + 2].u64() | (raw[off + 3].u64() << 8);
+    if fam == 4 {
+        mut b := []u8[0; 16];
+        b[0] = AF_INET.wrap_u8();
+        b[2] = ((port >> 8) & 255).wrap_u8();
+        b[3] = (port & 255).wrap_u8();
+        for k in 4 {
+            b[4 + k] = raw[off + 4 + k];
+        }
+        return Some(SockAddr { family: AF_INET, bytes: b });
+    }
+    if fam == 6 {
+        mut b := []u8[0; 28];
+        b[0] = AF_INET6.wrap_u8();
+        b[2] = ((port >> 8) & 255).wrap_u8();
+        b[3] = (port & 255).wrap_u8();
+        for k in 16 {
+            b[8 + k] = raw[off + 4 + k];
+        }
+        for k in 4 {
+            b[24 + k] = raw[off + 20 + k];
+        }
+        return Some(SockAddr { family: AF_INET6, bytes: b });
+    }
+    None
+}
+
 fn resolve(addr: &[u8], passive: bool) -> NetError![]SockAddr {
     (host, port) := split_host_port(addr) ?? return NetError::Resolve;
     if port.len() == 0 {
@@ -551,6 +634,7 @@ impl TcpListener {
                     return None;
                 }
                 set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+                set_int_opt(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
                 return Some(TcpStream { fd });
             }
             if ffi_sys::errno() != ffi_sys::EINTR {
@@ -570,11 +654,8 @@ $copy pub struct TcpStream {
 }
 
 impl TcpStream {
-    // Starts a non-blocking connect to the first resolved address; complete it with
-    // `finish_connect` once the fd is writable.
-    pub fn open(addr: &[u8]) -> NetError!TcpStream {
-        addrs := resolve(addr, false)?;
-        sa := &addrs[0];
+    // Starts a non-blocking connect to a single resolved SockAddr.
+    pub fn open_addr(sa: &SockAddr) -> NetError!TcpStream {
         fd := unsafe { c_socket(sa.family, SOCK_STREAM | SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return NetError::Socket;
@@ -584,12 +665,26 @@ impl TcpStream {
             return NetError::Socket;
         }
         set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+        set_int_opt(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
         rc := unsafe { c_connect(fd, sa.bytes.cptr(), sa.bytes.len().wrap_u32()) };
         if (rc != 0) && (ffi_sys::errno() != ffi_sys::EINPROGRESS) {
             close_fd(fd);
             return NetError::Connect;
         }
         TcpStream { fd }
+    }
+
+    // Starts a non-blocking connect, falling through all resolved addresses on immediate connect error.
+    pub fn open(addr: &[u8]) -> NetError!TcpStream {
+        addrs := resolve(addr, false)?;
+        mut last_err := NetError::Connect;
+        for sa in &addrs {
+            match TcpStream::open_addr(sa) {
+                Ok(s) => { return s; },
+                Err(e) => { last_err = e; }
+            }
+        }
+        last_err
     }
 
     // Connected (true), still pending (false) or failed.
@@ -909,12 +1004,24 @@ pub struct Conn {
     pub eof: bool,
     pub failed: bool,
     blocked_on: u64,
-    pub last_rx_ms: u64
+    pub last_rx_ms: u64,
+    resolve_handle: u64,
+    resolve_addrs: []SockAddr,
+    resolve_idx: u64,
+    resolve_ctx: u64,
+    resolve_sni: []u8,
+    resolve_next_at_ms: u64
 }
 
 impl Conn {
     pub fn new(s: TlsStream) -> Conn {
-        Conn { s, rx: []u8(), tx: []u8(), tx_off: 0, connecting: false, eof: false, failed: false, blocked_on: 0, last_rx_ms: now_ms() }
+        Conn {
+            s, rx: []u8(), tx: []u8(), tx_off: 0,
+            connecting: false, eof: false, failed: false, blocked_on: 0,
+            last_rx_ms: now_ms(),
+            resolve_handle: 0, resolve_addrs: []SockAddr(), resolve_idx: 0,
+            resolve_ctx: 0, resolve_sni: []u8(), resolve_next_at_ms: 0
+        }
     }
 
     // A connection whose TCP connect is still in progress (`TcpStream::open`).
@@ -922,6 +1029,80 @@ impl Conn {
         mut c := Conn::new(s);
         c.connecting = true;
         c
+    }
+
+    // Non-blocking DNS + multi-address TCP/TLS connection (numeric IPs bypass worker threads).
+    // `tls_ctx == 0` opens a plaintext TCP stream; nonzero wraps in client TLS with `sni`.
+    pub fn open_async(addr: &[u8], tls_ctx: u64, sni: &[u8]) -> NetError!Conn {
+        (host, port_b) := split_host_port(addr) ?? return NetError::Resolve;
+        port := parse_port_u16(&port_b) ?? return NetError::Resolve;
+        if Some(parsed) := ip::Ip::parse(&host) {
+            sa := sockaddr_from_ip(&parsed, port);
+            tcp := TcpStream::open_addr(&sa)?;
+            tls := if tls_ctx != 0 { TlsStream::client(tcp, tls_ctx, sni)? } else { TlsStream::plain(tcp) };
+            return Conn::pending(tls);
+        }
+        host_z := cz(&host);
+        mut h := ffi_sys::PtrOut { val: 0 };
+        rc := unsafe { ffi_sys::borg_sys_resolve_start(host_z.cstr(), port, &mut h) };
+        if (rc != 0) || (h.val == 0) {
+            return NetError::Resolve;
+        }
+        mut c := Conn::new(TlsStream { tcp: TcpStream { fd: -1 }, ssl: 0, ready: false });
+        c.connecting = true;
+        c.resolve_handle = h.val;
+        c.resolve_ctx = tls_ctx;
+        c.resolve_sni = own(sni);
+        c
+    }
+
+    pub fn is_resolving(&self) -> bool {
+        self.resolve_handle != 0
+    }
+
+    // Earliest internal deadline (ms) for DNS polling or multi-address connect fallback (0 = none).
+    pub fn resolve_next_ms(&self) -> u64 {
+        if self.failed {
+            return 0;
+        }
+        if self.resolve_handle != 0 {
+            return now_ms() + 15;
+        }
+        if self.connecting && (self.resolve_idx + 1 < self.resolve_addrs.len()) && (self.resolve_next_at_ms != 0) {
+            return self.resolve_next_at_ms;
+        }
+        0
+    }
+
+    fn start_next_addr(&mut self) -> bool {
+        while self.resolve_idx < self.resolve_addrs.len() {
+            sa := &self.resolve_addrs[self.resolve_idx];
+            self.resolve_idx += 1;
+            match TcpStream::open_addr(sa) {
+                Ok(tcp) => {
+                    tls_res := if self.resolve_ctx != 0 {
+                        TlsStream::client(tcp, self.resolve_ctx, &self.resolve_sni)
+                    } else {
+                        Ok(TlsStream::plain(tcp))
+                    };
+                    match tls_res {
+                        Ok(tls) => {
+                            self.s = tls;
+                            self.connecting = true;
+                            self.resolve_next_at_ms = if self.resolve_idx < self.resolve_addrs.len() {
+                                now_ms() + ADDR_FALLBACK_STAGGER_MS
+                            } else {
+                                0
+                            };
+                            return true;
+                        },
+                        Err(_) => {}
+                    }
+                },
+                Err(_) => {}
+            }
+        }
+        false
     }
 
     pub fn fd(&self) -> i32 {
@@ -941,7 +1122,7 @@ impl Conn {
     }
 
     pub fn established(&self) -> bool {
-        !self.connecting && self.s.ready
+        (self.resolve_handle == 0) && !self.connecting && self.s.ready
     }
 
     pub fn take_rx(&mut self) -> []u8 {
@@ -955,7 +1136,7 @@ impl Conn {
     }
 
     pub fn events(&self) -> u64 {
-        if self.failed {
+        if self.failed || (self.resolve_handle != 0) {
             return 0;
         }
         if self.connecting {
@@ -981,19 +1162,66 @@ impl Conn {
             return false;
         }
         mut progress := false;
+        if self.resolve_handle != 0 {
+            mut raw := []u8[0; 384];
+            mut cnt := ffi_sys::U32Out { val: 0 };
+            pr := unsafe {
+                ffi_sys::borg_sys_resolve_poll(
+                    self.resolve_handle,
+                    raw.cptr_mut(),
+                    ffi_sys::BORG_RESOLVE_MAX_ADDRS,
+                    &mut cnt
+                )
+            };
+            if pr == 0 {
+                return false;
+            }
+            unsafe { ffi_sys::borg_sys_resolve_free(self.resolve_handle); }
+            self.resolve_handle = 0;
+            if (pr < 0) || (cnt.val == 0) {
+                self.failed = true;
+                return true;
+            }
+            self.resolve_addrs.clear();
+            self.resolve_idx = 0;
+            for k in cnt.val.u64() {
+                if Some(sa) := sockaddr_from_resolved_bytes(&raw, k * 24) {
+                    self.resolve_addrs.push(sa);
+                }
+            }
+            if !self.start_next_addr() {
+                self.failed = true;
+                return true;
+            }
+            progress = true;
+        }
         if self.connecting {
+            mut advance := false;
             match self.s.tcp.finish_connect() {
-                Err(e) => {
-                    self.failed = true;
-                    return true;
+                Err(_) => {
+                    advance = true;
                 },
                 Ok(done) => {
                     if !done {
-                        return false;
+                        if (self.resolve_idx < self.resolve_addrs.len()) && (self.resolve_next_at_ms != 0) && (now_ms() >= self.resolve_next_at_ms) {
+                            advance = true;
+                        } else {
+                            return progress;
+                        }
                     }
                 }
             }
+            if advance {
+                self.s.close();
+                if self.start_next_addr() {
+                    return true;
+                }
+                self.failed = true;
+                return true;
+            }
             self.connecting = false;
+            self.resolve_addrs.clear();
+            self.resolve_next_at_ms = 0;
             progress = true;
         }
         if !self.s.ready {
@@ -1082,6 +1310,12 @@ impl Conn {
 
     // Flushes what the socket accepts within 200 ms, then closes.
     pub fn close(&mut self) {
+        if self.resolve_handle != 0 {
+            unsafe { ffi_sys::borg_sys_resolve_free(self.resolve_handle); }
+            self.resolve_handle = 0;
+        }
+        self.resolve_addrs.clear();
+        self.resolve_next_at_ms = 0;
         deadline := now_ms() + 200;
         while !self.failed && !self.connecting && self.s.ready && (self.backlog() > 0) && (now_ms() < deadline) {
             self.pump();

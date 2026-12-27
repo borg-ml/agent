@@ -77,6 +77,7 @@ int borg_grl_setsockopt(int fd, int level, int name, const void *value, socklen_
     if (level == GRL_SOL_SOCKET) {
         level = SOL_SOCKET;
         if (name == GRL_REUSEADDR) name = SO_REUSEADDR;
+        else if (name == 9) name = SO_KEEPALIVE;
     } else if (level == IPPROTO_IPV6 && name == GRL_V6ONLY) {
         name = IPV6_V6ONLY;
     }

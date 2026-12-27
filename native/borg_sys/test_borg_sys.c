@@ -822,6 +822,44 @@ int main(void) {
         CHECK_RC(borg_sleep_inhibit_end(0), 0);
         CHECK_RC(borg_sleep_inhibit_end(1), -EINVAL);
     }
+    {
+        printf("== async_resolve\n");
+        uint64_t rh = 99;
+        CHECK_RC(borg_sys_resolve_start("", 443, &rh), -EINVAL);
+        CHECK(rh == 0);
+        CHECK_RC(borg_sys_resolve_start("127.0.0.1", 0, &rh), -EINVAL);
+        CHECK(rh == 0);
+        CHECK_RC(borg_sys_resolve_start("127.0.0.1", 9443, &rh), 0);
+        CHECK(rh != 0);
+        BorgResolvedAddr addrs[BORG_RESOLVE_MAX_ADDRS];
+        uint32_t cnt = 0;
+        int pr = 0;
+        for (int tries = 0; tries < 200 && pr == 0; tries++) {
+            pr = borg_sys_resolve_poll(rh, addrs, BORG_RESOLVE_MAX_ADDRS, &cnt);
+            if (pr == 0) usleep(5000);
+        }
+        CHECK(pr == 1);
+        CHECK(cnt >= 1);
+        CHECK(addrs[0].family == 4 && addrs[0].port == 9443);
+        CHECK(addrs[0].ip[0] == 127 && addrs[0].ip[1] == 0 && addrs[0].ip[2] == 0 && addrs[0].ip[3] == 1);
+        borg_sys_resolve_free(rh);
+
+        /* localhost resolves to loopback IPv4 or IPv6 */
+        CHECK_RC(borg_sys_resolve_start("localhost", 8443, &rh), 0);
+        pr = 0; cnt = 0;
+        for (int tries = 0; tries < 200 && pr == 0; tries++) {
+            pr = borg_sys_resolve_poll(rh, addrs, BORG_RESOLVE_MAX_ADDRS, &cnt);
+            if (pr == 0) usleep(5000);
+        }
+        CHECK(pr == 1 && cnt >= 1 && addrs[0].port == 8443);
+        borg_sys_resolve_free(rh);
+
+        /* Immediate cancel before completion must not leak or crash under ASan/LSan. */
+        CHECK_RC(borg_sys_resolve_start("127.0.0.1", 443, &rh), 0);
+        borg_sys_resolve_free(rh);
+        borg_sys_resolve_free(0);
+        usleep(20000); /* let detached worker finish before LSan exit check */
+    }
     test_winch();
     test_tty();
     char cmd[300];

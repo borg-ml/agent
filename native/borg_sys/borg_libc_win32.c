@@ -245,6 +245,9 @@ __declspec(dllexport) int borg_setsockopt(int fd, int level, int opt, const char
     if (level == 1 && opt == 2) {
         level = SOL_SOCKET;
         opt = SO_REUSEADDR;
+    } else if (level == 1 && opt == 9) {
+        level = SOL_SOCKET;
+        opt = SO_KEEPALIVE;
     } else if (level == IPPROTO_IPV6 && opt == 26) {
         opt = IPV6_V6ONLY;
     } else if (level != IPPROTO_TCP || opt != TCP_NODELAY) return fail(92);

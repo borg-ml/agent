@@ -7,9 +7,12 @@
 
 #include "borg_sys.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -1498,4 +1501,189 @@ int borg_sleep_inhibit_begin(uint32_t flags, const char *reason, uint64_t *out_h
 
 int borg_sleep_inhibit_end(uint64_t handle) {
     return handle == 0 ? 0 : -EINVAL;
+}
+
+/* =================================================== async DNS resolver */
+#define BORG_RESOLVE_MAX_INFLIGHT 8
+
+typedef struct BorgResolveJob {
+    int refs;
+    int done;
+    int err;
+    int cancelled;
+    uint32_t count;
+    uint16_t port;
+    char host[256];
+    BorgResolvedAddr addrs[BORG_RESOLVE_MAX_ADDRS];
+} BorgResolveJob;
+
+static pthread_mutex_t g_resolve_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_resolve_inflight = 0;
+
+static int resolve_addr_eq(const BorgResolvedAddr *a, const BorgResolvedAddr *b) {
+    if (a->family != b->family || a->port != b->port || a->scope_id != b->scope_id) return 0;
+    size_t n = a->family == 4 ? 4u : 16u;
+    return memcmp(a->ip, b->ip, n) == 0;
+}
+
+static void resolve_push_unique(BorgResolvedAddr *arr, uint32_t *cnt, const BorgResolvedAddr *cand) {
+    if (*cnt >= BORG_RESOLVE_MAX_ADDRS) return;
+    for (uint32_t i = 0; i < *cnt; i++) {
+        if (resolve_addr_eq(&arr[i], cand)) return;
+    }
+    arr[(*cnt)++] = *cand;
+}
+
+static void *resolve_worker(void *arg) {
+    BorgResolveJob *job = (BorgResolveJob *)arg;
+    char port_s[16];
+    snprintf(port_s, sizeof port_s, "%u", (unsigned)job->port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(job->host, port_s, &hints, &res);
+
+    BorgResolvedAddr v4[BORG_RESOLVE_MAX_ADDRS];
+    BorgResolvedAddr v6[BORG_RESOLVE_MAX_ADDRS];
+    uint32_t n4 = 0, n6 = 0;
+    uint8_t first_fam = 0;
+    int err = 0;
+
+    if (rc != 0 || !res) {
+        err = (rc == EAI_AGAIN) ? -EAGAIN : -ENOENT;
+    } else {
+        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            BorgResolvedAddr rec;
+            memset(&rec, 0, sizeof rec);
+            rec.port = job->port;
+            if (ai->ai_family == AF_INET && ai->ai_addr && ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+                const struct sockaddr_in *s4 = (const struct sockaddr_in *)ai->ai_addr;
+                rec.family = 4;
+                memcpy(rec.ip, &s4->sin_addr, 4);
+                if (!first_fam) first_fam = 4;
+                resolve_push_unique(v4, &n4, &rec);
+            } else if (ai->ai_family == AF_INET6 && ai->ai_addr && ai->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+                const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ai->ai_addr;
+                rec.family = 6;
+                memcpy(rec.ip, &s6->sin6_addr, 16);
+                rec.scope_id = s6->sin6_scope_id;
+                if (!first_fam) first_fam = 6;
+                resolve_push_unique(v6, &n6, &rec);
+            }
+        }
+        freeaddrinfo(res);
+        if (n4 == 0 && n6 == 0) err = -ENOENT;
+    }
+
+    BorgResolvedAddr merged[BORG_RESOLVE_MAX_ADDRS];
+    uint32_t nm = 0;
+    if (err == 0) {
+        /* RFC 8305 style interleaving: keep OS preferred family first, then alternate. */
+        uint32_t i4 = 0, i6 = 0;
+        int take6 = (first_fam == 6);
+        while (nm < BORG_RESOLVE_MAX_ADDRS && (i4 < n4 || i6 < n6)) {
+            if (take6) {
+                if (i6 < n6) merged[nm++] = v6[i6++];
+                else if (i4 < n4) merged[nm++] = v4[i4++];
+            } else {
+                if (i4 < n4) merged[nm++] = v4[i4++];
+                else if (i6 < n6) merged[nm++] = v6[i6++];
+            }
+            take6 = !take6;
+        }
+    }
+
+    int do_free = 0;
+    pthread_mutex_lock(&g_resolve_mu);
+    if (!job->cancelled) {
+        job->err = err;
+        job->count = nm;
+        if (nm > 0) memcpy(job->addrs, merged, nm * sizeof(BorgResolvedAddr));
+        job->done = 1;
+    }
+    if (g_resolve_inflight > 0) g_resolve_inflight--;
+    job->refs--;
+    if (job->refs <= 0) do_free = 1;
+    pthread_mutex_unlock(&g_resolve_mu);
+
+    if (do_free) free(job);
+    return NULL;
+}
+
+int borg_sys_resolve_start(const char *host, uint16_t port, uint64_t *out_handle) {
+    if (out_handle) *out_handle = 0;
+    if (!host || !host[0] || port == 0 || !out_handle) return -EINVAL;
+    size_t hlen = strlen(host);
+    if (hlen >= sizeof(((BorgResolveJob *)0)->host)) return -ENAMETOOLONG;
+
+    pthread_mutex_lock(&g_resolve_mu);
+    if (g_resolve_inflight >= BORG_RESOLVE_MAX_INFLIGHT) {
+        pthread_mutex_unlock(&g_resolve_mu);
+        return -EAGAIN;
+    }
+    g_resolve_inflight++;
+    pthread_mutex_unlock(&g_resolve_mu);
+
+    BorgResolveJob *job = (BorgResolveJob *)calloc(1, sizeof *job);
+    if (!job) {
+        pthread_mutex_lock(&g_resolve_mu);
+        if (g_resolve_inflight > 0) g_resolve_inflight--;
+        pthread_mutex_unlock(&g_resolve_mu);
+        return -ENOMEM;
+    }
+    job->refs = 2;
+    job->port = port;
+    memcpy(job->host, host, hlen + 1);
+
+    pthread_t th;
+    pthread_attr_t attr;
+    int arc = pthread_attr_init(&attr);
+    if (arc == 0) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    }
+    int prc = pthread_create(&th, arc == 0 ? &attr : NULL, resolve_worker, job);
+    if (arc == 0) pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        free(job);
+        pthread_mutex_lock(&g_resolve_mu);
+        if (g_resolve_inflight > 0) g_resolve_inflight--;
+        pthread_mutex_unlock(&g_resolve_mu);
+        return -prc;
+    }
+    *out_handle = (uint64_t)(uintptr_t)job;
+    return 0;
+}
+
+int borg_sys_resolve_poll(uint64_t handle, BorgResolvedAddr *out, uint32_t cap, uint32_t *out_count) {
+    if (!handle || !out_count || (!out && cap > 0)) return -EINVAL;
+    *out_count = 0;
+    BorgResolveJob *job = (BorgResolveJob *)(uintptr_t)handle;
+    pthread_mutex_lock(&g_resolve_mu);
+    if (!job->done) {
+        pthread_mutex_unlock(&g_resolve_mu);
+        return 0;
+    }
+    int err = job->err;
+    uint32_t n = job->count;
+    if (err == 0) {
+        if (n > cap) n = cap;
+        if (n > 0) memcpy(out, job->addrs, n * sizeof(BorgResolvedAddr));
+        *out_count = n;
+    }
+    pthread_mutex_unlock(&g_resolve_mu);
+    return err == 0 ? 1 : err;
+}
+
+void borg_sys_resolve_free(uint64_t handle) {
+    if (!handle) return;
+    BorgResolveJob *job = (BorgResolveJob *)(uintptr_t)handle;
+    int do_free = 0;
+    pthread_mutex_lock(&g_resolve_mu);
+    job->cancelled = 1;
+    job->refs--;
+    if (job->refs <= 0) do_free = 1;
+    pthread_mutex_unlock(&g_resolve_mu);
+    if (do_free) free(job);
 }
