@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.11)
+## Unreleased (since 0.30.12)
+
+## 0.30.12 (2026-12-27)
 
 - Added Borg’s native `ask_user` interactive quick-pick tool across direct providers, Code Mode (`borg.ask_user`), and the `borg_agent` MCP server, with a calm Liquid Glass question card in `borg-ui` and matching docked quick-pick panel in `borg` TUI (1-click and `1`–`9` selection, auto-advancing multi-question tabs, one-click `Use recommended` / `Shift+Enter` / `r`, custom replies straight from the composer, `Esc` dismiss, chat-message fallback, and active-goal pause so durable goals never auto-answer open questions).
 - Redesigned the desktop sessions sidebar into a flat recency-first list with subtle per-row directory tags, an understated selection highlight (removing the left accent bar), hover Archive/Unarchive buttons, and a collapsible Archived section. Live activity sorts sessions by most recent action while pausing re-sorting whenever the pointer hovers the sidebar or Resume is open.
