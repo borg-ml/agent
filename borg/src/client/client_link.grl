@@ -6,6 +6,7 @@ use ffi_crypto;
 use ffi_sys;
 use fs;
 use net_http;
+use mem;
 use net_tunnel;
 use process;
 
@@ -300,17 +301,26 @@ fn dummy_conn() -> net_tunnel::Conn {
 
 // The client side of the loop: transport and outbox plumbing between `borg_client` and local IPC,
 // direct TLS 1.3 (`tls://`/`tcp://`), or the thin relay (`wss://`/`ws://`).
+const RELAY_HEDGE_DELAY_MS: u64 = 600;
+
 pub struct Link {
     pub client: u64,
     pub targets: []ConnectTarget,
     ca_file: []u8,
-    tls_ctx: u64,
+    direct_tls_ctx: u64,
+    relay_tls_ctx: u64,
     pub tls_error: []u8,
     pub has_conn: bool,
     pub conn: net_tunnel::Conn,
     // A connect to the host's other direct address, raced to TLS completion.
     rival: net_tunnel::Conn?,
     rival_target: u64,
+    // Delayed relay candidate raced alongside silent direct candidates (never shares direct TLS ctx).
+    relay_hedge: net_tunnel::Conn?,
+    relay_hedge_target: u64,
+    relay_hedge_due_ms: u64,
+    relay_hedge_upgrader: net_tunnel::WsUpgrader,
+    relay_hedge_auth_failed: bool,
     raced_route: u32,
     raced_at_ms: u64,
     ws_upgrading: bool,
@@ -321,6 +331,7 @@ pub struct Link {
     rx_off: u64,
     pub transport_up: bool,
     pub gen: u64,
+    pub last_http_status: u64,
     pub last_error: string,
     pub active_route_label: string,
     pub log: []string
@@ -328,17 +339,36 @@ pub struct Link {
 
 impl Link {
     pub fn new(client: u64, targets: []ConnectTarget, ca_file: &[u8]) -> Link {
-        (ctx, tls_err) := Link::tls_context(&targets[0], ca_file);
+        mut direct_ctx: u64 = 0;
+        mut relay_ctx: u64 = 0;
+        mut tls_err := []u8();
+        for t in &targets {
+            if t.tls && (t.kind == .Direct) && (direct_ctx == 0) {
+                (ctx, err) := Link::tls_context(t, ca_file);
+                direct_ctx = ctx;
+                if (tls_err.len() == 0) && (err.len() > 0) { tls_err = err; }
+            } else if t.tls && (t.kind == .Relay) && (relay_ctx == 0) {
+                (ctx, err) := Link::tls_context(t, ca_file);
+                relay_ctx = ctx;
+                if (tls_err.len() == 0) && (err.len() > 0) { tls_err = err; }
+            }
+        }
         Link {
             client,
             targets,
             ca_file: ca_file.to_vec(),
-            tls_ctx: ctx,
+            direct_tls_ctx: direct_ctx,
+            relay_tls_ctx: relay_ctx,
             tls_error: tls_err,
             has_conn: false,
             conn: dummy_conn(),
             rival: None,
             rival_target: 0,
+            relay_hedge: None,
+            relay_hedge_target: 0,
+            relay_hedge_due_ms: 0,
+            relay_hedge_upgrader: net_tunnel::WsUpgrader::new([]u8()),
+            relay_hedge_auth_failed: false,
             raced_route: 99,
             raced_at_ms: 0,
             ws_upgrading: false,
@@ -349,6 +379,7 @@ impl Link {
             rx_off: 0,
             transport_up: false,
             gen: 0,
+            last_http_status: 0,
             last_error: "".to_string(),
             active_route_label: "".to_string(),
             log: []string()
@@ -362,6 +393,34 @@ impl Link {
             .Direct => f"LAN ({t.addr.to_text_lossy()})",
             .Relay => f"Relay ({t.authority.to_text_lossy()})"
         }
+    }
+
+    pub fn redacted_route_label(t: &ConnectTarget) -> string {
+        if t.tailscale { return "Tailscale".to_string(); }
+        match t.kind {
+            .Local => "Local IPC".to_string(),
+            .Direct => "LAN".to_string(),
+            .Relay => "Relay".to_string()
+        }
+    }
+
+    fn tls_ctx_for(&mut self, idx: u64) -> u64 {
+        t := &self.targets[idx];
+        if !t.tls || (t.kind == .Local) { return 0; }
+        if t.kind == .Direct {
+            if self.direct_tls_ctx == 0 {
+                (ctx, err) := Link::tls_context(t, &self.ca_file);
+                self.direct_tls_ctx = ctx;
+                if err.len() > 0 { self.tls_error = err; }
+            }
+            return self.direct_tls_ctx;
+        }
+        if self.relay_tls_ctx == 0 {
+            (ctx, err) := Link::tls_context(t, &self.ca_file);
+            self.relay_tls_ctx = ctx;
+            if err.len() > 0 { self.tls_error = err; }
+        }
+        self.relay_tls_ctx
     }
 
     pub fn note(&mut self, msg: &str) {
@@ -424,8 +483,40 @@ impl Link {
         0
     }
 
+    // Additional live candidate fds (rival direct and hedged relay) for multi-fd poll loops (TUI).
+    pub fn extra_poll_fds(&self) -> [](i64, u64) {
+        mut out := [](i64, u64)();
+        if Some(r) := &self.rival {
+            fd := r.fd();
+            if fd >= 0 { out.push((fd.i64(), r.events())); }
+        }
+        if Some(h) := &self.relay_hedge {
+            fd := h.fd();
+            if fd >= 0 { out.push((fd.i64(), h.events())); }
+        }
+        out
+    }
+
     pub fn has_pending(&self) -> bool {
-        self.ws_pending || (self.rx_off < self.rx_backlog.len()) || (self.has_conn && self.conn.has_pending())
+        if self.ws_pending || (self.rx_off < self.rx_backlog.len()) || (self.has_conn && self.conn.has_pending()) {
+            return true;
+        }
+        if Some(r) := &self.rival { if r.has_pending() { return true; } }
+        if Some(h) := &self.relay_hedge { if h.has_pending() { return true; } }
+        false
+    }
+
+    pub fn is_establishing(&self) -> bool {
+        if !self.has_conn || self.transport_up { return false; }
+        true
+    }
+
+    fn close_rivals(&mut self) {
+        if Some(rc) := self.rival.take() { mut c := rc; c.failed = true; c.close(); }
+        if Some(hc) := self.relay_hedge.take() { mut c := hc; c.failed = true; c.close(); }
+        self.rival_target = 0;
+        self.relay_hedge_target = 0;
+        self.relay_hedge_due_ms = 0;
     }
 
     // Sends what the engine has queued, then flushes the socket.
@@ -446,69 +537,132 @@ impl Link {
         if self.has_conn {
             self.conn.flush_tx();
             if self.conn.failed {
-                if !self.promote_rival() { self.fail(now); }
+                if !self.promote_rival(now) { self.fail_best(now); }
             }
         }
     }
 
-    fn dial_stream_for(&mut self, idx: u64) -> net_tunnel::TlsStream? {
-        tcp := match net_tunnel::TcpStream::open(&self.targets[idx].addr) {
-            Ok(s) => s,
-            Err(_) => {
-                err := ffi_sys::errno();
-                self.last_error = f"{Link::route_label(&self.targets[idx])}: connect errno {err}";
+    fn dial_conn_for(&mut self, idx: u64) -> net_tunnel::Conn? {
+        ctx := self.tls_ctx_for(idx);
+        if self.targets[idx].tls && (ctx == 0) {
+            self.last_error = if self.tls_error.len() > 0 { self.tls_error.to_text_lossy() } else { "TLS context unavailable".to_string() };
+            err_msg := self.last_error.clone();
+            self.note(&err_msg);
+            return None;
+        }
+        match net_tunnel::Conn::open_async(&self.targets[idx].addr, ctx, &self.targets[idx].sni) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                why := net_tunnel::net_error_text(e);
+                self.last_error = f"{Link::route_label(&self.targets[idx])}: {why}";
                 err_msg := self.last_error.clone();
                 self.note(&err_msg);
-                return None;
+                None
             }
+        }
+    }
+
+    fn build_ws_upgrade(&mut self, idx: u64, hedged: bool) -> ([]u8, []u8)? {
+        mut extra := []net_http::Header();
+        mut tok := []u8[0; 8192];
+        mut tok_len := ffi_client::SizeOut { val: 0 };
+        tok_rc := if hedged {
+            unsafe { ffi_client::borg_client_mint_relay_token(self.client, self.gen, &mut tok, &mut tok_len) }
+        } else {
+            unsafe { ffi_client::borg_client_relay_token(self.client, &mut tok, &mut tok_len) }
         };
-        if self.targets[idx].tls {
-            if self.tls_ctx == 0 {
-                self.last_error = if self.tls_error.len() > 0 { self.tls_error.to_text_lossy() } else { "TLS context unavailable".to_string() };
-                err_msg := self.last_error.clone();
-                self.note(&err_msg);
-                mut s := tcp;
-                s.close();
-                return None;
-            }
-            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.targets[idx].sni) {
-                Ok(s) => Some(s),
-                Err(_) => {
-                    self.last_error = f"{Link::route_label(&self.targets[idx])}: TLS setup failed";
-                    err_msg := self.last_error.clone();
-                self.note(&err_msg);
-                    None
-                }
-            };
+        if (tok_rc == ffi_client::BORG_CLIENT_OK) && (tok_len.val > 0) {
+            extra.push(net_tunnel::dpop_header(tok[0..tok_len.val]));
         }
-        Some(net_tunnel::TlsStream::plain(tcp))
+        mut ticket := []u8[0; 128];
+        mut ticket_len := ffi_client::SizeOut { val: 0 };
+        ticket_rc := unsafe { ffi_client::borg_client_pair_relay_ticket(self.client, &mut ticket, &mut ticket_len) };
+        if (ticket_rc == ffi_client::BORG_CLIENT_OK) && (ticket_len.val > 0) {
+            extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", ticket[0..ticket_len.val]));
+        }
+        mut rnd := []u8[0; 16];
+        unsafe { ffi_crypto::borg_random_bytes(&mut rnd); }
+        key := net_http::ws_key(&rnd) ?? return None;
+        req := net_tunnel::ws_upgrade_request(&self.targets[idx].authority, &self.targets[idx].ws_path, &key, &extra) ?? return None;
+        Some((key, req))
     }
 
-    fn dial_remote_stream(&mut self) -> net_tunnel::TlsStream? {
-        self.dial_stream_for(0)
+    fn relay_http_error(&self, status: u64) -> u32 {
+        if (status == 401) || (status == 403) {
+            // Expired/rejected QR pairing ticket (403 while unpaired) fails pairing immediately;
+            // an already-paired device receiving relay 401/403 stays retryable & falls back to direct!
+            is_paired := unsafe { ffi_client::borg_client_is_paired(self.client) != 0 };
+            if !is_paired && (status == 403) {
+                return ffi_client::BorgTransportError::Auth.u32();
+            }
+            return ffi_client::BorgTransportError::RelayAuth.u32();
+        }
+        ffi_client::BorgTransportError::Io.u32()
+    }
+
+    fn start_relay_hedge(&mut self, now: u64) {
+        if self.transport_up || self.relay_hedge.is_some() || (self.relay_hedge_target == 0) || (self.relay_hedge_target >= self.targets.len()) {
+            self.relay_hedge_due_ms = 0;
+            return;
+        }
+        idx := self.relay_hedge_target;
+        self.relay_hedge_due_ms = 0;
+        Some((key, req)) := self.build_ws_upgrade(idx, true) else { return; };
+        Some(mut hc) := self.dial_conn_for(idx) else { return; };
+        hc.send(&req);
+        hc.flush_tx();
+        if hc.failed {
+            hc.close();
+            return;
+        }
+        hedge_msg := f"Hedge {Link::route_label(&self.targets[idx])}";
+        self.note(&hedge_msg);
+        self.relay_hedge_upgrader = net_tunnel::WsUpgrader::new(key);
+        self.relay_hedge = Some(hc);
+        _ := now;
+    }
+
+    fn commit_connected(&mut self, now: u64) {
+        self.close_rivals();
+        self.clear_race();
+        self.last_error = "".to_string();
+        self.last_http_status = 0;
+        self.active_route_label = Link::route_label(&self.targets[0]);
+        conn_msg := f"Connected {self.active_route_label}";
+        self.note(&conn_msg);
+        self.transport_up = true;
+        actual_route := Link::route_id(&self.targets[0]);
+        unsafe {
+            _ := ffi_client::borg_client_transport_connected_on(self.client, self.gen, actual_route, now);
+        }
+    }
+
+    fn fail_best(&mut self, now: u64) {
+        if self.relay_hedge_auth_failed {
+            self.relay_hedge_auth_failed = false;
+            self.fail_with(ffi_client::BorgTransportError::RelayAuth.u32(), now);
+            return;
+        }
+        self.fail(now);
     }
 
     pub fn dial(&mut self, gen: u64, route: u32, now: u64) {
         self.close();
-        // The engine owns retry order and generation fencing. Never reuse a direct
-        // TLS context for a relay: the latter must verify its outer certificate.
         if route != Link::route_id(&self.targets[0]) {
             for i in 1..self.targets.len() {
                 if Link::route_id(&self.targets[i]) == route {
-                    self.destroy();
                     self.targets.swap(0, i);
-                    (ctx, err) := Link::tls_context(&self.targets[0], &self.ca_file);
-                    self.tls_ctx = ctx;
-                    self.tls_error = err;
                     break;
                 }
             }
         }
         self.gen = gen;
+        self.last_http_status = 0;
+        self.relay_hedge_auth_failed = false;
         if route != Link::route_id(&self.targets[0]) {
             self.last_error = f"No endpoint for route {route}";
             err_msg := self.last_error.clone();
-                self.note(&err_msg);
+            self.note(&err_msg);
             self.fail(now);
             return;
         }
@@ -532,39 +686,36 @@ impl Link {
             net_tunnel::tune_local_ipc(fd);
             self.conn = net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd }));
             self.has_conn = true;
-            self.transport_up = true;
-            unsafe {
-                ffi_client::borg_client_transport_connected(self.client, gen, now);
-            }
+            self.commit_connected(now);
             return;
         }
-        mut stream_opt := self.dial_remote_stream();
-        if stream_opt.is_none() && self.targets[0].kind == .Direct {
+        mut conn_opt := self.dial_conn_for(0);
+        if conn_opt.is_none() && self.targets[0].kind == .Direct {
             // If the first direct address fails immediately (e.g. Tailscale off -> ENETUNREACH),
-            // try another direct address with the same TLS config before failing the generation.
+            // try another direct address before failing the generation.
             for i in 1..self.targets.len() {
-                if self.targets[i].kind == .Direct && self.targets[i].tls == self.targets[0].tls {
+                if self.targets[i].kind == .Direct {
                     self.targets.swap(0, i);
-                    stream_opt = self.dial_remote_stream();
-                    if stream_opt.is_some() { break; }
+                    self.active_route_label = Link::route_label(&self.targets[0]);
+                    conn_opt = self.dial_conn_for(0);
+                    if conn_opt.is_some() { break; }
                 }
             }
         }
-        Some(stream) := stream_opt else {
+        Some(mut primary) := conn_opt else {
             self.fail(now);
             return;
         };
         if self.targets[0].kind == .Direct {
-            self.conn = net_tunnel::Conn::pending(stream);
+            self.conn = primary;
             self.has_conn = true;
             self.ws_upgrading = false;
             self.clear_race();
             for i in 1..self.targets.len() {
-                if self.targets[i].kind == .Direct && self.targets[i].tls == self.targets[0].tls {
+                if self.targets[i].kind == .Direct && self.rival.is_none() {
                     self.raced_route = Link::route_id(&self.targets[i]);
                     self.raced_at_ms = now;
-                    if Some(rs) := self.dial_stream_for(i) {
-                        mut rc := net_tunnel::Conn::pending(rs);
+                    if Some(mut rc) := self.dial_conn_for(i) {
                         rc.flush_tx();
                         if !rc.failed {
                             race_msg := f"Race {Link::route_label(&self.targets[i])}";
@@ -575,71 +726,34 @@ impl Link {
                             rc.close();
                         }
                     }
-                    break;
+                } else if self.targets[i].kind == .Relay && (self.relay_hedge_target == 0) {
+                    self.relay_hedge_target = i;
+                    self.relay_hedge_due_ms = now + RELAY_HEDGE_DELAY_MS;
                 }
             }
             self.conn.flush_tx();
             if self.conn.failed {
-                if !self.promote_rival() {
+                if !self.promote_rival(now) {
                     self.last_error = f"{self.active_route_label}: connection failed";
                     err_msg := self.last_error.clone();
-                self.note(&err_msg);
-                    self.fail(now);
+                    self.note(&err_msg);
+                    self.fail_best(now);
                     return;
                 }
             }
-            if self.conn.established() {
-                self.clear_race();
-                self.last_error = "".to_string();
-                conn_msg := f"Connected {self.active_route_label}";
-                self.note(&conn_msg);
-                self.transport_up = true;
-                unsafe {
-                    ffi_client::borg_client_transport_connected(self.client, gen, now);
-                }
+            if !self.ws_upgrading && self.conn.established() {
+                self.commit_connected(now);
             }
             return;
         }
         // ThinRelay: RFC 6455 WebSocket upgrade with DPoP and/or pairing relay ticket.
-        mut extra := []net_http::Header();
-        mut tok := []u8[0; 8192];
-        mut tok_len := ffi_client::SizeOut { val: 0 };
-        tok_rc := unsafe { ffi_client::borg_client_relay_token(self.client, &mut tok, &mut tok_len) };
-        if (tok_rc == ffi_client::BORG_CLIENT_OK) && (tok_len.val > 0) {
-            extra.push(net_tunnel::dpop_header(tok[0..tok_len.val]));
-        }
-        mut ticket := []u8[0; 128];
-        mut ticket_len := ffi_client::SizeOut { val: 0 };
-        ticket_rc := unsafe { ffi_client::borg_client_pair_relay_ticket(self.client, &mut ticket, &mut ticket_len) };
-        if (ticket_rc == ffi_client::BORG_CLIENT_OK) && (ticket_len.val > 0) {
-            extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", ticket[0..ticket_len.val]));
-        }
-        mut rnd := []u8[0; 16];
-        unsafe {
-            ffi_crypto::borg_random_bytes(&mut rnd);
-        }
-        key := match net_http::ws_key(&rnd) {
-            Ok(k) => k,
-            Err(e) => {
-                mut c := net_tunnel::Conn::pending(stream);
-                c.close();
-                self.fail(now);
-                return;
-            }
+        Some((key, req)) := self.build_ws_upgrade(0, false) else {
+            primary.close();
+            self.fail(now);
+            return;
         };
-        ws_req := net_tunnel::ws_upgrade_request(&self.targets[0].authority, &self.targets[0].ws_path, &key, &extra);
-        req := match ws_req {
-            Ok(r) => r,
-            Err(e) => {
-                mut c := net_tunnel::Conn::pending(stream);
-                c.close();
-                self.fail(now);
-                return;
-            }
-        };
-        mut conn := net_tunnel::Conn::pending(stream);
-        conn.send(&req);
-        self.conn = conn;
+        primary.send(&req);
+        self.conn = primary;
         self.has_conn = true;
         self.ws_upgrading = true;
         self.ws_upgrader = net_tunnel::WsUpgrader::new(key);
@@ -650,55 +764,138 @@ impl Link {
         }
     }
 
-    // Promotes a still-connecting rival direct TLS connection if the primary died first.
-    fn promote_rival(&mut self) -> bool {
+    // Promotes a still-connecting rival direct TLS connection or hedged relay if primary died first.
+    fn promote_rival(&mut self, now: u64) -> bool {
         if self.transport_up { return false; }
-        Some(rc) := self.rival.take() else { return false; };
-        mut c := rc;
-        idx := self.rival_target;
-        self.rival_target = 0;
-        if c.is_dead() {
-            c.close();
-            return false;
-        }
-        self.targets.swap(0, idx);
-        self.active_route_label = Link::route_label(&self.targets[0]);
-        fb_msg := f"Fallback to rival {self.active_route_label}";
-        self.note(&fb_msg);
-        self.conn.failed = true;
-        self.conn.close();
-        self.conn = c;
-        self.conn.flush_tx();
-        !self.conn.failed
-    }
-
-    // Whichever direct address finishes TLS first carries the link.
-    fn race(&mut self) {
-        Some(rc) := self.rival.take() else { return; };
-        mut c := rc;
-        if self.transport_up { c.failed = true; c.close(); return; }
-        c.pump();
-        if c.is_dead() {
-            c.close();
-            return;
-        }
-        if c.established() {
+        if Some(rc) := self.rival.take() {
+            mut c := rc;
             idx := self.rival_target;
             self.rival_target = 0;
-            self.targets.swap(0, idx);
-            self.active_route_label = Link::route_label(&self.targets[0]);
-            rw_msg := f"Rival won TLS: {self.active_route_label}";
-            self.note(&rw_msg);
-            self.conn.failed = true;
-            self.conn.close();
-            self.conn = c;
-            return;
+            if !c.is_dead() {
+                self.targets.swap(0, idx);
+                // Keep relay_hedge_target index accurate if targets swapped with it.
+                if self.relay_hedge_target == idx { self.relay_hedge_target = 0; }
+                self.active_route_label = Link::route_label(&self.targets[0]);
+                fb_msg := f"Fallback to rival {self.active_route_label}";
+                self.note(&fb_msg);
+                self.conn.failed = true;
+                self.conn.close();
+                self.conn = c;
+                self.ws_upgrading = false;
+                self.conn.flush_tx();
+                if !self.conn.failed { return true; }
+            } else {
+                c.close();
+            }
         }
-        self.rival = Some(c);
+        // If a delayed relay hedge was scheduled and direct routes already died, start it immediately!
+        if self.relay_hedge.is_none() && (self.relay_hedge_due_ms != 0) {
+            self.start_relay_hedge(now);
+        }
+        if Some(hc) := self.relay_hedge.take() {
+            mut c := hc;
+            idx := self.relay_hedge_target;
+            self.relay_hedge_target = 0;
+            self.relay_hedge_due_ms = 0;
+            if !c.is_dead() && (idx > 0) && (idx < self.targets.len()) {
+                self.targets.swap(0, idx);
+                self.active_route_label = Link::route_label(&self.targets[0]);
+                fb_msg := f"Fallback to hedged {self.active_route_label}";
+                self.note(&fb_msg);
+                self.conn.failed = true;
+                self.conn.close();
+                self.conn = c;
+                self.ws_upgrading = true;
+                self.ws_upgrader = mem::replace(&mut self.relay_hedge_upgrader, net_tunnel::WsUpgrader::new([]u8()));
+                self.ws_dec = net_http::WsDecoder::client();
+                self.conn.flush_tx();
+                if !self.conn.failed { return true; }
+            } else {
+                c.close();
+            }
+        }
+        false
+    }
+
+    // Advances rival direct and delayed hedged relay candidates; first transport winner takes the link.
+    fn race(&mut self, now: u64, budget_ms: u64) {
+        if self.transport_up { return; }
+        // 1. Direct rival
+        if Some(rc) := self.rival.take() {
+            mut c := rc;
+            c.pump();
+            if c.is_dead() {
+                c.close();
+            } else if c.established() {
+                idx := self.rival_target;
+                self.rival_target = 0;
+                self.targets.swap(0, idx);
+                if self.relay_hedge_target == idx { self.relay_hedge_target = 0; }
+                self.conn.failed = true;
+                self.conn.close();
+                self.conn = c;
+                self.ws_upgrading = false;
+                self.commit_connected(now);
+                return;
+            } else {
+                self.rival = Some(c);
+            }
+        }
+        // 2. Start delayed relay hedge once direct head-start elapses
+        if self.relay_hedge.is_none() && (self.relay_hedge_due_ms != 0) && (now >= self.relay_hedge_due_ms) {
+            self.start_relay_hedge(now);
+        }
+        // 3. Pump hedged relay candidate through TLS + WS upgrade
+        if Some(hc) := self.relay_hedge.take() {
+            mut c := hc;
+            c.pump();
+            if c.established() {
+                data := c.take_rx();
+                if data.len() > 0 {
+                    leftover := self.relay_hedge_upgrader.feed(&data);
+                    if self.relay_hedge_upgrader.done {
+                        st := self.relay_hedge_upgrader.status;
+                        if !self.relay_hedge_upgrader.ok {
+                            self.last_http_status = st;
+                            if (st == 401) || (st == 403) {
+                                self.relay_hedge_auth_failed = true;
+                            }
+                            hmsg := f"Hedged relay HTTP {st}";
+                            self.note(&hmsg);
+                            c.failed = true;
+                            c.close();
+                            self.relay_hedge_target = 0;
+                            return;
+                        }
+                        // Hedged relay WON! Commit it atomically as primary transport.
+                        idx := self.relay_hedge_target;
+                        self.relay_hedge_target = 0;
+                        self.relay_hedge_due_ms = 0;
+                        if (idx > 0) && (idx < self.targets.len()) {
+                            self.targets.swap(0, idx);
+                        }
+                        self.conn.failed = true;
+                        self.conn.close();
+                        self.conn = c;
+                        self.ws_upgrading = false;
+                        self.ws_dec = net_http::WsDecoder::client();
+                        self.commit_connected(now);
+                        self.feed_ws(&leftover, now, budget_ms);
+                        return;
+                    }
+                }
+            }
+            if c.is_dead() {
+                c.close();
+                self.relay_hedge_target = 0;
+            } else {
+                self.relay_hedge = Some(c);
+            }
+        }
     }
 
     pub fn close(&mut self) {
-        if Some(rc) := self.rival.take() { mut c := rc; c.failed = true; c.close(); }
+        self.close_rivals();
         if self.has_conn {
             // A retired generation must not flush stale bytes or wait for the peer.
             self.conn.failed = true;
@@ -712,12 +909,15 @@ impl Link {
         self.transport_up = false;
     }
 
-
     pub fn destroy(&mut self) {
         self.close();
-        if self.tls_ctx != 0 {
-            net_tunnel::tls_client_ctx_free(self.tls_ctx);
-            self.tls_ctx = 0;
+        if self.direct_tls_ctx != 0 {
+            net_tunnel::tls_client_ctx_free(self.direct_tls_ctx);
+            self.direct_tls_ctx = 0;
+        }
+        if self.relay_tls_ctx != 0 {
+            net_tunnel::tls_client_ctx_free(self.relay_tls_ctx);
+            self.relay_tls_ctx = 0;
         }
     }
 
@@ -747,6 +947,7 @@ impl Link {
                 }
             } else if m.opcode == .Ping {
                 self.conn.send(&net_tunnel::ws_message(true, .Pong, &m.data));
+                self.conn.flush_tx();
             } else if m.opcode == .Close {
                 self.fail(now);
                 return;
@@ -782,18 +983,12 @@ impl Link {
         if !self.has_conn {
             return;
         }
-        self.race();
+        self.race(now, budget_ms);
+        if !self.has_conn { return; }
         self.conn.pump();
         if self.targets[0].kind != .Relay {
             if !self.transport_up && self.conn.established() {
-                self.clear_race();
-                self.last_error = "".to_string();
-                conn_msg := f"Connected {self.active_route_label}";
-                self.note(&conn_msg);
-                self.transport_up = true;
-                unsafe {
-                    ffi_client::borg_client_transport_connected(self.client, self.gen, now);
-                }
+                self.commit_connected(now);
             }
             data := self.conn.take_rx();
             if data.len() > 0 {
@@ -837,25 +1032,15 @@ impl Link {
                     if self.ws_upgrader.done {
                         self.ws_upgrading = false;
                         if !self.ws_upgrader.ok {
+                            self.last_http_status = self.ws_upgrader.status;
                             self.last_error = f"{self.active_route_label}: HTTP {self.ws_upgrader.status}";
                             err_msg := self.last_error.clone();
-                self.note(&err_msg);
-                            err := if (self.ws_upgrader.status == 401) || (self.ws_upgrader.status == 403) {
-                                ffi_client::BorgTransportError::Auth.u32()
-                            } else {
-                                ffi_client::BorgTransportError::Io.u32()
-                            };
+                            self.note(&err_msg);
+                            err := self.relay_http_error(self.ws_upgrader.status);
                             self.fail_with(err, now);
                             return;
                         }
-                        self.clear_race();
-                        self.last_error = "".to_string();
-                        conn_msg := f"Connected {self.active_route_label}";
-                self.note(&conn_msg);
-                        self.transport_up = true;
-                        unsafe {
-                            ffi_client::borg_client_transport_connected(self.client, self.gen, now);
-                        }
+                        self.commit_connected(now);
                         self.feed_ws(&leftover, now, budget_ms);
                     }
                 } else {
@@ -866,20 +1051,36 @@ impl Link {
             }
         }
         if self.has_conn && self.conn.is_dead() {
-            if !self.promote_rival() {
+            if !self.promote_rival(now) {
                 self.last_error = f"{self.active_route_label}: connection closed";
                 err_msg := self.last_error.clone();
                 self.note(&err_msg);
-                self.fail(now);
+                self.fail_best(now);
             }
         }
     }
 
     pub fn deadline_in(&self, now: u64) -> i32 {
-        if self.client == 0 {
-            return -1;
+        mut at := if self.client != 0 {
+            unsafe { ffi_client::borg_client_next_deadline_ms(self.client) }
+        } else {
+            ffi_client::BORG_CLIENT_NO_DEADLINE
+        };
+        if self.has_conn {
+            c_dl := self.conn.resolve_next_ms();
+            if (c_dl != 0) && (c_dl < at) { at = c_dl; }
         }
-        at := unsafe { ffi_client::borg_client_next_deadline_ms(self.client) };
+        if Some(r) := &self.rival {
+            r_dl := r.resolve_next_ms();
+            if (r_dl != 0) && (r_dl < at) { at = r_dl; }
+        }
+        if Some(h) := &self.relay_hedge {
+            h_dl := h.resolve_next_ms();
+            if (h_dl != 0) && (h_dl < at) { at = h_dl; }
+        }
+        if !self.transport_up && (self.relay_hedge_due_ms != 0) && (self.relay_hedge_due_ms < at) {
+            at = self.relay_hedge_due_ms;
+        }
         if at == ffi_client::BORG_CLIENT_NO_DEADLINE {
             return -1;
         }

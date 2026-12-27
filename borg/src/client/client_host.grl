@@ -22,15 +22,21 @@ use net_tunnel;
             gui_wl_secret_set(wl, cstring(key).cstr(), data.cptr(), data.len()) == 0
         }
     }
-    fn secret_get(key: &[u8]) -> ([]u8)? {
+    // Returns (status, bytes): status 1 = present, 0 = genuinely absent (-1), -1 = store unavailable (-2).
+    fn secret_get_status(key: &[u8]) -> (i32, []u8) {
         mut buf := []u8[0; 8192];
         unsafe {
             wl := gui_wl_active();
-            if wl == 0 { return None; }
+            if wl == 0 { return (-1, []); }
             n := gui_wl_secret_get(wl, cstring(key).cstr(), buf.cptr_mut(), 8192);
-            if n < 0 { return None; }
-            Some(buf[..n.u64()].to_vec())
+            if n >= 0 { return (1, buf[..n.u64()].to_vec()); }
+            if n == -1 { return (0, []); }
+            (-1, [])
         }
+    }
+    fn secret_get(key: &[u8]) -> ([]u8)? {
+        (st, v) := secret_get_status(key);
+        if st == 1 { Some(v) } else { None }
     }
     fn secret_del(key: &[u8]) {
         unsafe {
@@ -106,10 +112,12 @@ fn read_root(name: &[u8]) -> []u8 {
 fn write_root(name: &[u8], data: &[u8]) -> bool {
     @if target.env != .host {
         if name == b"device.key" || name == b"psk" {
+            // Never silently downgrade hardware-backed mobile credentials to plaintext files.
             if secret_set(name, data) {
                 fs::remove_file(&root_file(name)).ignore();
                 return true;
             }
+            return false;
         }
     }
     unsafe {
@@ -148,6 +156,7 @@ fn write_host(hex: &[u8], name: &[u8], data: &[u8]) -> bool {
                 fs::remove_file(&host_file(hex, name)).ignore();
                 return true;
             }
+            return false;
         }
     }
     dir := host_dir(hex);
@@ -155,6 +164,19 @@ fn write_host(hex: &[u8], name: &[u8], data: &[u8]) -> bool {
         ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
         ffi_sys::borg_fs_write_atomic(cstring(&host_file(hex, name)).cstr(), data, 0o600) == 0
     }
+}
+
+pub fn store_unavailable() -> bool {
+    @if target.env != .host {
+        hex := active_hex();
+        if hex.len() > 0 && read_host(&hex, b"host.pub").len() > 0 {
+            (pst, _) := secret_get_status(&psk_secret_key(&hex));
+            if pst == -1 { return true; }
+            (dst, _) := secret_get_status(b"device.key");
+            if dst == -1 { return true; }
+        }
+    }
+    false
 }
 
 fn host_id_of(host: &[u8]) -> []u8 {
@@ -220,8 +242,21 @@ fn migrate_legacy() {
         wipe(&mut psk);
         if !ok { return; }
         if last_r.len() > 0 { _ := write_host(&hex, b"last_route", &last_r); }
+        // Preserve legacy cache.db + WAL/SHM if the per-host directory has no cache yet.
+        dst_cache := host_file(&hex, b"cache.db");
+        if !fs::exists(&dst_cache) && fs::exists(&root_file(b"cache.db")) {
+            dir := host_dir(&hex);
+            unsafe { ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700); }
+            for cname in [b"cache.db".to_vec(), b"cache.db-wal".to_vec(), b"cache.db-shm".to_vec()] {
+                if Ok(raw) := fs::read(&root_file(&cname)) {
+                    if raw.len() > 0 {
+                        _ := unsafe { ffi_sys::borg_fs_write_atomic(cstring(&host_file(&hex, &cname)).cstr(), &raw, 0o600) };
+                    }
+                }
+            }
+        }
         add_host_to_list(&hex);
-        _ := write_root(b"active_host", &hex);
+        if !write_root(b"active_host", &hex) { return; }
         // Clean up migrated legacy files (keep device.key at root since it identifies this phone).
         secret_del(b"psk");
         for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] {
@@ -281,7 +316,10 @@ pub fn switch_host(id: &str) -> bool {
 
 pub fn paired() -> bool {
     hex := active_hex();
-    read_host(&hex, b"host.pub").len() != 0 && read_host(&hex, b"psk").len() == 32
+    if read_host(&hex, b"host.pub").len() == 0 { return false; }
+    if read_host(&hex, b"psk").len() == 32 { return true; }
+    // Never treat a transiently unavailable KeyStore/Keychain as unpaired when host.pub exists.
+    store_unavailable()
 }
 
 fn new_device_key() -> []u8 {
@@ -318,7 +356,11 @@ fn targets_of(routes: &[[]u8], host_id: &[u8]) -> []client_link::ConnectTarget {
 fn arm(client: u64, targets: &[client_link::ConnectTarget]) -> bool {
     unsafe {
         ffi_client::borg_client_set_wall_ms(client, net_tunnel::wall_ms());
+        _ := ffi_client::borg_client_set_recovery_policy(client, ffi_client::BORG_POLICY_ALL);
         for t in targets { ffi_client::borg_client_set_route(client, client_link::Link::route_id(t), 1); }
+        if targets.len() > 0 {
+            _ := ffi_client::borg_client_set_preferred_route(client, client_link::Link::route_id(&targets[0]));
+        }
         ffi_client::borg_client_start(client, net_tunnel::now_ms()) == 0
     }
 }
@@ -440,14 +482,21 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
     targets := targets_of(&routes, &host_id);
     if targets.len() == 0 { return "This code has no address a phone can reach. Run `borg up`, then `borg pair`".to_string(); }
+    @if target.env != .host {
+        (dst, _) := secret_get_status(b"device.key");
+        if dst == -1 {
+            return "Device keystore is temporarily unavailable. Unlock your device and try again.".to_string();
+        }
+    }
     mut device := read_root(b"device.key");
     if device.len() == 0 { device = new_device_key(); }
     if device.len() == 0 { return "Could not create this device's key".to_string(); }
     mut out := ffi_client::PtrOut { val: 0 };
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
     cfg.identity_private_len = device.len();
-    drop_cache_for(&host_hex);
-    db := cstring(&cache_for(&host_hex));
+    // Stage QR pairing in memory so failed/cancelled re-pairing never destroys existing
+    // credentials, cache.db, or durable mobile outbox; save() commits atomically on Welcome.
+    db := cstring(b":memory:");
     rc := unsafe {
         cfg.db_path = db.cptr();
         cfg.client_version = b"borg-ui\0".cptr();
@@ -480,7 +529,7 @@ pub fn save(client: u64, label: &str, pending: &mut (Pending?)) -> bool {
         write_host(&hex, b"label", label.bytes()) &&
         write_host(&hex, b"psk", &p.psk)) { return false; }
     add_host_to_list(&hex);
-    _ := write_root(b"active_host", &hex);
+    if !write_root(b"active_host", &hex) { return false; }
     pending.* = None;
     true
 }

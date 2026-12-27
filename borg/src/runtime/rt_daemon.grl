@@ -2232,6 +2232,10 @@ struct WakeRetry {
 }
 
 const DIRECT_IDLE_REAP_MS: u64 = 90000;
+const RELAY_CONNECT_TIMEOUT_MS: u64 = 15000;
+const RELAY_PING_INTERVAL_MS: u64 = 20000;
+const RELAY_LIVENESS_TIMEOUT_MS: u64 = 45000;
+const RELAY_STABLE_MS: u64 = 15000;
 const WAKE_MAX_RETRIES: u64 = 3;
 const WAKE_RETRY_WINDOW_MS: u64 = 60000;
 const MAX_WAKE_RETRIES: u64 = 64;
@@ -2254,7 +2258,16 @@ struct RelayLink {
     http_status: u64,
     last_error: string,
     next_attempt_ms: u64,
-    backoff_ms: u64
+    backoff_ms: u64,
+    connect_started_ms: u64,
+    online_since_ms: u64,
+    last_rx_ms: u64,
+    last_pong_ms: u64,
+    ping_sent_ms: u64,
+    ping_nonce: u64,
+    last_wall_ms: u64,
+    last_mono_ms: u64,
+    gen: u64
 }
 
 // `wss://host:port[/...]` / `ws://...` / `https://` / `http://` / bare `host:port` (TLS).
@@ -2321,7 +2334,16 @@ fn new_relay_link() -> RelayLink {
         http_status: 0,
         last_error: "".to_string(),
         next_attempt_ms: 0,
-        backoff_ms: RELAY_BACKOFF_MIN_MS
+        backoff_ms: RELAY_BACKOFF_MIN_MS,
+        connect_started_ms: 0,
+        online_since_ms: 0,
+        last_rx_ms: 0,
+        last_pong_ms: 0,
+        ping_sent_ms: 0,
+        ping_nonce: 0,
+        last_wall_ms: 0,
+        last_mono_ms: 0,
+        gen: 0
     }
 }
 
@@ -3806,6 +3828,7 @@ impl Daemon {
     }
 
     // Registers (or refreshes) a paired device: PSK file 0600, durable Device row.
+    // Fails closed without corrupting prior state if either durable persistence step fails.
     pub fn register_device(&mut self, public: &[u8], psk: &[u8], name: &[u8], role: &[u8]) -> DaemonError![]u8 {
         h := net_tunnel::identity_from_public(public);
         if h == 0 {
@@ -3816,25 +3839,34 @@ impl Daemon {
         cfgdir := self.cfg.config_dir.bytes().to_vec();
         _ := mkdir_p(&device_dir(&cfgdir));
         psk_file := psk_path(&cfgdir, &id);
+        mut prior_psk := read_file(&psk_file) ?? []u8();
+        had_prior := prior_psk.len() > 0;
         psk_rc := write_mode_rc(&psk_file, psk, MODE_SECRET);
         if psk_rc != 0 {
+            wipe(&mut prior_psk);
             pp := psk_file.to_text_lossy();
-            self.record_storage_error(
-                rt_durable::is_disk_full_errno(psk_rc),
-                &f"write_mode({pp}): {rt_durable::describe_errno(psk_rc)}"
-            );
+            msg := f"write_mode({pp}): {rt_durable::describe_errno(psk_rc)}";
+            self.record_storage_error(rt_durable::is_disk_full_errno(psk_rc), &msg);
+            return derr(msg.bytes());
         }
         dev := KnownDevice { device_id: id.clone(), public: own(public), psk: own(psk), name: name.to_text_lossy(), role: role.to_text_lossy(), push_provider: 0, push_token: []u8() };
         rec := device_record(&dev, &self.keys.root_pub);
         match self.store.upsert_device(&rec) {
             Err(e) => {
-                self.record_storage_error(
-                    rt_durable::is_disk_full_error(&e),
-                    &f"upsert_device: {e.show()}"
-                );
+                // Roll back the PSK file so a failed upsert cannot leave partial or overwritten state.
+                if had_prior {
+                    _ := write_mode_rc(&psk_file, &prior_psk, MODE_SECRET);
+                } else {
+                    fs::remove_file(&psk_file) ?? ();
+                }
+                wipe(&mut prior_psk);
+                msg := f"upsert_device: {e.show()}";
+                self.record_storage_error(rt_durable::is_disk_full_error(&e), &msg);
+                return derr(msg.bytes());
             },
             _ => {}
         }
+        wipe(&mut prior_psk);
         match self.find_device(&id) {
             Some(i) => {
                 self.devices[i].public = own(public);
@@ -3845,6 +3877,9 @@ impl Daemon {
             }
         }
         self.relay_allow(public);
+        if self.relay.live && self.relay.online {
+            self.relay.conn.flush_tx();
+        }
         id
     }
 
@@ -5063,31 +5098,35 @@ impl Daemon {
         self.pairings[self.pairings.len() - 1].ticket.clone()
     }
 
+    pub fn relay_verified(&self) -> bool {
+        if !self.relay.enabled || !self.relay.online {
+            return false;
+        }
+        last_ok := self.relay.last_pong_ms.max(self.relay.online_since_ms);
+        mono_ms().saturating_sub(last_ok) < RELAY_LIVENESS_TIMEOUT_MS
+    }
+
+    fn relay_jitter_delay(&self, base_ms: u64) -> u64 {
+        half := (base_ms / 2).max(1);
+        rb := random_bytes(4);
+        mut rv: u64 = 0;
+        for b in &rb { rv = (rv << 8) | b.u64(); }
+        half + (rv % (half + 1))
+    }
+
     fn relay_connect(&mut self) {
         now := mono_ms();
-        self.relay.next_attempt_ms = now + self.relay.backoff_ms;
+        self.relay.next_attempt_ms = now + self.relay_jitter_delay(self.relay.backoff_ms);
         self.relay.backoff_ms = (self.relay.backoff_ms * 2).min(RELAY_BACKOFF_MAX_MS);
-        mut tcp := match net_tunnel::TcpStream::open(&self.relay.addr) {
-            Ok(s) => s,
+        tls_ctx := if self.relay.tls { self.relay.ctx } else { 0 };
+        mut conn := match net_tunnel::Conn::open_async(&self.relay.addr, tls_ctx, &self.relay.sni) {
+            Ok(c) => c,
             Err(e) => {
                 why := net_tunnel::net_error_text(e);
                 self.relay.last_error = f"{self.cfg.relay_url}: {why}";
                 return;
             }
         };
-        mut stream := net_tunnel::TlsStream::plain(tcp);
-        if self.relay.tls {
-            stream = match net_tunnel::TlsStream::client(tcp, self.relay.ctx, &self.relay.sni) {
-                Ok(s) => s,
-                Err(e) => {
-                    tcp.close();
-                    why := net_tunnel::net_error_text(e);
-                    self.relay.last_error = f"{self.cfg.relay_url}: {why}";
-                    return;
-                }
-            };
-        }
-        mut conn := net_tunnel::Conn::pending(stream);
         mut path := own(b"/ws/host/");
         path.append(&net_tunnel::hex(&self.keys.host_id));
         mut extra := []net_http::Header[net_tunnel::dpop_header(&self.dpop(wall_ms()))];
@@ -5099,7 +5138,7 @@ impl Daemon {
         key := net_http::ws_key(&random_bytes(16)) ?? []u8();
         req := match net_tunnel::ws_upgrade_request(&self.relay.authority, &path, &key, &extra) {
             Ok(r) => r,
-            Err(e) => {
+            Err(_) => {
                 conn.close();
                 self.relay.last_error = f"{self.cfg.relay_url}: websocket upgrade build failed";
                 return;
@@ -5113,6 +5152,15 @@ impl Daemon {
         self.relay.upgrading = true;
         self.relay.online = false;
         self.relay.http_status = 0;
+        self.relay.connect_started_ms = now;
+        self.relay.online_since_ms = 0;
+        self.relay.last_rx_ms = now;
+        self.relay.last_pong_ms = 0;
+        self.relay.ping_sent_ms = 0;
+        self.relay.ping_nonce = 0;
+        self.relay.last_wall_ms = wall_ms();
+        self.relay.last_mono_ms = now;
+        self.relay.gen += 1;
     }
 
     fn relay_control(&mut self, text: &[u8]) {
@@ -5140,11 +5188,20 @@ impl Daemon {
 
     fn relay_down(&mut self) {
         if self.relay.live {
+            self.relay.conn.failed = true;
             self.relay.conn.close();
         }
         self.relay.live = false;
         self.relay.online = false;
         self.relay.upgrading = false;
+        self.relay.connect_started_ms = 0;
+        self.relay.online_since_ms = 0;
+        self.relay.ping_sent_ms = 0;
+        self.relay.ping_nonce = 0;
+        now := mono_ms();
+        if self.relay.next_attempt_ms <= now {
+            self.relay.next_attempt_ms = now + self.relay_jitter_delay(self.relay.backoff_ms);
+        }
         for i in self.conns.len() {
             if self.conns[i].wire == Wire::Relay {
                 self.conns[i].closed = true;
@@ -5153,9 +5210,16 @@ impl Daemon {
     }
 
     fn relay_on_online(&mut self) {
+        now := mono_ms();
         self.relay.online = true;
+        self.relay.online_since_ms = now;
+        self.relay.last_rx_ms = now;
+        self.relay.last_pong_ms = now;
+        self.relay.ping_sent_ms = 0;
+        self.relay.ping_nonce = 0;
+        self.relay.last_wall_ms = wall_ms();
+        self.relay.last_mono_ms = now;
         self.relay.last_error = "".to_string();
-        self.relay.backoff_ms = RELAY_BACKOFF_MIN_MS;
         mut publics := [][]u8();
         for d in &self.devices {
             publics.push(d.public.clone());
@@ -5165,6 +5229,8 @@ impl Daemon {
         }
         self.relay_sync_ticket();
         self.relay_control(b"ready -");
+        // Flush the complete registration batch immediately so clients don't hit allowlist grace.
+        self.relay.conn.flush_tx();
     }
 
     fn relay_find(&self, chan: u64) -> u64? {
@@ -5215,7 +5281,19 @@ impl Daemon {
                     }
                 }
             } else if m.opcode == .Ping {
+                self.relay.last_rx_ms = mono_ms();
                 self.relay.conn.send(&net_tunnel::ws_message(true, .Pong, &m.data));
+                self.relay.conn.flush_tx();
+            } else if m.opcode == .Pong {
+                now := mono_ms();
+                self.relay.last_rx_ms = now;
+                if (self.relay.ping_nonce != 0) && (m.data.len() == 8) {
+                    mut got: u64 = 0;
+                    for k in 8 { got = got | (m.data[k].u64() << (k * 8)); }
+                    if got == self.relay.ping_nonce {
+                        self.relay.last_pong_ms = now;
+                    }
+                }
             } else if m.opcode == .Close {
                 self.relay_down();
                 return;
@@ -5239,6 +5317,7 @@ impl Daemon {
         if self.relay.conn.established() {
             data := self.relay.conn.take_rx();
             if data.len() > 0 {
+                self.relay.last_rx_ms = mono_ms();
                 if self.relay.upgrading {
                     rest := self.relay.upgrade.feed(&data);
                     if self.relay.upgrade.done {
@@ -5273,7 +5352,85 @@ impl Daemon {
                 };
             }
             self.relay_down();
+            return;
         }
+        if !self.relay.live {
+            return;
+        }
+        now := mono_ms();
+        now_w := wall_ms();
+        if !self.relay.online {
+            if (self.relay.connect_started_ms != 0) && (now.saturating_sub(self.relay.connect_started_ms) >= RELAY_CONNECT_TIMEOUT_MS) {
+                self.relay.last_error = f"{self.cfg.relay_url}: relay connect/upgrade timed out";
+                self.relay_down();
+            }
+            return;
+        }
+        // Reset backoff only after stable registration.
+        if (self.relay.online_since_ms != 0) && (now.saturating_sub(self.relay.online_since_ms) >= RELAY_STABLE_MS) {
+            self.relay.backoff_ms = RELAY_BACKOFF_MIN_MS;
+        }
+        // Detect host suspend/sleep (wall clock jumped >= 15 s more than CLOCK_MONOTONIC):
+        // force an immediate WS Ping probe and tighten verification.
+        if (self.relay.last_wall_ms != 0) && (now_w.saturating_sub(self.relay.last_wall_ms) >= now.saturating_sub(self.relay.last_mono_ms) + 15000) {
+            self.relay.last_pong_ms = now.saturating_sub(RELAY_LIVENESS_TIMEOUT_MS - 10000);
+            self.relay.ping_sent_ms = 0;
+        }
+        self.relay.last_wall_ms = now_w;
+        self.relay.last_mono_ms = now;
+        last_ok := self.relay.last_pong_ms.max(self.relay.online_since_ms);
+        if now.saturating_sub(last_ok) >= RELAY_LIVENESS_TIMEOUT_MS {
+            self.relay.last_error = f"{self.cfg.relay_url}: relay registration timed out (no pong)";
+            self.relay_down();
+            return;
+        }
+        if (now.saturating_sub(last_ok) >= RELAY_PING_INTERVAL_MS) && (now.saturating_sub(self.relay.ping_sent_ms) >= RELAY_PING_INTERVAL_MS) {
+            self.relay.ping_nonce += 1;
+            n := self.relay.ping_nonce;
+            mut payload := []u8[0; 8];
+            for k in 8 { payload[k] = ((n >> (k * 8)) & 255).wrap_u8(); }
+            self.relay.conn.send(&net_tunnel::ws_message(true, .Ping, &payload));
+            self.relay.conn.flush_tx();
+            self.relay.ping_sent_ms = now;
+        }
+    }
+
+    fn peer_has_runnable_output(&self, i: u64) -> bool {
+        p := &self.conns[i];
+        if p.closed || !p.has_tunnel || !p.tunnel.established() {
+            return false;
+        }
+        const MAX_SEALED_BACKLOG: u64 = 131072;
+        base_backlog := if p.wire == Wire::Relay {
+            if self.relay.live && self.relay.online { self.relay.conn.backlog() } else { return false; }
+        } else {
+            p.conn.backlog()
+        };
+        has_urgent := (p.tunnel.sched.queued_frames(0) > 0) || (p.tunnel.sched.queued_bytes(1) > 0);
+        if (base_backlog >= MAX_SEALED_BACKLOG) && !has_urgent {
+            return false;
+        }
+        if p.tunnel.sched.has_runnable() {
+            return true;
+        }
+        // Check whether drain_outq() could enqueue at least one head frame right now.
+        mut seen := [false; 4];
+        for o in &p.outq {
+            lane := o.lane;
+            if seen[lane] { continue; }
+            seen[lane] = true;
+            n := o.payload.len();
+            if (lane > 0) && (p.credit[lane] < n) { continue; }
+            full := if lane == 0 {
+                p.tunnel.sched.queued_frames(0) >= net_mux::MAX_CONTROL_FRAMES
+            } else {
+                p.tunnel.sched.queued_bytes(lane) + n > p.tunnel.sched.lane_cap
+            };
+            if !full {
+                return true;
+            }
+        }
+        false
     }
 
     // ---- the poll(2) loop ----------------------------------------------------------------------
@@ -5300,17 +5457,32 @@ impl Daemon {
         }
         mut timeout := timeout_ms;
         if self.relay.live {
-            fds.push(self.relay.conn.fd());
-            ev.push(self.relay.conn.events());
+            rfd := self.relay.conn.fd();
+            if rfd >= 0 {
+                fds.push(rfd);
+                ev.push(self.relay.conn.events());
+            }
             if self.relay.conn.has_pending() {
                 timeout = 0;
             }
+            rdl := self.relay.conn.resolve_next_ms();
+            if rdl != 0 {
+                rnow := mono_ms();
+                rwait := if rdl > rnow { rdl - rnow } else { 0 };
+                timeout = timeout.min(rwait);
+            }
         }
-        for p in &self.conns {
-            if !p.closed && (p.wire != Wire::Relay) {
-                fds.push(p.conn.fd());
-                ev.push(p.conn.events());
-                if p.conn.has_pending() {
+        for i in self.conns.len() {
+            p := &self.conns[i];
+            if !p.closed {
+                if p.wire != Wire::Relay {
+                    fds.push(p.conn.fd());
+                    ev.push(p.conn.events());
+                    if p.conn.has_pending() {
+                        timeout = 0;
+                    }
+                }
+                if self.peer_has_runnable_output(i) {
                     timeout = 0;
                 }
             }
@@ -5540,10 +5712,23 @@ impl Daemon {
         if any_bg {
             timeout = timeout.min(25);
         }
-        if self.relay.enabled && !self.relay.live {
+        if self.relay.enabled {
             now := mono_ms();
-            wait := if self.relay.next_attempt_ms > now { self.relay.next_attempt_ms - now } else { 0 };
-            timeout = timeout.min(wait);
+            if !self.relay.live {
+                wait := if self.relay.next_attempt_ms > now { self.relay.next_attempt_ms - now } else { 0 };
+                timeout = timeout.min(wait);
+            } else if !self.relay.online {
+                if self.relay.connect_started_ms != 0 {
+                    dl := self.relay.connect_started_ms + RELAY_CONNECT_TIMEOUT_MS;
+                    timeout = timeout.min(if dl > now { dl - now } else { 0 });
+                }
+            } else {
+                last_ok := self.relay.last_pong_ms.max(self.relay.online_since_ms);
+                next_ping := (last_ok + RELAY_PING_INTERVAL_MS).max(self.relay.ping_sent_ms + RELAY_PING_INTERVAL_MS);
+                dead_at := last_ok + RELAY_LIVENESS_TIMEOUT_MS;
+                dl := next_ping.min(dead_at);
+                timeout = timeout.min(if dl > now { dl - now } else { 0 });
+            }
         }
         if self.dict.len() > 0 {
             timeout = timeout.min(33);
@@ -6148,15 +6333,21 @@ impl Daemon {
                 mut psk := self.conns[i].pair_psk.clone();
                 wipe(&mut self.conns[i].pair_psk);
                 self.conns[i].pair_psk.clear();
+                mut reg_ok := false;
                 match self.register_device(&public, &psk, b"paired device", b"owner") {
                     Ok(id) => {
                         self.conns[i].device_id = id;
+                        reg_ok = true;
                     },
-                    Err(e) => {
+                    Err(_) => {
                         self.conns[i].closed = true;
                     }
                 }
-                // Single use: the window that admitted this device closes.
+                if !reg_ok {
+                    wipe(&mut psk);
+                    return;
+                }
+                // Single use: the window that admitted this device closes only after durable save.
                 mut w: u64 = 0;
                 while w < self.pairings.len() {
                     if net_tunnel::ct_eq(&self.pairings[w].psk, &psk) {
@@ -6169,6 +6360,9 @@ impl Daemon {
                 wipe(&mut psk);
                 self.save_pairings();
                 self.relay_sync_ticket();
+                if self.relay.live && self.relay.online {
+                    self.relay.conn.flush_tx();
+                }
             }
         }
         loop {
@@ -24464,6 +24658,9 @@ impl Daemon {
             jm("host_label", jstr(&host_label())),
             jm("relay_url", jstr(self.cfg.relay_url.bytes())),
             jm("relay_online", jbool(self.relay_online())),
+            jm("relay_verified", jbool(self.relay_verified())),
+            jm("relay_connecting", jbool(self.relay.enabled && self.relay.live && !self.relay.online)),
+            jm("relay_last_verified_age_ms", jint(if self.relay.online { mono_ms().saturating_sub(self.relay.last_pong_ms.max(self.relay.online_since_ms)) } else { 0 })),
             jm("relay_error", jstr(self.relay.last_error.bytes())),
             jm("relay_http_status", jint(self.relay.http_status)),
             jm("direct_listen", jstr(self.cfg.listen.bytes())),

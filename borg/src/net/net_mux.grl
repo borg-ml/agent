@@ -305,6 +305,11 @@ impl Scheduler {
         (lane == L0_CONTROL) || (q.front_len() <= self.credit[lane].tx_window)
     }
 
+    // Non-mutating check: true iff dequeue_next() would emit a frame immediately.
+    pub fn has_runnable(&self) -> bool {
+        self.ready(L0_CONTROL) || self.ready(L1_FOCUSED_LIVE) || self.ready(L2_BACKGROUND) || self.ready(L3_BULK)
+    }
+
     // Next frame to put on the wire. L0 always goes first; then L1, except that after L1_BURST
     // consecutive L1 frames a ready L2 frame is served once; L3 only when L0-L2 have nothing
     // sendable. A lane out of credit never blocks lanes below it.
