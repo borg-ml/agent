@@ -378,6 +378,7 @@ pub struct Browser {
     account_deadline: u64,
     login_due: u64,
     read_seen: []ReadSeen = [],
+    events_pending: bool = false,
     pub viewing: bool = false,
     pub dirty: bool = true
 }
@@ -3004,7 +3005,7 @@ impl Browser {
 
     // Poll tightly during connect/sync/accounts RPCs (2ms), then relax to 80ms when idle.
     pub fn wait_ms(&self) -> i32 {
-        if self.pending_alert.is_some() || self.images.has_pending_decode() { return 0; }
+        if self.pending_alert.is_some() || self.images.has_pending_decode() || self.events_pending || self.link.has_pending() { return 0; }
         if !self.online { return if self.link.conn.fd() >= 0 { 2 } else { 25 }; }
         if self.pending || self.images.fetching() || (!self.active.is_nil() && !self.live) { return 2; }
         if self.accounts.open && self.account_waiting { return 2; }
@@ -3047,7 +3048,9 @@ impl Browser {
             ffi_client::borg_client_set_wall_ms(c, net_tunnel::wall_ms());
             // Read arriving packets before ticking liveness timers so valid data
             // queued while the screen was off isn't dropped as a stale timeout.
-            self.link.recv(now);
+            // Budget inbound transport work and event draining per frame so mobile input
+            // loopers (Android ALooper / iOS) never hit ANR on large sync bursts.
+            self.link.recv_budgeted(now, 32);
             ffi_client::borg_client_tick(c, now);
             mut e := ffi_client::BorgClientEvent {
                 link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0,
@@ -3057,7 +3060,11 @@ impl Browser {
                 initial_credit: 0, reserved: 0, session_id: [0; 16], cmd_id: [0; 16], approval_id: [0; 16],
                 result_id: [0; 16]
             };
+            ev_start := net_tunnel::now_ms();
+            mut ev_count: u64 = 0;
+            self.events_pending = false;
             while ffi_client::borg_client_poll_event(c, &mut e) == 0 {
+                ev_count += 1;
                 if e.type == ffi_client::BorgEventType::Dial.u32() {
                     self.link.dial(e.link_gen, e.route, now);
                     self.flush_tx(now);
@@ -3237,6 +3244,11 @@ impl Browser {
                             self.sync_plan_from_transcript();
                         }
                     }
+                }
+                if ev_count >= 1 && net_tunnel::now_ms().saturating_sub(ev_start) >= 40 {
+                    self.events_pending = true;
+                    self.dirty = true;
+                    break;
                 }
             }
             self.request_status();

@@ -96,17 +96,17 @@ fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, px: f64, wei
     if (w.label_width(text, px, weight) ?? max_w) <= max_w { return text.to_string(); }
     b := text.bytes();
     mut lo: u64 = 0;
-    mut hi: u64 = b.len();
+    mut hi: u64 = b.len().saturating_sub(1);
     while lo < hi {
-        mut mid := (lo + hi + 1) / 2;
-        while mid > lo && (b[mid] & 192) == 128 { mid -= 1; }
-        if mid == lo { break; }
-        cand := f"{b[0..mid].to_text_lossy()}…";
+        mid := (lo + hi + 1) / 2;
+        cut := ui_window::utf8_floor(b, mid);
+        cand := f"{b[0..cut].to_text_lossy()}…";
         if (w.label_width(&cand, px, weight) ?? max_w + 1) <= max_w { lo = mid; }
         else { hi = mid - 1; }
     }
-    if lo == 0 { return "…".to_string(); }
-    f"{b[0..lo].to_text_lossy()}…"
+    cut := ui_window::utf8_floor(b, lo);
+    if cut == 0 { return "…".to_string(); }
+    f"{b[0..cut].to_text_lossy()}…"
 }
 
 pub struct Popover {

@@ -410,24 +410,23 @@ fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
 }
 
 fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, wt: f64) -> string {
-    if max_w <= 16 { return "".to_string(); }
+    if max_w <= 16 || text.len() == 0 { return "".to_string(); }
     if (w.label_width(text, size, wt) ?? 0) <= max_w { return text.to_string(); }
     ell_w := w.label_width("…", size, wt) ?? 10;
     budget := (max_w - ell_w).max(16);
     b := text.bytes();
     mut lo: u64 = 0;
-    mut hi: u64 = b.len();
+    mut hi: u64 = b.len().saturating_sub(1);
     while lo < hi {
         mid := (lo + hi + 1) / 2;
-        mut cut := mid;
-        while cut > 0 && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
+        cut := ui_window::utf8_floor(b, mid);
         sub := b[0..cut].to_str() ?? "";
-        if (w.label_width(sub, size, wt) ?? 0) <= budget { lo = cut; }
-        else { hi = if cut > 0 { cut - 1 } else { 0 }; }
+        if (w.label_width(sub, size, wt) ?? 0) <= budget { lo = mid; }
+        else { hi = mid - 1; }
     }
-    mut end := lo;
+    mut end := ui_window::utf8_floor(b, lo);
     while end > 0 && b[end - 1] == 32 { end -= 1; }
-    while end > 0 && (b[end] & 0xc0) == 0x80 { end -= 1; }
+    end = ui_window::utf8_floor(b, end);
     prefix := b[0..end].to_str() ?? "";
     f"{prefix}…"
 }
@@ -2868,9 +2867,11 @@ impl Reader {
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
                 pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
-                for r in &previous { total_h += r.h; }
-                for r in batch { previous.push(r); }
-                batch = previous;
+                if previous.len() > 0 {
+                    for r in &previous { total_h += r.h; }
+                    for r in batch { previous.push(r); }
+                    batch = previous;
+                }
             }
         }
 
@@ -2960,10 +2961,12 @@ impl Reader {
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
             pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
-            for r in &previous { pre_h += r.h; }
-            index += previous.len().i64();
-            for r in batch { previous.push(r); }
-            batch = previous;
+            if previous.len() > 0 {
+                for r in &previous { pre_h += r.h; }
+                index += previous.len().i64();
+                for r in batch { previous.push(r); }
+                batch = previous;
+            }
         }
 
         // Fill downward to cover viewport height + 24px buffer
@@ -2991,9 +2994,11 @@ impl Reader {
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
                 pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
-                for r in &previous { total_bh += r.h; }
-                for r in batch { previous.push(r); }
-                batch = previous;
+                if previous.len() > 0 {
+                    for r in &previous { total_bh += r.h; }
+                    for r in batch { previous.push(r); }
+                    batch = previous;
+                }
             }
             mut acc: i64 = 0;
             mut si: i64 = batch.len().i64();

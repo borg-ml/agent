@@ -618,8 +618,16 @@ fn test_local(t: &mut Tally, mock: &str) {
         while (paged.count(.SnapshotApplied) == seen) && (now() < until) { paged.pump(); d.step(5); paged.pump(); }
     }
     check(t, (asks == 2) && (cached_ids(&paged, &sid) == all), f"pages: {asks} more pages complete the transcript");
-    whole.free();
+    // Reopening a paged client offline (not yet LIVE) must cap cached_blocks to the newest
+    // page_blocks * 2 rows in ascending order so mobile cold-open never blocks the UI thread.
     paged.free();
+    mut reopened := client_local(&f"{root}/cfg", &f"{root}/paged.db", &f"{root}/run/borgd.sock");
+    unsafe { ffi_client::borg_client_set_page(reopened.c, 2); }
+    tail_preview := cached_ids(&reopened, &sid);
+    check(t, (all.len() > 4) && (tail_preview.len() == 4) && (tail_preview[3] == all[all.len() - 1]) && (tail_preview[0] < tail_preview[3]),
+        f"pages: non-live cached preview caps to newest 2*page_blocks ({tail_preview.len()} of {all.len()}) in ascending order");
+    reopened.free();
+    whole.free();
 
     // The same clientCmdId from another engine is a replay: Duplicate, applied once.
     mut c2 := client_local(&f"{root}/cfg", &f"{root}/client2.db", &f"{root}/run/borgd.sock");

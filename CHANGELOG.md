@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.30.9)
 
+- Fixed Android ANR (“Borg isn’t responding”) and out-of-bounds crash when syncing long chats or tapping **Jump to bottom** in `borg-ui`:
+  - Fixed an infinite loop in `ui_reading::clip_ellipsis` (when multi-byte UTF-8 punctuation such as `—`, `·`, `…`, or emoji straddled the narrow phone truncation boundary, `lo = cut` made zero progress) and out-of-bounds `b[b.len()]` indexing across all five UTF-8 truncation helpers (`ui_window::ellipsis`, `ui_reading::clip_ellipsis`, `ui_team::clip_str`, `ui_bg::clip_ellipsis`, `ui_composer::truncate_cwd`, plus fixing a trailing continuation-byte bug in `truncate_cwd`) via a shared bounds-safe `ui_window::utf8_floor` helper.
+  - Capped non-live `borg_client_cached_blocks` preview reads to the newest `2 * page_blocks` rows via a reverse primary-key scan when paged sync is active, added time-budgeted inbound transport draining (`Link::recv_budgeted`, 32 ms) and event polling (`Browser::pump`, 40 ms) so mobile input loopers (`ALooper`) never starve during sync bursts, removed redundant image SHA-256 hashing/retry storms in `ui_images::fetch_or_decode`, replaced `Transcript::load`'s $O(N \cdot M)$ expanded-block scan with a sorted linear pass, and skipped empty `batch` copies when `Reader::rebuild` walks backward across collapsed tool groups.
 ## 0.30.9 (2026-12-27)
 
 - Added mobile & cross-platform text selection with automatic clipboard copy in `borg-ui` (paired with `grail-ui` `ece08a7`):

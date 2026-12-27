@@ -316,6 +316,9 @@ pub struct Link {
     ws_upgrading: bool,
     ws_upgrader: net_tunnel::WsUpgrader,
     ws_dec: net_http::WsDecoder,
+    ws_pending: bool,
+    rx_backlog: []u8,
+    rx_off: u64,
     pub transport_up: bool,
     pub gen: u64,
     pub last_error: string,
@@ -341,6 +344,9 @@ impl Link {
             ws_upgrading: false,
             ws_upgrader: net_tunnel::WsUpgrader::new([]u8()),
             ws_dec: net_http::WsDecoder::client(),
+            ws_pending: false,
+            rx_backlog: []u8(),
+            rx_off: 0,
             transport_up: false,
             gen: 0,
             last_error: "".to_string(),
@@ -419,7 +425,7 @@ impl Link {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.has_conn && self.conn.has_pending()
+        self.ws_pending || (self.rx_off < self.rx_backlog.len()) || (self.has_conn && self.conn.has_pending())
     }
 
     // Sends what the engine has queued, then flushes the socket.
@@ -700,8 +706,12 @@ impl Link {
             self.has_conn = false;
         }
         self.ws_upgrading = false;
+        self.ws_pending = false;
+        self.rx_backlog.clear();
+        self.rx_off = 0;
         self.transport_up = false;
     }
+
 
     pub fn destroy(&mut self) {
         self.close();
@@ -722,19 +732,13 @@ impl Link {
         self.fail_with(ffi_client::BorgTransportError::Io.u32(), now);
     }
 
-    fn feed_ws(&mut self, data: &[u8], now: u64) {
-        if data.len() == 0 {
-            return;
-        }
-        match self.ws_dec.feed(data) {
-            Err(e) => {
-                self.fail(now);
-                return;
-            },
-            _ => {}
-        }
+    fn drain_ws(&mut self, now: u64, budget_ms: u64) {
+        start := if budget_ms > 0 { net_tunnel::now_ms() } else { 0 };
+        mut done: u64 = 0;
+        self.ws_pending = false;
         loop {
             m := self.ws_dec.next() ?? break;
+            done += 1;
             if m.opcode == .Binary {
                 if m.data.len() > 0 {
                     unsafe {
@@ -747,10 +751,34 @@ impl Link {
                 self.fail(now);
                 return;
             }
+            if !self.has_conn {
+                return;
+            }
+            if budget_ms > 0 && done >= 1 && net_tunnel::now_ms().saturating_sub(start) >= budget_ms {
+                self.ws_pending = true;
+                return;
+            }
         }
     }
 
+    fn feed_ws(&mut self, data: &[u8], now: u64, budget_ms: u64) {
+        if data.len() > 0 {
+            match self.ws_dec.feed(data) {
+                Err(e) => {
+                    self.fail(now);
+                    return;
+                },
+                _ => {}
+            }
+        }
+        self.drain_ws(now, budget_ms);
+    }
+
     pub fn recv(&mut self, now: u64) {
+        self.recv_budgeted(now, 0);
+    }
+
+    pub fn recv_budgeted(&mut self, now: u64, budget_ms: u64) {
         if !self.has_conn {
             return;
         }
@@ -769,8 +797,36 @@ impl Link {
             }
             data := self.conn.take_rx();
             if data.len() > 0 {
-                unsafe {
-                    ffi_client::borg_client_transport_recv(self.client, self.gen, &data, now);
+                if self.rx_off == self.rx_backlog.len() {
+                    self.rx_backlog = data;
+                    self.rx_off = 0;
+                } else {
+                    self.rx_backlog.append(data[..]);
+                }
+            }
+            if self.rx_off < self.rx_backlog.len() {
+                start := if budget_ms > 0 { net_tunnel::now_ms() } else { 0 };
+                mut chunks: u64 = 0;
+                while self.has_conn && self.rx_off < self.rx_backlog.len() {
+                    rem := self.rx_backlog.len() - self.rx_off;
+                    step := if budget_ms > 0 && rem > 262144 { 262144 } else { rem };
+                    end := self.rx_off + step;
+                    slice := self.rx_backlog[self.rx_off..end];
+                    self.rx_off = end;
+                    chunks += 1;
+                    unsafe {
+                        ffi_client::borg_client_transport_recv(self.client, self.gen, slice, now);
+                    }
+                    if budget_ms > 0 && chunks >= 1 && net_tunnel::now_ms().saturating_sub(start) >= budget_ms {
+                        break;
+                    }
+                }
+                if self.rx_off >= self.rx_backlog.len() {
+                    self.rx_backlog.clear();
+                    self.rx_off = 0;
+                } else if self.rx_off > 524288 {
+                    self.rx_backlog = self.rx_backlog[self.rx_off..].to_vec();
+                    self.rx_off = 0;
                 }
             }
         } else if self.conn.established() {
@@ -800,11 +856,13 @@ impl Link {
                         unsafe {
                             ffi_client::borg_client_transport_connected(self.client, self.gen, now);
                         }
-                        self.feed_ws(&leftover, now);
+                        self.feed_ws(&leftover, now, budget_ms);
                     }
                 } else {
-                    self.feed_ws(&data, now);
+                    self.feed_ws(&data, now, budget_ms);
                 }
+            } else if !self.ws_upgrading && self.ws_pending {
+                self.drain_ws(now, budget_ms);
             }
         }
         if self.has_conn && self.conn.is_dead() {

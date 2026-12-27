@@ -326,15 +326,17 @@ impl Cache {
     pub fn fetch_or_decode(&mut self, w: &ui_window::Window, client: u64, blob: [32]u8) -> ui_window::Image? {
         self.sync_renderer(w);
         if Some(img) := self.find(blob) { return Some(img); }
+        now := net_tunnel::now_ms();
+        if self.in_cooldown(blob, now) { return None; }
         if Some(cached) := load_disk(blob) {
-            if cached.len() > 0 && cached.sha256_digest() == blob[..] {
-                img := w.decode(&cached, false);
-                if w.drawable(img) {
-                    if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
-                    self.entries.push(Entry { blob, image: img });
-                    return Some(img);
-                }
+            img := w.decode(&cached, false);
+            if w.drawable(img) {
+                if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
+                self.entries.push(Entry { blob, image: img });
+                return Some(img);
             }
+            self.mark_retry(blob, now);
+            return None;
         }
         self.fetch(client, blob);
         None

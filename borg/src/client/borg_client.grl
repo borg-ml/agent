@@ -4487,33 +4487,96 @@ pub extern "C" as "borg_client_cached_blocks" fn borg_client_cached_blocks(c_add
     sid_v := c_read_bytes(session_id, 16);
     sid := id16_from_slice(sid_v[..]);
     _ := flush_pending_session(c, &sid);
+    // When paged sync is active and the session is not yet LIVE (e.g., instant preview on
+    // mobile while a fresh snapshot is in flight or offline), only load the newest tail blocks
+    // via a reverse PK scan instead of materializing thousands of accumulated blocks on the UI thread.
+    mut tail_limit: u64 = 0;
+    if c.page_blocks != 0 {
+        is_live := match sess_find_idx(c, sid_v[..]) {
+            Some(sidx) => c.sess[sidx].state == BORG_SYNC_LIVE,
+            None => false
+        };
+        if !is_live {
+            tail_limit = c.page_blocks.u64() * 2;
+        }
+    }
     mut rows := []BorgCachedBlock();
     mut data := []u8();
-    s := stmt_reset(c, client_sqlite::S_BLOCK_LIST);
-    bind_id16(s, 1, &sid);
     mut rc: i32 = client_sqlite::SQLITE_OK;
-    while true {
-        rc = unsafe { client_sqlite::sqlite3_step(s) };
-        if rc != client_sqlite::SQLITE_ROW {
-            break;
+    if tail_limit > 0 {
+        mut out_stmt := client_sqlite::PtrOut { val: 0 };
+        prep := unsafe {
+            client_sqlite::sqlite3_prepare_v2(
+                c.db,
+                "SELECT block_id,seq,block,created_ms FROM blocks WHERE session_id=?1 ORDER BY block_id DESC LIMIT ?2".cstr(),
+                -1,
+                &mut out_stmt,
+                0
+            )
+        };
+        if prep != client_sqlite::SQLITE_OK {
+            return BORG_CLIENT_ERR_DB;
         }
-        blen := unsafe { client_sqlite::sqlite3_column_bytes(s, 2) }.u64();
-        off := data.len();
-        if blen > 0 {
-            bb := c_read_bytes(unsafe { client_sqlite::sqlite3_column_blob(s, 2) }, blen);
-            data.append(bb[..]);
+        st := out_stmt.val;
+        bind_id16(st, 1, &sid);
+        unsafe { _ := client_sqlite::sqlite3_bind_int64(st, 2, tail_limit.i64()); }
+        while true {
+            rc = unsafe { client_sqlite::sqlite3_step(st) };
+            if rc != client_sqlite::SQLITE_ROW {
+                break;
+            }
+            blen := unsafe { client_sqlite::sqlite3_column_bytes(st, 2) }.u64();
+            off := data.len();
+            if blen > 0 {
+                bb := c_read_bytes(unsafe { client_sqlite::sqlite3_column_blob(st, 2) }, blen);
+                data.append(bb[..]);
+            }
+            rows.push(BorgCachedBlock {
+                block: off,
+                block_len: blen,
+                block_id: unsafe { client_sqlite::sqlite3_column_int64(st, 0) }.u64(),
+                seq: unsafe { client_sqlite::sqlite3_column_int64(st, 1) }.u64(),
+                created_ms: unsafe { client_sqlite::sqlite3_column_int64(st, 3) }.u64()
+            });
         }
-        rows.push(BorgCachedBlock {
-            block: off,
-            block_len: blen,
-            block_id: unsafe { client_sqlite::sqlite3_column_int64(s, 0) }.u64(),
-            seq: unsafe { client_sqlite::sqlite3_column_int64(s, 1) }.u64(),
-            created_ms: unsafe { client_sqlite::sqlite3_column_int64(s, 3) }.u64()
-        });
-    }
-    unsafe { _ := client_sqlite::sqlite3_reset(s); }
-    if rc != client_sqlite::SQLITE_DONE {
-        return BORG_CLIENT_ERR_DB;
+        unsafe { _ := client_sqlite::sqlite3_finalize(st); }
+        if rc != client_sqlite::SQLITE_DONE {
+            return BORG_CLIENT_ERR_DB;
+        }
+        // Reverse descending PK scan back into ascending block_id order.
+        mut lo: u64 = 0;
+        mut hi := rows.len();
+        while lo + 1 < hi {
+            hi -= 1;
+            rows.swap(lo, hi);
+            lo += 1;
+        }
+    } else {
+        s := stmt_reset(c, client_sqlite::S_BLOCK_LIST);
+        bind_id16(s, 1, &sid);
+        while true {
+            rc = unsafe { client_sqlite::sqlite3_step(s) };
+            if rc != client_sqlite::SQLITE_ROW {
+                break;
+            }
+            blen := unsafe { client_sqlite::sqlite3_column_bytes(s, 2) }.u64();
+            off := data.len();
+            if blen > 0 {
+                bb := c_read_bytes(unsafe { client_sqlite::sqlite3_column_blob(s, 2) }, blen);
+                data.append(bb[..]);
+            }
+            rows.push(BorgCachedBlock {
+                block: off,
+                block_len: blen,
+                block_id: unsafe { client_sqlite::sqlite3_column_int64(s, 0) }.u64(),
+                seq: unsafe { client_sqlite::sqlite3_column_int64(s, 1) }.u64(),
+                created_ms: unsafe { client_sqlite::sqlite3_column_int64(s, 3) }.u64()
+            });
+        }
+        unsafe { _ := client_sqlite::sqlite3_reset(s); }
+        if rc != client_sqlite::SQLITE_DONE {
+            return BORG_CLIENT_ERR_DB;
+        }
     }
     n := rows.len();
     if n > 0 {

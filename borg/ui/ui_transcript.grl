@@ -1349,12 +1349,14 @@ impl Transcript {
         for r in &self.rows { if r.expanded { opened.push(r.block_id); } }
         self.clear();
         self.through = last.val;
+        mut oi: u64 = 0;
         for b in &blocks {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
             if Some(mut row) := cached(b.block_id, &bytes) {
                 row.created_ms = b.created_ms;
                 self.expand_new(&mut row);
-                if opened.contains(row.block_id) { row.expanded = true; }
+                while oi < opened.len() && opened[oi] < row.block_id { oi += 1; }
+                if oi < opened.len() && opened[oi] == row.block_id { row.expanded = true; }
                 self.rows.push(row);
                 self.rows[self.rows.len() - 1].index_tail();
                 m := &self.rows[self.rows.len() - 1];

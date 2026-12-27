@@ -524,6 +524,7 @@ fn main() {
     test_ui_switch_fuzzy_ranking();
     test_markdown_table_parsing_bounds_and_layout();
     test_clearstem_optical_stem_darkening();
+    test_utf8_ellipsis_floor_and_termination();
     println("ui_regressions_test: all passed");
 }
 
@@ -1201,5 +1202,48 @@ fn test_clearstem_optical_stem_darkening() {
     println("  ok test_clearstem_optical_stem_darkening");
 }
 
-
-
+fn test_utf8_ellipsis_floor_and_termination() {
+    // Regression for Android ANR + OOB crash in clip_ellipsis / ellipsis / clip_str / truncate_cwd:
+    // multi-byte UTF-8 punctuation (em-dash `—`, middle dot `·`, ellipsis `…`, emoji) straddling
+    // the truncation boundary previously caused `lo = cut` to make zero progress forever and
+    // indexed `b[b.len()]` out of bounds.
+    samples := []&str[
+        "Read NPC rifle hand — attach rig · verify…",
+        "—",
+        "a—b",
+        "abc—def·ghi…jkl🚀mno",
+        "Pinpointing the attachment transforms — and verifying finger-wrap",
+        "🎉🎊🎈"
+    ];
+    for s in &samples {
+        b := s.bytes();
+        // Verify utf8_floor never indexes out of bounds even at b.len() or past it,
+        // always lands on a valid UTF-8 boundary, and is monotonically non-decreasing.
+        mut prev: u64 = 0;
+        for i in (b.len() + 3) {
+            cut := ui_window::utf8_floor(b, i);
+            assert_true(cut <= b.len(), "utf8_floor stays within slice");
+            assert_true(cut >= prev, "utf8_floor is monotonic");
+            assert_true(if Ok(_) := b[0..cut].to_str() { true } else { false }, "utf8_floor prefix is valid UTF-8");
+            prev = cut;
+        }
+        // Exhaustively simulate the binary-search truncation loop at every possible byte budget.
+        for budget in (b.len() + 1) {
+            mut lo: u64 = 0;
+            mut hi: u64 = b.len().saturating_sub(1);
+            mut steps: u64 = 0;
+            while lo < hi {
+                steps += 1;
+                assert_true(steps <= 32, "UTF-8 truncation binary search must terminate in O(log n)");
+                mid := (lo + hi + 1) / 2;
+                cut := ui_window::utf8_floor(b, mid);
+                if cut <= budget { lo = mid; }
+                else { hi = mid - 1; }
+            }
+            end := ui_window::utf8_floor(b, lo);
+            assert_true(end <= budget, "result never exceeds budget");
+            assert_true(if Ok(_) := b[0..end].to_str() { true } else { false }, "truncated prefix is always valid UTF-8");
+        }
+    }
+    println("  ok test_utf8_ellipsis_floor_and_termination");
+}

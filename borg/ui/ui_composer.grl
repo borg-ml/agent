@@ -73,17 +73,14 @@ fn truncate_cwd(w: &mut ui_window::Window, text: &str, max_w: i64) -> string {
     ell_w := w.label_width("…", 13.0, 480.0) ?? 10;
     b := text.bytes();
     mut lo: u64 = 0;
-    mut hi: u64 = b.len();
+    mut hi: u64 = b.len().saturating_sub(1);
     while lo < hi {
         mid := (lo + hi + 1) / 2;
-        mut cut := mid;
-        while cut > lo && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
-        if cut == lo { break; }
+        cut := ui_window::utf8_floor(b, mid);
         s := b[0..cut].to_str() ?? "";
-        if (w.label_width(s, 13.0, 480.0) ?? 0) + ell_w <= max_w { lo = cut; } else { hi = cut - 1; }
+        if (w.label_width(s, 13.0, 480.0) ?? 0) + ell_w <= max_w { lo = mid; } else { hi = mid - 1; }
     }
-    mut end := lo;
-    while end > 0 && (b[end - 1] & 0xc0) == 0x80 { end -= 1; }
+    end := ui_window::utf8_floor(b, lo);
     prefix := b[0..end].to_str() ?? "";
     f"{prefix}…"
 }
