@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.10)
 
+- Fixed disappearing composer lines and running timers in long-lived windows. The GPU text cache now leaves room for changing labels even when older labels are still on screen (`grail-ui` `90d943f`).
 - Fixed valid `jq` conditionals such as `if .online then . else null end` failing in Borg shell commands by forwarding them to the system `jq`.
 - Fixed inactive subagent ordering in the subagent menu across both `borg-ui` and `borg` TUI (`ui_team.grl`, `tui_widgets.grl`, `tui_app.grl`, `rt_daemon.grl`):
   - `borgd` now stamps `updated_ms` on subagent state transitions (`tree_delta`) and includes `updated_ms` in `team.roster`.
