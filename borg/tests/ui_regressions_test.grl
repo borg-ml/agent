@@ -1089,6 +1089,16 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(b.rows[0].id.bytes[0] == 1, "order stays frozen while pointer hovers sidebar");
     b.set_row_order_frozen(false);
     assert_true(b.rows[0].id.bytes[0] == 2 && !b.order_dirty, "unfreezing immediately settles rows into most-recent-first order");
+    // Clicking/selecting an archived chat resolves it and opens it via resume().
+    arch_id := borg_types::Uuid { bytes: [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9] };
+    b.archived_rows.push(ui_sessions::Row { id: arch_id, title: "Old archived chat".to_string(), cwd: "/home/shulgin/mothership".to_string(), model: "gpt-5.4".to_string(), updated_ms: 500, archived: true, .. });
+    b.online = true;
+    assert_true(b.select_row(arch_id), "select_row resolves archived session ID");
+    assert_true(b.selected_archived && b.archived_cursor == 0 && b.selected_row_id().eq(&arch_id), "selected_archived points at archived row");
+    assert_true(b.resume(), "resume opens archived session");
+    assert_true(b.active.eq(&arch_id) && b.model == "gpt-5.4" && b.cwd == "/home/shulgin/mothership", "active session adopts archived row metadata");
+    active_id := b.rows[0].id;
+    assert_true(b.select_row(active_id) && !b.selected_archived && b.selected_row_id().eq(&active_id), "select_row switches cleanly back to active row");
     b.close();
 
     // keep_session_order preserves surviving row identities while frozen

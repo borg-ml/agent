@@ -1196,6 +1196,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                             break;
                         }
                     }
+                    if pill_title.len() == 0 {
+                        for rr in &app.archived_rows {
+                            if rr.id.eq(&app.active) && rr.title.len() > 0 {
+                                pill_title = full_title(&rr.title);
+                                break;
+                            }
+                        }
+                    }
                 }
                 show_back_pill := sb_w == 0 || in_tool || app.focused_subagent;
                 back_btn_w: i64 = if in_tool { 72 } else if app.focused_subagent { 92 } else { 36 };

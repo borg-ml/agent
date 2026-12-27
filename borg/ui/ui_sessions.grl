@@ -255,6 +255,8 @@ pub struct Browser {
     pub opened_link: []u8 = [],
     pub rows: []Row,
     pub archived_rows: []Row = [],
+    pub selected_archived: bool = false,
+    pub archived_cursor: u64 = 0,
     pub freeze_row_order: bool = false,
     pub order_dirty: bool = false,
     pub team: []ui_team::Agent = [],
@@ -1324,11 +1326,29 @@ impl Browser {
         self.select_row(borg_types::Uuid { bytes }) && self.resume()
     }
 
+    pub fn selected_row_id(&self) -> borg_types::Uuid {
+        if self.selected_archived && self.archived_cursor < self.archived_rows.len() {
+            return self.archived_rows[self.archived_cursor].id;
+        }
+        if self.cursor < self.rows.len() {
+            return self.rows[self.cursor].id;
+        }
+        borg_types::Uuid::nil()
+    }
+
     pub fn select_row(&mut self, target: borg_types::Uuid) -> bool {
         if target.is_nil() { return false; }
         for i in self.rows.len() {
             if self.rows[i].id.eq(&target) {
                 self.cursor = i;
+                self.selected_archived = false;
+                return true;
+            }
+        }
+        for i in self.archived_rows.len() {
+            if self.archived_rows[i].id.eq(&target) {
+                self.archived_cursor = i;
+                self.selected_archived = true;
                 return true;
             }
         }
@@ -2025,6 +2045,7 @@ impl Browser {
             for i in self.rows.len() {
                 if self.rows[i].id.bytes == self.command {
                     self.cursor = i;
+                    self.selected_archived = false;
                     self.creating = false;
                     return true;
                 }
@@ -3065,10 +3086,16 @@ impl Browser {
     }
 
     pub fn resume(&mut self) -> bool {
-        if self.pending || (!self.online && !ui_window::phone()) || self.cursor >= self.rows.len() { return true; }
-        id := self.rows[self.cursor].id;
-        row_upd := self.rows[self.cursor].updated_ms;
-        was_unread := self.rows[self.cursor].unread > 0;
+        if self.pending || (!self.online && !ui_window::phone()) { return true; }
+        use_arch := self.selected_archived && self.archived_cursor < self.archived_rows.len();
+        if !use_arch && self.cursor >= self.rows.len() { return true; }
+        (id, row_upd, was_unread, row_st, row_model, row_cwd) := if use_arch {
+            r := &self.archived_rows[self.archived_cursor];
+            (r.id, r.updated_ms, r.unread > 0, r.state, r.model.to_string(), r.cwd.to_string())
+        } else {
+            r := &self.rows[self.cursor];
+            (r.id, r.updated_ms, r.unread > 0, r.state, r.model.to_string(), r.cwd.to_string())
+        };
         if !self.active.is_nil() && self.viewing && !self.active.eq(&id) {
             self.note_read_local(self.active, 0);
         }
@@ -3093,16 +3120,14 @@ impl Browser {
             }
         }
         self.know_turn = false;
-        row_st := self.rows[self.cursor].state;
         self.turn_state = row_st;
         self.compacting = false;
         self.running = row_st >= borg_proto::TURN_STATE_QUEUED && row_st <= borg_proto::TURN_STATE_CANCELLING;
         self.running_since_ms = if self.running {
-            u := self.rows[self.cursor].updated_ms;
-            if u > 0 { u } else { net_tunnel::wall_ms() }
+            if row_upd > 0 { row_upd } else { net_tunnel::wall_ms() }
         } else { 0 };
-        self.model = self.rows[self.cursor].model.to_string();
-        self.cwd = self.rows[self.cursor].cwd.to_string();
+        self.model = row_model;
+        self.cwd = row_cwd;
         self.effort = "".to_string();
         self.access = -1;
         self.context_used = 0;
@@ -3157,10 +3182,12 @@ impl Browser {
             if ffi_client::borg_client_cached_sessions(self.client, &mut ptr, &mut n) != 0 { return false; }
             if n.val > 0 { cached = ptr.to_vec<ffi_client::BorgCachedSession>(n.val); }
         }
-        selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
+        selected := self.selected_row_id();
         prev_rows := mem::replace(&mut self.rows, []Row());
         prev_arch := mem::replace(&mut self.archived_rows, []Row());
         self.cursor = 0;
+        self.archived_cursor = 0;
+        self.selected_archived = false;
         for row in &cached {
             if row.summary_len == 0 || self.is_gone(&borg_types::Uuid { bytes: row.session_id }) { continue; }
             is_arch := row.archived != 0;
@@ -3213,7 +3240,7 @@ impl Browser {
         if self.freeze_row_order == frozen { return; }
         self.freeze_row_order = frozen;
         if !frozen && self.order_dirty {
-            selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
+            selected := self.selected_row_id();
             sort_rows_by_recency(&mut self.rows);
             sort_rows_by_recency(&mut self.archived_rows);
             self.order_dirty = false;
@@ -3241,7 +3268,7 @@ impl Browser {
         };
         if rc != 0 { return false; }
         self.flush_tx(now);
-        selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
+        selected := self.selected_row_id();
         if archived {
             for i in self.rows.len() {
                 if self.rows[i].id.eq(&id) {
