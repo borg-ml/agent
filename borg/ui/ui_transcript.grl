@@ -1266,6 +1266,7 @@ fn cached(id: u64, bytes: &[u8]) -> Message? {
 pub struct Transcript {
     rows: []Message,
     pub revision: u64 = 0,
+    pub total_cached: u64 = 0,
     through: u64 = 0,
     running: u64 = 0,
     // Settings that decide whether a new tool call or reasoning block starts open.
@@ -1330,25 +1331,29 @@ impl Transcript {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.waiting = 0;
+        self.total_cached = 0;
         self.through = 0;
         self.running = 0;
         self.revision += 1;
     }
 
     // The engine returns blocks in block_id order, valid until the next cache call.
-    pub fn load(&mut self, client: u64, id: &borg_types::Uuid) -> bool {
+    // `max_blocks == 0` loads every cached block; positive `max_blocks` loads the newest tail window.
+    pub fn load_window(&mut self, client: u64, id: &borg_types::Uuid, max_blocks: u64) -> bool {
         mut ptr: CPtr = CPtr::null();
         mut n := ffi_client::SizeOut { val: 0 };
+        mut total := ffi_client::SizeOut { val: 0 };
         mut last := ffi_client::SizeOut { val: 0 };
         mut blocks := []ffi_client::BorgCachedBlock();
         unsafe {
-            if ffi_client::borg_client_cached_blocks(client, id.as_slice().cptr(), &mut ptr, &mut n, &mut last) != 0 { return false; }
+            if ffi_client::borg_client_cached_blocks_window(client, id.as_slice().cptr(), max_blocks, &mut ptr, &mut n, &mut total, &mut last) != 0 { return false; }
             if n.val > 0 { blocks = ptr.to_vec<ffi_client::BorgCachedBlock>(n.val); }
         }
         mut opened := []u64();
         for r in &self.rows { if r.expanded { opened.push(r.block_id); } }
         self.clear();
         self.through = last.val;
+        self.total_cached = total.val;
         mut oi: u64 = 0;
         for b in &blocks {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
@@ -1364,6 +1369,10 @@ impl Transcript {
             }
         }
         true
+    }
+
+    pub fn load(&mut self, client: u64, id: &borg_types::Uuid) -> bool {
+        self.load_window(client, id, 0)
     }
 
     // A commit can finish an earlier block after newer messages have arrived.

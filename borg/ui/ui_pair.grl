@@ -1,5 +1,8 @@
 module ui_pair;
 use client_host;
+@if target.env != .host {
+    use ffi_client;
+}
 use net_tunnel;
 use ui_geometry;
 use ui_sessions;
@@ -65,7 +68,15 @@ pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str, can_back: bool)
         loop {
             if Some(b) := &mut busy {
                 alive := b.pump();
-                if b.online && b.pending_pair.is_none() { return busy; }
+                if b.online && b.pending_pair.is_none() {
+                    // Close the in-memory staging client and reopen the real per-host persisted cache.db.
+                    b.close();
+                    busy = None;
+                    if Some(real_b) := ui_sessions::Browser::open() { return Some(real_b); }
+                    error = "Saved pairing, but could not open host cache. Tap Back to retry.".to_string();
+                    dirty = true;
+                    continue;
+                }
                 late := net_tunnel::now_ms() > started + 30000;
                 if !alive || late {
                     b.close();
@@ -83,11 +94,30 @@ pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str, can_back: bool)
                 dirty = false;
             }
             Some(event) := ui_window::wait(if busy.is_some() { 30 } else { -1 }) else { continue; };
+            if ui_window::take_resumed() {
+                bg_ms := ui_window::take_bg_ms();
+                if Some(b) := &mut busy {
+                    kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
+                    b.woke_ex(kind, bg_ms, "App resumed");
+                }
+            }
+            if ui_window::take_net_changed() {
+                if Some(b) := &mut busy {
+                    b.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
+                }
+            }
             mut e := event;
             if e.kind == 0x100 { if Some(b) := &mut busy { b.close(); } return None; }
             if can_back && e.kind == 0x300 && e.code == 41 && e.repeat == 0 {
-                if Some(b) := &mut busy { b.close(); }
-                return ui_sessions::Browser::open();
+                if Some(b) := &mut busy { b.close(); busy = None; }
+                if Some(real_b) := ui_sessions::Browser::open() { return Some(real_b); }
+                error = if client_host::store_unavailable() {
+                    "Device keystore is still unavailable. Unlock your device and tap Back again.".to_string()
+                } else {
+                    "Could not open paired host.".to_string()
+                };
+                dirty = true;
+                continue;
             }
             if e.kind == 0x206 { w.resize(); }
             dirty = true;
@@ -96,8 +126,15 @@ pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str, can_back: bool)
                 cx := e.x.i64();
                 cy := e.y.i64();
                 if can_back && back_r.w > 0 && ui_geometry::contains(back_r, cx, cy) {
-                    if Some(b) := &mut busy { b.close(); }
-                    return ui_sessions::Browser::open();
+                    if Some(b) := &mut busy { b.close(); busy = None; }
+                    if Some(real_b) := ui_sessions::Browser::open() { return Some(real_b); }
+                    error = if client_host::store_unavailable() {
+                        "Device keystore is still unavailable. Unlock your device and tap Back again.".to_string()
+                    } else {
+                        "Could not open paired host.".to_string()
+                    };
+                    dirty = true;
+                    continue;
                 }
                 if ui_geometry::contains(button, cx, cy) {
                     if Some(b) := &mut busy { b.close(); busy = None; continue; }

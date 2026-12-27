@@ -1,6 +1,9 @@
 module borg_ui;
 use ui_pair;
 use client_host;
+@if target.env != .host {
+    use ffi_client;
+}
 use client_link;
 use ui_transcript;
 use env;
@@ -891,8 +894,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if !editing && cell.runtime.len() != 0 { cell = ui_composer::new(borg_types::Uuid::nil()); }
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
         @if target.env != .host {
-            if ui_window::take_resumed() { app.woke("App resumed"); }
-            if ui_window::take_net_changed() { app.woke("Network changed"); }
+            if ui_window::take_resumed() {
+                bg_ms := ui_window::take_bg_ms();
+                kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
+                reason := if bg_ms >= 10000 { f"App resumed ({bg_ms / 1000}s bg)" } else { "App resumed".to_string() };
+                app.woke_ex(kind, bg_ms, &reason);
+            }
+            if ui_window::take_net_changed() {
+                app.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
+            }
         }
         if !app.pump() { return false; }
         if app.html_previews.poll(w) { app.dirty = true; }
@@ -1279,7 +1289,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
 
                 // Exceptional connection state pill (on phone, skip duplicate Offline pill when composer strip shows it)
-                show_conn_pill := closing || (!app.online && !ui_window::phone()) || (app.online && !app.live);
+                show_conn_pill := closing || (!app.online && !ui_window::phone()) || (reading && app.viewing && !app.active.is_nil() && app.online && !app.live);
                 conn_in := w.presence(ui_window::FADE_CONNECTION, show_conn_pill);
                 if show_conn_pill {
                     conn_txt := if closing { "Closing" } else if !app.online { "Offline" } else { "Syncing…" };
@@ -1379,7 +1389,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
             }
         }
-        spinner_anim := app.online && ((reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running);
+        spinner_anim := app.online && ((reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || (app.viewing && !app.active.is_nil() && !app.live))) || resume_running);
         pulse_anim := reading && (app.dict_state == 1 || app.dict_state == 2);
         anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding();
         if anim_active || reader.moving() { app.dirty = true; }
@@ -1394,8 +1404,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         @if target.env != .host {
             w.tapped(&event);
-            if ui_window::take_resumed() { app.woke("App resumed"); }
-            if ui_window::take_net_changed() { app.woke("Network changed"); }
+            if ui_window::take_resumed() {
+                bg_ms := ui_window::take_bg_ms();
+                kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
+                reason := if bg_ms >= 10000 { f"App resumed ({bg_ms / 1000}s bg)" } else { "App resumed".to_string() };
+                app.woke_ex(kind, bg_ms, &reason);
+            }
+            if ui_window::take_net_changed() {
+                app.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
+            }
             // A code scanned while the app was open: the caller pairs with it.
             if event.kind == 0x20e { app.opened_link = ui_window::take_link(); if app.opened_link.len() != 0 { return true; } }
         }
@@ -2909,7 +2926,7 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> Con
 
     // Host + State
     st := app.link_state_label();
-    st_col: u32 = if app.online && app.live { 0x4ade80 } else if app.online { GOLD } else { 0xff7b88 };
+    st_col: u32 = if app.online && (!app.viewing || app.active.is_nil() || app.live) { 0x4ade80 } else if app.online { GOLD } else { 0xff7b88 };
     host_name := if app.host.len() > 0 { app.host.to_string() } else { "Local daemon".to_string() };
     w.label(cx + 18, cy + 56, cw - 36, &f"{host_name} · {st}", st_col, 13.5, 550.0);
 
@@ -3011,7 +3028,10 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
         loop {
             has_paired := client_host::paired();
             mut app := if !force_pair && link.len() == 0 && why.len() == 0 && has_paired { ui_sessions::Browser::open() } else { None };
-            can_back := force_pair && has_paired;
+            if app.is_none() && !force_pair && link.len() == 0 && why.len() == 0 && client_host::store_unavailable() {
+                why = "Device keystore is temporarily unavailable. Unlock your device and tap Back to retry.".to_string();
+            }
+            can_back := has_paired && (force_pair || why.len() > 0);
             force_pair = false;
             if app.is_none() { app = ui_pair::screen(&mut w, &link, &why, can_back); }
             link = [];
@@ -3030,7 +3050,7 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
                 if ok || (!auth_blocked && !unpaired) { break; }
                 if unpaired && client_host::paired() { continue; }
                 why = if auth_blocked {
-                    "This phone is no longer paired. Pair it again".to_string()
+                    "This device was rejected by the host. Tap Back to retry or view cached chats, or pair again.".to_string()
                 } else {
                     "Unpaired from host. Scan a pairing code to connect".to_string()
                 };

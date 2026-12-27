@@ -154,6 +154,13 @@ struct ReadSeen {
     updated_ms: u64
 }
 
+struct KnownTurn {
+    id: borg_types::Uuid,
+    turn_id: u64,
+    state: u16,
+    compacting: bool
+}
+
 pub struct Row {
     pub id: borg_types::Uuid,
     pub title: string,
@@ -341,6 +348,8 @@ pub struct Browser {
     list_rpc_buf: []u8 = [],
     list_rpc_total: u64 = 0,
     list_due: u64 = 0,
+    list_retries: u8 = 0,
+    list_retry_at: u64 = 0,
     pub list_loaded: bool = false,
     team_rpc_id: [16]u8 = [0; 16],
     team_rpc_buf: []u8 = [],
@@ -378,6 +387,10 @@ pub struct Browser {
     account_deadline: u64,
     login_due: u64,
     read_seen: []ReadSeen = [],
+    turn_cache: []KnownTurn = [],
+    transcript_window: u64 = 0,
+    older_expand_due: u64 = 0,
+    hydrated_live: bool = false,
     events_pending: bool = false,
     pub viewing: bool = false,
     pub dirty: bool = true
@@ -951,15 +964,27 @@ impl Browser {
         self.refresh_sessions_list();
     }
 
+    fn schedule_list_retry(&mut self) {
+        self.list_due = 0;
+        if self.list_retries < 3 {
+            self.list_retries += 1;
+            self.list_retry_at = net_tunnel::now_ms() + 2000 * self.list_retries.u64();
+        }
+    }
+
     fn apply_sessions_list(&mut self, data: &[u8]) {
-        doc := json::parse(data) ?? return;
-        ok := (doc.get("ok") ?? return).as_bool() ?? false;
-        if !ok { return; }
-        res := doc.get("result") ?? return;
-        arr := res.as_array() ?? return;
+        self.list_due = 0;
+        Ok(doc) := json::parse(data) else { self.schedule_list_retry(); return; };
+        ok := match doc.get("ok") { Some(v) => v.as_bool() ?? false, None => false };
+        if !ok { self.schedule_list_retry(); return; }
+        Some(res) := doc.get("result") else { self.schedule_list_retry(); return; };
+        Some(arr) := res.as_array() else { self.schedule_list_retry(); return; };
+        self.list_retries = 0;
+        self.list_retry_at = 0;
         mut changed := false;
-        if ui_window::phone() {
-            // Kept from an earlier start, and deleted on the computer since.
+        if ui_window::phone() && (arr.len() > 0 || self.list_loaded) {
+            // Reconcile deletions only when the host returned sessions or already confirmed an empty list,
+            // so a single transient empty first reply never hides the whole cached catalog.
             mut there := []string();
             for it in arr { if Some(v) := it.get("session_id") { if Some(t) := v.as_str() { there.push(t.to_string()); } } }
             self.gone = [];
@@ -1118,7 +1143,15 @@ impl Browser {
 
     pub fn focus_thread(&mut self, target: borg_types::Uuid, subagent: bool, name: &str) -> bool {
         if self.pending || !self.online || target.is_nil() { return false; }
-        if self.active.eq(&target) && self.focused_subagent == subagent { return true; }
+        now := net_tunnel::now_ms();
+        if self.active.eq(&target) && self.focused_subagent == subagent {
+            if !self.live || !self.know_turn {
+                _ := self.reconcile_active_session(now);
+                self.flush_tx(now);
+                self.dirty = true;
+            }
+            return true;
+        }
         if !self.focused_subagent && !self.active.is_nil() {
             if self.root_session.is_nil() { self.root_session = self.active; }
             self.root_model = self.model.to_string();
@@ -1129,25 +1162,12 @@ impl Browser {
         }
         self.images.reset();
         self.cancel_review();
-        now := net_tunnel::now_ms();
         c := self.client;
         if c == 0 { return false; }
-        mut state := ffi_client::U32Out { val: 0 };
-        mut seq := ffi_client::SizeOut { val: 0 };
         unsafe {
             if !self.active.is_nil() {
                 _ := ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now);
             }
-            sid := target.as_slice().cptr();
-            sync_rc := ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq);
-            if sync_rc != 0 {
-                state.val = 0;
-                seq.val = 0;
-            }
-            if state.val == 0 {
-                _ := ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now);
-            }
-            _ := ffi_client::borg_client_focus(c, sid, now);
         }
         self.know_turn = false;
         self.turn_state = 0;
@@ -1176,12 +1196,16 @@ impl Browser {
         self.queued_items = [];
         self.recalled_prompt = None;
         self.transcript.clear();
+        self.transcript_window = if ui_window::phone() { 160 } else { 0 };
+        self.older_expand_due = 0;
+        self.hydrated_live = false;
         self.reset_status();
         self.reset_goal();
         self.active = target;
         self.focused_subagent = subagent;
         self.focused_agent_name = if subagent { ui_team::short_agent_name(name) } else { "".to_string() };
-        self.live = false;
+        self.viewing = true;
+        _ := self.reconcile_active_session(now);
         self.dirty = true;
         self.refresh_team_roster();
         self.flush_tx(now);
@@ -2183,11 +2207,23 @@ impl Browser {
         self.show_waiting();
     }
 
-    // Fetches the messages before the ones held, if a session was opened with only its newest.
+    // Expands the local cached tail window first, then fetches earlier pages from the host.
     pub fn load_older(&mut self) {
-        if !self.live || !self.online || self.active.is_nil() { return; }
-        _ := unsafe { ffi_client::borg_client_load_older(self.client, self.active.as_slice().cptr(), net_tunnel::now_ms()) };
-        self.flush_tx(net_tunnel::now_ms());
+        if self.client == 0 || self.active.is_nil() { return; }
+        now := net_tunnel::now_ms();
+        if ui_window::phone() && self.transcript_window > 0 && self.transcript.total_cached > self.transcript.journal_len() {
+            if now < self.older_expand_due { return; }
+            self.older_expand_due = now + 150;
+            self.transcript_window += 160;
+            if self.load_active_transcript(self.client) {
+                self.show_waiting();
+                self.dirty = true;
+            }
+            return;
+        }
+        if !self.live || !self.online { return; }
+        _ := unsafe { ffi_client::borg_client_load_older(self.client, self.active.as_slice().cptr(), now) };
+        self.flush_tx(now);
     }
 
     pub fn drop_echo(&mut self) {
@@ -2633,6 +2669,7 @@ impl Browser {
                 self.list_rpc_id = [0; 16];
                 self.list_rpc_buf.clear();
                 self.list_rpc_total = 0;
+                self.schedule_list_retry();
                 return true;
             }
             if self.list_rpc_total == 0 { self.list_rpc_total = total; }
@@ -2640,6 +2677,7 @@ impl Browser {
                 self.list_rpc_id = [0; 16];
                 self.list_rpc_buf.clear();
                 self.list_rpc_total = 0;
+                self.schedule_list_retry();
                 return true;
             }
             have := self.list_rpc_buf.len();
@@ -2650,6 +2688,7 @@ impl Browser {
                 body := mem::replace(&mut self.list_rpc_buf, []u8());
                 self.list_rpc_total = 0;
                 self.list_rpc_id = [0; 16];
+                self.list_due = 0;
                 self.apply_sessions_list(&body);
             }
             return true;
@@ -2809,6 +2848,11 @@ impl Browser {
         self.close();
         self.online = false;
         self.live = false;
+        self.hydrated_live = false;
+        self.turn_cache.clear();
+        self.list_due = 0;
+        self.list_retries = 0;
+        self.list_retry_at = 0;
         self.running = false;
         self.know_turn = false;
         self.pending = false;
@@ -2828,6 +2872,102 @@ impl Browser {
         }
     }
 
+    fn load_active_transcript(&mut self, c: u64) -> bool {
+        max_b := if ui_window::phone() { self.transcript_window } else { 0 };
+        self.transcript.load_window(c, &self.active, max_b)
+    }
+
+    fn hydrate_live_session(&mut self, c: u64) -> bool {
+        if !self.prefs_loaded { self.prefs_loaded = true; self.refresh_catalog(); }
+        if !self.load_active_transcript(c) { return false; }
+        self.show_waiting();
+        self.transcript.reconcile_compactions(self.running && self.compacting);
+        self.sync_plan_from_transcript();
+        if !self.plan_hydrated { self.refresh_plan(); }
+        self.goal_due = 0;
+        self.hydrated_live = true;
+        true
+    }
+
+    fn record_turn_state(&mut self, id: [16]u8, turn_id: u64, state: u16, compacting: bool) {
+        sid := borg_types::Uuid { bytes: id };
+        for i in self.turn_cache.len() {
+            if self.turn_cache[i].id.eq(&sid) {
+                self.turn_cache[i].turn_id = turn_id;
+                self.turn_cache[i].state = state;
+                self.turn_cache[i].compacting = compacting;
+                return;
+            }
+        }
+        if self.turn_cache.len() >= 64 { _ := self.turn_cache.remove(0); }
+        self.turn_cache.push(KnownTurn { id: sid, turn_id, state, compacting });
+    }
+
+    fn apply_cached_turn(&mut self, id: &borg_types::Uuid) -> bool {
+        for kt in &self.turn_cache {
+            if kt.id.eq(id) {
+                self.know_turn = true;
+                self.turn = kt.turn_id;
+                self.turn_state = kt.state;
+                self.running = kt.state >= borg_proto::TURN_STATE_QUEUED && kt.state <= borg_proto::TURN_STATE_CANCELLING;
+                self.compacting = self.running && kt.compacting;
+                if self.running && self.running_since_ms == 0 {
+                    self.running_since_ms = net_tunnel::wall_ms();
+                } else if !self.running {
+                    self.running_since_ms = 0;
+                }
+                if !self.focused_subagent { self.root_running = self.running; }
+                return true;
+            }
+        }
+        false
+    }
+
+    // Single source of truth reconciling UI `live` and `know_turn` against libborg_client's sync state.
+    pub fn reconcile_active_session(&mut self, now: u64) -> bool {
+        c := self.client;
+        if c == 0 || self.active.is_nil() {
+            self.live = false;
+            return true;
+        }
+        mut state := ffi_client::U32Out { val: 0 };
+        mut seq := ffi_client::SizeOut { val: 0 };
+        unsafe {
+            sid := self.active.as_slice().cptr();
+            if ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq) != 0 {
+                state.val = 0;
+                seq.val = 0;
+            }
+            if state.val == ffi_client::BorgSyncState::Detached.u32() {
+                if ffi_client::borg_client_subscribe(c, sid, 1, seq.val, now) == 0 {
+                    if ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq) != 0 {
+                        state.val = 0;
+                        seq.val = 0;
+                    }
+                }
+            }
+            if self.viewing {
+                _ := ffi_client::borg_client_focus(c, sid, now);
+            }
+        }
+        if state.val == ffi_client::BorgSyncState::Live.u32() {
+            self.live = true;
+            if !self.know_turn {
+                active_id := self.active;
+                _ := self.apply_cached_turn(&active_id);
+            }
+            if !self.hydrated_live {
+                if !self.hydrate_live_session(c) { return false; }
+            }
+            if self.online && !self.know_turn {
+                unsafe { _ := ffi_client::borg_client_request_snapshot(c, self.active.as_slice().cptr(), seq.val, now); }
+            }
+        } else {
+            self.live = false;
+        }
+        true
+    }
+
     pub fn resume(&mut self) -> bool {
         if self.pending || (!self.online && !ui_window::phone()) || self.cursor >= self.rows.len() { return true; }
         id := self.rows[self.cursor].id;
@@ -2840,9 +2980,7 @@ impl Browser {
             self.viewing = true;
             self.note_read_local(id, row_upd);
             now := net_tunnel::now_ms();
-            if self.client != 0 {
-                unsafe { _ := ffi_client::borg_client_focus(self.client, id.as_slice().cptr(), now); }
-            }
+            _ := self.reconcile_active_session(now);
             if was_unread { self.mark_session_read(id); }
             if self.online && !self.link.conn.failed { self.flush_tx(now); }
             self.dirty = true;
@@ -2852,25 +2990,10 @@ impl Browser {
         self.cancel_review();
         now := net_tunnel::now_ms();
         c := self.client;
-        if c != 0 {
-            mut state := ffi_client::U32Out { val: 0 };
-            mut seq := ffi_client::SizeOut { val: 0 };
+        if c != 0 && !self.active.is_nil() {
             unsafe {
-                if !self.active.is_nil() {
-                    // Ignore ERR_NOT_FOUND when the prior session was already detached (e.g. reconnect/offline).
-                    _ := ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now);
-                }
-                sid := id.as_slice().cptr();
-                sync_rc := ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq);
-                if sync_rc != 0 {
-                    state.val = 0;
-                    seq.val = 0;
-                }
-                // Only subscribe when detached (0); already-subscribed sessions just refocus cleanly.
-                if state.val == 0 {
-                    _ := ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now);
-                }
-                _ := ffi_client::borg_client_focus(c, sid, now);
+                // Ignore ERR_NOT_FOUND when the prior session was already detached (e.g. reconnect/offline).
+                _ := ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now);
             }
         }
         self.know_turn = false;
@@ -2895,8 +3018,9 @@ impl Browser {
         self.queued_items = [];
         self.recalled_prompt = None;
         self.transcript.clear();
-        // What was here last time shows at once; the rest follows.
-        if ui_window::phone() && c != 0 { _ := self.transcript.load(c, &id); }
+        self.transcript_window = if ui_window::phone() { 160 } else { 0 };
+        self.older_expand_due = 0;
+        self.hydrated_live = false;
         self.team.clear();
         self.root_session = id;
         self.director_session = id;
@@ -2913,7 +3037,10 @@ impl Browser {
         self.viewing = true;
         self.note_read_local(id, row_upd);
         self.active = id;
-        self.live = false;
+        // Reconcile against engine truth (if already LIVE, hydrates immediately without stuck Syncing…).
+        _ := self.reconcile_active_session(now);
+        // When not yet LIVE on phone, show cached tail immediately while sync catches up.
+        if ui_window::phone() && c != 0 && !self.live { _ := self.load_active_transcript(c); }
         if was_unread { self.mark_session_read(id); }
         if self.online && !self.link.conn.failed { self.flush_tx(now); }
         self.dirty = true;
@@ -2962,29 +3089,63 @@ impl Browser {
                 self.rows.push(item);
             }
         }
-        if !self.list_loaded && self.list_due == 0 && self.online && self.rows.len() > 0 {
+        if !self.list_loaded && self.list_due == 0 && self.list_retry_at == 0 && self.online {
             self.refresh_sessions_list();
         }
         self.dirty = true;
         true
     }
 
-    // Back from the background or network switch: probe live links or redial immediately.
-    pub fn woke(&mut self, reason: &str) {
-        self.link.clear_race();
+    // Back from background, network switch, or manual retry: wake supervisor with typed reason.
+    pub fn woke_ex(&mut self, kind: u32, bg_ms: u64, reason: &str) {
+        if !self.online { self.link.clear_race(); }
         self.link.note(reason);
         if self.client != 0 {
             now := net_tunnel::now_ms();
             unsafe {
                 ffi_client::borg_client_set_wall_ms(self.client, net_tunnel::wall_ms());
-                ffi_client::borg_client_notify_network_change(self.client, now);
+                _ := ffi_client::borg_client_notify_wake(self.client, kind, bg_ms, now);
             }
+            self.flush_tx(now);
         }
         self.dirty = true;
     }
 
+    pub fn woke(&mut self, reason: &str) {
+        self.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, reason);
+    }
+
     pub fn retry_now(&mut self) {
-        self.woke("Manual retry");
+        if self.auth_blocked {
+            self.auth_blocked = false;
+            self.woke_ex(ffi_client::BorgWakeKind::ManualRetry.u32(), 0, "Manual retry");
+            return;
+        }
+        now := net_tunnel::now_ms();
+        if self.online && self.client != 0 {
+            if self.viewing && !self.active.is_nil() && (!self.live || !self.know_turn) {
+                mut st := ffi_client::U32Out { val: 0 };
+                mut seq := ffi_client::SizeOut { val: 0 };
+                sync_ok := unsafe {
+                    sid := self.active.as_slice().cptr();
+                    rc := ffi_client::borg_client_sync_state(self.client, sid, &mut st, &mut seq);
+                    if rc == 0 && st.val != 0 {
+                        _ := ffi_client::borg_client_request_snapshot(self.client, sid, 0, now);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !sync_ok {
+                    _ := self.reconcile_active_session(now);
+                }
+            }
+            if !self.list_loaded && self.list_due == 0 {
+                self.list_retry_at = 0;
+                self.refresh_sessions_list();
+            }
+        }
+        self.woke_ex(ffi_client::BorgWakeKind::ManualRetry.u32(), 0, "Manual retry");
     }
 
     pub fn unpair(&mut self) {
@@ -2994,8 +3155,13 @@ impl Browser {
     }
 
     pub fn link_state_label(&self) -> string {
-        if self.online && self.live { return "Connected".to_string(); }
-        if self.online { return "Syncing".to_string(); }
+        if self.online {
+            if !self.viewing || self.active.is_nil() || self.live { return "Connected".to_string(); }
+            return "Syncing".to_string();
+        }
+        if self.client != 0 && unsafe { ffi_client::borg_client_relay_auth_failures(self.client) } > 0 {
+            return "Relay auth retrying".to_string();
+        }
         if self.link_state == ffi_client::BorgLinkState::Dialing.u32() { return "Dialing".to_string(); }
         if self.link_state == ffi_client::BorgLinkState::Handshaking.u32() { return "Handshaking".to_string(); }
         if self.link_state == ffi_client::BorgLinkState::Backoff.u32() { return "Reconnecting".to_string(); }
@@ -3003,13 +3169,48 @@ impl Browser {
         "Offline".to_string()
     }
 
+    fn redacted_active_route(&self) -> string {
+        if self.link.active_route_label.len() == 0 { return "".to_string(); }
+        for t in &self.link.targets {
+            if client_link::Link::route_label(t) == self.link.active_route_label {
+                return client_link::Link::redacted_route_label(t);
+            }
+        }
+        self.link.active_route_label.to_string()
+    }
+
     pub fn diagnostics_text(&self) -> string {
-        mut out := f"Host: {self.host}\nState: {self.link_state_label()}\n";
-        if self.link.active_route_label.len() > 0 { out.append(&f"Active route: {self.link.active_route_label}\n"); }
+        mut out := f"Host: {self.host}\nState: {self.link_state_label()} (online={self.online}, viewing={self.viewing}, live={self.live}, know_turn={self.know_turn})\n";
+        ar := self.redacted_active_route();
+        if ar.len() > 0 { out.append(&f"Active route: {ar}\n"); }
+        if self.link.last_http_status != 0 { out.append(&f"Last HTTP status: {self.link.last_http_status}\n"); }
+        if self.client != 0 {
+            ra := unsafe { ffi_client::borg_client_relay_auth_failures(self.client) };
+            if ra > 0 { out.append(&f"Relay auth failures: {ra}\n"); }
+            if !self.active.is_nil() {
+                mut sst := ffi_client::U32Out { val: 0 };
+                mut sseq := ffi_client::SizeOut { val: 0 };
+                if unsafe { ffi_client::borg_client_sync_state(self.client, self.active.as_slice().cptr(), &mut sst, &mut sseq) } == 0 {
+                    out.append(&f"Active sync: engine_state={sst.val}, seq={sseq.val}, visible={self.transcript.journal_len()}/{self.transcript.total_cached}\n");
+                }
+            }
+            mut stats := ffi_client::BorgClientStats {
+                frames_tx: [0; 4], frames_rx: [0; 4], bytes_queued: [0; 4], rx_credit: [0; 4],
+                deltas_applied: 0, deltas_stale: 0, deltas_rejected: 0,
+                snapshots_applied: 0, snapshots_rejected: 0, resyncs: 0,
+                stale_callbacks: 0, events_dropped: 0, srtt_ms: 0
+            };
+            if unsafe { ffi_client::borg_client_stats(self.client, &mut stats) } == 0 {
+                tx := stats.frames_tx[0] + stats.frames_tx[1] + stats.frames_tx[2] + stats.frames_tx[3];
+                rx := stats.frames_rx[0] + stats.frames_rx[1] + stats.frames_rx[2] + stats.frames_rx[3];
+                out.append(&f"Stats: srtt_ms={stats.srtt_ms}, tx={tx}, rx={rx}, snaps={stats.snapshots_applied}, resyncs={stats.resyncs}\n");
+            }
+        }
+        out.append(&f"Catalog: rows={self.rows.len()}, gone={self.gone.len()}, list_loaded={self.list_loaded}, list_retries={self.list_retries}\n");
         if self.link.last_error.len() > 0 { out.append(&f"Last error: {self.link.last_error}\n"); }
         out.append("Routes:\n");
         for t in &self.link.targets {
-            out.append(&f"  - {client_link::Link::route_label(t)}\n");
+            out.append(&f"  - {client_link::Link::redacted_route_label(t)}\n");
         }
         out.append("Link log:\n");
         for line in &self.link.log {
@@ -3024,22 +3225,32 @@ impl Browser {
         if self.client != 0 { self.link.transmit(now); }
     }
 
-    // Poll tightly during connect/sync/accounts RPCs (2ms), then relax to 80ms when idle.
+    // Wake promptly for active sockets/hedges/DNS without burning CPU at 500Hz when idle or syncing.
     pub fn wait_ms(&self) -> i32 {
         if self.pending_alert.is_some() || self.images.has_pending_decode() || self.events_pending || self.link.has_pending() { return 0; }
-        if !self.online { return if self.link.conn.fd() >= 0 { 2 } else { 25 }; }
-        if self.pending || self.images.fetching() || (!self.active.is_nil() && !self.live) { return 2; }
-        if self.accounts.open && self.account_waiting { return 2; }
         now := net_tunnel::now_ms();
-        if now < self.link.conn.last_rx_ms + 200 { return 4; }
-        if self.accounts.open && (self.account_due != 0 || self.login_due != 0 || self.accounts.signin_active()) { return 16; }
+        mut cap: i32 = 80;
+        if !self.online {
+            cap = if self.link.is_establishing() { 10 } else { 25 };
+        } else if self.pending || self.images.fetching() || (self.viewing && !self.active.is_nil() && !self.live) {
+            cap = 10;
+        } else if self.accounts.open && self.account_waiting {
+            cap = 10;
+        } else if now < self.link.conn.last_rx_ms + 200 {
+            cap = 12;
+        } else if self.accounts.open && (self.account_due != 0 || self.login_due != 0 || self.accounts.signin_active()) {
+            cap = 16;
+        } else if self.html_previews.has_pending() {
+            cap = 50;
+        }
+        link_d := self.link.deadline_in(now);
+        if link_d >= 0 && link_d < cap { cap = link_d; }
         if self.alert_due_ms != 0 {
             if now >= self.alert_due_ms { return 0; }
-            rem := (self.alert_due_ms - now).min(50);
-            return rem.max(1).i32();
+            rem := (self.alert_due_ms - now).min(50).max(1).i32();
+            if rem < cap { cap = rem; }
         }
-        if self.html_previews.has_pending() { return 50; }
-        80
+        cap
     }
 
     fn sync_push_token(&mut self) {
@@ -3061,7 +3272,7 @@ impl Browser {
 
     pub fn pump(&mut self) -> bool {
         if self.online { self.sync_push_token(); }
-        if self.client == 0 || self.unpair_requested { return false; }
+        if self.client == 0 || self.unpair_requested || self.auth_blocked { return false; }
         now := net_tunnel::now_ms();
         c := self.client;
         mut summaries := false;
@@ -3106,6 +3317,14 @@ impl Browser {
                     durable_outbox := ui_window::phone() && !self.cell && self.upload.is_none() && self.review_target.is_nil();
                     if self.pending && !durable_outbox { return self.uncertain(); }
                     self.cancel_review();
+                    self.list_due = 0;
+                    self.list_rpc_id = [0; 16];
+                    self.list_rpc_buf.clear();
+                    self.list_rpc_total = 0;
+                    self.list_retries = 0;
+                    self.list_retry_at = 0;
+                    self.turn_cache.clear();
+                    self.hydrated_live = false;
                     self.know_turn = false;
                     self.running = false;
                     self.online = false;
@@ -3129,10 +3348,18 @@ impl Browser {
                     if self.pending { self.deadline = net_tunnel::now_ms() + 20000; }
                     self.last_push_token = "".to_string();
                     self.sync_push_token();
+                    self.gone.clear();
                     self.list_loaded = false;
                     self.list_due = 0;
+                    self.list_retries = 0;
+                    self.list_retry_at = 0;
+                    self.hydrated_live = false;
                     self.prefs_loaded = true;
                     self.refresh_catalog();
+                    self.refresh_sessions_list();
+                    if !self.active.is_nil() {
+                        _ := self.reconcile_active_session(now);
+                    }
                     if self.accounts.open && !self.account_waiting {
                         self.account_due = net_tunnel::now_ms();
                         self.accounts.reading = true;
@@ -3188,15 +3415,7 @@ impl Browser {
                     now_t := net_tunnel::now_ms();
                     if self.team_due > now_t + 1200 { self.team_due = now_t + 1200; }
                     self.dirty = true;
-                } else if e.type == ffi_client::BorgEventType::TurnStateChanged.u32() && e.session_id == self.active.bytes {
-                    self.reset_status();
-                    self.goal_due = 0;
-                    self.know_turn = true;
-                    self.turn = e.turn_id;
-                    self.turn_state = e.state.u16();
-                    was_running := self.running;
-                    self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
-                    self.note_turn_ended(was_running, self.turn, self.turn_state, net_tunnel::now_ms());
+                } else if e.type == ffi_client::BorgEventType::TurnStateChanged.u32() {
                     mut ts_detail := "".to_string();
                     if e.capnp_len > 0 {
                         raw_ts := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
@@ -3204,23 +3423,34 @@ impl Browser {
                             ts_detail = borg_proto::TurnStateChanged::root(&tm).detail().to_string();
                         }
                     }
-                    if self.running {
-                        if !was_running { self.running_since_ms = net_tunnel::wall_ms(); }
-                        if ts_detail == "compacting" { self.compacting = true; }
-                        else if ts_detail != "pending_updated" { self.compacting = false; }
-                    } else {
-                        self.running_since_ms = 0;
-                        self.compacting = false;
-                        self.transcript.settle_running_compactions(net_tunnel::wall_ms(), false);
-                        if was_running && !self.account_waiting {
-                            now_q := net_tunnel::now_ms();
-                            if self.account_last_ms == 0 || now_q >= self.account_last_ms + 30_000 {
-                                self.account_due = now_q + 1500;
+                    self.record_turn_state(e.session_id, e.turn_id, e.state.u16(), ts_detail == "compacting");
+                    if e.session_id == self.active.bytes {
+                        self.reset_status();
+                        self.goal_due = 0;
+                        self.know_turn = true;
+                        self.turn = e.turn_id;
+                        self.turn_state = e.state.u16();
+                        was_running := self.running;
+                        self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
+                        self.note_turn_ended(was_running, self.turn, self.turn_state, net_tunnel::now_ms());
+                        if self.running {
+                            if !was_running { self.running_since_ms = net_tunnel::wall_ms(); }
+                            if ts_detail == "compacting" { self.compacting = true; }
+                            else if ts_detail != "pending_updated" { self.compacting = false; }
+                        } else {
+                            self.running_since_ms = 0;
+                            self.compacting = false;
+                            self.transcript.settle_running_compactions(net_tunnel::wall_ms(), false);
+                            if was_running && !self.account_waiting {
+                                now_q := net_tunnel::now_ms();
+                                if self.account_last_ms == 0 || now_q >= self.account_last_ms + 30_000 {
+                                    self.account_due = now_q + 1500;
+                                }
                             }
                         }
+                        if !self.focused_subagent { self.root_running = self.running; }
+                        self.dirty = true;
                     }
-                    if !self.focused_subagent { self.root_running = self.running; }
-                    self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::SessionSummary.u32() {
                     sid := borg_types::Uuid { bytes: e.session_id };
                     if self.first_approval(&sid).is_some() {
@@ -3232,21 +3462,20 @@ impl Browser {
                     summaries = true;
                 } else if e.type == ffi_client::BorgEventType::SyncState.u32() && e.session_id == self.active.bytes {
                     self.live = e.state == ffi_client::BorgSyncState::Live.u32();
-                    if !self.live { self.cancel_review(); }
+                    if !self.live {
+                        self.hydrated_live = false;
+                        self.cancel_review();
+                    }
                     if self.live {
-                        // The status poll leaves out saved preferences (notifications, animations).
-                        if !self.prefs_loaded { self.prefs_loaded = true; self.refresh_catalog(); }
-                        if !self.transcript.load(c, &self.active) { return false; }
-                        self.show_waiting();
-                        self.transcript.reconcile_compactions(self.running && self.compacting);
-                        self.sync_plan_from_transcript();
-                        if !self.plan_hydrated { self.refresh_plan(); }
-                        self.goal_due = 0;
+                        if !self.hydrate_live_session(c) { return false; }
                     }
                     self.dirty = true;
                 } else if self.live && e.session_id == self.active.bytes {
                     if e.type == ffi_client::BorgEventType::SnapshotApplied.u32() && e.state == 1 && e.block_id > 0 {
-                        if !self.transcript.load(c, &self.active) { return false; }
+                        if ui_window::phone() && self.transcript_window > 0 {
+                            self.transcript_window = self.transcript_window.max(self.transcript.journal_len()) + e.block_id.max(80);
+                        }
+                        if !self.load_active_transcript(c) { return false; }
                         self.show_waiting();
                     }
                     before := self.transcript.revision;
@@ -3271,6 +3500,17 @@ impl Browser {
                     self.dirty = true;
                     break;
                 }
+            }
+            now_list := net_tunnel::now_ms();
+            if self.online && self.list_due != 0 && now_list >= self.list_due {
+                self.list_rpc_id = [0; 16];
+                self.list_rpc_buf.clear();
+                self.list_rpc_total = 0;
+                self.schedule_list_retry();
+            }
+            if self.online && !self.list_loaded && self.list_due == 0 && self.list_retry_at != 0 && now_list >= self.list_retry_at {
+                self.list_retry_at = 0;
+                self.refresh_sessions_list();
             }
             self.request_status();
             if self.images.expire() { self.dirty = true; }
