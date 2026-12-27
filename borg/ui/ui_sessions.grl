@@ -149,6 +149,11 @@ fn open_external(url: &str) {
 }
 }
 
+struct ReadSeen {
+    id: borg_types::Uuid,
+    updated_ms: u64
+}
+
 pub struct Row {
     pub id: borg_types::Uuid,
     pub title: string,
@@ -372,6 +377,8 @@ pub struct Browser {
     account_last_ms: u64 = 0,
     account_deadline: u64,
     login_due: u64,
+    read_seen: []ReadSeen = [],
+    pub viewing: bool = false,
     pub dirty: bool = true
 }
 
@@ -978,8 +985,11 @@ impl Browser {
                         self.rows[i].response = lr.to_string();
                         changed = true;
                     }
-                    if has_u && self.rows[i].unread != u_cnt {
-                        self.rows[i].unread = u_cnt;
+                    row_id := self.rows[i].id;
+                    row_upd_ms := self.rows[i].updated_ms;
+                    eff_u := if u_cnt > 0 && self.is_locally_read(row_id, row_upd_ms) { 0u32 } else { u_cnt };
+                    if has_u && self.rows[i].unread != eff_u {
+                        self.rows[i].unread = eff_u;
                         changed = true;
                     }
                     if has_a && (self.rows[i].needs_attention != n_attn || self.rows[i].attention_reason != a_rsn) {
@@ -1300,14 +1310,63 @@ impl Browser {
         self.dirty = true;
     }
 
-    pub fn mark_session_read(&mut self, id: borg_types::Uuid) {
+    pub fn note_read_local(&mut self, id: borg_types::Uuid, updated_ms: u64) {
         if id.is_nil() { return; }
+        mut seen_ms := updated_ms;
         for i in self.rows.len() {
             if self.rows[i].id.eq(&id) {
+                if self.rows[i].updated_ms > seen_ms { seen_ms = self.rows[i].updated_ms; }
                 self.rows[i].unread = 0;
                 break;
             }
         }
+        for i in self.read_seen.len() {
+            if self.read_seen[i].id.eq(&id) {
+                if seen_ms > self.read_seen[i].updated_ms { self.read_seen[i].updated_ms = seen_ms; }
+                return;
+            }
+        }
+        if self.read_seen.len() >= 256 { _ := self.read_seen.remove(0); }
+        self.read_seen.push(ReadSeen { id, updated_ms: seen_ms });
+    }
+
+    pub fn is_locally_read(&mut self, id: borg_types::Uuid, updated_ms: u64) -> bool {
+        if self.viewing && id.eq(&self.active) {
+            self.note_read_local(id, updated_ms);
+            return true;
+        }
+        mut i: u64 = 0;
+        while i < self.read_seen.len() {
+            if self.read_seen[i].id.eq(&id) {
+                if updated_ms <= self.read_seen[i].updated_ms {
+                    return true;
+                }
+                _ := self.read_seen.remove(i);
+                return false;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn unfocus(&mut self) {
+        if !self.active.is_nil() && self.viewing {
+            self.note_read_local(self.active, 0);
+        }
+        self.viewing = false;
+        if self.client != 0 {
+            now := net_tunnel::now_ms();
+            unsafe { _ := ffi_client::borg_client_focus(self.client, CPtr::null(), now); }
+            if self.online && !self.link.conn.failed {
+                self.flush_tx(now);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn mark_session_read(&mut self, id: borg_types::Uuid) {
+        if id.is_nil() { return; }
+        self.note_read_local(id, 0);
         if self.online && !self.link.conn.failed {
             payload := f"{{\"session_id\":\"{id.format()}\"}}";
             _ := self.invoke_control("session.mark_read", &payload, "session.mark_read");
@@ -2762,7 +2821,23 @@ impl Browser {
     pub fn resume(&mut self) -> bool {
         if self.pending || (!self.online && !ui_window::phone()) || self.cursor >= self.rows.len() { return true; }
         id := self.rows[self.cursor].id;
-        if self.active.eq(&id) { return true; }
+        row_upd := self.rows[self.cursor].updated_ms;
+        was_unread := self.rows[self.cursor].unread > 0;
+        if !self.active.is_nil() && self.viewing && !self.active.eq(&id) {
+            self.note_read_local(self.active, 0);
+        }
+        if self.active.eq(&id) {
+            self.viewing = true;
+            self.note_read_local(id, row_upd);
+            now := net_tunnel::now_ms();
+            if self.client != 0 {
+                unsafe { _ := ffi_client::borg_client_focus(self.client, id.as_slice().cptr(), now); }
+            }
+            if was_unread { self.mark_session_read(id); }
+            if self.online && !self.link.conn.failed { self.flush_tx(now); }
+            self.dirty = true;
+            return true;
+        }
         self.images.reset();
         self.cancel_review();
         now := net_tunnel::now_ms();
@@ -2813,14 +2888,12 @@ impl Browser {
         self.reset_status();
         self.reset_goal();
         self.team_due = 0;
-        for i in self.rows.len() {
-            if self.rows[i].id.eq(&id) {
-                self.rows[i].unread = 0;
-                break;
-            }
-        }
+        self.viewing = true;
+        self.note_read_local(id, row_upd);
         self.active = id;
         self.live = false;
+        if was_unread { self.mark_session_read(id); }
+        if self.online && !self.link.conn.failed { self.flush_tx(now); }
         self.dirty = true;
         true
     }
@@ -2857,6 +2930,9 @@ impl Browser {
                 // Sessions opened and never used say nothing in the list.
                 if self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) && !(self.creating && id.bytes == self.command) { continue; }
                 if id.eq(&selected) { self.cursor = self.rows.len(); }
+                if item.unread > 0 && self.is_locally_read(id, item.updated_ms) {
+                    item.unread = 0;
+                }
                 if id.eq(&self.active) {
                     if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }
                     if item.cwd.len() > 0 { self.cwd = item.cwd.to_string(); }

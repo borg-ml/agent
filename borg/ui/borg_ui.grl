@@ -1027,6 +1027,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         created_now := app.take_created();
         if created_now || (opening && (app.online || ui_window::phone()) && app.cursor < app.rows.len()) {
             reading = true;
+            if created_now { app.viewing = true; }
             editing = false;
             last_hover_key = 0;
             picker.close();
@@ -2162,6 +2163,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     goal_pop.close();
                     plan_pop.close();
                     reading = false;
+                    app.unfocus();
                     app.refresh_sessions_list_now();
                     drafts[draft].cancel();
                     w.typing(false);
@@ -2466,6 +2468,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         if app.focus_director() { reader = ui_reading::new(); }
                     } else {
                         reading = false;
+                        app.unfocus();
                     }
                     app.dirty = true;
                     continue;

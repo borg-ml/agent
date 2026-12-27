@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.30.8)
 
+## Unreleased (since 0.30.8)
+
+- Fixed unread indicators not clearing when opening or reading a thread in `borg-ui`:
+  - `Browser::resume` now always clears unread state (including when re-opening the previously active thread from the Sessions list), sends both `FocusSession` and `session.mark_read` immediately, and records the thread's read `updated_ms` watermark so stale cached `SessionSummary` or in-flight `sessions.list` refreshes cannot re-light the unread dot until a genuinely newer message arrives.
+  - Exiting a thread back to Sessions now sends `FocusSession(nil)` via `Browser::unfocus`, and `ui_sidebar.grl` never paints an unread dot on the active thread.
+
 ## 0.30.8 (2026-12-26)
 
 - Fixed Markdown table column clipping and orphan punctuation wrapping in `borg-ui`:

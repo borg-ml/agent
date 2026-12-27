@@ -431,7 +431,7 @@ impl Sidebar {
                                     w.hourglass_icon(sx + 4, sy, CYAN, 0.90);
                                 } else if is_failed {
                                     w.pill(rect(sx + 1, sy - 3, 6, 6), ERR_RED, 0.95, ERR_RED, 0.95, 0, 0.0);
-                                } else if row.unread > 0 {
+                                } else if !is_active && row.unread > 0 {
                                     w.pill(rect(sx + 1, sy - 3, 6, 6), UNREAD_RED, 0.98, UNREAD_RED, 0.98, 0, 0.0);
                                 }
 
@@ -444,9 +444,9 @@ impl Sidebar {
                                 // Thread title
                                 tx := sx + 16;
                                 tw := (age_x - tx - 6).max(32);
-                                t_emph := is_active || row.needs_attention || row.unread > 0 || has_approval;
+                                t_emph := is_active || row.needs_attention || (!is_active && row.unread > 0) || has_approval;
                                 t_wt: f64 = if t_emph { 580.0 } else { 450.0 };
-                                t_col: u32 = if is_active || row.needs_attention { 0xffffff } else if row.unread > 0 || has_approval { 0xfaf4f1 } else if hov_t { 0xeae1e5 } else { 0xc3b7bc };
+                                t_col: u32 = if is_active || row.needs_attention { 0xffffff } else if (!is_active && row.unread > 0) || has_approval { 0xfaf4f1 } else if hov_t { 0xeae1e5 } else { 0xc3b7bc };
                                 t_show := ui_window::ellipsis(w, &e.label, tw, 12.5, t_wt);
                                 w.label(tx, cur_y + 19, tw + 2, &t_show, t_col, 12.5, t_wt);
 
