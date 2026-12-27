@@ -1355,6 +1355,14 @@ impl Composer {
                 w.describe(.Button, "Start dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
             }
         }
+        if focused {
+            // Cover the full composer text area (including multi-line dictated text) while excluding
+            // the left attach button and right mic/send buttons so tapping anywhere on text reopens
+            // the mobile soft keyboard cleanly.
+            text_x0 := tx - 6;
+            text_x1 := if !code && !slow { btn_r.x - 8 - btn_h - 4 } else { btn_r.x - 4 };
+            w.set_editor_rect(rect(text_x0, dock_r.y, (text_x1 - text_x0).max(40), dock_r.h));
+        }
 
         if app.error.len() > 0 {
             err_msg := f"{app.error}   ·   dismiss";

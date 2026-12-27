@@ -301,12 +301,20 @@ pub struct TeamRow {
     pub usage: []u8,
     pub is_root: bool,
     pub is_director: bool,
-    pub waiting: bool
+    pub waiting: bool,
+    pub updated_ms: u64 = 0
+}
+
+pub fn team_uuid_v7_ms(id: &[u8]) -> u64 {
+    if id.len() != 16 || ((id[6] >> 4) & 0x0f) != 7 { return 0; }
+    (id[0].u64() << 40) | (id[1].u64() << 32) | (id[2].u64() << 24)
+        | (id[3].u64() << 16) | (id[4].u64() << 8) | id[5].u64()
 }
 
 impl TeamRow {
     pub fn basic(id: []u8, name: []u8, model: []u8, state: u16, summary: []u8) -> TeamRow {
         waiting := (state == TURN_AWAITING_INPUT) || (state == TURN_AWAITING_APPROVAL) || (summary == "waiting") || (summary == "parked_on_watchers") || (summary == "awaiting_approval");
+        ts := team_uuid_v7_ms(&id);
         TeamRow {
             id,
             name,
@@ -319,7 +327,8 @@ impl TeamRow {
             usage: []u8(),
             is_root: false,
             is_director: false,
-            waiting
+            waiting,
+            updated_ms: ts
         }
     }
 
@@ -4022,6 +4031,25 @@ pub fn build_visible_team_rows(m: &Model) -> []TeamVisibleRow {
         } else {
             inactive_idx.push(idx);
         }
+    }
+    // Order inactive subagents by most recently active/stopped first (newest at top).
+    for k in 1..inactive_idx.len() {
+        key := inactive_idx[k];
+        key_ts := m.team[key].updated_ms;
+        key_v7 := team_uuid_v7_ms(&m.team[key].id);
+        mut j := k;
+        while j > 0 {
+            prev := inactive_idx[j - 1];
+            prev_ts := m.team[prev].updated_ms;
+            prev_v7 := team_uuid_v7_ms(&m.team[prev].id);
+            newer := (key_ts > prev_ts)
+                || (key_ts == prev_ts && key_v7 > prev_v7)
+                || (key_ts == prev_ts && key_v7 == prev_v7 && key > prev);
+            if !newer { break; }
+            inactive_idx[j] = prev;
+            j -= 1;
+        }
+        inactive_idx[j] = key;
     }
     mut sc: u64 = 1;
     for idx in working_idx {

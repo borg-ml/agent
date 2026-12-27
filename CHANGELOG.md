@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.30.10)
 
+- Fixed inactive subagent ordering in the subagent menu across both `borg-ui` and `borg` TUI (`ui_team.grl`, `tui_widgets.grl`, `tui_app.grl`, `rt_daemon.grl`):
+  - `borgd` now stamps `updated_ms` on subagent state transitions (`tree_delta`) and includes `updated_ms` in `team.roster`.
+  - Inactive subagents now sort most-recently-active/stopped first (descending `updated_ms`, with UUIDv7 recency fallback and preserved live `SubagentTreeDelta` bumps when connected to older daemons).
+- Fixed mobile soft keyboard failing to reopen after using voice dictation (`borg_ui.grl`, `ui_window.grl`, `ui_composer.grl`, paired with `grail-ui` `63fe48a`):
+  - Tapping the composer Mic button now dismisses the soft keyboard (`Window::dismiss_keyboard`) without permanently disabling composer text-input mode (`typing_on`), and dictation completion/error restores text-input mode defensively.
+  - Updated the mobile composer text hit-target (`Window::set_editor_rect`) to span the full height of multi-line/dictated text while excluding the attach, mic, and send buttons.
+  - Fixed Android `gui_wl_set_text_input` (`grail_android.c`, `GrailActivity.java`) to always invoke `typing(true)` with a posted `showSoftInput` retry so tapping back into the composer reliably reopens the keyboard after dictation or system Back dismissal.
+
 ## 0.30.10 (2026-12-27)
 
 - Overhauled remote and mobile connection, sync, and pairing reliability across `borg-ui` (Android/iOS/desktop), `borg` TUI, `borgd`, `borg-relay`, `libborg_client`, and `grail-ui` (`fdf8466`):

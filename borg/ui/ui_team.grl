@@ -2,6 +2,7 @@ module ui_team;
 use borg_proto;
 use borg_types;
 use json;
+use net_tunnel;
 use ui_geometry;
 use ui_transcript;
 use ui_window;
@@ -23,7 +24,14 @@ pub struct Agent {
     pub usage: string = "".to_string(),
     pub is_root: bool = false,
     pub is_director: bool = false,
-    pub waiting: bool = false
+    pub waiting: bool = false,
+    pub updated_ms: u64 = 0
+}
+
+fn uuid_v7_ms(id: &[u8]) -> u64 {
+    if id.len() != 16 || ((id[6] >> 4) & 0x0f) != 7 { return 0; }
+    (id[0].u64() << 40) | (id[1].u64() << 32) | (id[2].u64() << 24)
+        | (id[3].u64() << 16) | (id[4].u64() << 8) | id[5].u64()
 }
 
 pub struct VisibleRow {
@@ -138,8 +146,10 @@ pub fn apply(rows: &mut []Agent, root: &borg_types::Uuid, bytes: &[u8]) {
         st := n.state().u16();
         sum := n.summary().to_string();
         if at == rows.len() {
+            aid := n.agent_id().to_vec();
+            ts := uuid_v7_ms(&aid);
             rows.push(Agent {
-                id: n.agent_id().to_vec(),
+                id: aid,
                 name: n.name().to_string(),
                 model: n.model().to_string(),
                 state_u16: st,
@@ -147,15 +157,18 @@ pub fn apply(rows: &mut []Agent, root: &borg_types::Uuid, bytes: &[u8]) {
                 is_root: is_rt,
                 is_director: is_rt,
                 waiting: st == borg_proto::TURN_STATE_AWAITING_INPUT,
+                updated_ms: ts,
                 ..
             });
         } else {
+            changed := rows[at].state_u16 != st || (sum.len() > 0 && rows[at].phase != sum);
             if n.name().len() > 0 { rows[at].name = n.name().to_string(); }
             if n.model().len() > 0 { rows[at].model = n.model().to_string(); }
             rows[at].state_u16 = st;
             if sum.len() > 0 { rows[at].phase = sum; }
             rows[at].waiting = st == borg_proto::TURN_STATE_AWAITING_INPUT;
             if is_rt { rows[at].is_root = true; }
+            if changed { rows[at].updated_ms = net_tunnel::wall_ms(); }
         }
     }
     gone := d.removed();
@@ -237,12 +250,28 @@ pub fn apply_roster_json(rows: &mut []Agent, v: &json::Value) -> (borg_types::Uu
     }
     if Some(list) := v.get("agents") {
         if Some(items) := list.as_array() {
+            // Preserve local live-delta recency stamps when talking to older daemons that omit updated_ms.
+            mut prev_ids := [][]u8();
+            mut prev_ts := []u64();
+            for old in &rows.* {
+                if old.updated_ms > 0 {
+                    prev_ids.push(old.id.clone());
+                    prev_ts.push(old.updated_ms);
+                }
+            }
             rows.clear();
             for a in items {
                 sid := parse_uuid_bytes(&jstr_of(a, "session_id"));
                 if sid.len() != 16 { continue; }
                 st := ju64_of(a, "state").u16();
                 ctx := ju64_of(a, "context_used");
+                mut upd := ju64_of(a, "updated_ms");
+                if upd == 0 {
+                    for pi in prev_ids.len() {
+                        if prev_ids[pi] == sid { upd = prev_ts[pi]; break; }
+                    }
+                }
+                if upd == 0 { upd = uuid_v7_ms(&sid); }
                 rows.push(Agent {
                     id: sid,
                     name: jstr_of(a, "path"),
@@ -255,7 +284,8 @@ pub fn apply_roster_json(rows: &mut []Agent, v: &json::Value) -> (borg_types::Uu
                     usage: format_tok_compact(ctx),
                     is_root: jbool_of(a, "is_root"),
                     is_director: jbool_of(a, "is_director"),
-                    waiting: jbool_of(a, "waiting") || st == borg_proto::TURN_STATE_AWAITING_INPUT
+                    waiting: jbool_of(a, "waiting") || st == borg_proto::TURN_STATE_AWAITING_INPUT,
+                    updated_ms: upd
                 });
             }
         }
@@ -351,6 +381,25 @@ pub fn build_visible_rows(
         if is_working(&rows[i]) { working_i.push(i); }
         else if is_waiting(&rows[i]) { waiting_i.push(i); }
         else { inactive_i.push(i); }
+    }
+    // Order inactive subagents by most recently active/stopped first (newest at top).
+    for k in 1..inactive_i.len() {
+        key := inactive_i[k];
+        key_ts := rows[key].updated_ms;
+        key_v7 := uuid_v7_ms(&rows[key].id);
+        mut j := k;
+        while j > 0 {
+            prev := inactive_i[j - 1];
+            prev_ts := rows[prev].updated_ms;
+            prev_v7 := uuid_v7_ms(&rows[prev].id);
+            newer := (key_ts > prev_ts)
+                || (key_ts == prev_ts && key_v7 > prev_v7)
+                || (key_ts == prev_ts && key_v7 == prev_v7 && key > prev);
+            if !newer { break; }
+            inactive_i[j] = prev;
+            j -= 1;
+        }
+        inactive_i[j] = key;
     }
     mut sc: u64 = 1;
     for i in working_i {

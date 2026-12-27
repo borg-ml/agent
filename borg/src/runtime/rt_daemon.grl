@@ -17953,6 +17953,7 @@ impl Daemon {
     }
 
     fn tree_delta(&mut self, si: u64) {
+        self.sessions[si].updated_ms = wall_ms();
         sid := self.sessions[si].sid;
         ti := self.team_of(&sid) ?? return;
         path := self.sessions[si].agent.bytes().to_text_lossy();
@@ -18030,6 +18031,7 @@ impl Daemon {
             mut st := phase_state(&a.phase);
             mut ph := rt_subagents::phase_name(&a.phase).bytes().to_text_lossy();
             mut ctx_used: u64 = 0;
+            mut updated_ms: u64 = 0;
             mut active := (ph == "starting") || (ph == "running");
             mut waiting := (ph == "parked_on_watchers") || (ph == "awaiting_approval");
             if Some(ai) := self.find_session(a.session.uuid.as_slice()) {
@@ -18040,6 +18042,7 @@ impl Daemon {
                 eff = self.sessions[ai].effort.bytes().to_text_lossy();
                 fast = self.sessions[ai].fast;
                 ultrafast = self.sessions[ai].ultrafast;
+                updated_ms = self.sessions[ai].updated_ms.max(self.sessions[ai].turn_at_ms);
                 ctx_used = if self.sessions[ai].context_used > 0 {
                     self.sessions[ai].context_used
                 } else if self.sessions[ai].history_loaded {
@@ -18067,7 +18070,8 @@ impl Daemon {
                 jm("waiting", jbool(waiting)),
                 jm("is_root", jbool(is_root)),
                 jm("is_director", jbool(is_dir)),
-                jm("context_used", jint(ctx_used))
+                jm("context_used", jint(ctx_used)),
+                jm("updated_ms", jint(updated_ms))
             ]));
         }
         jobj([]json::Member[

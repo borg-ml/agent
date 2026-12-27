@@ -4348,14 +4348,25 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
         id: root_sid.clone(), name: "/root".bytes().to_vec(),
         model: "claude-opus-5-6".bytes().to_vec(), effort: "high".bytes().to_vec(),
         fast: false, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().to_vec(),
-        usage: []u8(), is_root: true, is_director: true, waiting: false
+        usage: []u8(), is_root: true, is_director: true, waiting: false, updated_ms: 0
     });
     a.model.team.push(tui_widgets::TeamRow {
         id: child_sid.clone(), name: "/root/worker".bytes().to_vec(),
         model: "gemini-4-neon".bytes().to_vec(), effort: "medium".bytes().to_vec(),
         fast: true, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().to_vec(),
-        usage: []u8(), is_root: false, is_director: false, waiting: false
+        usage: []u8(), is_root: false, is_director: false, waiting: false, updated_ms: 1000
     });
+    a.model.team.push(tui_widgets::TeamRow {
+        id: []u8[3; 16], name: "/root/newer-stopped".bytes().to_vec(),
+        model: "gemini-4-neon".bytes().to_vec(), effort: "medium".bytes().to_vec(),
+        fast: false, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "exited".bytes().to_vec(),
+        usage: []u8(), is_root: false, is_director: false, waiting: false, updated_ms: 5000
+    });
+    a.model.team_inactive_expanded = true;
+    a.model.team_rows = tui_widgets::build_visible_team_rows(&a.model);
+    check(st, "TUI inactive subagents ordered most recently stopped first", (a.model.team_rows.len() == 4) && (a.model.team_rows[2].name == "newer-stopped") && (a.model.team_rows[3].name == "worker"));
+    _ := a.model.team.pop();
+    a.model.team_inactive_expanded = false;
     a.model.team_rows = tui_widgets::build_visible_team_rows(&a.model);
 
     // 1. Focusing subagent hydrates its model/effort/fast from team row without leaking root's.

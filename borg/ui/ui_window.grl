@@ -848,6 +848,21 @@ impl Window {
         }
     }
 
+    // Dismisses the phone's on-screen keyboard while keeping text editing enabled so the next
+    // tap inside the composer reopens the keyboard (e.g. after using voice dictation).
+    pub fn dismiss_keyboard(&mut self) {
+        @if target.env != .host {
+            self.keyboard_on = false;
+            unsafe { gui_wl_set_text_input(self.wl, 0, 0, 0, 0, 0); }
+        }
+    }
+
+    pub fn set_editor_rect(&mut self, r: ui_geometry::Rect) {
+        if !self.typing_on { return; }
+        @if target.env != .host { self.editor = r; }
+        @if target.env == .host { _ := r; }
+    }
+
     pub fn renderer_generation(&self) -> u32 { self.generation }
 
     pub fn resize(&mut self) {

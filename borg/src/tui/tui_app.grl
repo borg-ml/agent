@@ -3380,6 +3380,14 @@ impl AppController {
             Some(list) => {
                 match list.as_array() {
                     Some(items) => {
+                        mut prev_ids := [][]u8();
+                        mut prev_ts := []u64();
+                        for old in &self.model.team {
+                            if old.updated_ms > 0 {
+                                prev_ids.push(old.id.clone());
+                                prev_ts.push(old.updated_ms);
+                            }
+                        }
                         self.model.team.clear();
                         for a in items {
                             sid_bytes := match parse_uuid(&text_of(a, "session_id")) {
@@ -3391,6 +3399,13 @@ impl AppController {
                             }
                             st := (opt_u64(a, "state") ?? 0).u16();
                             ctx := opt_u64(a, "context_used") ?? 0;
+                            mut upd := opt_u64(a, "updated_ms") ?? 0;
+                            if upd == 0 {
+                                for pi in prev_ids.len() {
+                                    if prev_ids[pi] == sid_bytes { upd = prev_ts[pi]; break; }
+                                }
+                            }
+                            if upd == 0 { upd = tui_widgets::team_uuid_v7_ms(&sid_bytes); }
                             self.model.team.push(tui_widgets::TeamRow {
                                 id: sid_bytes,
                                 name: text_of(a, "path"),
@@ -3403,7 +3418,8 @@ impl AppController {
                                 usage: format_tok_compact(ctx),
                                 is_root: opt_bool(a, "is_root") ?? false,
                                 is_director: opt_bool(a, "is_director") ?? false,
-                                waiting: opt_bool(a, "waiting") ?? false
+                                waiting: opt_bool(a, "waiting") ?? false,
+                                updated_ms: upd
                             });
                         }
                     },
@@ -10916,6 +10932,9 @@ impl AppController {
                                 self.model.team[j].name = row.name.clone();
                                 if row.model.len() != 0 {
                                     self.model.team[j].model = row.model.clone();
+                                }
+                                if (self.model.team[j].state != row.state) || (self.model.team[j].summary != row.summary) {
+                                    self.model.team[j].updated_ms = self.wall_ms();
                                 }
                                 self.model.team[j].state = row.state;
                                 self.model.team[j].summary = row.summary.clone();

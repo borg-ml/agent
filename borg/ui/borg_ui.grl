@@ -983,13 +983,22 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if reading && !editing && drafts.len() > draft && dmsg.len() > 0 {
                     drafts[draft].insert_text(&dmsg);
                 }
+                if reading && !editing && !search.open && !app.accounts.open && !file_view.open && !sheet_view.open && !w.is_typing() {
+                    w.typing(true);
+                }
                 app.dirty = true;
             } else if dst == -1 {
                 app.dict_state = 0;
                 if dmsg.len() > 0 { app.toast(&dmsg); }
+                if reading && !editing && !search.open && !app.accounts.open && !file_view.open && !sheet_view.open && !w.is_typing() {
+                    w.typing(true);
+                }
                 app.dirty = true;
             } else if dst >= 0 && dst <= 2 && dst.u8() != app.dict_state {
                 app.dict_state = dst.u8();
+                if dst == 0 && reading && !editing && !search.open && !app.accounts.open && !file_view.open && !sheet_view.open && !w.is_typing() {
+                    w.typing(true);
+                }
                 app.dirty = true;
             }
         }
@@ -2738,7 +2747,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if h.dictation.w > 0 && ui_geometry::contains(h.dictation, cx, cy) {
                         if ui_window::phone() {
                             if app.dict_state == 0 {
-                                w.typing(false);
+                                w.dismiss_keyboard();
                                 if w.dictate_start() {
                                     app.dict_state = 1;
                                     app.toast("Listening… tap Mic to stop");

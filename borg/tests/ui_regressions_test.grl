@@ -530,6 +530,7 @@ fn main() {
     test_clearstem_optical_stem_darkening();
     test_utf8_ellipsis_floor_and_termination();
     test_remote_ui_sync_reconciliation_and_diagnostics();
+    test_inactive_subagents_ordered_by_recency();
     println("ui_regressions_test: all passed");
 }
 
@@ -1336,4 +1337,36 @@ fn test_remote_ui_sync_reconciliation_and_diagnostics() {
 
     b.close();
     println("  ok test_remote_ui_sync_reconciliation_and_diagnostics");
+}
+
+fn test_inactive_subagents_ordered_by_recency() {
+    root_id := borg_types::Uuid { bytes: [0x01, 0x90, 0x00, 0x00, 0x00, 0x01, 0x70, 0x00, 0x80, 0x00, 0, 0, 0, 0, 0, 1] };
+    // 1) Explicit updated_ms from daemon team.roster: most recently stopped/active inactive agent comes FIRST.
+    roster := json::parse("{\"root_session_id\":\"01900000-0001-7000-8000-000000000001\",\"director_session_id\":\"01900000-0001-7000-8000-000000000001\",\"agents\":[{\"session_id\":\"01900000-0001-7000-8000-000000000001\",\"path\":\"/root\",\"model\":\"m\",\"state\":0,\"phase\":\"idle\",\"is_root\":true,\"is_director\":true,\"updated_ms\":5000},{\"session_id\":\"01900000-0010-7000-8000-000000000002\",\"path\":\"/root/oldest\",\"model\":\"m\",\"state\":0,\"phase\":\"idle\",\"updated_ms\":1000},{\"session_id\":\"01900000-0020-7000-8000-000000000003\",\"path\":\"/root/middle\",\"model\":\"m\",\"state\":0,\"phase\":\"idle\",\"updated_ms\":3000},{\"session_id\":\"01900000-0030-7000-8000-000000000004\",\"path\":\"/root/latest\",\"model\":\"m\",\"state\":6,\"phase\":\"exited\",\"updated_ms\":9000},{\"session_id\":\"01900000-0005-7000-8000-000000000005\",\"path\":\"/root/active-worker\",\"model\":\"m\",\"state\":2,\"phase\":\"running\",\"updated_ms\":2000}]}") ?? panic("roster json");
+    mut rows := []ui_team::Agent();
+    _ := ui_team::apply_roster_json(&mut rows, &roster);
+    vis := ui_team::build_visible_rows(&rows, &root_id, "m", "", false, false, false, false, true);
+    // Expected order: director, active-worker, Inactive header, latest (9000), middle (3000), oldest (1000).
+    assert_true(vis.len() == 6, f"expected 6 visible rows, got {vis.len()}");
+    assert_true(vis[1].name == "active-worker", f"working agent stays above Inactive, got {vis[1].name}");
+    assert_true(vis[2].target_kind == ui_team::TARGET_INACTIVE, "row 2 is Inactive header");
+    assert_true(vis[3].name == "latest", f"most recently stopped must be first inactive, got {vis[3].name}");
+    assert_true(vis[4].name == "middle", f"second most recent inactive must be middle, got {vis[4].name}");
+    assert_true(vis[5].name == "oldest", f"oldest inactive must be last, got {vis[5].name}");
+
+    // 2) Fallback against older daemons omitting updated_ms: UUIDv7 timestamp orders newest first,
+    //    AND local live-delta bumps survive subsequent team.roster refreshes without updated_ms.
+    old_roster := json::parse("{\"root_session_id\":\"01900000-0001-7000-8000-000000000001\",\"director_session_id\":\"01900000-0001-7000-8000-000000000001\",\"agents\":[{\"session_id\":\"01900000-0001-7000-8000-000000000001\",\"path\":\"/root\",\"model\":\"m\",\"state\":0,\"phase\":\"idle\",\"is_root\":true,\"is_director\":true},{\"session_id\":\"01900000-0010-7000-8000-000000000002\",\"path\":\"/root/first-spawned\",\"model\":\"m\",\"state\":0,\"phase\":\"idle\"},{\"session_id\":\"01900000-0099-7000-8000-000000000003\",\"path\":\"/root/last-spawned\",\"model\":\"m\",\"state\":0,\"phase\":\"idle\"}]}") ?? panic("old roster");
+    mut old_rows := []ui_team::Agent();
+    _ := ui_team::apply_roster_json(&mut old_rows, &old_roster);
+    vis2 := ui_team::build_visible_rows(&old_rows, &root_id, "m", "", false, false, false, false, true);
+    assert_true(vis2.len() == 4, f"expected 4 rows, got {vis2.len()}");
+    assert_true(vis2[2].name == "last-spawned", f"UUIDv7 fallback puts newer agent first, got {vis2[2].name}");
+    assert_true(vis2[3].name == "first-spawned", f"UUIDv7 fallback puts older agent last, got {vis2[3].name}");
+    // Simulate first-spawned becoming active later and stopping (updated_ms bumped), then old-daemon refresh:
+    old_rows[1].updated_ms = 999_999_999_999_999;
+    _ := ui_team::apply_roster_json(&mut old_rows, &old_roster);
+    vis3 := ui_team::build_visible_rows(&old_rows, &root_id, "m", "", false, false, false, false, true);
+    assert_true(vis3[2].name == "first-spawned", f"preserved local stop timestamp promotes first-spawned to top, got {vis3[2].name}");
+    println("  ok test_inactive_subagents_ordered_by_recency");
 }
