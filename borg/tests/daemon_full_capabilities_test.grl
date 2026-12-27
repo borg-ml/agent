@@ -2856,6 +2856,197 @@ fn test_live_skills_and_acp_refresh(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+
+fn subagent_priority_provider_script() -> &static str {
+    "import json, os, sys, threading, time, http.server\nLOG_PATH = sys.argv[1]\ndef user_texts(body):\n    out = []\n    for m in body.get('messages') or []:\n        if m.get('role') != 'user':\n            continue\n        c = m.get('content')\n        if isinstance(c, str):\n            out.append(c)\n        elif isinstance(c, list):\n            parts = [b.get('text', '') for b in c if isinstance(b, dict) and b.get('type') == 'text']\n            if parts:\n                out.append(chr(10).join(parts))\n    return out\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = 'HTTP/1.1'\n    def log_message(self, *a):\n        pass\n    def do_POST(self):\n        n = int(self.headers.get('content-length') or 0)\n        body = json.loads(self.rfile.read(n) or b'{}')\n        msgs = body.get('messages') or []\n        last = msgs[-1] if msgs else {}\n        blocks = last.get('content') if isinstance(last.get('content'), list) else []\n        has_tr = any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in blocks)\n        ut = user_texts(body)\n        last_u = ut[-1] if ut else ''\n        is_child = bool(ut) and ut[0].strip().startswith('CHILD_IDLE_ROLE')\n        if not is_child:\n            with open(LOG_PATH, 'a', encoding='utf-8') as f:\n                f.write(json.dumps({'last_user': last_u, 'all_user': ut, 'has_tr': has_tr}) + chr(10))\n        if 'HUMAN_STEER_WITH_TOOL' in last_u and not has_tr:\n            content = [{'type': 'tool_use', 'id': 'toolu_h1', 'name': 'exec', 'input': {'cmd': 'echo started > human_tool_started.txt; sleep 0.35; echo human-tool-ok'}}]\n            stop = 'tool_use'\n        elif has_tr:\n            content = [{'type': 'text', 'text': 'HUMAN_FINAL_ANSWER'}]\n            stop = 'end_turn'\n        elif 'SLOW_INIT' in last_u or 'SLOW_BEFORE_STEER' in last_u or 'SLOW_FYI_TEST' in last_u or 'HUMAN_QUEUED_NEXT' in last_u:\n            time.sleep(0.35)\n            content = [{'type': 'text', 'text': 'SLOW_STEP_DONE'}]\n            stop = 'end_turn'\n        else:\n            content = [{'type': 'text', 'text': 'ACK:' + last_u[:60]}]\n            stop = 'end_turn'\n        out = []\n        def ev(name, data):\n            out.append('event: ' + name + chr(10) + 'data: ' + json.dumps(data) + chr(10) + chr(10))\n        ev('message_start', {'type': 'message_start', 'message': {'id': 'msg_p', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 10, 'output_tokens': 5}}})\n        for i, b in enumerate(content):\n            if b['type'] == 'text':\n                ev('content_block_start', {'type': 'content_block_start', 'index': i, 'content_block': {'type': 'text', 'text': ''}})\n                ev('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'text_delta', 'text': b['text']}})\n            else:\n                ev('content_block_start', {'type': 'content_block_start', 'index': i, 'content_block': {'type': 'tool_use', 'id': b['id'], 'name': b['name'], 'input': {}}})\n                ev('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps(b['input'])}})\n            ev('content_block_stop', {'type': 'content_block_stop', 'index': i})\n        ev('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': {'output_tokens': 5}})\n        ev('message_stop', {'type': 'message_stop'})\n        data = ''.join(out).encode()\n        self.send_response(200)\n        self.send_header('content-type', 'text/event-stream')\n        self.send_header('content-length', str(len(data)))\n        self.send_header('connection', 'close')\n        self.end_headers()\n        self.wfile.write(data)\nsrv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)\nprint(json.dumps({'url': 'http://127.0.0.1:%d' % srv.server_address[1]}), flush=True)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nsys.stdin.read()\n"
+}
+
+fn test_human_priority_over_subagent_traffic(t: &mut Tally) {
+    root := tmp_root("human_prio");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    script := f"{root}/prio_provider.py";
+    req_log := f"{root}/requests.jsonl";
+    write_text(&script, subagent_priority_provider_script());
+    mut args := []string();
+    args.push(req_log.bytes().to_text_lossy());
+    (child_proc, hello) := start_script(&script, &args);
+    mut prov := child_proc;
+
+    gate_file := f"{root}/acp_release.txt";
+    acp_py := f"{root}/mock_acp_prio.py";
+    acp_script := "import sys, json, os, time\ngate = sys.argv[1]\nsid = 'acp-prio-1'\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid = m.get('id')\n    meth = m.get('method', '')\n    def send(o):\n        sys.stdout.write(json.dumps(o) + chr(10))\n        sys.stdout.flush()\n    def upd(u):\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':u}})\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1}})\n    elif meth == 'session/new':\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'models':{'availableModels':[{'modelId':'gemini-4-neon-xhigh','name':'Gemini 4 Neon (XHigh)'}]}}})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        p = m.get('params') or {}\n        txt = ' '.join(b.get('text','') for b in (p.get('prompt') or []) if isinstance(b, dict))\n        if 'ACP_HUMAN_HOLD' in txt:\n            upd({'sessionUpdate':'tool_call','toolCallId':'tc-hold','title':'read_file','kind':'read','status':'in_progress'})\n            t0 = time.time()\n            while not os.path.exists(gate) and time.time() - t0 < 8.0:\n                time.sleep(0.02)\n            upd({'sessionUpdate':'tool_call_update','toolCallId':'tc-hold','status':'completed'})\n        upd({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'acp-ok'}})\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    write_text(&acp_py, acp_script);
+
+    mut cfg := daemon_cfg(&root, &prov_types::text_of(&hello, b"url"));
+    cfg.permission = .FullAccess;
+    cfg.acp_cmd = f"python3 {acp_py} {gate_file}";
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "hprio: client online");
+
+    psid := new_cmd();
+    pi := d.create_session(&psid, f"{root}/ws".bytes(), b"hprio parent", b"claude", b"mock-model").expect("create parent");
+    (ci, _) := d.spawn_agent(pi, b"worker1", b"CHILD_IDLE_ROLE", b"", b"").expect("spawn child");
+    mut dl := now() + 10000;
+    while (now() < dl) && any_busy(&d) { d.step(5); }
+
+    // 1. Queued human prompt must run BEFORE buffered subagent pending_steers (no finish_step starvation).
+    fs::write(req_log.bytes(), b"") ?? ();
+    d.submit_prompt(pi, b"SLOW_INIT", false);
+    check(t, d.session_busy(pi), "hprio: parent busy on SLOW_INIT");
+    for _ in 5 { d.step(10); }
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"SUB_WAKE_1\",\"wake\":true}");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"SUB_WAKE_2\",\"wake\":true,\"delivery\":\"queue\"}");
+    d.submit_prompt(pi, b"HUMAN_QUEUED_NEXT", false);
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"SUB_WAKE_3\",\"wake\":true}");
+    mut queued_second := false;
+    dl = now() + 15000;
+    while (now() < dl) && d.session_busy(pi) {
+        if !queued_second {
+            cur1 := fs::read(req_log.bytes()) ?? []u8();
+            if contains(&cur1, b"HUMAN_QUEUED_NEXT") {
+                d.submit_prompt(pi, b"HUMAN_QUEUED_SECOND", false);
+                queued_second = true;
+            }
+        }
+        d.step(5);
+    }
+    for _ in 10 { d.step(10); }
+    raw1 := fs::read(req_log.bytes()) ?? []u8();
+    mut lines1 := [][]u8();
+    for ln in raw1.split(b"\n") {
+        if ln.len() > 0 { lines1.push(ln.to_vec()); }
+    }
+    check(t, queued_second && (lines1.len() >= 4), f"hprio1: expected >=4 provider requests (got {lines1.len()}, q2={queued_second})");
+    if lines1.len() >= 4 {
+        check(t, contains(&lines1[1], b"HUMAN_QUEUED_NEXT") && !contains(&lines1[1], b"SUB_WAKE_1") && !contains(&lines1[1], b"SUB_WAKE_3"),
+            f"hprio1: queued human runs before subagent pending_steers ({lines1[1].to_text_lossy()})");
+        check(t, contains(&lines1[2], b"HUMAN_QUEUED_SECOND") && !contains(&lines1[2], b"SUB_WAKE_1"),
+            f"hprio1: second queued human jumps ahead of queued team turns ({lines1[2].to_text_lossy()})");
+        check(t, contains(&lines1[3], b"SUB_WAKE_1") && contains(&lines1[3], b"SUB_WAKE_2") && contains(&lines1[3], b"SUB_WAKE_3"),
+            f"hprio1: waking subagent messages delivered coalesced after both humans ({lines1[3].to_text_lossy()})");
+    }
+
+    // 2. Human steer isolates from pre-buffered subagent messages, and subagents arriving during
+    //    the human's tool call wait until the human receives a reply.
+    fs::write(req_log.bytes(), b"") ?? ();
+    d.submit_prompt(pi, b"SLOW_BEFORE_STEER", false);
+    for _ in 5 { d.step(10); }
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"PRE_STEER_SUB_A\",\"wake\":true}");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"PRE_STEER_SUB_B\",\"wake\":true}");
+    d.submit_prompt(pi, b"HUMAN_STEER_WITH_TOOL", true);
+    mut sent_mid := false;
+    marker := f"{root}/ws/human_tool_started.txt";
+    dl = now() + 15000;
+    while (now() < dl) && d.session_busy(pi) {
+        if !sent_mid && fs::exists(marker.bytes()) {
+            (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"MID_TOOL_SUB_C\",\"wake\":true}");
+            sent_mid = true;
+        }
+        d.step(5);
+    }
+    for _ in 10 { d.step(10); }
+    check(t, sent_mid, "hprio2: subagent message sent while human tool was running");
+    raw2 := fs::read(req_log.bytes()) ?? []u8();
+    mut lines2 := [][]u8();
+    for ln in raw2.split(b"\n") {
+        if ln.len() > 0 { lines2.push(ln.to_vec()); }
+    }
+    check(t, lines2.len() >= 4, f"hprio2: expected >=4 provider requests (got {lines2.len()})");
+    if lines2.len() >= 4 {
+        check(t, contains(&lines2[1], b"HUMAN_STEER_WITH_TOOL") && !contains(&lines2[1], b"PRE_STEER_SUB_A") && !contains(&lines2[1], b"PRE_STEER_SUB_B"),
+            f"hprio2: human steer is not buried behind buffered subagent reports ({lines2[1].to_text_lossy()})");
+        check(t, contains(&lines2[2], b"\"has_tr\": true") && !contains(&lines2[2], b"MID_TOOL_SUB_C") && !contains(&lines2[2], b"PRE_STEER_SUB_A"),
+            f"hprio2: subagent messages held back during tool loop until human gets reply ({lines2[2].to_text_lossy()})");
+        check(t, contains(&lines2[3], b"PRE_STEER_SUB_A") && contains(&lines2[3], b"PRE_STEER_SUB_B") && contains(&lines2[3], b"MID_TOOL_SUB_C"),
+            f"hprio2: buffered waking subagent messages delivered after human reply ({lines2[3].to_text_lossy()})");
+    }
+
+    // 3. Non-waking (wake=false) subagent FYIs do NOT force an extra LLM step after turn finishes.
+    fs::write(req_log.bytes(), b"") ?? ();
+    (_, _) := tool(&mut d, pi, "acknowledge_team_message", "{\"all\":true}");
+    d.submit_prompt(pi, b"SLOW_FYI_TEST", false);
+    for _ in 5 { d.step(10); }
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"QUIET_FYI_1\",\"wake\":false}");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"QUIET_FYI_2\",\"wake\":false}");
+    dl = now() + 10000;
+    while (now() < dl) && d.session_busy(pi) { d.step(5); }
+    for _ in 10 { d.step(10); }
+    raw3 := fs::read(req_log.bytes()) ?? []u8();
+    mut lines3 := [][]u8();
+    for ln in raw3.split(b"\n") {
+        if ln.len() > 0 { lines3.push(ln.to_vec()); }
+    }
+    check(t, lines3.len() == 1, f"hprio3: wake=false subagent FYIs do not trigger extra LLM step (reqs={lines3.len()})");
+    (uok3, uout3) := tool(&mut d, pi, "list_unread_team_messages", "{\"ack\":true}");
+    check(t, uok3 && contains(uout3.bytes(), b"QUIET_FYI_1") && contains(uout3.bytes(), b"QUIET_FYI_2"),
+        f"hprio3: wake=false FYIs remain durably unread in inbox ({uout3})");
+
+    // 4. ACP unanswered human turn: subagent messages do NOT falsely background a direct bridge exec
+    //    or leak into MCP tool returns before the human gets a reply; after send_user_message they deliver.
+    asid := []u8[96; 16];
+    ai := d.create_session(&asid, f"{root}/ws".bytes(), b"hprio acp", b"gemini", b"gemini-4-neon").expect("create acp parent");
+    akey := tui_app::format_uuid(&asid);
+    (aci, _) := d.spawn_agent(ai, b"acp_worker", b"CHILD_IDLE_ROLE", b"", b"").expect("spawn acp child");
+    dl = now() + 10000;
+    while (now() < dl) && any_busy(&d) { d.step(5); }
+    d.submit_prompt(ai, b"ACP_HUMAN_HOLD", false);
+    for _ in 25 { d.step(10); }
+    check(t, d.session_busy(ai), "hprio4: ACP human turn active");
+    (_, _) := tool(&mut d, aci, "send_message", "{\"target\":\"/root\",\"message\":\"ACP_SUB_REPORT_1\",\"wake\":true}");
+
+    // Start a direct bridge exec and send another subagent message while it runs.
+    rpc_b := rpc_open(&f"{root}/run/borgd.sock");
+    b_exec := f"{{\"id\":401,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{akey.to_text_lossy()}\",\"name\":\"exec\",\"arguments\":{{\"cmd\":\"sleep 0.3; echo acp-bridge-ok\",\"timeout_ms\":5000}}}}}}\n";
+    unsafe { ffi_sys::borg_tty_write_all(rpc_b.fd, b_exec.bytes()); }
+    for _ in 8 { d.step(10); }
+    (_, _) := tool(&mut d, aci, "send_message", "{\"target\":\"/root\",\"message\":\"ACP_SUB_REPORT_2\",\"wake\":true}");
+    mut b_reply := []u8();
+    mut bchunk := []u8[0; 8192];
+    dl = now() + 5000;
+    while now() < dl {
+        d.step(10);
+        es := net_tunnel::TcpStream { fd: rpc_b.fd.wrap_i32() };
+        erd := es.read(&mut bchunk);
+        if erd.st == .Ok {
+            b_reply.append(&bchunk[..erd.n]);
+            if contains(&b_reply, b"\n") { break; }
+        }
+    }
+    check(t, contains(&b_reply, b"acp-bridge-ok") && !contains(&b_reply, b"running_in_background") && !contains(&b_reply, b"ACP_SUB_REPORT_1"),
+        f"hprio4: subagent message neither backgrounds bridge exec nor injects before human reply ({b_reply.to_text_lossy()})");
+
+    // Human steer arrives while subagent reports are buffered: MCP return delivers ONLY the human steer first.
+    d.submit_prompt(ai, b"ACP_HUMAN_STEER", true);
+    mut rpc_m := rpc_open(&f"{root}/run/borgd.sock");
+    lf_res := rpc_call(&mut rpc_m, &mut c, &mut d, 402, "agent_mcp.call",
+        prov_types::parse_json(f"{{\"session_id\":\"{akey.to_text_lossy()}\",\"name\":\"list_files\",\"arguments\":{{}}}}".bytes()) ?? json::Value::Null);
+    lf_txt := json::to_text(&lf_res);
+    check(t, contains(lf_txt.bytes(), b"ACP_HUMAN_STEER") && contains(lf_txt.bytes(), b"NEW MESSAGE FROM USER") && !contains(lf_txt.bytes(), b"ACP_SUB_REPORT_1"),
+        f"hprio4: ACP MCP return delivers human steer alone before subagent reports ({lf_txt})");
+
+    // Once the model replies via send_user_message, buffered subagent reports deliver cleanly.
+    sm_res := rpc_call(&mut rpc_m, &mut c, &mut d, 403, "agent_mcp.call",
+        prov_types::parse_json(f"{{\"session_id\":\"{akey.to_text_lossy()}\",\"name\":\"send_user_message\",\"arguments\":{{\"message\":\"Answered your steer!\"}}}}".bytes()) ?? json::Value::Null);
+    sm_txt := json::to_text(&sm_res);
+    check(t, contains(sm_txt.bytes(), b"ACP_SUB_REPORT_1") && contains(sm_txt.bytes(), b"ACP_SUB_REPORT_2"),
+        f"hprio4: subagent reports arrive right after send_user_message replies to human ({sm_txt})");
+
+    unsafe {
+        ffi_sys::borg_fd_close(rpc_b.fd);
+        ffi_sys::borg_fd_close(rpc_m.fd);
+    }
+    write_text(&gate_file, "go");
+    dl = now() + 10000;
+    while (now() < dl) && d.session_busy(ai) { d.step(5); }
+
+    c.free();
+    d.shutdown();
+    prov.close(2000);
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -2881,6 +3072,7 @@ fn main() -> u64 {
     test_gemini_acp_compaction_start_and_end(&mut t, &mock);
     test_antigravity_compaction_shown(&mut t, &mock);
     test_live_skills_and_acp_refresh(&mut t, &mock);
+    test_human_priority_over_subagent_traffic(&mut t);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

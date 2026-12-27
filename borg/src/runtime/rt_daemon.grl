@@ -1465,19 +1465,21 @@ struct QueuedPrompt {
     blobs: []string,
     emit_blocks: bool,
     is_team: bool,
+    wake: bool,
     team_msg_id: string,
     user_direct: bool,
     delivery: string,
     created_ms: u64
 }
 
-fn make_queued_prompt(text: string, blobs: []string, emit_blocks: bool, is_team: bool, team_msg_id: string, user_direct: bool, delivery: &[u8]) -> QueuedPrompt {
+fn make_queued_prompt(text: string, blobs: []string, emit_blocks: bool, is_team: bool, wake: bool, team_msg_id: string, user_direct: bool, delivery: &[u8]) -> QueuedPrompt {
     QueuedPrompt {
         id: uuid_text(&new_uuid()),
         text,
         blobs,
         emit_blocks,
         is_team,
+        wake,
         team_msg_id,
         user_direct,
         delivery: delivery.to_text_lossy(),
@@ -1773,6 +1775,7 @@ struct BridgeExecPending {
     req_id: json::Value,
     session_raw: []u8,
     seen_input: string,
+    seen_human_gen: u64,
     shell: BgShell
 }
 
@@ -1844,6 +1847,9 @@ struct Turn {
     thinking_last_ms: u64,
     // Non-preemptive steers (subagent/team/peer messages) queued until the active step ends.
     pending_steers: []QueuedPrompt,
+    // True once a human prompt/steer enters this turn until the model sends a visible reply
+    // (`send_user_message`, `say`, or a finished text step) or explicitly waits on subagents/watchers.
+    awaiting_human_reply: bool,
     // Active foreground non-blocking shell (`Phase::Exec`) or python cell (`Phase::Python`).
     running_shell: []BgShell,
     running_cell: []BgCell,
@@ -1943,6 +1949,7 @@ fn idle_turn() -> Turn {
         thinking_ms: 0,
         thinking_last_ms: 0,
         pending_steers: []QueuedPrompt(),
+        awaiting_human_reply: false,
         running_shell: []BgShell(),
         running_cell: []BgCell(),
         running_search: []RunningSearch(),
@@ -2124,6 +2131,8 @@ struct Session {
     wait_seen_gen: u64,
     // The newest pending steer a wait already returned on, so it ends only one wait.
     wait_input_seen: string,
+    // Monotonic counter incremented only when a human prompt or steer arrives.
+    human_input_gen: u64,
     // Cumulative session token usage counters (persisted in session-prefs).
     usage_calls: u64,
     usage_input: u64,
@@ -4449,6 +4458,7 @@ impl Daemon {
             done_gen: 0,
             wait_seen_gen: 0,
             wait_input_seen: "".to_string(),
+            human_input_gen: 0,
             usage_calls: u_calls,
             usage_input: u_in,
             usage_cached: u_cached,
@@ -7832,24 +7842,24 @@ impl Daemon {
 
     // Records the user's message and starts, queues or steers the session's turn.
     pub fn submit_prompt(&mut self, si: u64, text: &[u8], steer: bool) {
-        self.submit_message_with_blobs(si, text, steer, steer, &[]string(), true, b"user_prompt", b"", b"");
+        self.submit_message_with_blobs(si, text, steer, steer, true, &[]string(), true, b"user_prompt", b"", b"");
     }
 
     pub fn submit_prompt_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, blobs: &[string], emit_blocks: bool) {
-        self.submit_message_with_blobs(si, text, steer, steer, blobs, emit_blocks, b"user_prompt", b"", b"");
+        self.submit_message_with_blobs(si, text, steer, steer, true, blobs, emit_blocks, b"user_prompt", b"", b"");
     }
 
     // An agent-sent message: `code` (`team_message` / `peer_message`) and its `[… from <sender>]`
     // header line attribute the transcript notice to the sender, not the user.
     fn submit_message(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, code: &[u8], shown: &[u8]) {
-        self.submit_message_with_blobs(si, text, steer, preempt, &[]string(), true, code, shown, b"");
+        self.submit_message_with_blobs(si, text, steer, preempt, true, &[]string(), true, code, shown, b"");
     }
 
     // Internal submission distinguishing preemptive human steers (`preempt = true`) from
     // non-preemptive agent/team/peer steers (`preempt = false`), which wait for the active step
     // to finish instead of cancelling an in-flight ACP prompt or HTTP stream.
     // `shown`, when non-empty, is the transcript notice text in place of `text`.
-    fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, blobs: &[string], emit_blocks: bool, code: &[u8], shown: &[u8], team_msg_id: &[u8]) {
+    fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, wake: bool, blobs: &[string], emit_blocks: bool, code: &[u8], shown: &[u8], team_msg_id: &[u8]) {
         prev_txt := trunc_text(text.trim(), PREVIEW_CHARS).to_text_lossy();
         self.sessions[si].preview = prev_txt.bytes().to_text_lossy();
         if code == b"user_prompt" {
@@ -7893,6 +7903,9 @@ impl Daemon {
         turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
         is_team := (team_msg_id.len() > 0) || (code == b"peer_message") || (code == b"team_message");
         is_user_direct := (code == b"user_prompt") && !is_team;
+        if !is_team {
+            self.sessions[si].human_input_gen += 1;
+        }
         // Defer transcript emission for human messages that cannot be admitted to the provider yet
         // (queued behind an active turn, or steering ACP / compaction) so they live cleanly in
         // Pending Input until admitted, can be recalled with Up, and never duplicate images.
@@ -7914,13 +7927,13 @@ impl Daemon {
                 if preempt {
                     self.steer_turn_with_blobs(si, text, &ready_blobs, pass_emit);
                 } else {
-                    self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.to_text_lossy(), ready_blobs, pass_emit, is_team, team_msg_id.to_text_lossy(), is_user_direct, b"steer"));
+                    self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.to_text_lossy(), ready_blobs, pass_emit, is_team, wake || !is_team, team_msg_id.to_text_lossy(), is_user_direct, b"steer"));
                     if !is_team {
                         self.broadcast_pending_update(si);
                     }
                 }
             } else {
-                self.sessions[si].queue.push(make_queued_prompt(text.to_text_lossy(), ready_blobs, pass_emit, is_team, team_msg_id.to_text_lossy(), is_user_direct, b"queue"));
+                self.sessions[si].queue.push(make_queued_prompt(text.to_text_lossy(), ready_blobs, pass_emit, is_team, wake || !is_team, team_msg_id.to_text_lossy(), is_user_direct, b"queue"));
                 if !is_team {
                     self.broadcast_pending_update(si);
                 }
@@ -8057,6 +8070,7 @@ impl Daemon {
             self.collect_blob_parts(si, turn, &all_blobs, false, ctx_parts, acp_parts);
         }
         if had_human {
+            self.sessions[si].turn.awaiting_human_reply = true;
             self.reset_visible_update_clock(si);
             self.broadcast_pending_update(si);
         }
@@ -8134,16 +8148,19 @@ impl Daemon {
         }
     }
 
-    // Pops the next queued turn; consecutive queued team/peer wake messages coalesce into a
-    // single prompt so a burst of subagent or peer updates never triggers N back-to-back turns.
+    // Pops the next queued turn. Human prompts always take precedence over queued team/peer
+    // messages so subagent bursts never jump ahead of a waiting user; once no human prompt is
+    // queued, consecutive team/peer wake messages coalesce into a single prompt.
     fn pop_next_queued_turn(&mut self, si: u64) -> QueuedPrompt? {
         if self.sessions[si].queue.len() == 0 {
             return None;
         }
-        mut first := self.sessions[si].queue.remove(0);
-        if !first.is_team {
-            return Some(first);
+        for qi in self.sessions[si].queue.len() {
+            if !self.sessions[si].queue[qi].is_team {
+                return Some(self.sessions[si].queue.remove(qi));
+            }
         }
+        mut first := self.sessions[si].queue.remove(0);
         while (self.sessions[si].queue.len() > 0) && self.sessions[si].queue[0].is_team {
             next := self.sessions[si].queue.remove(0);
             if first.text.len() > 0 {
@@ -8635,6 +8652,7 @@ impl Daemon {
         self.sessions[si].turn.active = true;
         self.sessions[si].turn.id = id;
         self.sessions[si].turn.user_direct = user_direct;
+        self.sessions[si].turn.awaiting_human_reply = user_direct;
         if user_direct && (self.sessions[si].restart_resume_count > 0) {
             self.sessions[si].restart_resume_count = 0;
             self.save_session_prefs(si);
@@ -11038,6 +11056,7 @@ impl Daemon {
                 qp := steered.remove(steered.len() - 1);
                 self.sessions[si].queue.insert(0, qp);
             }
+            self.defer_waking_team_steers_to_queue(si);
             self.sessions[si].turn.active = false;
             self.sessions[si].turn.phase = Phase::Idle;
             self.save_session_prefs(si);
@@ -11632,7 +11651,11 @@ impl Daemon {
                 self.sessions[si].turn.text.bytes().to_text_lossy()
             };
             self.push_live_reply(si, final_reply.bytes(), !with_calls);
+            has_visible_final := !with_calls && (final_reply.bytes().trim().len() > 0);
             self.sessions[si].last_text = final_reply;
+            if has_visible_final {
+                self.sessions[si].turn.awaiting_human_reply = false;
+            }
         }
         if with_calls {
             for c in &self.sessions[si].turn.calls {
@@ -11823,16 +11846,37 @@ impl Daemon {
             self.sessions[si].turn.result_images.clear();
             return;
         }
-        deliver_steer := (self.sessions[si].turn.pending_steers.len() > 0) && (!cancelled || self.sessions[si].turn.acp_cancelling || self.has_pending_human_steers(si));
+        has_human_steer := self.has_pending_human_steers(si);
+        mut deliver_steer := false;
+        mut human_only_steer := false;
+        if has_human_steer {
+            deliver_steer = true;
+            human_only_steer = true;
+        } else if !cancelled && (self.sessions[si].turn.pending_steers.len() > 0) {
+            if self.has_queued_human(si) {
+                self.defer_waking_team_steers_to_queue(si);
+            } else if self.has_waking_pending_steers(si) {
+                deliver_steer = true;
+            } else {
+                // Non-waking (wake=false) team notifications stay durably unread in the bus
+                // and noticed in the transcript; they must not force an extra turn after end_turn.
+                self.sessions[si].turn.pending_steers.clear();
+            }
+        }
         if deliver_steer {
             was_acp_cancel := self.sessions[si].turn.acp_cancelling;
             self.sessions[si].turn.acp_cancelling = false;
             self.sessions[si].turn.acp_cancel_deadline_ms = 0;
             self.sessions[si].turn.acp_steer_after_tool = false;
-            mut drained := []QueuedPrompt();
-            while self.sessions[si].turn.pending_steers.len() > 0 {
-                drained.push(self.sessions[si].turn.pending_steers.remove(0));
-            }
+            mut drained := if human_only_steer {
+                self.drain_pending_human_steers_list(si)
+            } else {
+                mut all_d := []QueuedPrompt();
+                while self.sessions[si].turn.pending_steers.len() > 0 {
+                    all_d.push(self.sessions[si].turn.pending_steers.remove(0));
+                }
+                all_d
+            };
             turn := self.sessions[si].turn.id;
             mut parts := []rt_context::ContextPart();
             mut acp_images := []prov_types::ContentPart();
@@ -12874,6 +12918,41 @@ impl Daemon {
         false
     }
 
+    fn has_queued_human(&self, si: u64) -> bool {
+        for q in &self.sessions[si].queue {
+            if !q.is_team {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_waking_pending_steers(&self, si: u64) -> bool {
+        for q in &self.sessions[si].turn.pending_steers {
+            if !q.is_team || q.wake {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Moves waking team/peer entries from `pending_steers` to `queue` (behind any human prompts)
+    // and drops non-waking (`wake=false`) entries so they never launch a fresh turn on their own.
+    fn defer_waking_team_steers_to_queue(&mut self, si: u64) {
+        mut i: u64 = 0;
+        while i < self.sessions[si].turn.pending_steers.len() {
+            if self.sessions[si].turn.pending_steers[i].is_team {
+                mut qp := self.sessions[si].turn.pending_steers.remove(i);
+                if qp.wake {
+                    qp.delivery = "queue".to_string();
+                    self.sessions[si].queue.push(qp);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn has_pending_image_steers(&self, si: u64) -> bool {
         for q in &self.sessions[si].turn.pending_steers {
             if q.blobs.len() > 0 {
@@ -13291,7 +13370,7 @@ impl Daemon {
     }
 
     fn steer_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &[string], emit_blocks: bool) {
-        self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.to_text_lossy(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
+        self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.to_text_lossy(), copy_strings(blobs), emit_blocks, false, true, "".to_string(), true, b"steer"));
         self.apply_pending_steers(si);
     }
 
@@ -13331,7 +13410,7 @@ impl Daemon {
     // that finished at once leaves the steer to the end of the step.
     fn steer_after_call(&mut self, si: u64) {
         if !self.sessions[si].turn.steer_after_call { return; }
-        if self.sessions[si].turn.pending_steers.len() == 0 {
+        if !self.has_pending_human_steers(si) {
             self.sessions[si].turn.steer_after_call = false;
             return;
         }
@@ -13343,6 +13422,7 @@ impl Daemon {
     }
 
     fn apply_pending_steers(&mut self, si: u64) {
+        if !self.has_pending_human_steers(si) { return; }
         turn := self.sessions[si].turn.id;
         ph := self.sessions[si].turn.phase;
         if (ph == Phase::Acp) || ((ph == Phase::Approval) && self.has_acp_approval(si)) {
@@ -13381,10 +13461,9 @@ impl Daemon {
             self.broadcast_pending_update(si);
             return;
         }
-        mut batch := []QueuedPrompt();
-        while self.sessions[si].turn.pending_steers.len() > 0 {
-            batch.push(self.sessions[si].turn.pending_steers.remove(0));
-        }
+        // Preemptive human steers admit ONLY human prompts so buffered subagent reports
+        // cannot bury the user's message or hijack the reply; team entries stay queued.
+        mut batch := self.drain_pending_human_steers_list(si);
         mut parts := []rt_context::ContextPart();
         if ph == Phase::Stream {
             cut := self.take_cut_thinking(si);
@@ -13511,11 +13590,15 @@ impl Daemon {
             turn := self.sessions[si].turn.id;
             mut steered := false;
             mut acp_images := []prov_types::ContentPart();
-            if self.sessions[si].turn.pending_steers.len() > 0 {
-                mut drained := []QueuedPrompt();
+            mut drained := []QueuedPrompt();
+            if self.has_pending_human_steers(si) {
+                drained = self.drain_pending_human_steers_list(si);
+            } else if (self.sessions[si].turn.pending_steers.len() > 0) && !self.sessions[si].turn.awaiting_human_reply && !self.has_queued_human(si) {
                 while self.sessions[si].turn.pending_steers.len() > 0 {
                     drained.push(self.sessions[si].turn.pending_steers.remove(0));
                 }
+            }
+            if drained.len() > 0 {
                 mut parts := []rt_context::ContextPart();
                 _ := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
                 self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
@@ -13605,6 +13688,7 @@ impl Daemon {
         if text.trim().len() == 0 {
             return;
         }
+        self.sessions[si].turn.awaiting_human_reply = false;
         self.reset_visible_update_clock(si);
         turn := self.sessions[si].turn.id;
         mut eff_id := explicit_id;
@@ -14553,6 +14637,7 @@ impl Daemon {
             return "".to_string();
         }
         if name == b"await_watchers" {
+            self.sessions[si].turn.awaiting_human_reply = false;
             wait.watch_ids = jget_strs(args, b"watch_ids");
             if wait.watch_ids.len() == 0 {
                 wait.watch_ids = self.running_job_ids(si);
@@ -14587,6 +14672,7 @@ impl Daemon {
             return "".to_string();
         }
         if name == b"wait_agent" {
+            self.sessions[si].turn.awaiting_human_reply = false;
             raw := self.sessions[si].raw.clone();
             mut has_unseen := false;
             mut active_keys := []string();
@@ -18241,13 +18327,36 @@ impl Daemon {
         out.bytes().trim().to_text_lossy()
     }
 
-    // A pending steer (team message or the user) that no wait has returned on yet.
+    // A pending steer (the user, or a team message when no human reply/queue takes priority)
+    // that no wait has returned on yet.
     fn has_new_input(&self, si: u64) -> bool {
+        if self.has_pending_human_steers(si) {
+            mut hi := self.sessions[si].turn.pending_steers.len();
+            while hi > 0 {
+                hi -= 1;
+                if !self.sessions[si].turn.pending_steers[hi].is_team {
+                    return self.sessions[si].turn.pending_steers[hi].id != self.sessions[si].wait_input_seen;
+                }
+            }
+        }
+        if self.has_queued_human(si) || self.sessions[si].turn.awaiting_human_reply {
+            return false;
+        }
         n := self.sessions[si].turn.pending_steers.len();
         (n > 0) && (self.sessions[si].turn.pending_steers[n - 1].id != self.sessions[si].wait_input_seen)
     }
 
     fn mark_input_seen(&mut self, si: u64) {
+        if self.has_pending_human_steers(si) {
+            mut hi := self.sessions[si].turn.pending_steers.len();
+            while hi > 0 {
+                hi -= 1;
+                if !self.sessions[si].turn.pending_steers[hi].is_team {
+                    self.sessions[si].wait_input_seen = self.sessions[si].turn.pending_steers[hi].id.bytes().to_text_lossy();
+                    return;
+                }
+            }
+        }
         n := self.sessions[si].turn.pending_steers.len();
         if n > 0 {
             self.sessions[si].wait_input_seen = self.sessions[si].turn.pending_steers[n - 1].id.bytes().to_text_lossy();
@@ -18255,6 +18364,7 @@ impl Daemon {
     }
 
     fn start_wait_agent_tool(&mut self, si: u64, c: &prov_types::ToolCall) {
+        self.sessions[si].turn.awaiting_human_reply = false;
         turn := self.sessions[si].turn.id;
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj([]json::Member());
         mut timeout_ms := jget_u64(&args, b"timeout_ms", 1800000);
@@ -18407,7 +18517,7 @@ impl Daemon {
             }
             // Active recipients receive waking/steering messages at the next step boundary (legacy-agent push semantics).
             push_steer := steer || was_waiting || (target_active && wake);
-            self.submit_message_with_blobs(to, text.bytes(), push_steer, false, &[]string(), true, code, b"", id_str.bytes());
+            self.submit_message_with_blobs(to, text.bytes(), push_steer, false, wake, &[]string(), true, code, b"", id_str.bytes());
         }
         id_str
     }
@@ -21007,7 +21117,15 @@ impl Daemon {
     // with zero `session/cancel` disruption — committing deferred human transcript blocks + images
     // once and returning native MCP image payloads alongside the text.
     fn drain_acp_pending_steers_for_mcp(&mut self, si: u64) -> (string, []json::Value) {
-        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::Acp) || (self.sessions[si].turn.pending_steers.len() == 0) || self.has_pending_image_steers(si) || self.sessions[si].turn.acp_cancelling {
+        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::Acp) || (self.sessions[si].turn.pending_steers.len() == 0) || self.sessions[si].turn.acp_cancelling {
+            return ("".to_string(), []json::Value());
+        }
+        only_human := self.has_pending_human_steers(si);
+        if only_human {
+            if self.has_pending_image_steers(si) {
+                return ("".to_string(), []json::Value());
+            }
+        } else if self.sessions[si].turn.awaiting_human_reply || self.has_queued_human(si) {
             return ("".to_string(), []json::Value());
         }
         turn := self.sessions[si].turn.id;
@@ -21015,8 +21133,13 @@ impl Daemon {
         mut ctx_text := "".to_string();
         mut all_blobs := []string();
         mut had_human := false;
-        while self.sessions[si].turn.pending_steers.len() > 0 {
-            mut qp := self.sessions[si].turn.pending_steers.remove(0);
+        mut pi: u64 = 0;
+        while pi < self.sessions[si].turn.pending_steers.len() {
+            if only_human && self.sessions[si].turn.pending_steers[pi].is_team {
+                pi += 1;
+                continue;
+            }
+            mut qp := self.sessions[si].turn.pending_steers.remove(pi);
             if !qp.is_team {
                 had_human = true;
                 if qp.emit_blocks {
@@ -21083,6 +21206,7 @@ impl Daemon {
             }
         }
         if had_human {
+            self.sessions[si].turn.awaiting_human_reply = true;
             self.reset_visible_update_clock(si);
             self.broadcast_pending_update(si);
         }
@@ -21487,9 +21611,11 @@ impl Daemon {
                     self.sessions[si].turn.acp_cancelling = false;
                     self.sessions[si].turn.acp_cancel_deadline_ms = 0;
                     self.sessions[si].turn.acp_steer_after_tool = false;
-                    mut drained := []QueuedPrompt();
-                    while self.sessions[si].turn.pending_steers.len() > 0 {
-                        drained.push(self.sessions[si].turn.pending_steers.remove(0));
+                    mut drained := self.drain_pending_human_steers_list(si);
+                    if (drained.len() == 0) && !self.has_queued_human(si) && self.has_waking_pending_steers(si) {
+                        while self.sessions[si].turn.pending_steers.len() > 0 {
+                            drained.push(self.sessions[si].turn.pending_steers.remove(0));
+                        }
                     }
                     if drained.len() > 0 {
                         turn := self.sessions[si].turn.id;
@@ -22736,7 +22862,8 @@ impl Daemon {
         if pn0 > 0 {
             seen0 = self.sessions[si].turn.pending_steers[pn0 - 1].id.bytes().to_text_lossy();
         }
-        self.bridge_execs.push(BridgeExecPending { peer_id: i, req_id: id, session_raw: raw, seen_input: seen0, shell });
+        seen_h0 := self.sessions[si].human_input_gen;
+        self.bridge_execs.push(BridgeExecPending { peer_id: i, req_id: id, session_raw: raw, seen_input: seen0, seen_human_gen: seen_h0, shell });
     }
 
     // Polls direct bridge execs: finished shells reply with their output; a shell still running
@@ -22788,23 +22915,34 @@ impl Daemon {
                 self.reply_mcp_cell(si, p.peer_id, prov_types::json_clone(&p.req_id), &doc, ok, &[]json::Value());
                 continue;
             }
-            mut steer_n := self.sessions[si].turn.pending_steers.len();
-            mut fresh_steer := false;
-            if steer_n > 0 {
-                fresh_steer = self.sessions[si].turn.pending_steers[steer_n - 1].id != self.bridge_execs[k].seen_input;
+            human_arrived := self.sessions[si].human_input_gen != self.bridge_execs[k].seen_human_gen;
+            mut team_wake_arrived := false;
+            if !human_arrived && !self.sessions[si].turn.awaiting_human_reply && !self.has_queued_human(si) {
+                mut steer_n := self.sessions[si].turn.pending_steers.len();
+                if steer_n > 0 {
+                    last_s := &self.sessions[si].turn.pending_steers[steer_n - 1];
+                    if last_s.wake && (last_s.id != self.bridge_execs[k].seen_input) {
+                        team_wake_arrived = true;
+                    }
+                }
+                // Admission may already have drained a waking steer into a wait; the seen-id delta
+                // still proves new waking input arrived during this exec.
+                if (self.sessions[si].wait_input_seen.len() > 0) && (self.sessions[si].wait_input_seen != self.bridge_execs[k].seen_input) {
+                    team_wake_arrived = true;
+                }
             }
-            // Admission may already have drained the steer into the next step (marking it seen
-            // for waits); the seen-id delta still proves new input arrived during this exec.
-            if (self.sessions[si].wait_input_seen.len() > 0) && (self.sessions[si].wait_input_seen != self.bridge_execs[k].seen_input) {
-                fresh_steer = true;
-            }
-            if fresh_steer || (self.sessions[si].queue.len() > 0) {
+            if human_arrived || team_wake_arrived {
                 mut p := self.bridge_execs.remove(k);
                 num := self.sessions[si].next_shell_id;
                 self.sessions[si].next_shell_id += 1;
                 p.shell.id = f"sh-{num}";
                 p.shell.backgrounded = true;
                 p.shell.deadline_ms = mono_ms() + tool_builtins::MAX_EXEC_TIMEOUT_MS;
+                bg_note := if human_arrived {
+                    f"Command moved to background so you can answer the user's new message while it keeps running. Wait for it with borg.await_watchers(watch_ids=['{p.shell.id}']), check borg.list_watchers(), or stop it with borg.stop_watcher."
+                } else {
+                    f"Command moved to background so you can handle new subagent/team input while it keeps running. Wait for it with borg.await_watchers(watch_ids=['{p.shell.id}']), check borg.list_watchers(), or stop it with borg.stop_watcher."
+                };
                 doc := jobj([]json::Member[
                     jm("status", jstr(b"running_in_background")),
                     jm("shell_id", jstr(p.shell.id.bytes())),
@@ -22812,7 +22950,7 @@ impl Daemon {
                     jm("cmd", jstr(p.shell.cmd.bytes())),
                     jm("stdout_so_far", jstr(&trunc_text(&p.shell.stdout, 4000))),
                     jm("stderr_so_far", jstr(&trunc_text(&p.shell.stderr, 2000))),
-                    jm("note", jstr(f"Command moved to background so you can answer the user's new message while it keeps running. Wait for it with borg.await_watchers(watch_ids=['{p.shell.id}']), check borg.list_watchers(), or stop it with borg.stop_watcher.".bytes()))
+                    jm("note", jstr(bg_note.bytes()))
                 ]);
                 peer_id := p.peer_id;
                 req_id := prov_types::json_clone(&p.req_id);
@@ -23520,7 +23658,7 @@ impl Daemon {
         if m.wake || spawned || (target_active && (steer || was_waiting)) {
             text := f"[peer message from participant:{m.from_participant} on host {m.peer_host_hex}]\n{m.text}";
             push_steer := steer || was_waiting || (target_active && m.wake);
-            self.submit_message_with_blobs(si, text.bytes(), push_steer, false, &[]string(), true, b"peer_message", b"", bus_id.bytes());
+            self.submit_message_with_blobs(si, text.bytes(), push_steer, false, m.wake || spawned, &[]string(), true, b"peer_message", b"", bus_id.bytes());
         }
         spawned
     }
