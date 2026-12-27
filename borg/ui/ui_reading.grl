@@ -179,6 +179,9 @@ pub struct Reader {
     fixed: Point,
     head: Point,
     pub dragging: bool = false,
+    sel_multi: bool = false,
+    sel_click_x: i64 = 0,
+    sel_click_y: i64 = 0,
     pub touching: bool = false,
     pub sb_dragging: bool = false,
     pub sb_track: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -2611,7 +2614,7 @@ impl Reader {
         None
     }
 
-    fn bottom(&self) -> i64 { TOP_Y + self.height.max(0) }
+    pub fn bottom(&self) -> i64 { TOP_Y + self.height.max(0) }
 
     // Locate the block in O(log n), then only shape neighboring messages with exact variable-height pixel layout.
     fn rebuild_focused_tool(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, width: i64, height: i64) {
@@ -3096,7 +3099,14 @@ impl Reader {
 
     pub fn clear_selection(&mut self) {
         self.dragging = false;
+        self.sel_multi = false;
         self.fixed = self.head;
+    }
+
+    pub fn top(&self) -> i64 { TOP_Y }
+
+    pub fn has_selection(&self) -> bool {
+        self.fixed.block != self.head.block || self.fixed.byte != self.head.byte
     }
 
     pub fn selectable(&self, x: i64, y: i64, width: i64) -> bool {
@@ -3110,6 +3120,11 @@ impl Reader {
     pub fn select(&mut self, x: i64, y: i64, width: i64, start: bool) -> bool {
         left := self.origin_x + (width - self.width) / 2;
         if self.shown() == 0 || (start && !self.selectable(x, y, width)) { return false; }
+        if !start && self.sel_multi {
+            if (x - self.sel_click_x).abs() < 6 && (y - self.sel_click_y).abs() < 6 { return false; }
+            self.sel_multi = false;
+        }
+        if start { self.sel_multi = false; }
         i := self.row_at_y(y) ?? (if y < TOP_Y { 0 } else { self.shown() - 1 });
         row := &self.rows[i];
         if row.heading || row.picture || row.spacer || row.text.len() != row.line.end { return false; }
@@ -3181,7 +3196,10 @@ impl Reader {
         s_hi := disp_to_src(row, d_hi);
         self.fixed = Point { block: row.block, byte: row.start - 1 + s_lo };
         self.head = Point { block: row.block, byte: row.start - 1 + s_hi };
-        self.dragging = false;
+        self.dragging = true;
+        self.sel_multi = true;
+        self.sel_click_x = x;
+        self.sel_click_y = y;
         true
     }
 

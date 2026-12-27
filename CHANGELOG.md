@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.30.8)
 
+- Added mobile & cross-platform text selection with automatic clipboard copy in `borg-ui` (paired with `grail-ui` `ece08a7`):
+  - On Android and iOS (`grail_phone.c`), long-pressing (380 ms) enters selection mode highlighting the word under your finger and lets you drag across words/lines/blocks to extend the selection (with edge auto-scroll), and double-/triple-tap selects a word or line.
+  - Releasing a transcript, read-only file viewer, or terminal selection now automatically copies the selected text to the OS clipboard on Linux, macOS, Windows, Android, and iOS (with a brief `Copied` toast) without overwriting clipboards during editable composer selection.
+- Upgraded `borg` toolchain pin (`borg/.grail-toolchain`) to latest verified Grail `f09ae7350`.
 - Upgraded `borg-ui` typography with Clearstem / macOS CoreText-grade text rendering across all platforms (paired with `grail-ui` `8e858e4`):
   - Enabled auto-tapering optical stem darkening (`ui_type::stem_darkening` via `hb_font_set_synthetic_bold` in-place + `hb_font_set_ppem`), adding crisp CoreText stem weight at 1x desktop sizes (`~0.25 px` horizontal, `~0.16 px` vertical at 14 px Regular) while preserving glyph advances bit-for-bit, skipping color emoji, and tapering smoothly to zero on Retina/3x displays and heavy/large text.
   - Added dual-polarity `SkMaskGamma` (`gamma = 1.8`, `contrast = 0.25`) coverage compensation (`clearstem_glyph_cov`) in `ui_quad.frag` for both linear HDR Layer 0 (transcript) and UNORM sRGB Layers 1–3 (sidebar, composer, modals), unifying glyph weight across all layers and eliminating dark-mode OLED bloom and light-mode washout.

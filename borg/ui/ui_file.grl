@@ -558,13 +558,11 @@ impl FileViewer {
             if ui_geometry::contains(self.find_box_r, x, y) { return ACT_NONE; }
         }
         if ui_geometry::contains(self.viewport_r, x, y) {
-            if self.editing {
-                self.find_open = false;
-                off := self.byte_offset_at_xy(w, x, y);
-                self.buf.move_to(off, shift);
-                self.goal_col_byte = -1;
-                self.dragging_sel = true;
-            }
+            self.find_open = false;
+            off := self.byte_offset_at_xy(w, x, y);
+            self.buf.move_to(off, shift);
+            self.goal_col_byte = -1;
+            self.dragging_sel = true;
         }
         ACT_NONE
     }
@@ -580,6 +578,12 @@ impl FileViewer {
     pub fn pointer_up(&mut self) -> bool {
         if !self.dragging_sel { return false; }
         self.dragging_sel = false;
+        if !self.editing {
+            sel := self.buf.selected();
+            if sel.len() > 0 && ui_window::clone(sel) {
+                self.set_status("Copied");
+            }
+        }
         true
     }
 
@@ -1014,7 +1018,7 @@ impl FileViewer {
             w.clip_rect(rect(self.text_x - 2, vp.y + 1, text_clip_w + 4, vp.h - 2));
 
             // Selection highlight on this line (edit mode)
-            if self.editing && sel_hi > sel_lo && sel_hi > ls && sel_lo <= le {
+            if sel_hi > sel_lo && sel_hi > ls && sel_lo <= le {
                 s_start := if sel_lo > ls { sel_lo - ls } else { 0 };
                 s_end := if sel_hi < le { sel_hi - ls } else { le - ls };
                 x0 := if s_start == 0 { 0.i64() } else { w.code_width(&expand_tabs(line_b[0..s_start])) ?? 0 };

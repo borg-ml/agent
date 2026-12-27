@@ -2331,9 +2331,30 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
             }
             if reader.dragging && (e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1)) {
-                if e.kind == 0x400 && (e.code & 1) == 0 { reader.dragging = false; continue; }
-                if w.coordinates(&mut e) && reader.select(e.x.i64(), e.y.i64(), chat, false) { app.dirty = true; }
-                if e.kind == 0x402 { reader.dragging = false; }
+                if e.kind == 0x400 && (e.code & 1) == 0 {
+                    reader.dragging = false;
+                    if reader.clone(&app.transcript) { app.toast("Copied"); app.dirty = true; }
+                    continue;
+                }
+                if w.coordinates(&mut e) {
+                    mx := e.x.i64();
+                    my := e.y.i64();
+                    if e.kind == 0x400 {
+                        if my < reader.top() + 24 {
+                            _ := reader.wheel_at(mx, my, 1.2, true, &app.transcript);
+                        } else if my > reader.bottom() - 24 {
+                            _ := reader.wheel_at(mx, my, -1.2, true, &app.transcript);
+                        }
+                    }
+                    if reader.select(mx, my, chat, false) { app.dirty = true; }
+                }
+                if e.kind == 0x402 {
+                    reader.dragging = false;
+                    if reader.clone(&app.transcript) {
+                        app.toast("Copied");
+                        app.dirty = true;
+                    }
+                }
                 continue;
             }
             if e.kind == 0x403 && e.finger != 0 && !team_pop.contains(w.pointer_pos().0.i64(), w.pointer_pos().1.i64()) {

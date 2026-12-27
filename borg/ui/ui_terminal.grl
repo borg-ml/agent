@@ -148,7 +148,12 @@ impl Terminal {
                 return true;
             }
             s.screen.point(e.x.i64(), e.y.i64(), start);
-            if e.kind == 0x402 { s.screen.dragging = false; }
+            if e.kind == 0x402 {
+                if s.screen.dragging {
+                    s.screen.dragging = false;
+                    s.screen.clone();
+                }
+            }
             return true;
         }
         false
