@@ -179,7 +179,8 @@ pub struct Row {
     pub pending_approvals: u16 = 0,
     pub unread: u32 = 0,
     pub needs_attention: bool = false,
-    pub attention_reason: string = "".to_string()
+    pub attention_reason: string = "".to_string(),
+    pub archived: bool = false
 }
 
 pub struct Approval {
@@ -252,6 +253,9 @@ pub struct Browser {
     pub host: string,
     pub opened_link: []u8 = [],
     pub rows: []Row,
+    pub archived_rows: []Row = [],
+    pub freeze_row_order: bool = false,
+    pub order_dirty: bool = false,
     pub team: []ui_team::Agent = [],
     pub root_session: borg_types::Uuid = borg_types::Uuid::nil(),
     pub director_session: borg_types::Uuid = borg_types::Uuid::nil(),
@@ -494,8 +498,39 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         attention_reason: s.attention_reason().to_string() })
 }
 
-// Seed the menus in cache order, then update rows in place. Background discoveries
-// follow surviving rows so progress in another thread cannot move a click target.
+fn row_newer(a: &Row, b: &Row) -> bool {
+    if a.updated_ms != b.updated_ms { return a.updated_ms > b.updated_ms; }
+    if a.turn_at_ms != b.turn_at_ms { return a.turn_at_ms > b.turn_at_ms; }
+    for i in 16 {
+        if a.id.bytes[i] != b.id.bytes[i] { return a.id.bytes[i] < b.id.bytes[i]; }
+    }
+    false
+}
+
+pub fn sort_rows_by_recency(rows: &mut []Row) {
+    mut i: u64 = 1;
+    while i < rows.len() {
+        mut j := i;
+        while j > 0 && row_newer(&rows[j], &rows[j - 1]) {
+            item := rows.remove(j);
+            rows.insert(j - 1, item);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+fn rows_in_recency_order(rows: &[Row]) -> bool {
+    mut i: u64 = 1;
+    while i < rows.len() {
+        if row_newer(&rows[i], &rows[i - 1]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Keep current visual order while pointer hovers the sidebar or Resume is open so
+// background activity never shifts a row underneath the cursor right before a click.
 pub fn keep_session_order(previous: &[Row], rows: &mut []Row) {
     mut at: u64 = 0;
     for old in previous {
@@ -3088,13 +3123,17 @@ impl Browser {
         }
         selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
         prev_rows := mem::replace(&mut self.rows, []Row());
+        prev_arch := mem::replace(&mut self.archived_rows, []Row());
         self.cursor = 0;
         for row in &cached {
-            if row.archived != 0 || row.summary_len == 0 || self.is_gone(&borg_types::Uuid { bytes: row.session_id }) { continue; }
+            if row.summary_len == 0 || self.is_gone(&borg_types::Uuid { bytes: row.session_id }) { continue; }
+            is_arch := row.archived != 0;
             data := unsafe { row.summary.to_vec<u8>(row.summary_len) };
             id := borg_types::Uuid { bytes: row.session_id };
             if Some(mut item) := summary(&data, id) {
-                for old in &prev_rows {
+                item.archived = is_arch;
+                prev_src := if is_arch { &prev_arch } else { &prev_rows };
+                for old in prev_src {
                     if old.id.eq(&id) {
                         if item.prompt.len() == 0 && old.prompt.len() > 0 { item.prompt = old.prompt.to_string(); }
                         if old.response.len() > 0 { item.response = old.response.to_string(); }
@@ -3102,7 +3141,7 @@ impl Browser {
                     }
                 }
                 // Sessions opened and never used say nothing in the list.
-                if self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) && !(self.creating && id.bytes == self.command) { continue; }
+                if !is_arch && self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) && !(self.creating && id.bytes == self.command) { continue; }
                 if item.unread > 0 && self.is_locally_read(id, item.updated_ms) {
                     item.unread = 0;
                 }
@@ -3110,14 +3149,87 @@ impl Browser {
                     if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }
                     if item.cwd.len() > 0 { self.cwd = item.cwd.to_string(); }
                 }
-                self.rows.push(item);
+                if is_arch {
+                    self.archived_rows.push(item);
+                } else {
+                    self.rows.push(item);
+                }
             }
         }
-        keep_session_order(&prev_rows, &mut self.rows);
+        if self.freeze_row_order {
+            keep_session_order(&prev_rows, &mut self.rows);
+            keep_session_order(&prev_arch, &mut self.archived_rows);
+            self.order_dirty = !rows_in_recency_order(&self.rows) || !rows_in_recency_order(&self.archived_rows);
+        } else {
+            sort_rows_by_recency(&mut self.rows);
+            sort_rows_by_recency(&mut self.archived_rows);
+            self.order_dirty = false;
+        }
         _ := self.select_row(selected);
         if !self.list_loaded && self.list_due == 0 && self.list_retry_at == 0 && self.online {
             self.refresh_sessions_list();
         }
+        self.dirty = true;
+        true
+    }
+
+    pub fn set_row_order_frozen(&mut self, frozen: bool) {
+        if self.freeze_row_order == frozen { return; }
+        self.freeze_row_order = frozen;
+        if !frozen && self.order_dirty {
+            selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
+            sort_rows_by_recency(&mut self.rows);
+            sort_rows_by_recency(&mut self.archived_rows);
+            self.order_dirty = false;
+            _ := self.select_row(selected);
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_archived(&mut self, id: borg_types::Uuid, archived: bool) -> bool {
+        if !self.online || self.link.conn.failed || id.is_nil() { return false; }
+        now := net_tunnel::now_ms();
+        mut cmd := []u8[0; 16];
+        rc := unsafe {
+            ffi_client::borg_client_configure_session(
+                self.client,
+                id.as_slice().cptr(),
+                CPtr::null(),
+                CPtr::null(),
+                CPtr::null(),
+                CPtr::null(),
+                if archived { 1 } else { 0 },
+                now,
+                cmd.cptr_mut()
+            )
+        };
+        if rc != 0 { return false; }
+        self.flush_tx(now);
+        selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
+        if archived {
+            for i in self.rows.len() {
+                if self.rows[i].id.eq(&id) {
+                    mut item := self.rows.remove(i);
+                    item.archived = true;
+                    self.archived_rows.insert(0, item);
+                    if !self.freeze_row_order { sort_rows_by_recency(&mut self.archived_rows); }
+                    break;
+                }
+            }
+            self.toast("Archived session");
+        } else {
+            for i in self.archived_rows.len() {
+                if self.archived_rows[i].id.eq(&id) {
+                    mut item := self.archived_rows.remove(i);
+                    item.archived = false;
+                    self.rows.insert(0, item);
+                    if !self.freeze_row_order { sort_rows_by_recency(&mut self.rows); }
+                    break;
+                }
+            }
+            self.toast("Restored session");
+        }
+        _ := self.select_row(selected);
         self.dirty = true;
         true
     }

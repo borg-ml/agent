@@ -1124,6 +1124,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         } else if app.dirty && !batching {
             w.begin(if search.open { "Borg search" } else if !reading { "Borg sessions" }
                 else if consent.serial != 0 { "Borg approval review" } else if app.reviewing() { "Borg code review" } else { "Borg conversation" });
+            if !reading || search.open {
+                app.set_row_order_frozen(true);
+            }
             if reading && !search.open {
                 width := w.width;
                 height := w.height;
@@ -1147,6 +1150,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 sb_w := ui_sidebar::effective_width(app.cfg.ui_sidebar, width, ui_window::phone());
+                (sb_px, sb_py) := w.pointer_pos();
+                app.set_row_order_frozen(sb_w > 0 && sb_px > 0.0 && sb_py > 0.0 && sb_px.i64() < sb_w);
                 chat := width - sb_w;
                 reader.origin_x = sb_w;
                 drafts[draft].origin_x = sb_w;
@@ -1584,9 +1589,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     } else if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, x, y) {
                         shape = .Hand; hkey = 8004;
                     } else if sb_w > 0 && x < sb_w {
+                        app.set_row_order_frozen(true);
                         sk := sidebar.hover_key(x, y);
                         if sk != 0 { shape = .Hand; hkey = 40000 + sk; }
                     } else if chat > 0 && x >= sb_w {
+                        app.set_row_order_frozen(false);
                         ck := drafts[draft].hover_key(app, x, y);
                         if ck != 0 {
                             shape = .Hand;
@@ -2496,8 +2503,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         if app.online || ui_window::phone() { opening = res.id; }
                     } else if res.action == ui_sidebar::ACT_NEW_DEFAULT {
                         if app.online && !app.creating { app.create(); }
-                    } else if res.action == ui_sidebar::ACT_NEW_IN_CWD {
-                        if app.online && !app.creating { app.create_in(&res.cwd); }
+                    } else if res.action == ui_sidebar::ACT_ARCHIVE {
+                        if app.online && app.set_archived(res.id, true) {
+                            was_cur := res.id.eq(&app.active) || (!app.root_session.is_nil() && res.id.eq(&app.root_session));
+                            if was_cur && app.rows.len() > 0 {
+                                opening = app.rows[0].id;
+                            }
+                        }
+                    } else if res.action == ui_sidebar::ACT_UNARCHIVE {
+                        if app.online { _ := app.set_archived(res.id, false); }
                     } else if res.action == ui_sidebar::ACT_SEARCH {
                         search.begin(app);
                         w.typing(true);

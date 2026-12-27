@@ -1014,71 +1014,91 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(ui_sidebar::effective_width(true, 720, false) == 0, "narrow window hides sidebar below threshold");
     assert_true(ui_sidebar::effective_width(true, 760, false) == ui_sidebar::SIDEBAR_WIDTH, "wide desktop shows 256px sidebar");
 
-    // 2. Project grouping, ordering by recency, unread/attention rollup, and collapse/expand
-    mut r0 := ui_sessions::Row {
+    // 2. Flat recency-first list with subtle folder tags, hover-paused ordering, and collapsible Archived section
+    r0 := ui_sessions::Row {
         id: borg_types::Uuid { bytes: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
         title: "Fix   sidebar\nlayout".to_string(),
         cwd: "/home/shulgin/agent".to_string(),
         model: "gemini-4-neon".to_string(),
+        updated_ms: 2000,
         state: borg_proto::TURN_STATE_RUNNING,
         unread: 0,
         needs_attention: false,
         ..
     };
-    mut r1 := ui_sessions::Row {
+    r1 := ui_sessions::Row {
         id: borg_types::Uuid { bytes: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] },
         title: "Grail IR pass".to_string(),
         cwd: "/home/shulgin/grail".to_string(),
         model: "gemini-4-neon".to_string(),
+        updated_ms: 5000,
         state: borg_proto::TURN_STATE_COMPLETED,
         unread: 2,
         needs_attention: true,
         attention_reason: "Approve benchmark plan".to_string(),
         ..
     };
-    mut r2 := ui_sessions::Row {
+    r2 := ui_sessions::Row {
         id: borg_types::Uuid { bytes: [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3] },
         title: "Release 0.30.3".to_string(),
-        cwd: "/home/shulgin/agent".to_string(),
+        cwd: "/home/shulgin/abundance".to_string(),
         model: "gemini-4-neon".to_string(),
+        updated_ms: 3500,
         state: borg_proto::TURN_STATE_COMPLETED,
         unread: 1,
         needs_attention: false,
         ..
     };
-    rows := []ui_sessions::Row[r0, r1, r2];
+    r_arch := ui_sessions::Row {
+        id: borg_types::Uuid { bytes: [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4] },
+        title: "Old finished work".to_string(),
+        cwd: "/home/shulgin/mothership".to_string(),
+        model: "gemini-4-neon".to_string(),
+        updated_ms: 1000,
+        archived: true,
+        ..
+    };
+    mut rows := []ui_sessions::Row[r0, r1, r2];
+    ui_sessions::sort_rows_by_recency(&mut rows);
+    assert_true(rows[0].id.bytes[0] == 2 && rows[1].id.bytes[0] == 3 && rows[2].id.bytes[0] == 1,
+        "sort_rows_by_recency orders newest action first across directories");
 
+    archived := []ui_sessions::Row[r_arch];
     mut sb := ui_sidebar::new();
-    entries := ui_sidebar::build_entries(&rows, &sb.collapsed_cwds);
-    assert_true(entries.len() == 5, "2 groups + 3 threads = 5 sidebar entries");
-    assert_true(entries[0].kind == ui_sidebar::ENTRY_GROUP && entries[0].cwd == "/home/shulgin/agent" && entries[0].row_idx == 2, "first group is ~/agent with 2 threads");
-    assert_true(entries[0].running_count == 1 && entries[0].has_unread && !entries[0].has_attention, "~/agent group aggregates running + unread");
-    assert_true(entries[1].kind == ui_sidebar::ENTRY_THREAD && entries[1].row_idx == 0 && entries[1].label == "Fix sidebar layout", "thread title whitespace normalized");
-    assert_true(entries[2].kind == ui_sidebar::ENTRY_THREAD && entries[2].row_idx == 2 && entries[2].has_unread, "second thread in ~/agent grouped under first group");
-    assert_true(entries[3].kind == ui_sidebar::ENTRY_GROUP && entries[3].cwd == "/home/shulgin/grail" && entries[3].has_attention && entries[3].has_unread, "~/grail group aggregates needs_attention + unread");
-    assert_true(entries[4].kind == ui_sidebar::ENTRY_THREAD && entries[4].row_idx == 1 && entries[4].has_attention, "~/grail thread preserves needs_attention");
+    entries := ui_sidebar::build_entries(&rows, &archived, sb.show_archived);
+    assert_true(entries.len() == 4, "3 active threads + 1 collapsed Archived header = 4 entries");
+    assert_true(entries[0].kind == ui_sidebar::ENTRY_THREAD && entries[0].folder == "grail" && entries[0].has_attention, "most recent active thread is first with folder tag");
+    assert_true(entries[1].kind == ui_sidebar::ENTRY_THREAD && entries[1].folder == "abundance" && entries[1].has_unread, "second active thread carries folder tag");
+    assert_true(entries[2].kind == ui_sidebar::ENTRY_THREAD && entries[2].folder == "agent" && entries[2].label == "Fix sidebar layout", "third active thread normalizes title whitespace");
+    assert_true(entries[3].kind == ui_sidebar::ENTRY_ARCHIVED_HEADER && entries[3].collapsed && entries[3].row_idx == 1, "Archived section starts collapsed with count");
 
-    // Collapse ~/grail and verify group stays with its attention badge while hiding child row
-    sb.toggle_group("/home/shulgin/grail");
-    collapsed := ui_sidebar::build_entries(&rows, &sb.collapsed_cwds);
-    assert_true(collapsed.len() == 4, "collapsing ~/grail hides its 1 thread");
-    assert_true(collapsed[3].kind == ui_sidebar::ENTRY_GROUP && collapsed[3].collapsed && collapsed[3].has_attention, "collapsed group preserves attention rollup");
+    // Expanding Archived reveals archived rows underneath
+    sb.show_archived = true;
+    expanded := ui_sidebar::build_entries(&rows, &archived, sb.show_archived);
+    assert_true(expanded.len() == 5, "expanding Archived reveals its 1 row");
+    assert_true(expanded[4].kind == ui_sidebar::ENTRY_ARCHIVED_THREAD && expanded[4].folder == "mothership" && expanded[4].label == "Old finished work", "archived row renders with folder tag");
 
-    // Re-expand ~/grail
-    sb.toggle_group("/home/shulgin/grail");
-    reopened := ui_sidebar::build_entries(&rows, &sb.collapsed_cwds);
-    assert_true(reopened.len() == 5, "toggling ~/grail again expands its threads");
+    // Hover-freeze preserves current order while hovering, then settles to recency when hover ends
+    mut b := make_stub_browser();
+    b.rows.push(ui_sessions::Row { id: borg_types::Uuid { bytes: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }, title: "Old".to_string(), cwd: "/home/shulgin/a".to_string(), model: "".to_string(), updated_ms: 1000, .. });
+    b.rows.push(ui_sessions::Row { id: borg_types::Uuid { bytes: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] }, title: "Newer".to_string(), cwd: "/home/shulgin/b".to_string(), model: "".to_string(), updated_ms: 9000, .. });
+    b.set_row_order_frozen(true);
+    b.order_dirty = true;
+    assert_true(b.rows[0].id.bytes[0] == 1, "order stays frozen while pointer hovers sidebar");
+    b.set_row_order_frozen(false);
+    assert_true(b.rows[0].id.bytes[0] == 2 && !b.order_dirty, "unfreezing immediately settles rows into most-recent-first order");
+    b.close();
 
-    // A newer catalog omits an archived thread, promotes another folder and adds a new ID.
+    // keep_session_order preserves surviving row identities while frozen
     mut next := []ui_sessions::Row();
     for i in [3u64, 2u64, 0u64] {
         mut id := rows[0].id;
-        id.bytes[0] = 4;
+        id.bytes[0] = 9;
         if i < rows.len() { id = rows[i].id; }
         next.push(ui_sessions::Row { id, title: "Updated".to_string(), cwd: "~/project".to_string(), model: "".to_string(), unread: 2, .. });
     }
     ui_sessions::keep_session_order(&rows, &mut next);
-    assert_true(next[0].id.eq(&rows[0].id) && next[1].id.eq(&rows[2].id) && next[2].id.bytes[0] == 4 && next[0].unread == 2, "preserve surviving row identities while updating badges and appending new sessions");
+    assert_true(next[0].id.eq(&rows[0].id) && next[1].id.eq(&rows[2].id) && next[2].id.bytes[0] == 9 && next[0].unread == 2, "keep_session_order preserves surviving identities while frozen");
 
     // Global prefs parsing of ui_sidebar
     mut cfg := ui_sessions::SettingsState { .. };
