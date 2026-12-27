@@ -6,7 +6,7 @@ from pathlib import Path
 
 # PE emission interns by symbol, not (library, symbol). These six also occur in
 # Grail's native Winsock runtime, whose calls must keep going to ws2_32.dll.
-conflict = re.compile(r'lib "c" as "(accept|bind|connect|getsockname|listen|setsockopt)"')
+conflict = re.compile(r'lib "c" as "(accept|bind|connect|getsockname|listen|setsockopt|shutdown)"')
 hb = re.compile(r'lib "harfbuzz"')
 hb_raster = re.compile(r'lib "harfbuzz-raster"')
 

@@ -44,6 +44,7 @@ jobs:
             unzip -q -o /tmp/bun.zip -d /tmp/bun
             mkdir -p "$HOME/.bun/bin"
             install -m 755 /tmp/bun/bun-linux-x64/bun "$HOME/.bun/bin/bun"
+            ln -sf bun "$HOME/.bun/bin/bunx"
             echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.bun/bin:$PATH"
           fi

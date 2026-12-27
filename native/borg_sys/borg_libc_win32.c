@@ -213,6 +213,11 @@ __declspec(dllexport) int borg_connect(int fd, const struct sockaddr *a, int len
 }
 POSIX(listen);
 __declspec(dllexport) int borg_listen(int fd, int backlog) { return wsa_result(listen(SOCK(fd), backlog)); }
+POSIX(shutdown);
+__declspec(dllexport) int borg_shutdown(int fd, int how) {
+    int sd = how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH;
+    return wsa_result(shutdown(SOCK(fd), sd));
+}
 
 __declspec(dllexport) int accept4(int fd, struct sockaddr *a, int *len, int flags) {
     int client = take_socket(accept(SOCK(fd), a, len), flags);
