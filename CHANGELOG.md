@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.8)
+## Unreleased (since 0.30.9)
+
+## 0.30.9 (2026-12-27)
 
 - Fixed mobile and desktop `borg-ui` app crash/exit when clicking a thread in the Sessions list (`ui_sessions.grl`, `borg_ui.grl`):
   - `Browser::resume` and `focus_subagent` no longer return fatal errors when `borg_client_sync_state` returns `NOT_FOUND` for a newly-loaded/cached thread, when `borg_client_unsubscribe` returns `NOT_FOUND` after a reconnect/offline detach, when the target thread is already subscribed (`state != DETACHED`), or when `self.client == 0` while offline.
