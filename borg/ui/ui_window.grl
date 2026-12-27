@@ -1179,6 +1179,19 @@ impl Window {
         }
     }
 
+    // Crisp anti-aliased SDF Lucide/SF-Symbol Archive (13) and Unarchive/Restore (14) icons.
+    pub fn archive_icon(&self, cx: f64, cy: f64, radius: f64, rgb: u32, alpha: f64, restore: bool) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        ox := self.origin_x.f32();
+        kind: i32 = if restore { 14 } else { 13 };
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, kind, (cx.f32() + ox) * s, cy.f32() * s, radius.f32() * s, 1.22 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
     pub fn glow(&self, rect: ui_geometry::Rect, state: ui_glass::GlowState, focus_x: f64) {
         if state.intensity <= 0.005 || state.height_frac <= 0.001 { return; }
         s := self.scale.f32();
