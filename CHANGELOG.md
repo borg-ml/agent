@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.10)
+## Unreleased (since 0.30.11)
+
+## 0.30.11 (2026-12-27)
 
 - Prioritized human messages over subagent/team traffic in `borgd`: queued human prompts now run ahead of buffered subagent messages instead of being starved across turns, human steers are admitted without buffered subagent reports mixed ahead of them, subagent updates wait until an unanswered human prompt receives a visible reply, non-waking (`wake: false`) team notifications no longer force extra turns at step end, and subagent messages no longer background a running bridge command during an unanswered human turn.
 - Clarified when remote access is only verified locally. Pairing, `borg remote status`, and the phone connection sheet now identify direct-only routes, explain the off-Wi-Fi check, and distinguish a failed attempt from an active connection.
