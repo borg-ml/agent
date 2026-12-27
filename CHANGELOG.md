@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.9)
+## Unreleased (since 0.30.10)
+
+## 0.30.10 (2026-12-27)
 
 - Overhauled remote and mobile connection, sync, and pairing reliability across `borg-ui` (Android/iOS/desktop), `borg` TUI, `borgd`, `borg-relay`, `libborg_client`, and `grail-ui` (`fdf8466`):
   - **Eliminated stuck `Syncing…` state when opening threads**: added centralized `Browser::reconcile_active_session()` in `ui_sessions.grl` so opening or refocusing a session already `LIVE` (e.g. after background `Welcome` auto-resubscription) reconciles `live`, `know_turn` (via per-session turn-state caching and 1-RTT snapshot fencing), and bounded transcript hydration immediately; fixed Sessions-list status pills never reporting `Syncing` when no thread is open; added `SNAPSHOT_SYNC` (12 s no-progress / 60 s hard cap) and `older_wait` (12 s) watchdogs in `borg_client` with escalation from failed incremental syncs to full fresh-page snapshots.
