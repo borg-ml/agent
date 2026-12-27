@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.8)
+## Unreleased (since 0.30.9)
+
+## 0.30.9 (2026-12-27)
 
 - Added mobile & cross-platform text selection with automatic clipboard copy in `borg-ui` (paired with `grail-ui` `ece08a7`):
   - On Android and iOS (`grail_phone.c`), long-pressing (380 ms) enters selection mode highlighting the word under your finger and lets you drag across words/lines/blocks to extend the selection (with edge auto-scroll), and double-/triple-tap selects a word or line.
