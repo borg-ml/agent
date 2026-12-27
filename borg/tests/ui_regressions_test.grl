@@ -986,6 +986,16 @@ fn test_subscription_compact_limits_all_providers() {
     mv := ui_accounts::format_compact_quotas("mistral-vibe", "mistral-large-4", &[], &[]);
     assert_true(mv.text == "" && !mv.has_short && !mv.has_week, "provider with no quota windows omits readout cleanly");
 
+    mut usage := ui_accounts::new();
+    missing := json::parse("{\"lanes\":[{\"lane\":\"openai\",\"accounts\":[{\"active\":true,\"kind\":\"subscription\",\"name\":\"selected\"},{\"active\":false,\"kind\":\"subscription\",\"name\":\"saved\",\"usage\":{\"windows\":[{\"label\":\"Weekly\",\"used_percent\":4}]}}]}]}") ?? panic("quota document");
+    usage.apply(&missing);
+    assert_true(usage.compact_limits("openai", "gpt-6.3-astra").text == "", "never substitute the saved login’s allowance for missing active data");
+    stale := json::parse("{\"lanes\":[{\"lane\":\"openai\",\"accounts\":[{\"active\":true,\"kind\":\"subscription\",\"name\":\"selected\",\"usage\":{\"windows\":[{\"label\":\"Weekly\",\"used_percent\":42}]},\"stale_error\":\"Unavailable\"},{\"active\":false,\"kind\":\"subscription\",\"name\":\"saved\"}]}]}") ?? panic("quota document");
+    usage.apply(&stale);
+    assert_true(usage.compact_limits("openai", "gpt-6.3-astra").text == "stale · wk 58%", "last-known active quota is visibly stale after provider failure");
+    fresh := json::parse("{\"lanes\":[{\"lane\":\"openai\",\"accounts\":[{\"active\":true,\"kind\":\"subscription\",\"name\":\"selected\",\"usage\":{\"windows\":[{\"label\":\"Weekly\",\"used_percent\":67}]}},{\"active\":false,\"kind\":\"subscription\",\"name\":\"saved\"}]}]}") ?? panic("quota document");
+    usage.apply(&fresh);
+    assert_true(usage.compact_limits("openai", "gpt-6.3-astra").text == "wk 33%", "a fresh reply replaces stale allowance and warning");
     println("  ok test_subscription_compact_limits_all_providers");
 }
 

@@ -382,6 +382,8 @@ pub struct Browser {
     account_buf: []u8,
     account_total: u64,
     account_waiting: bool,
+    refresh_queued: bool = false,
+    refreshing_usage: bool = false,
     account_due: u64,
     account_last_ms: u64 = 0,
     account_deadline: u64,
@@ -1433,16 +1435,8 @@ impl Browser {
         provider := self.provider.to_string();
         self.accounts.open(&provider);
         self.dirty = true;
-        if self.online && !self.account_waiting {
-            self.refresh_accounts(false);
-            self.flush_tx(net_tunnel::now_ms());
-        }
-        if self.account_waiting { return; }
-        if !self.online || self.link.conn.failed {
-            self.accounts.fail("borgd is not connected");
-            return;
-        }
         self.refresh_accounts(false);
+        if self.account_waiting { self.flush_tx(net_tunnel::now_ms()); }
     }
 
     pub fn accounts_key(&mut self, code: u32, mods: u32, repeat: u8) {
@@ -1494,19 +1488,24 @@ impl Browser {
             self.dirty = true;
             return;
         }
-        if self.account_waiting {
-            if manual {
-                self.accounts.reading = true;
-                self.accounts.notice = "An accounts request is already running.".to_string();
-                self.dirty = true;
-            }
-            return;
-        }
+        if manual && !self.refreshing_usage { self.refresh_queued = true; }
+        if self.account_waiting { return; }
+        // Force only the initial request. Completion polls must not start another batch.
+        force := self.refresh_queued;
+        self.refresh_queued = false;
         self.accounts.reading = true;
         self.accounts.error = "".to_string();
         self.accounts.notice = "".to_string();
         self.account_due = 0;
-        self.account_call("usage.fetch", "{\"compare\":true}");
+        payload := if force { "{\"compare\":true,\"force\":true}" } else { "{\"compare\":true}" };
+        if self.account_call("usage.fetch", payload) {
+            if force { self.refreshing_usage = true; }
+        } else { self.refreshing_usage = false; }
+    }
+
+    pub fn refresh_status_and_usage(&mut self) {
+        self.refresh_status_now();
+        self.refresh_accounts(true);
     }
 
     // A login change must not wait for quota reads. Retire only an in-flight read handle; its
@@ -1808,6 +1807,7 @@ impl Browser {
 
     fn abort_account_call(&mut self, why: &str) {
         if !self.account_waiting { return; }
+        self.refreshing_usage = false;
         self.account_waiting = false;
         self.account_method = "".to_string();
         self.account_buf = []u8();
@@ -1820,6 +1820,8 @@ impl Browser {
 
     fn finish_account(&mut self, wire: &[u8]) {
         method := mem::replace(&mut self.account_method, "".to_string());
+        manual := self.refreshing_usage;
+        self.refreshing_usage = false;
         self.account_waiting = false;
         self.account_buf = []u8();
         self.account_total = 0;
@@ -1891,6 +1893,7 @@ impl Browser {
         }
         self.account_last_ms = net_tunnel::now_ms();
         if self.accounts.usage_pending {
+            self.refreshing_usage = manual;
             self.account_due = net_tunnel::now_ms() + (if self.accounts.open { 250 } else { 400 });
         } else {
             self.account_due = 0;
@@ -3549,7 +3552,7 @@ impl Browser {
                 if self.account_due == 0 && (self.accounts.lanes.len() == 0 || (self.account_last_ms > 0 && now_acct >= self.account_last_ms + 90_000)) {
                     self.account_due = if self.accounts.lanes.len() == 0 { now_acct + 150 } else { now_acct };
                 }
-                if self.account_due != 0 && now_acct >= self.account_due {
+                if self.refresh_queued || (self.account_due != 0 && now_acct >= self.account_due) {
                     self.refresh_accounts(false);
                 }
             }

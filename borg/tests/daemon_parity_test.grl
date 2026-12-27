@@ -972,6 +972,12 @@ fn rpc_read(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64) -> json::Value {
 
 fn test_control(t: &mut Tally, mock: &str) {
     root := tmp_root("control");
+    orig_path := get_env(b"PATH");
+    bin := f"{root}/bin";
+    write_text(&f"{bin}/agy", "#!/bin/sh\nif [ \"$1\" = login ]; then echo 'Signed in as test@example.com'; exit 0; fi\n[ \"$1\" = usage ] || exit 1\nprintf x >> \"$0.calls\"\necho '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\"}}'\n");
+    process::run(&[b"chmod".to_vec(), b"+x".to_vec(), f"{bin}/agy".bytes().to_vec()]).ignore();
+    write_text(&f"{root}/data/gemini/extra/account", "extra@example.com");
+    set_env("PATH", f"{bin}:{orig_path}".bytes());
     write_text(&f"{root}/data/model_catalog_cache.json", "{\"entries\":[{\"id\":\"gpt-6.3-astra\",\"provider\":\"openai\",\"context_window\":272000,\"max_context_window\":872000}]}");
     write_text(&f"{root}/home/.codex/auth.json", "{\"tokens\":{\"access_token\":\"test\",\"account_id\":\"mock\"}}");
     write_claude_login(&root, prov_auth::now_ms() + 86400000);
@@ -1145,13 +1151,9 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(json::to_text(&sub(&other, b"report")).bytes(), b"\"used_percent\":13"), "usage: reads the requested inactive subscription");
     control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\",\"account\":\"spare\",\"program\":\"cedar_ember\",\"grant_id\":\"spare\"}", &none);
     check(t, read_text(&f"{root}/home/.borg/credentials.json") == before, "usage and reset leave the selected login and billing alone");
-    muse_bin := f"{root}/bin";
-    write_text(&f"{muse_bin}/muse", "#!/bin/sh\nprintf '%s\\n' '{\"allowance\":{\"tier\":\"Test Tier\",\"window\":{\"usedPercent\":42,\"resetsAtMs\":2000000000000},\"weekly\":{\"usedPercent\":7,\"resetsAtMs\":2100000000000}},\"hint\":null,\"reason\":null,\"schemaVersion\":1}'\n");
-    process::run(&[b"chmod".to_vec(), b"+x".to_vec(), f"{muse_bin}/muse".bytes().to_vec()]).ignore();
-    orig_path := get_env(b"PATH");
-    set_env("PATH", f"{muse_bin}:{orig_path}".bytes());
+    write_text(&f"{bin}/muse", "#!/bin/sh\nprintf '%s\\n' '{\"allowance\":{\"tier\":\"Test Tier\",\"window\":{\"usedPercent\":42,\"resetsAtMs\":2000000000000},\"weekly\":{\"usedPercent\":7,\"resetsAtMs\":2100000000000}},\"hint\":null,\"reason\":null,\"schemaVersion\":1}'\n");
+    process::run(&[b"chmod".to_vec(), b"+x".to_vec(), f"{bin}/muse".bytes().to_vec()]).ignore();
     muse_rep := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"muse\",\"report\":true}", &none);
-    set_env("PATH", orig_path.bytes());
     muse_report := json::to_text(&sub(&muse_rep, b"report"));
     check(t, !rt_daemon::jget_bool(&sub(&muse_rep, b"report"), b"unsupported") && contains(muse_report.bytes(), b"\"plan\":\"Test Tier\"") && contains(muse_report.bytes(), b"\"label\":\"Window\",\"used_percent\":42") && contains(muse_report.bytes(), b"\"label\":\"Weekly\",\"used_percent\":7") && contains(muse_report.bytes(), b"\"resets_at_ms\":2000000000000"), f"usage: Muse limits come from muse usage --json ({muse_report})");
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"red\",\"api_key\":\"sk-go-red\"}", &none);
@@ -1216,18 +1218,36 @@ fn test_control(t: &mut Tally, mock: &str) {
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"mistral-vibe\",\"kind\":\"subscription\",\"account\":\"c1\",\"api_key\":\"sk-vibe-c1\"}", &none);
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"mistral-vibe\",\"kind\":\"subscription\",\"account\":\"c2\",\"api_key\":\"sk-vibe-c2\"}", &none);
     vibe_compare_stored := read_text(&f"{root}/home/.borg/credentials.json");
-    _ := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"compare\":true}", &none);
-    mut vibe_compared := false;
-    for _ in 400 {
-        snap := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
-        if !rt_daemon::jget_bool(&snap, b"usage_pending") {
-            vlane := json::to_text(&lane_of(&sub(&snap, b"lanes"), b"mistral-vibe"));
-            vibe_compared = contains(vlane.bytes(), b"\"plan\":\"Compare One\"") && contains(vlane.bytes(), b"\"plan\":\"Compare Two\"");
-            break;
+    compare := "{\"compare\":true}";
+    force := "{\"compare\":true,\"force\":true}";
+    for pass in 2 {
+        start := seen(mock).len();
+        mut snap := control_ok(&mut ctl, &mut d, t, "usage.fetch", if pass == 0 { compare } else { force }, &none);
+        check(t, rt_daemon::jget_bool(&snap, b"usage_pending"), "usage: cold and forced comparisons start background reads");
+        for _ in 400 {
+            if !rt_daemon::jget_bool(&snap, b"usage_pending") { break; }
+            snap = control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
+            time::sleep_ms(20);
         }
-        time::sleep_ms(20);
+        vlane := json::to_text(&lane_of(&sub(&snap, b"lanes"), b"mistral-vibe"));
+        check(t, !rt_daemon::jget_bool(&snap, b"usage_pending") && contains(vlane.bytes(), b"\"plan\":\"Compare One\"") && contains(vlane.bytes(), b"\"plan\":\"Compare Two\""), "usage: comparison settles with both Vibe plans");
+        if pass == 1 { check(t, contains(vlane.bytes(), b"stale_error"), "usage: failed forced read marks the last good plan stale"); }
+        warm := control_ok(&mut ctl, &mut d, t, "usage.fetch", compare, &none);
+        check(t, !rt_daemon::jget_bool(&warm, b"usage_pending"), "usage: ordinary compare stays warm after completion");
+        calls := seen(mock);
+        expected := if pass == 0 { b"test sk-vibe-c1 sk-vibe-c2" } else { b"sk-ant-oat-spare test sk-go-env sk-go-red sk-go-blue sk-vibe-work sk-vibe-play sk-vibe-c1 sk-vibe-c2" };
+        keys := expected.split_whitespace();
+        mut once := calls.len() == start + keys.len();
+        for key in keys {
+            mut count := 0;
+            for i in start..calls.len() {
+                if text_at(&calls[i], b"auth") == f"Bearer {key.to_text_lossy()}" { count += 1; }
+            }
+            if count != 1 { once = false; }
+        }
+        check(t, once && (read_text(&f"{bin}/agy.calls").len() == (pass + 1) * 2), f"usage: cold reads only missing logins, force reads each subscription once across batches (pass {pass}, HTTP {calls.len() - start})");
     }
-    check(t, vibe_compared && (read_text(&f"{root}/home/.borg/credentials.json") == vibe_compare_stored), "usage: concurrent comparison reads every Mistral Vibe login plan without switching");
+    check(t, read_text(&f"{root}/home/.borg/credentials.json") == vibe_compare_stored, "usage: comparing never switches logins or billing");
 
     de := control_ok(&mut ctl, &mut d, t, "dictation.ensure", "", &none);
     check(t, de.get("ready").is_some() && de.get("accel").is_some() && de.get("gpu").is_some() && de.get("hotkey").is_some() && !rt_daemon::jget_bool(&de, b"enabled"), "dictation.ensure: the shared contract");
@@ -1324,8 +1344,17 @@ fn test_control(t: &mut Tally, mock: &str) {
     mut r2 := rpc_open(&f"{root}/run/borgd.sock");
     g2 := sub(&rpc(&mut r2, &mut d2, 2, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&raw)}\"}}"), b"result");
     check(t, (text_at(&g2, b"effort") == "max") && (rt_daemon::jget_u64(&g2, b"access", 9) == 2) && (sub(&g2, b"pinned_models").len() == 2), "settings: session and agent.toml settings survive a restart");
+    mut fresh := sub(&rpc(&mut r2, &mut d2, 3, "usage.fetch", force), b"result");
+    until := now() + 5000;
+    while rt_daemon::jget_bool(&fresh, b"usage_pending") && (now() < until) {
+        d2.step(20);
+        fresh = d2.accounts_json();
+    }
+    google := lane_of(&sub(&fresh, b"lanes"), b"google");
+    check(t, !rt_daemon::jget_bool(&fresh, b"usage_pending") && (rt_daemon::jget_u64(&google, b"usage_fetched_ms", 0) > 0) && (read_text(&f"{bin}/agy.calls").len() == 6), "usage: a local force discovers both Gemini logins on a cold daemon");
     rpc_close(&r2);
     d2.shutdown();
+    set_env("PATH", orig_path.bytes());
     rm_rf(root.bytes());
 }
 
@@ -2701,6 +2730,8 @@ class H(http.server.BaseHTTPRequestHandler):
             pct = {'Bearer sk-go-blue': 13, 'Bearer sk-go-red': 77}.get(auth, 0)
             return self.reply(200, {'usage': {'rolling': {'percent': pct, 'resetsAt': '2030-01-01T00:00:00Z', 'status': 'ok'}, 'weekly': {'percent': pct, 'resetsAt': '2030-01-02T00:00:00Z', 'status': 'ok'}}})
         if self.path == '/api/vibe/whoami':
+            if self.headers.get('authorization') == 'Bearer sk-vibe-c2' and sum(1 for c in seen if c['auth'] == 'Bearer sk-vibe-c2') > 1:
+                return self.reply(503, {'error': 'plan unavailable'})
             plan = {'Bearer sk-vibe-work': 'Work Vibe Plan', 'Bearer sk-vibe-play': 'Play Vibe Plan', 'Bearer sk-vibe-c1': 'Compare One', 'Bearer sk-vibe-c2': 'Compare Two'}.get(self.headers.get('authorization', ''), '')
             return self.reply(200, {'plan_name': plan})
         return self.reply(404, {'error': 'no route'})

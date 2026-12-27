@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.10)
 
+- Refresh in Accounts, Refresh status, and `borg accounts refresh` now bypass the provider usage cooldown once, across all comparison batches. Background polls stay cached. Stale data is labeled, and the composer and sidebar only show limits from the active login.
 - Redesigned the desktop sessions sidebar with an inset glass panel, a visible Find control and shortcut, larger touch targets, workspace counts, activity cues and a clearer selection. The sidebar adapts to the window and reveals an offscreen selection without resetting manual scrolling.
 - Stabilized thread and folder positions across live updates in the sidebar and Resume menus. Statuses and ages still refresh, and clicking a thread follows its ID rather than whichever row arrives next.
 - Fixed disappearing composer lines and running timers in long-lived windows. The GPU text cache now leaves room for changing labels even when older labels are still on screen (`grail-ui` `90d943f`).

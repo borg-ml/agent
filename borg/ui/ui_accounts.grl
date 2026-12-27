@@ -455,7 +455,7 @@ fn parse_account(a: &json::Value) -> Account {
     if kind == "api-key" { kind = "api_key".to_string(); }
     mut summary := "".to_string();
     mut detail := "".to_string();
-    mut stale := false;
+    mut stale_err := text_at(a, "stale_error");
     mut has_quota := false;
     mut quotas := []Quota();
     mut banked := []BankedReset();
@@ -468,8 +468,7 @@ fn parse_account(a: &json::Value) -> Account {
                 banked = parse_banked(u);
                 banked_count = int_at(u, "banked_count");
                 if (banked_count == 0) && (banked.len() > 0) { banked_count = banked.len().i64(); }
-                mut stale_err := text_at(u, "stale_error");
-                if stale_err.len() == 0 { stale_err = text_at(a, "stale_error"); }
+                if stale_err.len() == 0 { stale_err = text_at(u, "stale_error"); }
                 match u.get("windows") {
                     Some(ws) => {
                         match ws.as_array() {
@@ -484,16 +483,14 @@ fn parse_account(a: &json::Value) -> Account {
                     },
                     None => {}
                 }
-                if stale_err.len() > 0 {
-                    stale = true;
-                    if detail.len() > 0 {
-                        detail.append(" · ");
-                    }
-                    detail.append(&stale_err);
-                }
             }
         },
         None => {}
+    }
+    stale := stale_err.len() > 0;
+    if stale {
+        if detail.len() > 0 { detail.append(" · "); }
+        detail.append(&stale_err);
     }
     status := text_at(a, "status");
     if status.len() > 0 && status != "ready" && status != "ok" {
@@ -787,10 +784,13 @@ fn billing_label(s: &str) -> string {
 
 fn state_label(a: &Account) -> string {
     api := a.kind == "api_key" || a.kind == "api-key";
+    if a.stale {
+        state := if a.has_quota { "Stale" } else { "Error" };
+        return if a.active { f"Active · {state}" } else { state.to_string() };
+    }
     if a.active && a.env { return "Env active".to_string(); }
     if a.active { return "Active".to_string(); }
     if a.env { return if api { "Env API key".to_string() } else { "Env login".to_string() }; }
-    if a.stale { return if a.has_quota { "Stale".to_string() } else { "Error".to_string() }; }
     if a.status.len() > 0 && a.status != "ready" && a.status != "ok" { return a.status.to_string(); }
     if api { return "Saved API key".to_string(); }
     "Saved sub".to_string()
@@ -1761,22 +1761,19 @@ impl Accounts {
         }
         for l in &self.lanes {
             if l.id != lid { continue; }
-            mut pick: i64 = -1;
-            for ai in l.accounts.len() {
-                a := &l.accounts[ai];
-                if a.quotas.len() == 0 { continue; }
-                if a.active { pick = ai.i64(); break; }
-                if pick < 0 { pick = ai.i64(); }
+            // Never make an inactive login's allowance look spendable by this session.
+            for acct in &l.accounts {
+                if !acct.active { continue; }
+                mut labels := []string();
+                mut lefts := []i64();
+                for q in &acct.quotas {
+                    labels.push(q.label.to_string());
+                    lefts.push(q.left);
+                }
+                mut limits := format_compact_quotas(&lid, model, &labels, &lefts);
+                if acct.stale && limits.text.len() > 0 { limits.text = f"stale · {limits.text}"; }
+                return limits;
             }
-            if pick < 0 { break; }
-            acct := &l.accounts[pick.u64()];
-            mut labels := []string();
-            mut lefts := []i64();
-            for q in &acct.quotas {
-                labels.push(q.label.to_string());
-                lefts.push(q.left);
-            }
-            return format_compact_quotas(&lid, model, &labels, &lefts);
         }
         CompactLimits { text: "".to_string(), short_left: 0, week_left: 0, has_short: false, has_week: false, min_left: 100 }
     }
@@ -2210,10 +2207,8 @@ impl Accounts {
         }
         if code == 21 {
             if repeat != 0 { return .None; }
-            if self.lanes.len() == 0 { return .None; }
             self.reading = true;
             self.error = "".to_string();
-            self.notice = "Refreshing usage…".to_string();
             return .Refresh;
         }
         if code == 22 {
@@ -3092,7 +3087,7 @@ impl Accounts {
                 right -= 6;
             }
             tag := state_label(a);
-            tag_color := if a.active { 0x9fcb67.u32() } else if a.stale || (a.status.len() > 0 && a.status != "ready" && a.status != "ok") { WARN } else { MUTED };
+            tag_color := if a.stale { WARN } else if a.active { 0x9fcb67.u32() } else if a.status.len() > 0 && a.status != "ready" && a.status != "ok" { WARN } else { MUTED };
             tag_disp := if a.active { tag.to_string() } else { f"·  {tag}" };
             tag_w := w.label_width(&tag_disp, 12.0, if a.active { 560.0 } else { 440.0 }) ?? 48;
             dot_w: i64 = if a.active { 14 } else { 0 };
@@ -3148,6 +3143,7 @@ impl Accounts {
         mut note_color := MUTED;
         if self.error.len() > 0 { note = self.error.to_string(); note_color = WARN; }
         else if self.notice.len() > 0 { note = self.notice.to_string(); note_color = ACCENT; }
+        else if self.reading { note = "Refreshing usage…".to_string(); note_color = ACCENT; }
         else if self.lane < self.lanes.len() && self.cursor < self.count() {
             a := &self.lanes[self.lane].accounts[self.cursor];
             if a.detail != a.summary { note = a.detail.to_string(); }

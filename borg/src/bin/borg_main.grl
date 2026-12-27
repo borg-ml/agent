@@ -3206,7 +3206,11 @@ fn accounts_cmd(rest: &[[]u8]) -> u64 {
             params = []json::Member[jm("lane", js(&lane_id))];
         }
         request := json::Value::Object(params);
-        Some(fetched) := accounts_rpc(b"usage.fetch", prov_types::json_clone(&request)) else {
+        // Only the first call bypasses the cooldown. Polling a forced request would loop.
+        first := if args.positionals.len() == 1 {
+            json::Value::Object([]json::Member[jm("compare", json::Value::Bool(true)), jm("force", json::Value::Bool(true))])
+        } else { prov_types::json_clone(&request) };
+        Some(fetched) := accounts_rpc(b"usage.fetch", first) else {
             return 1;
         };
         result = wait_accounts_usage(fetched, &request);

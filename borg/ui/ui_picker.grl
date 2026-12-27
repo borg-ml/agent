@@ -550,7 +550,7 @@ impl Picker {
             app.set_speed(m);
         } else if k == .Context {
             if val == "compact" { app.compact_session(); }
-            else if val == "refresh" { app.refresh_status_now(); app.toast("Refreshing status…"); }
+            else if val == "refresh" { app.refresh_status_and_usage(); app.toast("Refreshing status and usage…"); }
         }
     }
 

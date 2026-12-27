@@ -21,6 +21,7 @@ use borg_paths;
 use env;
 use json;
 use process;
+use thread;
 use ffi_sys;
 use ffi_store;
 use ffi_crypto;
@@ -2899,6 +2900,7 @@ pub struct Daemon {
     // Live quota usage fetched per lane login (`usage.fetch`), merged into `accounts.list`.
     usage: []UsageEntry,
     quota_reads: []QuotaRead,
+    forced_quota: []QuotaTarget,
     // Subscription logins a spent limit took out of rotation, until their reset (wall ms).
     login_spent: []LoginSpent,
     // Cached dynamic model catalogs (OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode Zen,
@@ -2975,6 +2977,7 @@ pub struct Daemon {
     gemini_pending: string,
     gemini_reads: []GeminiRead,
     gemini_asked_ms: u64,
+    gemini_discovery: []GeminiDiscovery,
     // Non-blocking child process reaper, async `agent_mcp.call` cells, and paired-peer remote execs.
     reaping: []ReapingProc,
     mcp_cells: []PendingMcpCell,
@@ -3028,6 +3031,8 @@ struct WarmAcp {
 }
 
 struct GeminiLogin { home: string, email: string }
+
+struct GeminiDiscovery { job: thread::Thread<string>, force: bool }
 
 struct GeminiRead { home: string, email: string, child: prov_router::Child, deadline_ms: u64 }
 
@@ -3143,6 +3148,10 @@ pub fn choose_login(views: &[LoginView], strategy: prov_auth::Strategy, reports_
     }
     Some(views[i].name.bytes().to_text_lossy())
 }
+
+const QUOTA_SLOTS: u64 = 4;
+
+struct QuotaTarget { lane: prov_auth::Lane, account: string }
 
 struct QuotaRead {
     lane: string,
@@ -3642,6 +3651,7 @@ impl Daemon {
             login_account: "".to_string(),
             usage: []UsageEntry(),
             quota_reads: []QuotaRead(),
+            forced_quota: []QuotaTarget(),
             login_spent: []LoginSpent(),
             model_catalog: []prov_catalog::ModelEntry(),
             catalog_fetched_ms: 0,
@@ -3699,6 +3709,7 @@ impl Daemon {
             gemini_pending: "".to_string(),
             gemini_reads: []GeminiRead(),
             gemini_asked_ms: 0,
+            gemini_discovery: []GeminiDiscovery(),
             reaping: []ReapingProc(),
             mcp_cells: []PendingMcpCell(),
             bridge_execs: []BridgeExecPending(),
@@ -5761,7 +5772,7 @@ impl Daemon {
                 timeout = timeout.min(wait);
             }
         }
-        if self.gemini_reads.len() > 0 { timeout = timeout.min(100); }
+        if (self.gemini_reads.len() > 0) || (self.gemini_discovery.len() > 0) { timeout = timeout.min(100); }
         for q in &self.quota_reads {
             fd := q.stream.poll_fd();
             if fd >= 0 { fds.push(fd); ev.push(q.stream.poll_events()); }
@@ -12268,7 +12279,7 @@ impl Daemon {
             }
         }
         if need {
-            self.compare_quota_lanes(&[]prov_auth::Lane[lane], allow_refresh) ?? ();
+            self.compare_quota_lanes(&[]prov_auth::Lane[lane], allow_refresh, false) ?? ();
         }
     }
 
@@ -20124,13 +20135,21 @@ impl Daemon {
 
     fn gemini_dir(&self) -> string { f"{self.cfg.data_dir}/gemini" }
 
+    fn gemini_discovery_due(&self) -> bool {
+        (self.gemini_asked_ms == 0) || (mono_ms() >= self.gemini_asked_ms + 60000)
+    }
+
     // Lists the Google accounts, at most once a minute.
     fn ask_gemini_account(&mut self) {
-        now := mono_ms();
-        if (self.gemini_asked_ms != 0) && (now < self.gemini_asked_ms + 60000) { return; }
-        self.gemini_asked_ms = now;
+        if !self.gemini_discovery_due() { return; }
+        if self.gemini_discovery.len() > 0 { self.gemini_discovery.remove(0).job.detach(); }
+        self.gemini_asked_ms = mono_ms();
+        self.set_gemini_logins(prov_login::antigravity_account("") ?? "".to_string());
+    }
+
+    fn set_gemini_logins(&mut self, email: string) {
         mut logins := []GeminiLogin();
-        if Some(email) := prov_login::antigravity_account("") { logins.push(GeminiLogin { home: "".to_string(), email }); }
+        if email.len() > 0 { logins.push(GeminiLogin { home: "".to_string(), email }); }
         dir := self.gemini_dir();
         if Ok(entries) := fs::read_dir(dir.bytes()) {
             for e in entries {
@@ -20234,21 +20253,48 @@ impl Daemon {
         ()
     }
 
-    // Reads every account's limits in the background; one read takes seconds.
-    fn read_gemini_usage(&mut self) {
+    // Even `agy login --status` can take seconds. A compare poll joins the same lookup;
+    // only a manual request can upgrade it to a one-shot refresh of the discovered logins.
+    fn read_gemini_usage(&mut self, force: bool) {
+        if self.gemini_discovery.len() > 0 {
+            if force { self.gemini_discovery[0].force = true; }
+            return;
+        }
+        if self.gemini_discovery_due() {
+            self.gemini_asked_ms = mono_ms();
+            if Ok(job) := thread::spawn<string>(thread::config(), |_ctx: &thread::Ctx| -> string {
+                prov_login::antigravity_account("") ?? "".to_string()
+            }) {
+                self.gemini_discovery.push(GeminiDiscovery { job, force });
+                return;
+            }
+        }
         now := prov_auth::now_ms();
         gid := prov_auth::lane_id(.Gemini);
-        if self.gemini_reads.len() > 0 { return; }
-        for l in &self.gemini_logins {
-            if Some(i) := self.find_usage_idx(gid.bytes(), l.email.bytes()) {
-                if now < self.usage[i].attempted_ms + 60000 { continue; }
+        for i in self.gemini_logins.len() {
+            l := &self.gemini_logins[i];
+            if !force && self.usage_recent(gid.bytes(), l.email.bytes(), now) { continue; }
+            mut pending := false;
+            for r in &self.gemini_reads {
+                if (r.home == l.home) || (r.email == l.email) { pending = true; }
             }
-            child := prov_login::start_antigravity_usage(&l.home) ?? continue;
-            self.gemini_reads.push(GeminiRead { home: l.home.to_string(), email: l.email.to_string(), child, deadline_ms: mono_ms() + 10000 });
+            if pending { continue; }
+            email := l.email.to_string();
+            match prov_login::start_antigravity_usage(&l.home) {
+                Ok(child) => {
+                    self.gemini_reads.push(GeminiRead { home: l.home.to_string(), email, child, deadline_ms: mono_ms() + 10000 });
+                },
+                Err(e) => { self.record_usage_err(gid.bytes(), email.bytes(), e.message().bytes(), now); }
+            }
         }
     }
 
     fn step_gemini_usage(&mut self) {
+        if (self.gemini_discovery.len() > 0) && self.gemini_discovery[0].job.is_finished() {
+            d := self.gemini_discovery.remove(0);
+            self.set_gemini_logins(d.job.join());
+            self.read_gemini_usage(d.force);
+        }
         mut i := self.gemini_reads.len();
         while i > 0 {
             i -= 1;
@@ -25667,10 +25713,8 @@ impl Daemon {
                                 }
                             }
                             name := jget_str(a, b"name");
-                            if jget_str(a, b"kind") == "subscription" {
-                                for q in &self.quota_reads {
-                                    if (q.lane == id) && (q.account == name) { am.push(jm("reading_usage", jbool(true))); }
-                                }
+                            if (jget_str(a, b"kind") == "subscription") && self.quota_pending(id.bytes(), name.bytes()) {
+                                am.push(jm("reading_usage", jbool(true)));
                             }
                             for u in &self.usage {
                                 if (u.lane == id) && (u.account == name) && (jget_str(a, b"kind") == "subscription") {
@@ -25748,7 +25792,8 @@ impl Daemon {
             Ok(a) => []json::Member[jm("lanes", self.lanes_json(&a)), jm("custom_providers", self.custom_providers_json(&a))],
             Err(e) => []json::Member[jm("lanes", json::Value::Array([]json::Value())), jm("custom_providers", json::Value::Array([]json::Value())), jm("error", jstr(e.message.bytes()))]
         };
-        ms.push(jm("usage_pending", jbool((self.quota_reads.len() > 0) || (self.gemini_reads.len() > 0))));
+        pending := (self.quota_reads.len() > 0) || (self.forced_quota.len() > 0) || (self.gemini_reads.len() > 0) || (self.gemini_discovery.len() > 0);
+        ms.push(jm("usage_pending", jbool(pending)));
         if Some(r) := report {
             ms.push(jm("report", r));
         }
@@ -26651,81 +26696,98 @@ impl Daemon {
         derr(f"unknown method {method.to_text_lossy()}".bytes())
     }
 
-    // Reads quota for already connected subscriptions without changing selection or billing.
-    // Fill four slots at a time; when `allow_refresh` is true, refreshes expired idle OAuth
-    // logins (guarded by the 60s attempt cooldown) so secondary accounts stay comparable.
-    fn compare_quota(&mut self) -> DaemonError!() {
-        self.compare_quota_lanes(&[]prov_auth::Lane[.Claude, .Codex, .OpenCode, .MistralVibe], true)
+    fn usage_recent(&self, id: &[u8], account: &[u8], now: u64) -> bool {
+        i := self.find_usage_idx(id, account) ?? return false;
+        now < self.usage[i].attempted_ms + 60000
     }
 
-    fn compare_quota_lanes(&mut self, lanes: &[prov_auth::Lane], allow_refresh: bool) -> DaemonError!() {
+    fn quota_pending(&self, id: &[u8], account: &[u8]) -> bool {
+        for q in &self.quota_reads {
+            if (q.lane.bytes() == id) && (q.account.bytes() == account) { return true; }
+        }
+        for q in &self.forced_quota {
+            if (prov_auth::lane_id(q.lane).bytes() == id) && (q.account.bytes() == account) { return true; }
+        }
+        false
+    }
+
+    // Only a manual comparison queues overflow. Keep identities, not credentials, and
+    // consume each once so follow-up polls and automatic switching stay on cooldown.
+    fn compare_quota_lanes(&mut self, lanes: &[prov_auth::Lane], allow_refresh: bool, force: bool) -> DaemonError!() {
         now := prov_auth::now_ms();
         auth := self.auth()?;
         for lane_ref in lanes {
             lane := lane_ref.*;
             id := prov_auth::lane_id(lane).bytes();
             for v in self.login_views(&auth, lane, now) {
-                if self.quota_reads.len() >= 4 { return (); }
-                if Some(i) := self.find_usage_idx(id, v.name.bytes()) {
-                    if now < self.usage[i].attempted_ms + 60000 { continue; }
+                if !force {
+                    if self.quota_reads.len() >= QUOTA_SLOTS { return (); }
+                    if self.usage_recent(id, v.name.bytes(), now) { continue; }
                 }
-                mut pending := false;
-                for q in &self.quota_reads {
-                    if (q.lane.bytes() == id) && (q.account == v.name) { pending = true; }
-                }
-                if pending { continue; }
-                mut reader := self.auth()?;
-                base := self.cfg.provider_base.bytes().to_vec();
-                mut request: prov_types::HttpRequest;
-                if Some(p) := prov_auth::oauth_provider(lane) {
-                    match reader.scope_subscription(p, v.name.bytes(), now) {
-                        Err(e) => {
-                            self.record_usage_err(id, v.name.bytes(), e.message().bytes(), now);
-                            continue;
-                        },
-                        _ => {}
-                    }
-                    mut resolved: prov_auth::Credential? = None;
-                    mut res_err := "".to_string();
-                    match reader.resolve(p, now) {
-                        Ok(cred) => {
-                            resolved = Some(cred);
-                        },
-                        Err(e) => {
-                            if e.code() == "refresh_required" {
-                                if allow_refresh {
-                                    match prov_router::ensure_fresh_credential(&reader, p, &base, now) {
-                                        Ok(cred2) => { resolved = Some(cred2); },
-                                        Err(e2) => { res_err = e2.message(); }
-                                    }
-                                }
-                            } else if e.code() != "not_configured" {
-                                res_err = e.message();
-                            }
-                        }
-                    }
-                    Some(cred) := resolved else {
-                        if res_err.len() > 0 {
-                            self.record_usage_err(id, v.name.bytes(), res_err.bytes(), now);
-                        }
-                        continue;
-                    };
-                    if (cred.billing != .Subscription) || (cred.account != v.name) { continue; }
-                    request = prov_login::quota_request(lane, cred.expose_secret().bytes(), cred.account_id.bytes(), &base);
+                if self.quota_pending(id, v.name.bytes()) { continue; }
+                if self.quota_reads.len() >= QUOTA_SLOTS {
+                    self.forced_quota.push(QuotaTarget { lane, account: v.name });
                 } else {
-                    registry := prov_auth::key_registry(lane, .Subscription);
-                    key := reader.key_account_secret(registry.bytes(), v.name.bytes());
-                    if key.len() == 0 { continue; }
-                    request = prov_login::quota_request(lane, key.bytes(), b"", &base);
+                    self.start_quota_read(lane, v.name.bytes(), allow_refresh)?;
                 }
-                mut limits := prov_router::default_limits();
-                limits.max_body = 1048576;
-                mut policy := prov_router::default_retry();
-                policy.max_attempts = 1;
-                stream := prov_router::start_turn(.Json, request, policy, limits);
-                self.quota_reads.push(QuotaRead { lane: id.to_text_lossy(), account: v.name.bytes().to_text_lossy(), stream, deadline_ms: host::now_ms() + 10000 });
             }
         }
+        ()
+    }
+
+    fn start_quota_read(&mut self, lane: prov_auth::Lane, account: &[u8], allow_refresh: bool) -> DaemonError!() {
+        now := prov_auth::now_ms();
+        id := prov_auth::lane_id(lane).bytes();
+        mut reader := self.auth()?;
+        base := self.cfg.provider_base.bytes().to_vec();
+        mut request: prov_types::HttpRequest;
+        if Some(p) := prov_auth::oauth_provider(lane) {
+            match reader.scope_subscription(p, account, now) {
+                Err(e) => {
+                    self.record_usage_err(id, account, e.message().bytes(), now);
+                    return ();
+                },
+                _ => {}
+            }
+            mut resolved: prov_auth::Credential? = None;
+            mut res_err := "".to_string();
+            match reader.resolve(p, now) {
+                Ok(cred) => {
+                    resolved = Some(cred);
+                },
+                Err(e) => {
+                    if e.code() == "refresh_required" {
+                        if allow_refresh {
+                            match prov_router::ensure_fresh_credential(&reader, p, &base, now) {
+                                Ok(cred2) => { resolved = Some(cred2); },
+                                Err(e2) => { res_err = e2.message(); }
+                            }
+                        }
+                    } else if e.code() != "not_configured" {
+                        res_err = e.message();
+                    }
+                }
+            }
+            Some(cred) := resolved else {
+                if res_err.len() > 0 {
+                    self.record_usage_err(id, account, res_err.bytes(), now);
+                }
+                return ();
+            };
+            if (cred.billing != .Subscription) || (cred.account.bytes() != account) { return (); }
+            request = prov_login::quota_request(lane, cred.expose_secret().bytes(), cred.account_id.bytes(), &base);
+        } else {
+            registry := prov_auth::key_registry(lane, .Subscription);
+            key := reader.key_account_secret(registry.bytes(), account);
+            if key.len() == 0 { return (); }
+            request = prov_login::quota_request(lane, key.bytes(), b"", &base);
+        }
+        mut limits := prov_router::default_limits();
+        limits.max_body = 1048576;
+        mut policy := prov_router::default_retry();
+        policy.max_attempts = 1;
+        stream := prov_router::start_turn(.Json, request, policy, limits);
+        self.quota_reads.push(QuotaRead { lane: id.to_text_lossy(), account: account.to_text_lossy(), stream, deadline_ms: host::now_ms() + 10000 });
         ()
     }
 
@@ -26749,6 +26811,12 @@ impl Daemon {
                 Err(e) => {
                     self.record_usage_err(q.lane.bytes(), q.account.bytes(), e.message().bytes(), now);
                 }
+            }
+        }
+        while (self.quota_reads.len() < QUOTA_SLOTS) && (self.forced_quota.len() > 0) {
+            q := self.forced_quota.remove(0);
+            if Err(e) := self.start_quota_read(q.lane, q.account.bytes(), true) {
+                self.record_usage_err(prov_auth::lane_id(q.lane).bytes(), q.account.bytes(), e.message.bytes(), prov_auth::now_ms());
             }
         }
     }
@@ -26781,6 +26849,13 @@ impl Daemon {
             if (self.quota_reads[i].lane.bytes() == lane) && (self.quota_reads[i].account.bytes() == account) {
                 mut read := self.quota_reads.remove(i);
                 read.stream.close();
+                return;
+            }
+        }
+        for i in self.forced_quota.len() {
+            q := &self.forced_quota[i];
+            if (prov_auth::lane_id(q.lane).bytes() == lane) && (q.account.bytes() == account) {
+                self.forced_quota.remove(i);
                 return;
             }
         }
@@ -27778,10 +27853,9 @@ impl Daemon {
         }
         if method == b"usage.fetch" {
             if jget_bool(params, b"compare") {
-                // Gemini has one CLI login rather than named HTTP subscriptions.
-                self.ask_gemini_account();
-                self.read_gemini_usage();
-                self.compare_quota()?;
+                force := jget_bool(params, b"force");
+                self.read_gemini_usage(force);
+                self.compare_quota_lanes(&[]prov_auth::Lane[.Claude, .Codex, .OpenCode, .MistralVibe], true, force)?;
                 return self.accounts_json();
             }
             mut lane := jget_str(params, b"lane");
@@ -28259,6 +28333,7 @@ impl Daemon {
             rp := self.reaping.remove(0);
             tool_builtins::terminate(&rp.proc, 200);
         }
+        if self.gemini_discovery.len() > 0 { self.gemini_discovery.remove(0).job.detach(); }
         for r in &mut self.gemini_reads { r.child.close(100); }
         for q in &mut self.quota_reads { q.stream.close(); }
         self.http_pool.close();
