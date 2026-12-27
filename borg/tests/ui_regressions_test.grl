@@ -1350,8 +1350,13 @@ fn test_remote_ui_sync_reconciliation_and_diagnostics() {
     assert_true(diag.bytes().find(b"192.168.1.50").is_none(), f"diagnostics must redact LAN IP ({diag})");
     assert_true(diag.bytes().find(b"Catalog:").is_some() && diag.bytes().find(b"Stats:").is_some(), "diagnostics includes Catalog and Stats");
 
+    b.online = false;
+    assert_true(b.offline_route_hint().len() == 0, "relay-paired clients must not get a direct-only warning");
+    b.link.targets.pop();
+    assert_true(b.offline_route_hint().len() > 0 && b.diagnostics_text().bytes().find(b"Active route:").is_none(), "offline direct-only clients get help, not a stale active route");
     // auth_blocked must NEVER be swallowed by pump().
     b.auth_blocked = true;
+    assert_true(b.offline_route_hint().len() == 0, "network advice must not mask a revoked pairing");
     assert_true(!b.pump(), "pump() must return false when auth_blocked is set");
     b.retry_now();
     assert_true(!b.auth_blocked, "retry_now() clears auth_blocked for manual recovery");

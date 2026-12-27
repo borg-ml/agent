@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.10)
 
+- Clarified when remote access is only verified locally. Pairing, `borg remote status`, and the phone connection sheet now identify direct-only routes, explain the off-Wi-Fi check, and distinguish a failed attempt from an active connection.
 - Refresh in Accounts, Refresh status, and `borg accounts refresh` now bypass the provider usage cooldown once, across all comparison batches. Background polls stay cached. Stale data is labeled, and the composer and sidebar only show limits from the active login.
 - Redesigned the desktop sessions sidebar with an inset glass panel, a visible Find control and shortcut, larger touch targets, workspace counts, activity cues and a clearer selection. The sidebar adapts to the window and reveals an offscreen selection without resetting manual scrolling.
 - Stabilized thread and folder positions across live updates in the sidebar and Resume menus. Statuses and ages still refresh, and clicking a thread follows its ID rather than whichever row arrives next.

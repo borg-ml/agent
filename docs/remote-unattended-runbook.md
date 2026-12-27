@@ -11,10 +11,19 @@ borg up
 `borg up` starts `borgd` if needed, enables a direct TLS 1.3 listener live
 (persisted under `[remote]` in `agent.toml` without restarting `borgd` or
 interrupting active sessions), installs the OS background service (`borg service
-install`), verifies reachability, auto-detects Tailscale and non-virtual LAN
+install`), checks the local listener, auto-detects Tailscale and non-virtual LAN
 addresses, and prints a single-use pairing URI + QR code. Pass `--relay
 wss://RELAY_HOST:PORT` if you also want relay fallback outside Tailscale/LAN, or
 `borg down` to turn remote access off without stopping local sessions.
+
+**Check off-LAN access before leaving.** A listening laptop and a successful
+pairing over Wi-Fi do not prove mobile data can reach it. Run `borg remote status`
+on the host. If there is no relay and only private addresses, verify Tailscale is
+connected on **both** devices, the phone can see the host, and the phone's
+**Connection → Routes** includes Tailscale. Turn off phone Wi-Fi, tap **Retry now**
+and confirm the route actually connects. A LAN address alone needs a route back
+to that network; a connected relay is an alternative. Do not expose the port to
+the entire Internet or unpair just to troubleshoot a network change.
 
 On the other computer, run:
 

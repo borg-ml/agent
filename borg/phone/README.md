@@ -16,6 +16,11 @@ native platform layers (`android/`, `ios/`, `phone/` in `graillang/grail-ui`).
   and scan the QR code or tap **Paste code**. Multiple paired hosts are stored
   under `hosts/<host_id>/` and can be switched from **Connection Details** (which
   also shows live route latency, transport status, and a 64-entry Link Log).
+- **Before leaving Wi-Fi:** Open **Connection → Routes** and check for a
+  Tailscale route or relay. Private LAN addresses alone do not normally work on
+  mobile data. If using Tailscale, connect both devices to the same network,
+  check that the host appears online in the phone app, then disable Wi-Fi on
+  the phone and tap **Retry now** in Borg. Check `borg remote status` on the host.
 - **Secrets & push:** Device keys and PSKs are stored in hardware-backed storage
   (Android Keystore AES-256-GCM / iOS Keychain `AfterFirstUnlockThisDeviceOnly`,
   excluded from iCloud backups). Push tokens (FCM / APNs) register automatically

@@ -559,7 +559,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         w.label(list_x + 18, height - 15, list_w - 36, &app.error, 0xff7b88, 12.5, 550.0);
     } else if ui_window::phone() {
         // Where these sessions run, in place of the keys a phone does not have.
-        name := if app.online { app.host.to_string() } else { f"{app.host} is offline. Reconnecting\u{2026}" };
+        hint := app.offline_route_hint();
+        name := if app.online { app.host.to_string() } else if hint.len() > 0 { hint.to_string() } else { f"{app.host} is offline. Reconnecting…" };
         nw := (w.label_width(&name, 12.5, 450.0) ?? 80).min(width - 32);
         w.label((width - nw) / 2, height - 15, nw + 4, &name, MUTED, 12.5, 450.0);
     } else {
@@ -2941,11 +2942,20 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> Con
 
     mut y := cy + 78;
     if app.link.active_route_label.len() > 0 {
-        w.label(cx + 18, y, cw - 36, &f"Active: {app.link.active_route_label}", MUTED, 12.0, 450.0);
+        route := if app.online { "Active" } else { "Last attempt" };
+        w.label(cx + 18, y, cw - 36, &f"{route}: {app.link.active_route_label}", MUTED, 12.0, 450.0);
         y += 19;
     }
     if app.link.last_error.len() > 0 {
         w.label(cx + 18, y, cw - 36, &f"Last error: {app.link.last_error}", 0xff7b88, 12.0, 480.0);
+        y += 20;
+    }
+
+    hint := app.offline_route_hint();
+    if hint.len() > 0 {
+        w.label(cx + 18, y, cw - 36, "No relay configured", GOLD, 12.0, 560.0);
+        y += 17;
+        w.label(cx + 18, y, cw - 36, hint, TEXT, 11.5, 460.0);
         y += 20;
     }
 

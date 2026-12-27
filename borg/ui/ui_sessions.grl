@@ -16,6 +16,7 @@ use borg_types;
 use ffi_client;
 use ffi_sys;
 use net_tunnel;
+use net_endpoints;
 use time;
 use process;
 use ui_transcript;
@@ -3194,6 +3195,23 @@ impl Browser {
         "Offline".to_string()
     }
 
+    // Describe saved routes, not the phone's VPN state (which Borg cannot observe).
+    pub fn offline_route_hint(&self) -> &static str {
+        if self.online || self.auth_blocked || self.link_state == ffi_client::BorgLinkState::AuthBlocked.u32() { return ""; }
+        mut ts := false;
+        mut lan := false;
+        for t in &self.link.targets {
+            if t.kind != .Direct { return ""; }
+            if t.tailscale { ts = true; continue; }
+            Some((ip, _)) := net_tunnel::split_host_port(&t.addr) else { return ""; };
+            if !net_endpoints::is_lan_ipv4(&ip) { return ""; }
+            lan = true;
+        }
+        if ts { return "Off Wi-Fi? Check Tailscale on both devices."; }
+        if lan { return "LAN only. Join the host’s network."; }
+        ""
+    }
+
     fn redacted_active_route(&self) -> string {
         if self.link.active_route_label.len() == 0 { return "".to_string(); }
         for t in &self.link.targets {
@@ -3201,13 +3219,18 @@ impl Browser {
                 return client_link::Link::redacted_route_label(t);
             }
         }
-        self.link.active_route_label.to_string()
+        "Unknown".to_string()
     }
 
     pub fn diagnostics_text(&self) -> string {
         mut out := f"Host: {self.host}\nState: {self.link_state_label()} (online={self.online}, viewing={self.viewing}, live={self.live}, know_turn={self.know_turn})\n";
         ar := self.redacted_active_route();
-        if ar.len() > 0 { out.append(&f"Active route: {ar}\n"); }
+        if ar.len() > 0 {
+            label := if self.online { "Active route" } else { "Last attempted route" };
+            out.append(&f"{label}: {ar}\n");
+        }
+        hint := self.offline_route_hint();
+        if hint.len() > 0 { out.append(&f"No relay. {hint}\n"); }
         if self.link.last_http_status != 0 { out.append(&f"Last HTTP status: {self.link.last_http_status}\n"); }
         if self.client != 0 {
             ra := unsafe { ffi_client::borg_client_relay_auth_failures(self.client) };

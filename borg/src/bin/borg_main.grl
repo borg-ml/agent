@@ -710,6 +710,16 @@ fn ensure_borgd_ready(label: &str) -> bool {
     false
 }
 
+fn direct_route_note(ts: &str, lan: &str) {
+    if ts.len() > 0 {
+        println("  off LAN         Connect both devices to the same Tailscale network. Test with phone Wi-Fi off.");
+    } else if Some((ip, _)) := net_tunnel::split_host_port(lan.bytes()) {
+        if net_endpoints::is_lan_ipv4(&ip) {
+            println("  off LAN         Only a private LAN address is advertised. Add Tailscale on both devices or a relay.");
+        }
+    }
+}
+
 // A pairing URI as a scannable QR code above copy-paste connect commands.
 fn show_pairing(r: &json::Value) {
     uri := field_text(r, "uri");
@@ -728,6 +738,9 @@ fn show_pairing(r: &json::Value) {
         }
         if relay.len() != 0 {
             println(f"  relay       {relay}");
+        } else {
+            println("  relay       not configured");
+            direct_route_note(&ts, &lan);
         }
     }
     println("");
@@ -782,7 +795,7 @@ fn print_remote_status(r: &json::Value) {
             println(f"  lan direct      tls://{lan_hint}");
         }
         if !borg_paths::windows() && borg_service::query_linux_ufw_enabled() {
-            println(f"  firewall note   ufw is enabled — allow peers with: sudo ufw allow {port}/tcp (or: sudo ufw allow from <peer-ip>)");
+            println(f"  firewall note   ufw is enabled; check access to TCP {port} from trusted peers only.");
         }
     } else if direct_err.len() != 0 {
         println(f"  direct          error: {direct_err}");
@@ -793,6 +806,9 @@ fn print_remote_status(r: &json::Value) {
         } else {
             println(f"  relay           {relay_url} ({online})");
         }
+    } else {
+        println("  relay           not configured");
+        if port != 0 { direct_route_note(&ts_hint, &lan_hint); }
     }
     ka := text(&field_text(r, "keep_awake"));
     ka_active := field_bool(r, "keep_awake_active");
@@ -1172,7 +1188,7 @@ fn up_cmd(rest: &[[]u8]) -> u64 {
         return 1;
     }
 
-    println("Borg Remote is ready");
+    println("Borg Remote is ready on this host. Test the connection from the other device.");
     print_remote_status(st);
     if svc_status.supported {
         println(f"  service         {svc_status.detail}");
