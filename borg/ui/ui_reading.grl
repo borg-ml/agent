@@ -356,47 +356,84 @@ fn is_turn_preamble(m: &ui_transcript::Message) -> bool {
     m.language == "goal" || m.language == "notice" || m.language == "plan"
 }
 
+fn block_pretty_meta(m: &ui_transcript::Message) -> string {
+    if m.meta.len() > 0 { ui_transcript::pretty_meta(&m.meta) } else { "".to_string() }
+}
+
+// Most recent non-empty formatted model attribution earlier in the SAME assistant turn
+// (stops at user messages or compaction dividers).
+fn prev_in_turn_meta(t: &ui_transcript::Transcript, idx: u64) -> string {
+    mut j := idx;
+    while j > 0 {
+        j -= 1;
+        prev := t.view(j);
+        if is_user_block(t, j) || prev.language == "compaction" { break; }
+        pm := block_pretty_meta(prev);
+        if pm.len() > 0 { return pm; }
+    }
+    "".to_string()
+}
+
+// True when `idx` carries a live model attribution that differs from the earlier blocks in this
+// same turn (e.g. mid-turn model switch or quota fallback).
+fn starts_new_turn_meta(t: &ui_transcript::Transcript, idx: u64) -> bool {
+    cur := block_pretty_meta(t.view(idx));
+    if cur.len() == 0 { return false; }
+    prev := prev_in_turn_meta(t, idx);
+    prev.len() > 0 && cur != prev
+}
+
 // True when `idx` is the first visible assistant block of its turn (skipping Goal/Plan/Notice
-// preamble cards so `borg` is never dropped when a turn starts with a Goal block).
-fn needs_borg_header(t: &ui_transcript::Transcript, idx: u64) -> bool {
+// preamble cards so `borg` is never dropped when a turn starts with a Goal block), or when the
+// live model attribution switched mid-turn.
+pub fn needs_borg_header(t: &ui_transcript::Transcript, idx: u64) -> bool {
     mut j := idx;
     while j > 0 {
         j -= 1;
         prev := t.view(j);
         if is_turn_preamble(prev) { continue; }
-        return is_user_block(t, j) || prev.language == "compaction";
+        if is_user_block(t, j) || prev.language == "compaction" { return true; }
+        return starts_new_turn_meta(t, idx);
     }
     true
 }
 
-// Scan the current assistant turn starting at `idx` to find its model attribution and end time.
-fn turn_info(t: &ui_transcript::Transcript, idx: u64) -> (string, u64) {
+// Scan the current assistant segment starting at `idx` to find its model attribution and end time,
+// stopping at a user message, compaction divider, or mid-turn model switch.
+pub fn turn_info(t: &ui_transcript::Transcript, idx: u64) -> (string, u64) {
     mut meta := "".to_string();
     mut end_ms := t.view(idx).created_ms;
     mut j := idx;
     while j < t.len() {
         m := t.view(j);
         if j > idx && (m.user || m.language == "compaction") { break; }
-        if meta.len() == 0 && m.meta.len() > 0 { meta = ui_transcript::pretty_meta(&m.meta); }
+        pm := block_pretty_meta(m);
+        if pm.len() > 0 {
+            if meta.len() == 0 {
+                meta = pm;
+            } else if j > idx && pm != meta {
+                break;
+            }
+        }
         if m.created_ms > end_ms { end_ms = m.created_ms; }
         j += 1;
     }
     (meta, end_ms)
 }
 
-// Formatted model attribution of the immediately preceding assistant turn (for change highlight).
-fn prev_turn_meta(t: &ui_transcript::Transcript, idx: u64) -> string {
+// Formatted model attribution of the immediately preceding assistant turn or pre-switch segment
+// (for subtle change highlight).
+pub fn prev_turn_meta(t: &ui_transcript::Transcript, idx: u64) -> string {
     mut j := idx;
-    mut saw_sep := false;
     while j > 0 {
         j -= 1;
         m := t.view(j);
-        if m.user || m.language == "compaction" {
-            saw_sep = true;
+        if is_user_block(t, j) || m.language == "compaction" || is_turn_preamble(m) {
             continue;
         }
-        if saw_sep && m.meta.len() > 0 {
-            return ui_transcript::pretty_meta(&m.meta);
+        pm := block_pretty_meta(m);
+        if pm.len() > 0 {
+            return pm;
         }
     }
     "".to_string()
@@ -637,9 +674,9 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
     if msg.detail.len() > 0 {
         if !goal && !notice {
             mut grp_start := idx;
-            while grp_start > 0 && is_tool_msg(t.view(grp_start - 1)) { grp_start -= 1; }
+            while grp_start > 0 && is_tool_msg(t.view(grp_start - 1)) && !starts_new_turn_meta(t, grp_start) { grp_start -= 1; }
             mut grp_end := idx + 1;
-            while grp_end < t.len() && is_tool_msg(t.view(grp_end)) { grp_end += 1; }
+            while grp_end < t.len() && is_tool_msg(t.view(grp_end)) && !starts_new_turn_meta(t, grp_end) { grp_end += 1; }
             head_blk := t.view(grp_start).block_id;
             n_act := grp_end - grp_start;
             pos := idx - grp_start;
@@ -657,7 +694,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 else { auto_col };
             if part == 0 {
                 // Start of a contiguous action/reasoning group -> emit turn-start borg header if first visible assistant block of turn
-                if !prev_tool {
+                if idx == grp_start {
                     turn_start := needs_borg_header(t, idx);
                     if turn_start {
                         if prev_exists {

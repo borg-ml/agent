@@ -1230,7 +1230,10 @@ fn test_acp_model_selection_errors(t: &mut Tally, mock: &str) {
                 if (n.code == "model_fallback") && contains(n.text.bytes(), b"claude-opus-5-6") { fb_notice = true; }
             },
             .Markdown(m) => {
-                if m.text.len() > 0 { fb_reply = true; }
+                if m.text.len() > 0 {
+                    fb_reply = true;
+                    check(t, m.meta.starts_with("claude-opus-5-6"), f"acp_model_err: fallback reply meta uses live fallback model (got '{m.meta}')");
+                }
             },
             _ => {}
         }
@@ -2541,6 +2544,19 @@ fn test_images_and_background_steer(t: &mut Tally) {
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "img_bg: mid-turn HTTP->ACP steered turn completed cleanly");
     texts4 := commit_texts(&c);
     check(t, contains(&texts4, b"Mock Antigravity reply to:") && contains(&texts4, b"switch subagents to neon") && !contains(&texts4, b"is not available on this borgd"), "img_bg: mid-turn switch to gemini handed off to ACP with canonical replay and no HTTP provider error");
+    b_sw := rt_durable::read_blocks(&d.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid).expect("sw sid") }, borg_types::Seq(0)) ?? []rt_durable::JournalBlock();
+    mut sw_meta_ok := false;
+    for blk in &b_sw {
+        match &blk.block {
+            .Markdown(m) => {
+                if contains(m.text.bytes(), b"Mock Antigravity reply to:") && m.meta.starts_with("gemini-4-neon") {
+                    sw_meta_ok = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, sw_meta_ok, "img_bg: mid-turn ConfigureSession stamps live gemini-4-neon meta onto subsequent reply");
     deadline = now() + 5000;
     while (!fs::exists(marker_file.bytes()) || contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1")) && (now() < deadline) {
         c.pump();
@@ -2559,6 +2575,19 @@ fn test_images_and_background_steer(t: &mut Tally) {
     check(t, spin_until_idle(&mut c, &mut d, fb_si, 15000), "img_bg: HTTP->ACP fallback turn completed");
     texts5 := commit_texts(&c);
     check(t, contains(&texts5, b"continuing this turn on gemini-4-neon") && contains(&texts5, b"Mock Antigravity reply to: fallback to neon cleanly"), "img_bg: fallback chain transitioned from failing HTTP route to gemini-4-neon via ACP");
+    b_fb := rt_durable::read_blocks(&d.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&fb_sid).expect("fb sid") }, borg_types::Seq(0)) ?? []rt_durable::JournalBlock();
+    mut fb_meta_ok := false;
+    for blk in &b_fb {
+        match &blk.block {
+            .Markdown(m) => {
+                if contains(m.text.bytes(), b"Mock Antigravity reply to: fallback to neon cleanly") && (m.meta == "gemini-4-neon high") {
+                    fb_meta_ok = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, fb_meta_ok, "img_bg: [models] fallback stamps live 'gemini-4-neon high' meta onto reply");
 
     c.free();
     d.shutdown();

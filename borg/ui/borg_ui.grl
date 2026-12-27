@@ -945,7 +945,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if restore.draft.len() > 0 {
                         drafts[draft].restore_at(restore.draft.bytes(), restore.caret);
                     }
-                    if restore.image.len() > 0 { _ := drafts[draft].attach_bytes(app, &restore.image); }
+                    if restore.image.len() > 0 { _ := drafts[draft].restore_image_bytes(app, &restore.image); }
                     if restore.team_pinned { team_pop.open_pinned(); }
                     if restore.settings_open { settings.show(app); }
                     w.typing(true);
@@ -1395,7 +1395,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         mut resume_running := false;
         if !reading || ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone()) > 0 {
             for r in &app.rows {
-                if r.state == borg_proto::TURN_STATE_RUNNING || r.state == borg_proto::TURN_STATE_QUEUED {
+                if r.state == borg_proto::TURN_STATE_RUNNING || r.state == borg_proto::TURN_STATE_QUEUED || r.state == borg_proto::TURN_STATE_CANCELLING {
                     resume_running = true;
                     break;
                 }

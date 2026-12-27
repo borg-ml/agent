@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.30.11)
 
+- Fixed stale model names in thread headers after mid-turn model switches, `[models] fallback`, live config updates, or compaction: `borgd` now updates the active turn’s stamped attribution on route/effort/speed changes and every step launch, and `borg-ui` splits assistant headers and highlights the change when a turn switches models mid-flight.
+- Added subtle vertical divider bars between items on the composer’s top status strip (`idle | 4 inactive | goal`, `waiting | 1 subagent | goal | to-dos | watcher`) matching the footer dividers.
+- Restored inline `[Image #1]`, `[Image #2]`, `[Image #3]` tokens inside the GUI composer and sent messages (matching TUI) so both you and the AI see exact image order and references in prose, with subtle token highlights, matching numbered attachment chips, atomic Backspace/Delete/Cut removal, Ctrl+Z undo restoration, history-navigation stashing, and `StartBlobUpload` name labels.
+- Fixed `ui_window.grl` SDF icons/spinners to apply `origin_x` consistently and animated `TURN_STATE_CANCELLING` sidebar rows.
+
 ## 0.30.11 (2026-12-27)
 
 - Prioritized human messages over subagent/team traffic in `borgd`: queued human prompts now run ahead of buffered subagent messages instead of being starved across turns, human steers are admitted without buffered subagent reports mixed ahead of them, subagent updates wait until an unanswered human prompt receives a visible reply, non-waking (`wake: false`) team notifications no longer force extra turns at step end, and subagent messages no longer background a running bridge command during an unanswered human turn.

@@ -1800,9 +1800,10 @@ struct Turn {
     phase: Phase,
     // True when this turn was initiated directly by a human prompt (not spawn_agent / team_message).
     user_direct: bool,
-    // Frozen `model effort [speed]` attribution captured when this turn started.
+    // Live `model effort [speed]` attribution for the step currently executing in this turn.
     meta: string = "".to_string(),
     meta_stamped: bool = false,
+    ultrathink: bool = false,
     stream: []prov_router::TurnStream,
     family: prov_router::Family,
     text_block: u64,
@@ -7768,6 +7769,9 @@ impl Daemon {
                 self.save_session_prefs(si);
             }
         }
+        if m.has_provider() || m.has_model() || m.has_effort() {
+            self.note_turn_config_changed(si, true);
+        }
         if m.has_title() {
             self.sessions[si].title = m.title_bytes().to_text_lossy();
             self.sessions[si].title_frozen = true;
@@ -8713,6 +8717,7 @@ impl Daemon {
             effort = raised;
         }
         effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), effort.bytes());
+        self.sessions[si].turn.ultrathink = ultra;
         self.sessions[si].turn.effort = effort;
         self.sessions[si].turn.meta = self.assistant_meta(si);
         mut parts := []rt_context::ContextPart();
@@ -9262,6 +9267,55 @@ impl Daemon {
             return self.sessions[si].turn.effort.bytes().to_text_lossy();
         }
         self.sessions[si].effort.bytes().to_text_lossy()
+    }
+
+    // True while a provider step is mid-flight on a different route than the session's current
+    // provider/model (e.g. user changed model mid-stream; the new route starts on the next step).
+    fn step_on_other_route(&self, si: u64) -> bool {
+        t := &self.sessions[si].turn;
+        if !t.active || (t.step_model.len() == 0) {
+            return false;
+        }
+        if (t.phase != Phase::Stream) && (t.phase != Phase::Acp) {
+            return false;
+        }
+        (t.step_provider != self.provider_id(si)) || (t.step_model != self.sessions[si].model)
+    }
+
+    // Keeps the active turn's stamped attribution aligned with the live provider/model/effort/speed.
+    fn sync_active_turn_meta(&mut self, si: u64, force_effort: bool) {
+        if !self.sessions[si].turn.active {
+            return;
+        }
+        if force_effort {
+            self.sessions[si].turn.ultrathink = false;
+        }
+        if force_effort || !self.sessions[si].turn.ultrathink {
+            self.sessions[si].turn.effort = self.clamp_model_effort(
+                self.sessions[si].provider.bytes(),
+                self.sessions[si].model.bytes(),
+                self.sessions[si].effort.bytes()
+            );
+        }
+        next := self.assistant_meta(si);
+        if next != self.sessions[si].turn.meta {
+            self.sessions[si].turn.meta = next;
+            self.sessions[si].turn.meta_stamped = false;
+        }
+    }
+
+    // Called when session model/provider/effort/speed changes. Avoids relabeling an already-streaming
+    // step from an older route; the next step launch syncs immediately via `sync_active_turn_meta`.
+    fn note_turn_config_changed(&mut self, si: u64, sync_effort: bool) {
+        if !self.sessions[si].turn.active {
+            return;
+        }
+        if sync_effort {
+            self.sessions[si].turn.ultrathink = false;
+        }
+        if !self.step_on_other_route(si) {
+            self.sync_active_turn_meta(si, sync_effort);
+        }
     }
 
     // Display metadata stamped onto assistant messages: model, effort, and non-standard priority tier.
@@ -11018,6 +11072,10 @@ impl Daemon {
         self.sessions[si].turn.compact.start_emitted = false;
         self.sessions[si].turn.compact.before_tokens = 0;
         self.sessions[si].turn.compact.started_ms = 0;
+        if committed || ((mode == CompactMode::AcpNative) && ok) {
+            self.sessions[si].turn.meta_stamped = false;
+            self.sync_active_turn_meta(si, false);
+        }
         if resume_stream {
             if (mode == CompactMode::AcpNative) && self.is_acp(si) {
                 // The prompt that triggered the pre-prompt `/compact` goes out now.
@@ -11203,6 +11261,7 @@ impl Daemon {
         self.clear_acp_resume(si);
         self.sessions[si].turn.step_provider = self.provider_id(si);
         self.sessions[si].turn.step_model = self.sessions[si].model.bytes().to_text_lossy();
+        self.sync_active_turn_meta(si, false);
         match self.build_http(si) {
             Ok(pair) => {
                 (family, http) := pair;
@@ -11496,7 +11555,12 @@ impl Daemon {
             in_place = reasoning.trim().len() == 0;
             if !in_place {
                 bi := self.live_index(si, id) ?? return;
-                self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: reasoning.to_text_lossy(), collapsed: false, duration_ms: None });
+                mut prev_tmeta := "".to_string();
+                match &self.sessions[si].blocks[bi].block {
+                    .Thinking(tb) => { prev_tmeta = tb.meta.bytes().to_text_lossy(); },
+                    _ => {}
+                }
+                self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: reasoning.to_text_lossy(), collapsed: false, duration_ms: None, meta: prev_tmeta });
             }
         }
         if in_place {
@@ -11883,7 +11947,7 @@ impl Daemon {
             (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
             self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
             self.sessions[si].turn.saw_done = false;
-            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+            self.sync_active_turn_meta(si, true);
             self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             if self.is_acp(si) {
                 self.sessions[si].turn.phase = Phase::Acp;
@@ -11947,7 +12011,7 @@ impl Daemon {
             self.clear_acp_resume(si);
             self.sessions[si].turn.step_provider = "".to_string();
             self.sessions[si].turn.step_model = "".to_string();
-            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+            self.sync_active_turn_meta(si, true);
             new_model := self.sessions[si].model.bytes().to_text_lossy();
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{sm} failed ({why.to_text_lossy()}); continuing this turn on {new_model}".bytes(), b"model_fallback");
             if self.is_acp(si) {
@@ -12502,6 +12566,9 @@ impl Daemon {
                 self.sessions[si].effort = ce.bytes().to_text_lossy();
                 self.sessions[si].turn.effort = ce;
             }
+            self.sessions[si].turn.step_provider = "".to_string();
+            self.sessions[si].turn.step_model = "".to_string();
+            self.sync_active_turn_meta(si, true);
             self.reset_session_route(si);
             self.broadcast_summary(si);
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{old} failed ({why.to_text_lossy()}); continuing this turn on {model}".bytes(), b"model_fallback");
@@ -19172,6 +19239,7 @@ impl Daemon {
             self.sessions[ti].ultrafast = false;
         }
         self.save_session_prefs(ti);
+        self.note_turn_config_changed(ti, changed_route || (eff.len() > 0));
         if self.cfg.warm_acp && self.is_agy_acp(ti) && (self.sessions[ti].acp.len() == 0) {
             scwd := self.sessions[ti].cwd.bytes().to_vec();
             sfull := self.sessions[ti].access == .FullAccess;
@@ -21322,6 +21390,7 @@ impl Daemon {
         self.refresh_acp_auth(false);
         self.sessions[si].turn.step_provider = self.provider_id(si);
         self.sessions[si].turn.step_model = self.sessions[si].model.bytes().to_text_lossy();
+        self.sync_active_turn_meta(si, false);
         // A vendor transition (e.g. Muse <-> Gemini) must never reuse the previous vendor's child.
         if (self.sessions[si].acp.len() > 0) && !self.acp_vendor_matches(si) {
             self.close_acp_session(si);
@@ -21477,7 +21546,7 @@ impl Daemon {
             self.close_acp_session(si);
             self.clear_acp_resume(si);
             self.clear_acp_turn_state(si);
-            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+            self.sync_active_turn_meta(si, true);
             if self.sessions[si].turn.login.is_none() && self.sessions[si].turn.key_login.is_none() {
                 self.balance_login(si);
             }
@@ -21494,7 +21563,7 @@ impl Daemon {
             self.close_acp_session(si);
             self.clear_acp_resume(si);
             self.clear_acp_turn_state(si);
-            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+            self.sync_active_turn_meta(si, true);
             match self.acp_prompt_with_images_opts(si, &pt, &pim, inc, false) {
                 Err(e) => {
                     self.recover_turn(si, b"", e.message.bytes(), false, 0);
@@ -21623,7 +21692,7 @@ impl Daemon {
                         mut acp_images := []prov_types::ContentPart();
                         (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
                         self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
-                        self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+                        self.sync_active_turn_meta(si, true);
                         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
                         if self.is_acp(si) {
                             match self.acp_prompt_with_images(si, combined.bytes(), &acp_images) {
@@ -25722,6 +25791,7 @@ impl Daemon {
             self.sessions[x].effort = clamped;
             self.save_session_prefs(x);
         }
+        self.note_turn_config_changed(x, true);
         self.broadcast_summary(x);
     }
 
@@ -25786,10 +25856,12 @@ impl Daemon {
         if key == b"effort" {
             self.sessions[x].effort = self.clamp_model_effort(self.sessions[x].provider.bytes(), self.sessions[x].model.bytes(), self.settings.prefs.effort.bytes());
             self.save_session_prefs(x);
+            self.note_turn_config_changed(x, true);
             self.tree_delta(x);
         } else if (key == b"fast") || (key == b"ultrafast") || (key == b"speed") {
             self.sessions[x].fast = self.settings.prefs.fast;
             self.sessions[x].ultrafast = self.settings.prefs.ultrafast;
+            self.note_turn_config_changed(x, false);
             self.save_session_prefs(x);
             self.tree_delta(x);
         }
@@ -27851,6 +27923,7 @@ impl Daemon {
                             self.sessions[x].ultrafast = false;
                         }
                         self.save_session_prefs(x);
+                        self.note_turn_config_changed(x, false);
                         self.tree_delta(x);
                         return self.settings_json(Some(x));
                     }
@@ -27864,6 +27937,7 @@ impl Daemon {
                         }
                         self.sessions[x].ultrafast = on;
                         self.save_session_prefs(x);
+                        self.note_turn_config_changed(x, false);
                         self.tree_delta(x);
                         return self.settings_json(Some(x));
                     }

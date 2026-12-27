@@ -531,6 +531,8 @@ fn main() {
     test_utf8_ellipsis_floor_and_termination();
     test_remote_ui_sync_reconciliation_and_diagnostics();
     test_inactive_subagents_ordered_by_recency();
+    test_mid_turn_model_switch_headers();
+    test_composer_inline_image_tokens();
     println("ui_regressions_test: all passed");
 }
 
@@ -647,6 +649,12 @@ fn test_status_strip_spacing_layout() {
     assert_true(r2.x - (r1.x + r1.w) == pill_gap, "uniform gap between waiting and team hover pills");
     assert_true(r3.x - (r2.x + r2.w) == pill_gap, "uniform gap between team and shells hover pills");
     assert_true(r4.x - (r3.x + r3.w) == pill_gap, "uniform gap between shells and goal hover pills");
+    d1 := ui_composer::strip_divider_x(x0 + item1_w);
+    d2 := ui_composer::strip_divider_x(x1 + item2_w);
+    d3 := ui_composer::strip_divider_x(x2 + item3_w);
+    assert_true(d1 > r1.x + r1.w && d1 + 1 < r2.x, "divider 1 sits cleanly inside the gap between waiting and team hover pills");
+    assert_true(d2 > r2.x + r2.w && d2 + 1 < r3.x, "divider 2 sits cleanly inside the gap between team and shells hover pills");
+    assert_true(d3 > r3.x + r3.w && d3 + 1 < r4.x, "divider 3 sits cleanly inside the gap between shells and goal hover pills");
 
     // All icon slots reserve icon width + uniform ~5px optical gap.
     assert_true(ui_composer::ICON_SLOT_DOT == 11, "6px dot + 5px gap = 11");
@@ -1395,4 +1403,154 @@ fn test_inactive_subagents_ordered_by_recency() {
     vis3 := ui_team::build_visible_rows(&old_rows, &root_id, "m", "", false, false, false, false, true);
     assert_true(vis3[2].name == "first-spawned", f"preserved local stop timestamp promotes first-spawned to top, got {vis3[2].name}");
     println("  ok test_inactive_subagents_ordered_by_recency");
+}
+
+
+fn test_mid_turn_model_switch_headers() {
+    // 1. Mid-turn switch (GPT -> Gemini) without a user prompt or compaction between them
+    //    must split the borg header, stop GPT's turn_info before Gemini, and highlight the switch.
+    mut rows := []ui_transcript::Message();
+    rows.push(ui_transcript::Message { block_id: 1, user: true, language: "", text: "keep going".to_string(), streaming: false, created_ms: 1000, .. });
+    rows.push(ui_transcript::Message { block_id: 2, user: false, language: "", text: "Started on GPT.".to_string(), meta: "gpt-6.3-astra persistent".to_string(), streaming: false, created_ms: 2000, .. });
+    rows.push(ui_transcript::Message { block_id: 3, user: false, language: "notice", text: "gpt-6.3-astra failed (quota); continuing this turn on gemini-4-neon".to_string(), streaming: false, created_ms: 3000, .. });
+    rows.push(ui_transcript::Message { block_id: 4, user: false, language: "", text: "Continuing on Gemini.".to_string(), meta: "gemini-4-neon xhigh".to_string(), streaming: false, created_ms: 4000, .. });
+    rows.push(ui_transcript::Message { block_id: 5, user: false, language: "", text: "Still on Gemini.".to_string(), meta: "gemini-4-neon xhigh".to_string(), streaming: false, created_ms: 5000, .. });
+    tr := ui_transcript::Transcript::from_rows(rows);
+
+    assert_true(ui_reading::needs_borg_header(&tr, 1), "first assistant block after user gets borg header");
+    (m1, e1) := ui_reading::turn_info(&tr, 1);
+    assert_true(m1 == "GPT-6.3 Astra persistent", f"initial turn header uses GPT, got {m1}");
+    assert_true(e1 == 3000, f"initial turn end time stops before Gemini switch, got {e1}");
+
+    assert_true(ui_reading::needs_borg_header(&tr, 3), "mid-turn switch to Gemini opens a fresh borg header");
+    (m2, e2) := ui_reading::turn_info(&tr, 3);
+    assert_true(m2 == "Gemini 4 Neon xhigh", f"post-switch header uses live Gemini meta, got {m2}");
+    assert_true(e2 == 5000, f"post-switch segment spans subsequent Gemini blocks, got {e2}");
+    assert_true(ui_reading::prev_turn_meta(&tr, 3) == "GPT-6.3 Astra persistent", "prev_turn_meta sees pre-switch GPT model for change highlight");
+    assert_true(!ui_reading::needs_borg_header(&tr, 4), "subsequent block on same Gemini model stays under the same header");
+
+    // 2. Compaction after a model switch shows the live model (not the pre-compaction old model).
+    mut rows2 := []ui_transcript::Message();
+    rows2.push(ui_transcript::Message { block_id: 10, user: true, language: "", text: "hi".to_string(), streaming: false, created_ms: 1000, .. });
+    rows2.push(ui_transcript::Message { block_id: 11, user: false, language: "", text: "old".to_string(), meta: "gpt-6.3-astra persistent".to_string(), streaming: false, created_ms: 2000, .. });
+    rows2.push(ui_transcript::Message { block_id: 12, user: false, language: "compaction", text: "Compacted".to_string(), streaming: false, created_ms: 3000, .. });
+    rows2.push(ui_transcript::Message { block_id: 13, user: false, language: "", text: "resumed".to_string(), meta: "gemini-4-neon xhigh".to_string(), streaming: false, created_ms: 4000, .. });
+    tr2 := ui_transcript::Transcript::from_rows(rows2);
+    assert_true(ui_reading::needs_borg_header(&tr2, 3), "post-compaction block gets fresh borg header");
+    (mc, _) := ui_reading::turn_info(&tr2, 3);
+    assert_true(mc == "Gemini 4 Neon xhigh", f"post-compaction header uses live Gemini meta, got {mc}");
+    assert_true(ui_reading::prev_turn_meta(&tr2, 3) == "GPT-6.3 Astra persistent", "post-compaction prev_turn_meta reads pre-compaction model");
+    println("  ok test_mid_turn_model_switch_headers");
+}
+
+fn tiny_png_bytes() -> []u8 {
+    []u8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xdf, 0xa0, 0xf0, 0x1f, 0x00, 0x06, 0xc0, 0x02, 0x9f, 0x10, 0x37, 0xd4, 0xe2, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]
+}
+
+fn make_stub_browser() -> ui_sessions::Browser {
+    mut dev_id := ffi_crypto::PtrOut { val: 0 };
+    mut srv_id := ffi_crypto::PtrOut { val: 0 };
+    mut dev_priv := []u8[0; ffi_crypto::BORG_IDENTITY_PRIVATE_LEN];
+    mut srv_pub := []u8[0; ffi_crypto::BORG_IDENTITY_PUBLIC_MAX_LEN];
+    mut dn := ffi_crypto::SizeOut { val: 0 };
+    mut sn := ffi_crypto::SizeOut { val: 0 };
+    mut out := ffi_client::PtrOut { val: 0 };
+    psk := []u8[0x5a; 32];
+    db := ffi_client::cstring(b":memory:");
+    unsafe {
+        assert_true(ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut dev_id) == 0, "gen dev");
+        assert_true(ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut srv_id) == 0, "gen srv");
+        assert_true(ffi_crypto::borg_identity_serialize_private(dev_id.val, &mut dev_priv, &mut dn) == 0, "ser dev");
+        assert_true(ffi_crypto::borg_identity_serialize_public(srv_id.val, &mut srv_pub, &mut sn) == 0, "ser srv");
+        ffi_crypto::borg_identity_free(dev_id.val);
+        ffi_crypto::borg_identity_free(srv_id.val);
+        mut cfg := ffi_client::BorgClientConfig { platform: borg_proto::PLATFORM_ANDROID, .. };
+        cfg.db_path = db.cptr();
+        cfg.client_version = b"borg-test\0".cptr();
+        cfg.identity_private = dev_priv.cptr();
+        cfg.identity_private_len = dn.val;
+        cfg.server_identity_public = srv_pub.cptr();
+        cfg.server_identity_public_len = sn.val;
+        cfg.psk = psk.cptr();
+        nrc := ffi_client::borg_client_new(cfg, &mut out);
+        assert_true(nrc == 0 && out.val != 0, "borg_client_new");
+    }
+    host := client_host::Attached {
+        client: out.val,
+        targets: []client_link::ConnectTarget(),
+        label: "local".to_string(),
+        pending: None
+    };
+    ui_sessions::Browser::attached(host)
+}
+
+fn test_composer_inline_image_tokens() {
+    sid := borg_types::Uuid { bytes: [0x01, 0x91, 0, 0, 0, 1, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 7] };
+    mut app := make_stub_browser();
+    app.active = sid;
+    mut comp := ui_composer::new(sid);
+    png := tiny_png_bytes();
+
+    // 1. Pasting images inserts `[Image #1]`, `[Image #2]`, `[Image #3]` inline in cursor order.
+    _ := comp.paste_bytes(b"compare ");
+    assert_true(comp.attach_bytes(&mut app, &png), "attach image 1");
+    _ := comp.paste_bytes(b" with ");
+    assert_true(comp.attach_bytes(&mut app, &png), "attach image 2");
+    assert_true(comp.attach_bytes(&mut app, &png), "attach image 3 immediately after #2");
+    assert_true(comp.text() == b"compare [Image #1] with [Image #2] [Image #3]",
+        f"inline tokens preserve order with spacing: {comp.text().to_text_lossy()}");
+    assert_true(comp.image_count() == 3, "three images attached");
+    assert_true(comp.image_number(0) == 1 && comp.image_number(1) == 2 && comp.image_number(2) == 3, "image numbers 1,2,3");
+
+    // 2. Backspace at end of `[Image #3]` deletes the entire token atomically and drops image #3.
+    comp.key(&mut app, 42, 0); // Backspace
+    assert_true(comp.text() == b"compare [Image #1] with [Image #2] ",
+        f"atomic backspace removes whole [Image #3]: {comp.text().to_text_lossy()}");
+    assert_true(comp.image_count() == 2, "image #3 dropped on atomic backspace");
+
+    // 3. Ctrl+Z restores both `[Image #3]` text AND image #3 attachment.
+    comp.key(&mut app, 29, 0x40); // Ctrl+Z
+    assert_true(comp.text() == b"compare [Image #1] with [Image #2] [Image #3]",
+        f"undo restores [Image #3] text: {comp.text().to_text_lossy()}");
+    assert_true(comp.image_count() == 3 && comp.image_number(2) == 3, "undo restores image #3 attachment");
+
+    // 4. Removing chip #2 (`remove_image(1)`) removes `[Image #2]` cleanly without leaving double spaces.
+    comp.remove_image(&mut app, 1);
+    assert_true(comp.text() == b"compare [Image #1] with [Image #3]",
+        f"chip remove trims cleanly: {comp.text().to_text_lossy()}");
+    assert_true(comp.image_count() == 2 && comp.image_number(0) == 1 && comp.image_number(1) == 3, "remaining images keep #1 and #3");
+
+    // 5. History navigation stashes and restores both text and attached images.
+    comp.push_history_unique(b"earlier text prompt");
+    assert_true(comp.history_prev_loaded(), "history prev enters history");
+    assert_true(comp.text() == b"earlier text prompt" && comp.image_count() == 0, "history entry hides draft images");
+    assert_true(comp.history_next(), "history next returns to draft");
+    assert_true(comp.text() == b"compare [Image #1] with [Image #3]" && comp.image_count() == 2, "history return restores draft + images");
+
+    // 6. StartBlobUpload encodes `[Image #N]` as blob upload name (matching TUI).
+    mut u_imgs := []ui_attachment::Image();
+    u_imgs.push(ui_attachment::Image { bytes: png.clone(), width: 1, height: 1, jpeg: false, is_image: true, number: 1, .. });
+    u_imgs.push(ui_attachment::Image { bytes: png.clone(), width: 1, height: 1, jpeg: false, is_image: true, number: 3, .. });
+    mut up := ui_attachment::begin(sid, "compare [Image #1] with [Image #3]", &u_imgs);
+    cmd_id := sid.bytes[..].to_vec();
+    (_, wire) := up.encode(&cmd_id, true).expect("encode start upload");
+    dec := borg_proto::StartBlobUpload::decode(borg_proto::Lane::L3Bulk.u8().u64(), &wire).expect("decode start upload");
+    assert_true(dec.name_bytes() == b"[Image #1]", f"StartBlobUpload name matches token, got {dec.name_bytes().to_text_lossy()}");
+
+    // 7. restore_image_bytes does not duplicate `[Image #1]` when the restored draft already has it.
+    mut comp2 := ui_composer::new(sid);
+    comp2.restore_at(b"look at [Image #1]", 18);
+    assert_true(comp2.restore_image_bytes(&mut app, &png), "restore image bytes");
+    assert_true(comp2.text() == b"look at [Image #1]" && comp2.image_count() == 1 && comp2.image_number(0) == 1,
+        f"restore keeps single [Image #1]: {comp2.text().to_text_lossy()}");
+
+    // 8. Clearing all images resets numbering back to `[Image #1]`.
+    comp.clear_image(&mut app);
+    assert_true(comp.image_count() == 0 && comp.text() == b"compare with", f"clear_image strips tokens: {comp.text().to_text_lossy()}");
+    assert_true(comp.attach_bytes(&mut app, &png), "fresh paste after clear");
+    assert_true(comp.image_number(0) == 1 && comp.text() == b"compare with [Image #1]",
+        f"fresh image restarts at #1: {comp.text().to_text_lossy()}");
+
+    app.close();
+    println("  ok test_composer_inline_image_tokens");
 }

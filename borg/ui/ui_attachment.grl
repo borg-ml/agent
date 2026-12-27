@@ -66,13 +66,23 @@ const SOFT_PNG_LIMIT: u64 = 12582912;
 
 pub const MAX_IMAGES: u64 = 16;
 
-fn clone_image(img: &Image) -> Image {
+pub fn image_token(n: u32) -> string {
+    f"[Image #{n}]"
+}
+
+fn upload_label(img: &Image) -> string {
+    if img.is_image && img.number > 0 { image_token(img.number) }
+    else { img.name.to_string() }
+}
+
+pub fn clone_image(img: &Image) -> Image {
     Image {
         bytes: img.bytes.clone(),
         width: img.width,
         height: img.height,
         jpeg: img.jpeg,
         is_image: img.is_image,
+        number: img.number,
         name: img.name.to_string(),
         mime: img.mime.to_string()
     }
@@ -91,6 +101,7 @@ pub struct Upload {
     data: []u8,
     jpeg: bool,
     mime: string = "".to_string(),
+    label: string = "".to_string(),
     offset: u64 = 0,
     pub finishing: bool = false
 }
@@ -117,7 +128,8 @@ pub fn begin(session: borg_types::Uuid, text: &str, images: &[Image]) -> Upload 
     Upload {
         session, text: body, queue: rest,
         transfer: net_tunnel::uuid_v7(), hash: first.bytes.sha256_digest(),
-        data: first.bytes.clone(), jpeg: first.jpeg, mime: first.mime.to_string(), ..
+        data: first.bytes.clone(), jpeg: first.jpeg, mime: first.mime.to_string(),
+        label: upload_label(first), ..
     }
 }
 
@@ -140,10 +152,11 @@ pub fn next_image_upload(
     mut queue: []Image
 ) -> Upload {
     next := queue.remove(0);
+    lbl := upload_label(&next);
     Upload {
         session, text, text_hash_hex, queue, uploaded_hashes,
         transfer: net_tunnel::uuid_v7(), hash: next.bytes.sha256_digest(),
-        data: next.bytes, jpeg: next.jpeg, mime: next.mime, ..
+        data: next.bytes, jpeg: next.jpeg, mime: next.mime, label: lbl, ..
     }
 }
 
@@ -159,6 +172,9 @@ impl Upload {
             r.set_sha256(&mut b, &self.hash)?;
             mime := if self.text_blob { b"text/plain; charset=utf-8" } else if self.mime.len() > 0 { self.mime.bytes() } else if self.jpeg { b"image/jpeg" } else { b"image/png" };
             r.set_mime(&mut b, mime)?;
+            if !self.text_blob && self.label.len() > 0 {
+                r.set_name(&mut b, self.label.bytes())?;
+            }
         } else if self.offset < self.data.len() {
             kind = borg_proto::Kind::BlobChunkCmd.u8();
             end := (self.offset + net_tunnel::BLOB_CHUNK_DATA).min(self.data.len());
@@ -186,6 +202,7 @@ pub struct Image {
     pub height: u32 = 0,
     pub jpeg: bool = false,
     pub is_image: bool = true,
+    pub number: u32 = 0,
     pub name: string = "".to_string(),
     pub mime: string = "".to_string()
 }

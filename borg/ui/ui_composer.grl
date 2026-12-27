@@ -141,6 +141,14 @@ pub fn strip_pill_rect(x: i64, sy: i64, content_w: i64) -> ui_geometry::Rect {
     rect(x - STRIP_PILL_PAD_X, sy - 15, content_w + 2 * STRIP_PILL_PAD_X, 22)
 }
 
+pub fn strip_divider_x(prev_end: i64) -> i64 {
+    prev_end + STRIP_ITEM_GAP / 2
+}
+
+fn draw_strip_divider(w: &mut ui_window::Window, prev_end: i64, sy: i64) {
+    w.fill_alpha(rect(strip_divider_x(prev_end), sy - 11, 1, 13), 0xffffff, 0.14);
+}
+
 fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, pane_open: bool, hits: &mut StripHits) {
     sy := dock_r.y - 12;
     mut cx := dock_r.x + 14;
@@ -217,6 +225,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     };
     iw_raw := if can_stop { (w.label_width("Interrupt", 13.0, 580.0) ?? 52) } else { 0 };
     pill_inner := status_pill_inner(sw_raw, icon_w, iw_raw, can_stop);
+    mut has_prev := false;
     sw := pill_inner.min((end_x - cx - icon_w).max(0));
     if sw > 0 {
         sr := strip_pill_rect(st_x0, sy, sw + icon_w);
@@ -260,14 +269,14 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.describe(.Button, &tip, "", false, sr.x, sr.y, sr.w, sr.h);
             cx += sw;
         }
+        has_prev = true;
     }
 
     gap: i64 = STRIP_ITEM_GAP;
 
     // 2. Clickable/hoverable TUI-parity Agents pill (hover previews Team popover, click or F6 pins it)
     (ag_run, ag_wait, ag_tot) := ui_team::counts(&app.team);
-    if (pane_open || ag_tot > 0 || app.focused_subagent) && cx + gap + 68 < end_x {
-        cx += gap;
+    if (pane_open || ag_tot > 0 || app.focused_subagent) && cx + (if has_prev { gap } else { 0 }) + 68 < end_x {
         active_and_wait := ag_run + ag_wait;
         ag_lbl := if ag_run > 0 {
             if active_and_wait == 1 { "1 subagent".to_string() } else { f"{active_and_wait} subagents" }
@@ -279,37 +288,49 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             "team".to_string()
         };
         ag_icon_w: i64 = if ag_run > 0 { ICON_SLOT_SPINNER } else if ag_wait > 0 { ICON_SLOT_HOURGLASS } else { ICON_SLOT_DOT };
-        ag_x := cx;
-        aw := (w.label_width(&ag_lbl, 13.0, 500.0) ?? 56).min((end_x - cx - ag_icon_w).max(0));
-        tr := strip_pill_rect(ag_x, sy, aw + ag_icon_w);
-        hits.team = tr;
-        hover_ag := has_ptr && ui_geometry::contains(tr, px.i64(), py.i64());
-        if hover_ag || pane_open {
-            w.pill(tr, 0xffffff, if hover_ag { 0.13 } else { 0.08 }, 0xffffff, if hover_ag { 0.08 } else { 0.05 }, 0xffffff, if hover_ag { 0.24 } else { 0.16 });
+        next_x := cx + (if has_prev { gap } else { 0 });
+        aw := (w.label_width(&ag_lbl, 13.0, 500.0) ?? 56).min((end_x - next_x - ag_icon_w).max(0));
+        if aw > 0 {
+            if has_prev {
+                draw_strip_divider(w, cx, sy);
+                cx += gap;
+            }
+            ag_x := cx;
+            tr := strip_pill_rect(ag_x, sy, aw + ag_icon_w);
+            hits.team = tr;
+            hover_ag := has_ptr && ui_geometry::contains(tr, px.i64(), py.i64());
+            if hover_ag || pane_open {
+                w.pill(tr, 0xffffff, if hover_ag { 0.13 } else { 0.08 }, 0xffffff, if hover_ag { 0.08 } else { 0.05 }, 0xffffff, if hover_ag { 0.24 } else { 0.16 });
+            }
+            ag_active := ag_run > 0 || ag_wait > 0;
+            ag_col: u32 = if hover_ag || pane_open { 0xfaf4f1 } else if ag_run > 0 { 0xf29a4b } else if ag_wait > 0 { 0xb5aab0 } else { 0x8c8288 };
+            if ag_run > 0 {
+                w.spinner(cx, sy - 9, ag_col, 0.96);
+            } else if ag_wait > 0 {
+                w.hourglass_icon(cx, sy - 9, ag_col, 0.96);
+            } else {
+                w.pill(rect(cx, sy - 8, 6, 6), ag_col, 0.72, ag_col, 0.72, 0, 0.0);
+            }
+            cx += ag_icon_w;
+            ag_txt_col: u32 = if hover_ag || pane_open { 0xfaf4f1 } else if ag_active { 0xd8ccd0 } else { 0x9b9095 };
+            w.label(cx, sy, aw + 2, &ag_lbl, ag_txt_col, 13.0, 500.0);
+            w.describe(.Button, &ag_lbl, "", false, tr.x, tr.y, tr.w, tr.h);
+            cx += aw;
+            has_prev = true;
         }
-        ag_active := ag_run > 0 || ag_wait > 0;
-        ag_col: u32 = if hover_ag || pane_open { 0xfaf4f1 } else if ag_run > 0 { 0xf29a4b } else if ag_wait > 0 { 0xb5aab0 } else { 0x8c8288 };
-        if ag_run > 0 {
-            w.spinner(cx, sy - 9, ag_col, 0.96);
-        } else if ag_wait > 0 {
-            w.hourglass_icon(cx, sy - 9, ag_col, 0.96);
-        } else {
-            w.pill(rect(cx, sy - 8, 6, 6), ag_col, 0.72, ag_col, 0.72, 0, 0.0);
-        }
-        cx += ag_icon_w;
-        ag_txt_col: u32 = if hover_ag || pane_open { 0xfaf4f1 } else if ag_active { 0xd8ccd0 } else { 0x9b9095 };
-        w.label(cx, sy, aw + 2, &ag_lbl, ag_txt_col, 13.0, 500.0);
-        w.describe(.Button, &ag_lbl, "", false, tr.x, tr.y, tr.w, tr.h);
-        cx += aw;
     }
 
     // 2b. When focused on a subagent: quiet `to <name>` target + clickable `← director` pill
-    if app.focused_subagent && app.focused_agent_name.len() > 0 && cx + gap + 64 < end_x {
-        cx += gap;
+    if app.focused_subagent && app.focused_agent_name.len() > 0 && cx + (if has_prev { gap } else { 0 }) + 64 < end_x {
+        if has_prev {
+            draw_strip_divider(w, cx, sy);
+            cx += gap;
+        }
         to_lbl := f"to {app.focused_agent_name}";
         tw := (w.label_width(&to_lbl, 13.0, 520.0) ?? 56).min((end_x - cx).max(0));
         w.label(cx, sy, tw + 2, &to_lbl, 0xd8ccd0, 13.0, 520.0);
         cx += tw;
+        has_prev = true;
         back_lbl := "← director";
         bw := w.label_width(back_lbl, 13.0, 500.0) ?? 58;
         if cx + gap + bw + 14 < end_x {
@@ -325,14 +346,18 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     }
 
     // 2c. Open Goal status (active/paused/blocked): quiet borderless item matching `to-dos` right beside it
-    if app.goal.is_open() && cx + gap + 64 < end_x {
-        cx += gap;
+    if app.goal.is_open() && cx + (if has_prev { gap } else { 0 }) + 64 < end_x {
         glbl := app.goal.pill_label(net_tunnel::now_ms());
         gcol := app.goal.status_color();
         g_paused := app.goal.status == "paused" || app.goal.status == "blocked";
         g_icon_w: i64 = if g_paused { ICON_SLOT_PAUSE } else { ICON_SLOT_PLAY };
-        gw := (w.label_width_tabular(&glbl, 13.0, 500.0) ?? 72).min((end_x - cx - g_icon_w).max(0));
+        next_x := cx + (if has_prev { gap } else { 0 });
+        gw := (w.label_width_tabular(&glbl, 13.0, 500.0) ?? 72).min((end_x - next_x - g_icon_w).max(0));
         if gw > 0 {
+            if has_prev {
+                draw_strip_divider(w, cx, sy);
+                cx += gap;
+            }
             gr := strip_pill_rect(cx, sy, gw + g_icon_w);
             hits.goal = gr;
             hov_g := has_ptr && ui_geometry::contains(gr, px.i64(), py.i64());
@@ -350,18 +375,23 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
             w.describe(.Button, &glbl, "", false, gr.x, gr.y, gr.w, gr.h);
             cx += gw;
+            has_prev = true;
         }
     }
 
     // 2d. Open to-dos in the plan (opens the Plan popover)
     todos := app.plan_steps.len().saturating_sub(app.plan_done);
-    if todos > 0 && cx + gap + 64 < end_x {
-        cx += gap;
+    if todos > 0 && cx + (if has_prev { gap } else { 0 }) + 64 < end_x {
         plbl := if todos == 1 { "1 to-do".to_string() } else { f"{todos} to-dos" };
         pcol: u32 = 0xf29a4b;
         p_icon_w: i64 = ICON_SLOT_DOT;
-        pw := (w.label_width_tabular(&plbl, 13.0, 500.0) ?? 64).min((end_x - cx - p_icon_w).max(0));
+        next_x := cx + (if has_prev { gap } else { 0 });
+        pw := (w.label_width_tabular(&plbl, 13.0, 500.0) ?? 64).min((end_x - next_x - p_icon_w).max(0));
         if pw > 0 {
+            if has_prev {
+                draw_strip_divider(w, cx, sy);
+                cx += gap;
+            }
             pr := strip_pill_rect(cx, sy, pw + p_icon_w);
             hits.plan = pr;
             hov_p := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
@@ -374,16 +404,21 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.label_tabular(cx, sy, pw + 2, &plbl, if hov_p { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
             w.describe(.Button, &plbl, "", false, pr.x, pr.y, pr.w, pr.h);
             cx += pw;
+            has_prev = true;
         }
     }
 
     // 2e. Active Background Shells indicator (borderless sky-blue item, opens Shells popover)
-    if app.shells_count > 0 && cx + gap + 58 < end_x {
-        cx += gap;
+    if app.shells_count > 0 && cx + (if has_prev { gap } else { 0 }) + 58 < end_x {
         slbl := if app.shells_count == 1 { "1 shell".to_string() } else { f"{app.shells_count} shells" };
         s_icon_w: i64 = ICON_SLOT_ARROW;
-        sw_sh := (w.label_width_tabular(&slbl, 13.0, 500.0) ?? 52).min((end_x - cx - s_icon_w).max(0));
+        next_x := cx + (if has_prev { gap } else { 0 });
+        sw_sh := (w.label_width_tabular(&slbl, 13.0, 500.0) ?? 52).min((end_x - next_x - s_icon_w).max(0));
         if sw_sh > 0 {
+            if has_prev {
+                draw_strip_divider(w, cx, sy);
+                cx += gap;
+            }
             shr := strip_pill_rect(cx, sy, sw_sh + s_icon_w);
             hits.shells = shr;
             hov_s := has_ptr && ui_geometry::contains(shr, px.i64(), py.i64());
@@ -395,16 +430,21 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.label_tabular(cx, sy, sw_sh + 2, &slbl, if hov_s { 0xffffff } else { 0x82ccfc }, 13.0, 500.0);
             w.describe(.Button, &slbl, "", false, shr.x, shr.y, shr.w, shr.h);
             cx += sw_sh;
+            has_prev = true;
         }
     }
 
     // 2f. Active Watchers indicator (borderless violet item, opens Watchers popover)
-    if app.watches_count > 0 && cx + gap + 66 < end_x {
-        cx += gap;
+    if app.watches_count > 0 && cx + (if has_prev { gap } else { 0 }) + 66 < end_x {
         wlbl := if app.watches_count == 1 { "1 watcher".to_string() } else { f"{app.watches_count} watchers" };
         w_icon_w: i64 = ICON_SLOT_WATCHER;
-        ww_wt := (w.label_width_tabular(&wlbl, 13.0, 500.0) ?? 64).min((end_x - cx - w_icon_w).max(0));
+        next_x := cx + (if has_prev { gap } else { 0 });
+        ww_wt := (w.label_width_tabular(&wlbl, 13.0, 500.0) ?? 64).min((end_x - next_x - w_icon_w).max(0));
         if ww_wt > 0 {
+            if has_prev {
+                draw_strip_divider(w, cx, sy);
+                cx += gap;
+            }
             wtr := strip_pill_rect(cx, sy, ww_wt + w_icon_w);
             hits.watchers = wtr;
             hov_w := has_ptr && ui_geometry::contains(wtr, px.i64(), py.i64());
@@ -417,6 +457,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.label_tabular(cx, sy, ww_wt + 2, &wlbl, if hov_w { 0xffffff } else { 0xc4b5fd }, 13.0, 500.0);
             w.describe(.Button, &wlbl, "", false, wtr.x, wtr.y, wtr.w, wtr.h);
             cx += ww_wt;
+            has_prev = true;
         }
     }
 
@@ -442,11 +483,15 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     }
 
     // 3. Subtle hover-only Goal trigger when no goal is currently open (Ctrl+G)
-    if !app.goal.is_open() && cx + gap + 36 < eff_end_x {
-        cx += gap;
+    if !app.goal.is_open() && cx + (if has_prev { gap } else { 0 }) + 36 < eff_end_x {
         glbl := "goal";
-        gw := (w.label_width(glbl, 13.0, 480.0) ?? 30).min((end_x - cx).max(0));
+        next_x := cx + (if has_prev { gap } else { 0 });
+        gw := (w.label_width(glbl, 13.0, 480.0) ?? 30).min((eff_end_x - next_x).max(0));
         if gw > 0 {
+            if has_prev {
+                draw_strip_divider(w, cx, sy);
+                cx += gap;
+            }
             gr := strip_pill_rect(cx, sy, gw);
             hits.goal = gr;
             hov_g := has_ptr && ui_geometry::contains(gr, px.i64(), py.i64());
@@ -707,9 +752,12 @@ pub struct Composer {
     // What is on its way, given back if it fails, and an Enter that came before it arrived.
     out_text: []u8 = [],
     out_images: []ui_attachment::Image = [],
+    out_next_image: u32 = 1,
     again: bool = false,
     last_send_ms: u64 = 0,
     images: []ui_attachment::Image = [],
+    removed_images: []ui_attachment::Image = [],
+    next_image: u32 = 1,
     image_chip_rows: i64 = 0,
     rejected: bool = false,
     lines: []ui_type::Line,
@@ -725,6 +773,9 @@ pub struct Composer {
     prompt_history: [][]u8 = [],
     history_index: u64? = None,
     history_stash: []u8 = [],
+    history_stash_images: []ui_attachment::Image = [],
+    history_stash_removed: []ui_attachment::Image = [],
+    history_stash_next_image: u32 = 1,
     history_loaded: bool = false,
     pub hits: StripHits = StripHits { .. },
     pub team_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
@@ -738,6 +789,66 @@ pub fn new(id: borg_types::Uuid) -> Composer {
 
 fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> u64? {
+    if needle.len() == 0 || needle.len() > haystack.len() { return None; }
+    limit := haystack.len() - needle.len();
+    for i in 0..=limit {
+        if haystack[i..(i + needle.len())] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn find_image_token(text: &[u8], number: u32) -> (u64, u64)? {
+    if number == 0 { return None; }
+    tok := ui_attachment::image_token(number);
+    tb := tok.bytes();
+    start := find_bytes(text, tb)?;
+    Some((start, start + tb.len()))
+}
+
+fn expand_range_for_images(text: &[u8], images: &[ui_attachment::Image], lo0: u64, hi0: u64) -> (u64, u64) {
+    mut lo := lo0.min(text.len());
+    mut hi := hi0.min(text.len());
+    mut grew := true;
+    while grew {
+        grew = false;
+        for im in images {
+            if !im.is_image || im.number == 0 { continue; }
+            Some((ts, te)) := find_image_token(text, im.number) else { continue; };
+            if ts < hi && te > lo && (ts < lo || te > hi) {
+                lo = lo.min(ts);
+                hi = hi.max(te);
+                grew = true;
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn has_image_attachment(images: &[ui_attachment::Image]) -> bool {
+    for im in images {
+        if im.is_image { return true; }
+    }
+    false
+}
+
+fn push_image_ordered(images: &mut []ui_attachment::Image, item: ui_attachment::Image) {
+    if !item.is_image || item.number == 0 {
+        images.push(item);
+        return;
+    }
+    mut pos: u64 = images.len();
+    for i in images.len() {
+        if images[i].is_image && images[i].number > item.number {
+            pos = i;
+            break;
+        }
+    }
+    images.insert(pos, item);
 }
 
 fn append(rows: &mut []ui_type::Line, lines: []ui_type::Line, offset: u64) {
@@ -794,6 +905,134 @@ impl Composer {
     pub fn cancel(&mut self) { self.editor.cancel(); }
     pub fn composing(&self) -> bool { self.editor.marked().len() > 0 }
 
+    pub fn image_number(&self, idx: u64) -> u32 {
+        if idx < self.images.len() { self.images[idx].number } else { 0 }
+    }
+
+    fn alloc_image_number(&mut self) -> u32 {
+        if !has_image_attachment(&self.images) {
+            self.removed_images.clear();
+            self.next_image = 1;
+        }
+        n := self.next_image;
+        self.next_image += 1;
+        n
+    }
+
+    fn widen_selection_for_tokens(&mut self) {
+        a := self.editor.anchor();
+        b := self.editor.caret();
+        if a == b || self.images.len() == 0 { return; }
+        lo := a.min(b);
+        hi := a.max(b);
+        (wlo, whi) := expand_range_for_images(self.editor.text(), &self.images, lo, hi);
+        if wlo != lo || whi != hi {
+            self.editor.set_selection(wlo, whi);
+        }
+    }
+
+    fn insert_image_token(&mut self, number: u32) -> bool {
+        self.widen_selection_for_tokens();
+        cur := self.editor.text();
+        lo := self.editor.anchor().min(self.editor.caret()).min(cur.len());
+        hi := self.editor.anchor().max(self.editor.caret()).min(cur.len());
+        mut ins := "".to_string();
+        if lo > 0 {
+            prev := cur[lo - 1];
+            if prev != 32 && prev != 10 && prev != 9 && prev != 40 && prev != 91 && prev != 123 && prev != 34 && prev != 39 {
+                ins.append(" ");
+            }
+        }
+        ins.append(&ui_attachment::image_token(number));
+        if hi < cur.len() {
+            nxt := cur[hi];
+            if nxt != 32 && nxt != 10 && nxt != 9 && nxt != 41 && nxt != 93 && nxt != 125 && nxt != 46 && nxt != 44 && nxt != 58 && nxt != 59 && nxt != 33 && nxt != 63 {
+                ins.append(" ");
+            }
+        }
+        ok := self.editor.insert(ins.bytes());
+        self.rejected = !ok;
+        if ok { self.sync_images_with_text(); }
+        ok
+    }
+
+    fn sync_images_with_text(&mut self) {
+        text := self.editor.text();
+        // Restore any image whose `[Image #N]` token reappeared (e.g. Ctrl+Z undo).
+        mut ri: u64 = 0;
+        while ri < self.removed_images.len() {
+            num := self.removed_images[ri].number;
+            if self.removed_images[ri].is_image && num > 0 && find_image_token(text, num).is_some() {
+                restored := self.removed_images.remove(ri);
+                if self.next_image <= num { self.next_image = num + 1; }
+                push_image_ordered(&mut self.images, restored);
+            } else {
+                ri += 1;
+            }
+        }
+        // Drop any attached image whose `[Image #N]` token was deleted from the composer text.
+        mut i: u64 = 0;
+        while i < self.images.len() {
+            num := self.images[i].number;
+            if self.images[i].is_image && num > 0 && find_image_token(text, num).is_none() {
+                dropped := self.images.remove(i);
+                self.removed_images.push(dropped);
+                while self.removed_images.len() > 32 { _ := self.removed_images.remove(0); }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn remove_token_from_text(&mut self, number: u32) {
+        text := self.editor.text();
+        Some((s, e)) := find_image_token(text, number) else { return; };
+        mut del_s := s;
+        mut del_e := e;
+        if del_s > 0 && text[del_s - 1] == 32 && del_e < text.len() && text[del_e] == 32 {
+            del_e += 1;
+        } else if del_s == 0 && del_e < text.len() && text[del_e] == 32 {
+            del_e += 1;
+        } else if del_e == text.len() && del_s > 0 && text[del_s - 1] == 32 {
+            del_s -= 1;
+        }
+        self.editor.delete_range(del_s, del_e);
+    }
+
+    fn delete_atomic_span(&mut self, span: (u64, u64)) -> bool {
+        (lo, hi) := span;
+        if lo >= hi || self.images.len() == 0 { return false; }
+        (wlo, whi) := expand_range_for_images(self.editor.text(), &self.images, lo, hi);
+        if wlo == lo && whi == hi {
+            // Check whether [lo, hi) itself strictly matches an active token (e.g. full token selected).
+            mut hit := false;
+            for im in &self.images {
+                if !im.is_image || im.number == 0 { continue; }
+                if Some((ts, te)) := find_image_token(self.editor.text(), im.number) {
+                    if ts < hi && te > lo { hit = true; break; }
+                }
+            }
+            if !hit { return false; }
+        }
+        self.editor.delete_range(wlo, whi);
+        self.sync_images_with_text();
+        true
+    }
+
+    fn push_attached(&mut self, mut item: ui_attachment::Image) -> bool {
+        self.reset_history_nav();
+        if item.is_image {
+            num := self.alloc_image_number();
+            item.number = num;
+            if !self.insert_image_token(num) {
+                if self.next_image == num + 1 { self.next_image = num; }
+                return false;
+            }
+        }
+        self.images.push(item);
+        true
+    }
+
     pub fn attach(&mut self, app: &mut ui_sessions::Browser, path: &[u8]) {
         if self.composing() || app.pending || !self.matches(&app.active) { return; }
         if self.images.len() >= ui_attachment::MAX_IMAGES {
@@ -805,13 +1044,18 @@ impl Composer {
             h_px := item.height;
             kb := ((item.bytes.len() + 512) / 1024).max(1);
             nm := if item.name.len() > 0 { item.name.to_string() } else { "file".to_string() };
-            self.images.push(item);
+            if !self.push_attached(item) {
+                app.error = "Composer message limit reached".to_string();
+                app.dirty = true;
+                return;
+            }
+            num := self.images[self.images.len() - 1].number;
             app.error = "".to_string();
             if is_img {
                 if self.images.len() > 1 {
-                    app.toast(&f"Attached {fmt} ({w_px}×{h_px}) · {self.images.len()} attached");
+                    app.toast(&f"Attached Image #{num} ({fmt} {w_px}×{h_px}) · {self.images.len()} attached");
                 } else {
-                    app.toast(&f"Attached {fmt} ({w_px}×{h_px})");
+                    app.toast(&f"Attached Image #{num} ({fmt} {w_px}×{h_px})");
                 }
             } else if self.images.len() > 1 {
                 app.toast(&f"Attached {nm} ({kb} KB) · {self.images.len()} attached");
@@ -847,8 +1091,11 @@ impl Composer {
                 break;
             }
             if Some(item) := ui_attachment::load(p) {
-                self.images.push(item);
-                added += 1;
+                if self.push_attached(item) {
+                    added += 1;
+                } else {
+                    failed += 1;
+                }
             } else {
                 failed += 1;
             }
@@ -885,13 +1132,33 @@ impl Composer {
         fmt := if image.jpeg { "JPEG" } else { "PNG" };
         w_px := image.width;
         h_px := image.height;
-        self.images.push(image);
+        if !self.push_attached(image) {
+            app.error = "Composer message limit reached".to_string();
+            app.dirty = true;
+            return false;
+        }
+        num := self.images[self.images.len() - 1].number;
         app.error = "".to_string();
         if self.images.len() > 1 {
-            app.toast(&f"Pasted {fmt} ({w_px}×{h_px}) · {self.images.len()} images");
+            app.toast(&f"Pasted Image #{num} ({fmt} {w_px}×{h_px}) · {self.images.len()} images");
         } else {
-            app.toast(&f"Pasted {fmt} ({w_px}×{h_px})");
+            app.toast(&f"Pasted Image #{num} ({fmt} {w_px}×{h_px})");
         }
+        app.dirty = true;
+        true
+    }
+
+    // Restores a draft image after Restart UI without duplicating an existing `[Image #1]` token.
+    pub fn restore_image_bytes(&mut self, app: &mut ui_sessions::Browser, bytes: &[u8]) -> bool {
+        if self.composing() || app.pending || !self.matches(&app.active) || bytes.len() == 0 { return false; }
+        if self.images.len() >= ui_attachment::MAX_IMAGES { return false; }
+        Some(mut image) := ui_attachment::load_bytes(bytes) else { return false; };
+        image.number = 1;
+        if self.next_image < 2 { self.next_image = 2; }
+        if find_image_token(self.editor.text(), 1).is_none() {
+            if !self.insert_image_token(1) { return false; }
+        }
+        self.images.push(image);
         app.dirty = true;
         true
     }
@@ -905,23 +1172,27 @@ impl Composer {
             self.editor.set_caret(end_pos);
             cur := self.editor.text();
             if cur.len() > 0 && cur[cur.len() - 1] != 10 {
-                _ := self.editor.insert(b"\n");
+                _ := self.editor.insert(b"
+");
             }
             _ := self.editor.insert(text.bytes());
         }
         end_pos := self.editor.text().len();
         self.editor.set_caret(end_pos);
         self.rejected = false;
+        self.sync_images_with_text();
     }
 
     pub fn insert_text(&mut self, text: &str) {
         if text.len() > 0 { self.reset_history_nav(); }
         if text.len() == 0 { return; }
+        self.widen_selection_for_tokens();
         cur := self.editor.text();
         if cur.len() > 0 && cur[cur.len() - 1] != 32 && cur[cur.len() - 1] != 10 {
             self.editor.insert(b" ");
         }
         self.rejected = !self.editor.insert(text.bytes());
+        self.sync_images_with_text();
     }
 
     pub fn sending(&self) -> bool { self.sent }
@@ -932,13 +1203,19 @@ impl Composer {
         if !delivered {
             mut text := mem::replace(&mut self.out_text, []u8());
             typed := self.editor.text().to_vec();
-            if typed.len() > 0 { if text.len() > 0 { text.append("\n"); } text.append(&typed); }
+            if typed.len() > 0 { if text.len() > 0 { text.append("
+"); } text.append(&typed); }
             self.restore_at(&text, text.len());
-            if self.images.len() == 0 { self.images = mem::replace(&mut self.out_images, []ui_attachment::Image()); }
+            if self.images.len() == 0 {
+                self.images = mem::replace(&mut self.out_images, []ui_attachment::Image());
+                if self.next_image < self.out_next_image { self.next_image = self.out_next_image; }
+            }
+            self.sync_images_with_text();
             self.again = false;
         }
         self.out_text = [];
         self.out_images = []ui_attachment::Image();
+        self.out_next_image = 1;
         self.sent = false;
     }
 
@@ -951,8 +1228,10 @@ impl Composer {
 
     pub fn paste_bytes(&mut self, bytes: &[u8]) -> bool {
         if bytes.len() > 0 { self.reset_history_nav(); }
+        self.widen_selection_for_tokens();
         ok := self.editor.insert(bytes);
         self.rejected = !ok && bytes.len() > 0;
+        self.sync_images_with_text();
         ok
     }
 
@@ -1181,11 +1460,12 @@ impl Composer {
             max_x := x + width + 2;
             for i in self.images.len() {
                 im := &self.images[i];
+                img_fmt := if im.jpeg { "JPEG" } else { "PNG" };
                 fmt_s := if im.is_image {
-                    if multi {
-                        if im.jpeg { f"#{i + 1} JPEG" } else { f"#{i + 1} PNG" }
+                    if im.number > 0 {
+                        f"Image #{im.number}"
                     } else {
-                        if im.jpeg { "JPEG".to_string() } else { "PNG".to_string() }
+                        img_fmt.to_string()
                     }
                 } else {
                     raw_n := if im.name.len() > 0 { im.name.to_string() } else { "file".to_string() };
@@ -1198,7 +1478,9 @@ impl Composer {
                 } else {
                     f"{kb.max(1)} KB"
                 };
-                meta_lbl := if !im.is_image || multi { sz_lbl } else { f"{im.width}×{im.height} · {sz_lbl}" };
+                meta_lbl := if !im.is_image { sz_lbl }
+                    else if multi { f"{img_fmt} · {sz_lbl}" }
+                    else { f"{img_fmt} · {im.width}×{im.height} · {sz_lbl}" };
                 fw := w.label_width(&fmt_s, 12.0, 580.0) ?? 38;
                 mw := w.label_width(&meta_lbl, 12.0, 440.0) ?? 64;
                 cw := (28 + fw + 8 + mw + 26).min(width);
@@ -1247,6 +1529,27 @@ impl Composer {
         for i in self.editor.first..(self.editor.first + count).min(self.lines.len()) {
             l := &self.lines[i];
             y := self.top + (i - self.editor.first).i64() * 22;
+            if !code && self.images.len() > 0 {
+                for im in &self.images {
+                    if !im.is_image || im.number == 0 { continue; }
+                    Some((ts, te)) := find_image_token(&display, im.number) else { continue; };
+                    if te <= l.start || ts >= l.end { continue; }
+                    mut p_lo: i64 = -1;
+                    mut p_hi: i64 = 0;
+                    for c in &l.clusters {
+                        if c.start >= te || c.end <= ts { continue; }
+                        cs := (c.x / s).round().i64();
+                        ce := ((c.x + c.advance) / s).round().i64();
+                        if ce <= cs { continue; }
+                        if p_lo < 0 || cs < p_lo { p_lo = cs; }
+                        if ce > p_hi { p_hi = ce; }
+                    }
+                    if p_lo >= 0 && p_hi > p_lo {
+                        w.card(rect(tx + p_lo - 1, y + 2, p_hi - p_lo + 2, 18), 5.0, 2.0, 1.0,
+                            0xf27d24, 0.16, 0xf27d24, 0.09, 0xf27d24, 0.30);
+                    }
+                }
+            }
             lo := begin;
             hi := if marked { begin + self.editor.marked().len() } else { a.max(b) };
             if hi > lo && hi > l.start && lo < l.end {
@@ -1388,7 +1691,11 @@ impl Composer {
         if marked {
             self.rejected = !self.editor.mark(&data.bytes);
             if !self.rejected { self.clause = data.clause; }
-        } else { self.rejected = !self.editor.insert(&data.bytes); }
+        } else {
+            self.widen_selection_for_tokens();
+            self.rejected = !self.editor.insert(&data.bytes);
+            self.sync_images_with_text();
+        }
     }
 
     fn history_dir() -> []u8 {
@@ -1450,6 +1757,10 @@ impl Composer {
             Some(i) => if i > 0 { i - 1 } else { 0 },
             None => {
                 self.history_stash = self.editor.text().to_vec();
+                self.history_stash_images = mem::replace(&mut self.images, []ui_attachment::Image());
+                self.history_stash_removed = mem::replace(&mut self.removed_images, []ui_attachment::Image());
+                self.history_stash_next_image = self.next_image;
+                self.next_image = 1;
                 self.prompt_history.len() - 1
             }
         };
@@ -1473,12 +1784,16 @@ impl Composer {
             entry := self.prompt_history[next_idx].clone();
             _ := self.editor.set_text(&entry);
             end_pos := self.editor.text().len();
-        self.editor.set_caret(end_pos);
+            self.editor.set_caret(end_pos);
             self.rejected = false;
             return true;
         }
         self.history_index = None;
         stash := mem::replace(&mut self.history_stash, []u8());
+        self.images = mem::replace(&mut self.history_stash_images, []ui_attachment::Image());
+        self.removed_images = mem::replace(&mut self.history_stash_removed, []ui_attachment::Image());
+        self.next_image = self.history_stash_next_image;
+        self.history_stash_next_image = 1;
         _ := self.editor.set_text(&stash);
         end_pos := self.editor.text().len();
         self.editor.set_caret(end_pos);
@@ -1489,6 +1804,9 @@ impl Composer {
     fn reset_history_nav(&mut self) {
         self.history_index = None;
         self.history_stash = [];
+        self.history_stash_images = []ui_attachment::Image();
+        self.history_stash_removed = []ui_attachment::Image();
+        self.history_stash_next_image = 1;
     }
 
     fn submit(&mut self, app: &mut ui_sessions::Browser) {
@@ -1510,12 +1828,17 @@ impl Composer {
             self.rejected = false;
             return;
         }
+        self.sync_images_with_text();
         text := self.editor.text().to_text_lossy();
+        if text.bytes().trim().len() == 0 && self.images.len() == 0 { return; }
         if !app.send(self.id, &text, &self.images) { return; }
         self.sent = true;
         self.last_send_ms = net_tunnel::now_ms();
         self.out_text = text.bytes().to_vec();
         self.out_images = mem::replace(&mut self.images, []ui_attachment::Image());
+        self.out_next_image = self.next_image;
+        self.next_image = 1;
+        self.removed_images.clear();
         if text.bytes().trim().len() > 0 {
             self.push_history_unique(text.bytes());
             self.save_history();
@@ -1575,12 +1898,16 @@ impl Composer {
         }
         if (code == 42 || code == 76) && word_mod {
             if code == 76 && ctrl && self.images.len() != 0 && (self.editor.text().len() == 0 || shift) {
-                if shift { self.images.clear(); } else { _ := self.images.pop(); }
-                app.error = "".to_string();
+                if shift { self.clear_image(app); } else { self.remove_image(app, self.images.len() - 1); }
                 return;
             }
             self.reset_history_nav();
-            self.editor.delete_word(code == 76);
+            if Some(sp) := self.editor.word_delete_span(code == 76) {
+                if !self.delete_atomic_span(sp) {
+                    self.editor.delete_word(code == 76);
+                    self.sync_images_with_text();
+                }
+            }
             self.rejected = false;
             return;
         }
@@ -1597,20 +1924,43 @@ impl Composer {
             if !alt && (code == 29 || code == 28) {
                 if code == 29 && !shift { _ := self.editor.undo(); }
                 else { _ := self.editor.redo(); }
+                self.sync_images_with_text();
                 self.rejected = false;
                 return;
             }
-            if code == 26 { self.editor.delete_word(false); self.rejected = false; return; }
-            if code == 24 { self.editor.delete_to_line_edge(false); self.rejected = false; return; }
-            if code == 14 { self.editor.delete_to_line_edge(true); self.rejected = false; return; }
+            if code == 26 {
+                if Some(sp) := self.editor.word_delete_span(false) {
+                    if !self.delete_atomic_span(sp) {
+                        self.editor.delete_word(false);
+                        self.sync_images_with_text();
+                    }
+                }
+                self.rejected = false;
+                return;
+            }
+            if code == 24 || code == 14 {
+                fwd := code == 14;
+                if Some(sp) := self.editor.line_edge_delete_span(fwd) {
+                    if !self.delete_atomic_span(sp) {
+                        self.editor.delete_to_line_edge(fwd);
+                        self.sync_images_with_text();
+                    }
+                }
+                self.rejected = false;
+                return;
+            }
             if code == 55 {
                 if shift { app.stop_cell(self.id, app.transcript.running_cell()); }
                 else if self.runtime.len() == 0 { app.stop(self.id); }
             }
             if code == 4 { self.editor.select_all(); }
             if code == 6 || code == 27 {
+                if code == 27 { self.widen_selection_for_tokens(); }
                 ok := ui_window::clone(self.editor.selected());
-                if code == 27 && ok { self.editor.delete(&self.lines, true); }
+                if code == 27 && ok {
+                    self.editor.delete(&self.lines, true);
+                    self.sync_images_with_text();
+                }
             }
             if code == 25 {
                 if self.runtime.len() == 0 {
@@ -1639,7 +1989,16 @@ impl Composer {
         }
         if alt { return; }
         if code == 79 || code == 80 { self.editor.step(&self.lines, code == 79, shift); }
-        if code == 42 || code == 76 { self.editor.delete(&self.lines, code == 76); self.rejected = false; }
+        if code == 42 || code == 76 {
+            fwd := code == 76;
+            if Some(sp) := self.editor.adjacent_span(&self.lines, fwd) {
+                if !self.delete_atomic_span(sp) {
+                    self.editor.delete(&self.lines, fwd);
+                    self.sync_images_with_text();
+                }
+            }
+            self.rejected = false;
+        }
     }
 
     pub fn cycle_runtime(&mut self) {
@@ -1651,13 +2010,28 @@ impl Composer {
 
     pub fn remove_image(&mut self, app: &mut ui_sessions::Browser, idx: u64) {
         if idx < self.images.len() {
-            _ := self.images.remove(idx);
+            removed := self.images.remove(idx);
+            if removed.is_image && removed.number > 0 {
+                self.remove_token_from_text(removed.number);
+                self.removed_images.push(removed);
+                while self.removed_images.len() > 32 { _ := self.removed_images.remove(0); }
+            }
+            self.sync_images_with_text();
         }
         app.error = "".to_string();
     }
 
     pub fn clear_image(&mut self, app: &mut ui_sessions::Browser) {
+        mut nums := []u32();
+        for im in &self.images {
+            if im.is_image && im.number > 0 { nums.push(im.number); }
+        }
+        for n in nums {
+            self.remove_token_from_text(n);
+        }
         self.images.clear();
+        self.removed_images.clear();
+        self.next_image = 1;
         app.error = "".to_string();
     }
 

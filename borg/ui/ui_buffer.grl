@@ -345,6 +345,74 @@ impl Buffer {
         }
     }
 
+    pub fn set_selection(&mut self, anchor: u64, caret: u64) {
+        if self.preview.len() > 0 { return; }
+        self.fixed = ui_type::edit_stop(self.text(), anchor);
+        self.head = ui_type::edit_stop(self.text(), caret);
+        self.last_op = 0;
+    }
+
+    pub fn delete_range(&mut self, lo: u64, hi: u64) {
+        if self.preview.len() > 0 { return; }
+        a := ui_type::edit_stop(self.text(), lo.min(hi));
+        b := ui_type::edit_stop(self.text(), lo.max(hi));
+        if a >= b { return; }
+        fixed := self.fixed;
+        head := self.head;
+        self.fixed = a;
+        self.head = b;
+        self.replace("", fixed, head);
+    }
+
+    pub fn adjacent_span(&self, lines: &[ui_type::Line], forward: bool) -> (u64, u64)? {
+        if self.preview.len() > 0 { return None; }
+        if self.head != self.fixed {
+            return Some((self.head.min(self.fixed), self.head.max(self.fixed)));
+        }
+        if Some(c) := adjacent(self.text(), lines, self.head, forward) {
+            return Some((c.start, c.end));
+        }
+        if lines.len() == 0 {
+            if forward && self.head < self.bytes.len() {
+                mut p := self.head + 1;
+                while p < self.bytes.len() && !boundary(&self.bytes, p) { p += 1; }
+                return Some((self.head, p));
+            }
+            if !forward && self.head > 0 {
+                mut p := self.head - 1;
+                while p > 0 && !boundary(&self.bytes, p) { p -= 1; }
+                return Some((p, self.head));
+            }
+        }
+        None
+    }
+
+    pub fn word_delete_span(&self, forward: bool) -> (u64, u64)? {
+        if self.preview.len() > 0 { return None; }
+        if self.head != self.fixed {
+            return Some((self.head.min(self.fixed), self.head.max(self.fixed)));
+        }
+        target := if forward { word_right(self.text(), self.head) } else { word_left(self.text(), self.head) };
+        if target == self.head { return None; }
+        Some((self.head.min(target), self.head.max(target)))
+    }
+
+    pub fn line_edge_delete_span(&self, forward: bool) -> (u64, u64)? {
+        if self.preview.len() > 0 { return None; }
+        if self.head != self.fixed {
+            return Some((self.head.min(self.fixed), self.head.max(self.fixed)));
+        }
+        text := self.text();
+        mut target := self.head;
+        if forward {
+            while target < text.len() && text[target] != 10 { target += 1; }
+        } else {
+            while target > 0 && text[target - 1] != 10 { target -= 1; }
+        }
+        if target == self.head { return None; }
+        Some((self.head.min(target), self.head.max(target)))
+    }
+
     fn place(&mut self, at: u64, extend: bool) {
         self.head = at;
         if !extend { self.fixed = at; }
