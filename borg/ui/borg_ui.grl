@@ -1227,7 +1227,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 // ---- Layer 1: Left sidebar + floating top-left navigation pill + transient alert chips ----
                 w.set_layer(1);
                 if sb_w > 0 {
-                    sidebar.paint(w, app, sb_w, height, net_tunnel::wall_ms());
+                    sidebar.paint(w, app, sb_w, height, net_tunnel::wall_ms(), ui_switch::hint(keys.find));
                 }
                 if show_back_pill {
                     back_rect = if pill_t_show.len() > 0 && (in_tool || app.focused_subagent) {

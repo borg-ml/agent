@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.10)
 
+- Redesigned the desktop sessions sidebar with an inset glass panel, a visible Find control and shortcut, larger touch targets, workspace counts, activity cues and a clearer selection. The sidebar adapts to the window and reveals an offscreen selection without resetting manual scrolling.
 - Stabilized thread and folder positions across live updates in the sidebar and Resume menus. Statuses and ages still refresh, and clicking a thread follows its ID rather than whichever row arrives next.
 - Fixed disappearing composer lines and running timers in long-lived windows. The GPU text cache now leaves room for changing labels even when older labels are still on screen (`grail-ui` `90d943f`).
 - Fixed valid `jq` conditionals such as `if .online then . else null end` failing in Borg shell commands by forwarding them to the system `jq`.
