@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.10)
 
+- Fixed valid `jq` conditionals such as `if .online then . else null end` failing in Borg shell commands by forwarding them to the system `jq`.
 - Fixed inactive subagent ordering in the subagent menu across both `borg-ui` and `borg` TUI (`ui_team.grl`, `tui_widgets.grl`, `tui_app.grl`, `rt_daemon.grl`):
   - `borgd` now stamps `updated_ms` on subagent state transitions (`tree_delta`) and includes `updated_ms` in `team.roster`.
   - Inactive subagents now sort most-recently-active/stopped first (descending `updated_ms`, with UUIDv7 recency fallback and preserved live `SubagentTreeDelta` bumps when connected to older daemons).
