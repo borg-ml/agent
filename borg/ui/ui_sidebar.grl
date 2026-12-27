@@ -43,6 +43,20 @@ fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
 }
 
+// Crisp macOS / T3 Code style sidebar panel icon (16x13 rounded frame + left pane divider).
+pub fn draw_toggle_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, expanded: bool) {
+    ox := cx - 8;
+    oy := cy - 6;
+    w.card(rect(ox, oy, 16, 13), 3.0, 2.0, 1.35, 0, 0.0, 0, 0.0, col, 0.90);
+    w.fill_alpha(rect(ox + 5, oy + 1, 1, 11), col, 0.85);
+    if expanded {
+        w.fill_alpha(rect(ox + 1, oy + 1, 4, 11), col, 0.34);
+    } else {
+        w.fill_alpha(rect(ox + 2, oy + 4, 2, 1), col, 0.78);
+        w.fill_alpha(rect(ox + 2, oy + 7, 2, 1), col, 0.78);
+    }
+}
+
 pub fn effective_width(enabled: bool, window_w: i64, touch: bool) -> i64 {
     if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { SIDEBAR_WIDTH } else { 0 }
 }
@@ -297,8 +311,7 @@ impl Sidebar {
 
         hov_coll := has_ptr && ui_geometry::contains(coll_r, mpx, mpy);
         if hov_coll { w.pill(coll_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
-        cw_c := w.label_width("«", 16.0, 500.0) ?? 9;
-        w.label(coll_r.x + (btn_s - cw_c) / 2, coll_r.y + 18, cw_c + 4, "«", if hov_coll { 0xffffff } else { 0xbcb0b5 }, 16.0, 500.0);
+        draw_toggle_icon(w, coll_r.x + btn_s / 2, coll_r.y + btn_s / 2, if hov_coll { 0xffffff } else { 0xbcb0b5 }, true);
         self.hits.push(HitBox { rect: coll_r, action: ACT_TOGGLE, row_idx: 0, cwd: "".to_string(), key: 3 });
         w.describe(.Button, "Collapse sidebar (Ctrl+\\)", "", false, coll_r.x, coll_r.y, coll_r.w, coll_r.h);
 

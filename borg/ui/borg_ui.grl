@@ -853,6 +853,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut pending_link_x: i64 = 0;
     mut pending_link_y: i64 = 0;
     mut back_rect := rect(0, 0, 0, 0);
+    mut sb_toggle_rect := rect(0, 0, 0, 0);
     mut hdr_review_rect := rect(0, 0, 0, 0);
     mut hdr_reload_rect := rect(0, 0, 0, 0);
     mut hdr_conn_rect := rect(0, 0, 0, 0);
@@ -1172,10 +1173,21 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     ptw := w.label_width(&pill_t_show, 13.5, 520.0) ?? 0;
                     if ptw > 0 { pill_w = back_btn_w + 10 + ptw + 14; }
                 }
+                can_sidebar := ui_sidebar::effective_width(true, width, ui_window::phone()) > 0;
+                show_sb_toggle := sb_w == 0 && can_sidebar;
                 hdr_r := if show_back_pill { rect(sb_w + 16, 12, pill_w, 36) } else { rect(sb_w, 12, 0, 36) };
+                sb_toggle_rect = if show_sb_toggle {
+                    rect(if show_back_pill { hdr_r.x + hdr_r.w + 8 } else { 16 }, 12, 36, 36)
+                } else {
+                    rect(0, 0, 0, 0)
+                };
                 if show_back_pill {
                     hover_hdr := has_ptr && ui_geometry::contains(hdr_r, px.i64(), py.i64());
                     w.glass(hdr_r, 18.0, 2.0, ui_glass::pill(), px, py, if hover_hdr { 0.45 } else { 0.0 });
+                }
+                if show_sb_toggle {
+                    hover_sbt := has_ptr && ui_geometry::contains(sb_toggle_rect, px.i64(), py.i64());
+                    w.glass(sb_toggle_rect, 18.0, 2.0, ui_glass::pill(), px, py, if hover_sbt { 0.45 } else { 0.0 });
                 }
 
                 if chat > 0 {
@@ -1240,6 +1252,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     w.describe(.Button, if in_tool { "Back to transcript" } else if app.focused_subagent { "Back to Director" } else { "Sessions" }, "", false, back_rect.x, back_rect.y, back_rect.w, back_rect.h);
                 } else {
                     back_rect = rect(0, 0, 0, 0);
+                }
+                if show_sb_toggle {
+                    hov_sbt := !app.pending && has_ptr && ui_geometry::contains(sb_toggle_rect, px.i64(), py.i64());
+                    if hov_sbt {
+                        w.pill(rect(sb_toggle_rect.x + 2, sb_toggle_rect.y + 2, sb_toggle_rect.w - 4, sb_toggle_rect.h - 4), 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
+                    }
+                    ui_sidebar::draw_toggle_icon(w, sb_toggle_rect.x + sb_toggle_rect.w / 2, sb_toggle_rect.y + sb_toggle_rect.h / 2, if hov_sbt { 0xffffff } else { 0xeee5e8 }, false);
+                    w.describe(.Button, "Expand sidebar (Ctrl+\\)", "", false, sb_toggle_rect.x, sb_toggle_rect.y, sb_toggle_rect.w, sb_toggle_rect.h);
                 }
 
                 mut right_cursor := width - 16;
@@ -1523,6 +1543,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         else { hkey = 7001; }
                     } else if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, x, y) {
                         shape = .Hand; hkey = 8001;
+                    } else if !app.pending && sb_toggle_rect.w > 0 && ui_geometry::contains(sb_toggle_rect, x, y) {
+                        shape = .Hand; hkey = 8006;
                     } else if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, x, y) {
                         shape = .Hand; hkey = 8002;
                     } else if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, x, y) {
@@ -2477,7 +2499,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 reader.clear_selection();
                 reader.target = 0;
-                // 1. Floating top-left navigation pill clicks
+                // 1. Floating top-left navigation pill & sidebar toggle clicks
+                if !app.pending && sb_toggle_rect.w > 0 && ui_geometry::contains(sb_toggle_rect, cx, cy) {
+                    picker.close();
+                    team_pop.close();
+                    app.cfg.ui_sidebar = true;
+                    app.set_config_key("ui_sidebar", "true");
+                    app.refresh_sessions_list_now();
+                    last_hover_key = 0;
+                    app.dirty = true;
+                    continue;
+                }
                 if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, cx, cy) {
                     picker.close();
                     team_pop.close();
@@ -2781,6 +2813,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             }
             if !reading {
+                sb_toggle_rect = rect(0, 0, 0, 0);
                 drafts[draft].cancel();
                 w.typing(false);
             }
