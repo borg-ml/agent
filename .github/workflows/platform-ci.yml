@@ -20,7 +20,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
+      - name: Install Bun
+        run: |
+          if ! command -v bun >/dev/null 2>&1; then
+            curl -fsSL --retry 3 https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip -o /tmp/bun.zip
+            unzip -q -o /tmp/bun.zip -d /tmp/bun
+            mkdir -p "$HOME/.bun/bin"
+            install -m 755 /tmp/bun/bun-linux-x64/bun "$HOME/.bun/bin/bun"
+            echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.bun/bin:$PATH"
+          fi
+          bun --version
       - name: Install @borg/client dependencies
         working-directory: packages/borg-client-ts
         run: bun install --frozen-lockfile
@@ -35,7 +45,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
+      - name: Install Bun
+        run: |
+          if ! command -v bun >/dev/null 2>&1; then
+            curl -fsSL --retry 3 https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip -o /tmp/bun.zip
+            unzip -q -o /tmp/bun.zip -d /tmp/bun
+            mkdir -p "$HOME/.bun/bin"
+            install -m 755 /tmp/bun/bun-linux-x64/bun "$HOME/.bun/bin/bun"
+            echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.bun/bin:$PATH"
+          fi
+          bun --version
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -96,7 +116,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
+      - name: Install Bun
+        run: |
+          if ! command -v bun >/dev/null 2>&1; then
+            curl -fsSL --retry 3 https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip -o /tmp/bun.zip
+            unzip -q -o /tmp/bun.zip -d /tmp/bun
+            mkdir -p "$HOME/.bun/bin"
+            install -m 755 /tmp/bun/bun-linux-x64/bun "$HOME/.bun/bin/bun"
+            echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.bun/bin:$PATH"
+          fi
+          bun --version
       - name: Install pycapnp and test all codecs
         run: |
           pip install pycapnp
