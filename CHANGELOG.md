@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.12)
 
+- Replaced the blocky sidebar Archive and Unarchive icons with crisp anti-aliased GPU SDF icons (`grail-ui` `a3054d6`) centered inside rounded-square hover buttons.
 - Fixed clicking archived sessions in the desktop sidebar so `select_row` and `resume` open and display archived chats cleanly.
 
 ## 0.30.12 (2026-12-27)
