@@ -576,8 +576,24 @@ impl PickerState {
     }
 
     // Swaps in fresh options (a newer session list), keeping the filter and the selected id.
-    pub fn replace_options(&mut self, options: []PickerOption) {
+    pub fn replace_options(&mut self, mut options: []PickerOption) {
         keep := self.selected_id();
+        if self.kind == .Resume {
+            // Start fresh when the picker opens, but don't reorder an open section on activity.
+            mut at: u64 = 0;
+            for old in &self.options {
+                for i in at..options.len() {
+                    if options[i].id != old.id || options[i].category != old.category { continue; }
+                    while at < i && options[at].category != old.category { at += 1; }
+                    if at != i {
+                        item := options.remove(i);
+                        options.insert(at, item);
+                    }
+                    at += 1;
+                    break;
+                }
+            }
+        }
         self.options = options;
         self.filtered.clear();
         self.refilter();

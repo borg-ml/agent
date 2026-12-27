@@ -74,14 +74,14 @@ pub struct SidebarEntry {
 
 pub struct ClickResult {
     pub action: u8 = ACT_NONE,
-    pub row_idx: u64 = 0,
+    pub id: borg_types::Uuid = borg_types::Uuid::nil(),
     pub cwd: string = "".to_string()
 }
 
 struct HitBox {
     rect: ui_geometry::Rect,
     action: u8,
-    row_idx: u64,
+    id: borg_types::Uuid = borg_types::Uuid::nil(),
     cwd: string,
     key: u64
 }
@@ -143,7 +143,7 @@ fn group_display_label(cwd: &str) -> string {
     if s.len() > 0 { s } else { cwd.to_string() }
 }
 
-/// Pure, deterministic project-grouped thread layout (ordered by each workspace's most recent thread).
+// First appearance determines workspace order; activity only updates badges and ages.
 pub fn build_entries(rows: &[ui_sessions::Row], collapsed_cwds: &[string]) -> []SidebarEntry {
     mut group_cwds := []string();
     for r in rows {
@@ -258,12 +258,12 @@ impl Sidebar {
             i -= 1;
             if ui_geometry::contains(self.hits[i].rect, x, y) {
                 act := self.hits[i].action;
-                ridx := self.hits[i].row_idx;
+                id := self.hits[i].id;
                 cwd := self.hits[i].cwd.to_string();
                 if act == ACT_TOGGLED_GROUP {
                     self.toggle_group(&cwd);
                 }
-                return ClickResult { action: act, row_idx: ridx, cwd };
+                return ClickResult { action: act, id, cwd };
             }
         }
         ClickResult { .. }
@@ -298,7 +298,7 @@ impl Sidebar {
         nw_c := w.label_width("+", 17.0, 500.0) ?? 10;
         w.label(new_r.x + (btn_s - nw_c) / 2, new_r.y + 19, nw_c + 4, "+", if !app.online { DIM } else if hov_new { 0xffffff } else { 0xd8ced2 }, 17.0, 500.0);
         if app.online && !app.creating {
-            self.hits.push(HitBox { rect: new_r, action: ACT_NEW_DEFAULT, row_idx: 0, cwd: "".to_string(), key: 1 });
+            self.hits.push(HitBox { rect: new_r, action: ACT_NEW_DEFAULT, cwd: "".to_string(), key: 1 });
         }
         w.describe(.Button, "New thread", "", false, new_r.x, new_r.y, new_r.w, new_r.h);
 
@@ -306,13 +306,13 @@ impl Sidebar {
         if hov_find { w.pill(find_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
         fw_c := w.label_width("⌕", 16.0, 500.0) ?? 10;
         w.label(find_r.x + (btn_s - fw_c) / 2, find_r.y + 19, fw_c + 4, "⌕", if hov_find { 0xffffff } else { 0xbcb0b5 }, 16.0, 500.0);
-        self.hits.push(HitBox { rect: find_r, action: ACT_SEARCH, row_idx: 0, cwd: "".to_string(), key: 2 });
+        self.hits.push(HitBox { rect: find_r, action: ACT_SEARCH, cwd: "".to_string(), key: 2 });
         w.describe(.Button, "Find session (Ctrl+K)", "", false, find_r.x, find_r.y, find_r.w, find_r.h);
 
         hov_coll := has_ptr && ui_geometry::contains(coll_r, mpx, mpy);
         if hov_coll { w.pill(coll_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
         draw_toggle_icon(w, coll_r.x + btn_s / 2, coll_r.y + btn_s / 2, if hov_coll { 0xffffff } else { 0xbcb0b5 }, true);
-        self.hits.push(HitBox { rect: coll_r, action: ACT_TOGGLE, row_idx: 0, cwd: "".to_string(), key: 3 });
+        self.hits.push(HitBox { rect: coll_r, action: ACT_TOGGLE, cwd: "".to_string(), key: 3 });
         w.describe(.Button, "Collapse sidebar (Ctrl+\\)", "", false, coll_r.x, coll_r.y, coll_r.w, coll_r.h);
 
         w.fill_alpha(rect(0, HEADER_H - 1, sb_w - 1, 1), 0xffffff, 0.06);
@@ -395,7 +395,6 @@ impl Sidebar {
                             self.hits.push(HitBox {
                                 rect: rect(gr.x, cur_y.max(list_top), gr.w, (cur_y + GROUP_H).min(list_bot) - cur_y.max(list_top)),
                                 action: ACT_TOGGLED_GROUP,
-                                row_idx: ei,
                                 cwd: e.cwd.to_string(),
                                 key: 100 + ei
                             });
@@ -403,7 +402,6 @@ impl Sidebar {
                                 self.hits.push(HitBox {
                                     rect: rect(plus_r.x, plus_r.y.max(list_top), plus_r.w, (plus_r.y + plus_r.h).min(list_bot) - plus_r.y.max(list_top)),
                                     action: ACT_NEW_IN_CWD,
-                                    row_idx: ei,
                                     cwd: e.cwd.to_string(),
                                     key: 5000 + ei
                                 });
@@ -466,7 +464,7 @@ impl Sidebar {
                                 self.hits.push(HitBox {
                                     rect: rect(rr.x, rr.y.max(list_top), rr.w, (rr.y + rr.h).min(list_bot) - rr.y.max(list_top)),
                                     action: ACT_SELECT,
-                                    row_idx: e.row_idx,
+                                    id: row.id,
                                     cwd: "".to_string(),
                                     key: 10000 + e.row_idx
                                 });
@@ -493,7 +491,7 @@ impl Sidebar {
         hov_set := has_ptr && ui_geometry::contains(set_r, mpx, mpy);
         if hov_set { w.pill(set_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22); }
         w.cog_icon(set_r.x.f64() + 14.0, set_r.y.f64() + 14.0, 7.0, if hov_set { 0xffffff } else { MUTED }, if hov_set { 0.96 } else { 0.84 });
-        self.hits.push(HitBox { rect: set_r, action: ACT_SETTINGS, row_idx: 0, cwd: "".to_string(), key: 4 });
+        self.hits.push(HitBox { rect: set_r, action: ACT_SETTINGS, cwd: "".to_string(), key: 4 });
         w.describe(.Button, "Settings", "", false, set_r.x, set_r.y, set_r.w, set_r.h);
 
         acc_r := rect(10, fy + 8, (set_r.x - 16).max(40), 28);
@@ -508,7 +506,7 @@ impl Sidebar {
         acc_show := ui_window::ellipsis(w, &acc_txt, acc_r.w - 14, 12.0, 520.0);
         w.label_tabular(acc_r.x + 8, fy + 26, acc_r.w - 10, &acc_show, acc_col, 12.0, 520.0);
         if app.online {
-            self.hits.push(HitBox { rect: acc_r, action: ACT_ACCOUNTS, row_idx: 0, cwd: "".to_string(), key: 5 });
+            self.hits.push(HitBox { rect: acc_r, action: ACT_ACCOUNTS, cwd: "".to_string(), key: 5 });
         }
         w.describe(.Button, "Accounts and usage", "", false, acc_r.x, acc_r.y, acc_r.w, acc_r.h);
     }

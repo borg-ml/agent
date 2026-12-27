@@ -1051,6 +1051,17 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     reopened := ui_sidebar::build_entries(&rows, &sb.collapsed_cwds);
     assert_true(reopened.len() == 5, "toggling ~/grail again expands its threads");
 
+    // A newer catalog omits an archived thread, promotes another folder and adds a new ID.
+    mut next := []ui_sessions::Row();
+    for i in [3u64, 2u64, 0u64] {
+        mut id := rows[0].id;
+        id.bytes[0] = 4;
+        if i < rows.len() { id = rows[i].id; }
+        next.push(ui_sessions::Row { id, title: "Updated".to_string(), cwd: "~/project".to_string(), model: "".to_string(), unread: 2, .. });
+    }
+    ui_sessions::keep_session_order(&rows, &mut next);
+    assert_true(next[0].id.eq(&rows[0].id) && next[1].id.eq(&rows[2].id) && next[2].id.bytes[0] == 4 && next[0].unread == 2, "preserve surviving row identities while updating badges and appending new sessions");
+
     // Global prefs parsing of ui_sidebar
     mut cfg := ui_sessions::SettingsState { .. };
     assert_true(!cfg.ui_sidebar, "ui_sidebar defaults to false");

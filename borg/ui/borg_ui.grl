@@ -868,7 +868,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut update_ready := false;
     mut restore := load_hot_restore();
     mut reading := false;
-    mut opening := false;
+    mut opening := borg_types::Uuid::nil();
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
     mut drafts := []ui_composer::Composer();
@@ -1045,7 +1045,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             } else if reading && !editing { drafts[draft].attach_many(app, &raw_paths); }
         }
         created_now := app.take_created();
-        if created_now || (opening && (app.online || ui_window::phone()) && app.cursor < app.rows.len()) {
+        // A catalog update can land between the click and this pump. Open only that ID.
+        requested := opening;
+        opening = borg_types::Uuid::nil();
+        if created_now || (!requested.is_nil() && (app.online || ui_window::phone()) && app.select_row(requested)) {
             reading = true;
             if created_now { app.viewing = true; }
             editing = false;
@@ -1072,7 +1075,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if saved.len() != 0 { drafts[draft].restore(&saved); }
             w.typing(true);
         }
-        opening = false;
         problem := viewer.poll();
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if w.requested() { app.dirty = true; }
@@ -2053,11 +2055,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if app.pending || app.creating || search.cursor >= search.hits.len() { continue; }
             index := search.hits[search.cursor];
             if search.actions.len() == 0 {
-                if !app.online { continue; }
-                app.cursor = index;
+                if !app.online || index >= app.rows.len() { continue; }
+                opening = app.rows[index].id;
                 search = ui_switch::new();
                 reading = false;
-                opening = true;
                 continue;
             }
             action = search.actions[index].action;
@@ -2491,10 +2492,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if sb_w > 0 && cx < sb_w {
                     res := sidebar.click(cx, cy);
                     if res.action == ui_sidebar::ACT_SELECT {
-                        if res.row_idx < app.rows.len() {
-                            app.cursor = res.row_idx;
-                            opening = app.online || ui_window::phone();
-                        }
+                        if app.online || ui_window::phone() { opening = res.id; }
                     } else if res.action == ui_sidebar::ACT_NEW_DEFAULT {
                         if app.online && !app.creating { app.create(); }
                     } else if res.action == ui_sidebar::ACT_NEW_IN_CWD {
@@ -2855,7 +2853,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.code == 41 { return true; }
             if e.code == 82 && app.cursor > 0 { app.cursor -= 1; }
             if e.code == 81 && app.cursor + 1 < app.rows.len() { app.cursor += 1; }
-            if e.code == 40 && app.online && app.cursor < app.rows.len() { opening = true; }
+            if e.code == 40 && app.online && app.cursor < app.rows.len() { opening = app.rows[app.cursor].id; }
             app.dirty = true;
         }
         if e.kind == 0x403 && e.finger != 0 {
@@ -2893,9 +2891,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 conn_sheet = true;
                 app.dirty = true;
             } else if Some(i) := ui_rows::hit(list, cx, cy) {
-                app.cursor = i;
-                app.dirty = true;
-                opening = app.online || ui_window::phone();
+                if i < app.rows.len() {
+                    app.cursor = i;
+                    app.dirty = true;
+                    if app.online || ui_window::phone() { opening = app.rows[i].id; }
+                }
             }
         }
     }

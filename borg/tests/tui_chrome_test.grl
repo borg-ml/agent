@@ -270,6 +270,11 @@ fn resume(st: &mut Stats) {
     check(st, "one pane keeps the details, right-aligned", (r.find("Session number 0 title").is_some()) && (tui_term::text_width(r[0..(r.find("~/agent") ?? 0)]) + 7 == 83));
     check(st, "clicks inside the panel stay in Resume", p.inside(3, 1) && p.inside(85, 28) && !p.inside(1, 1) && !p.inside(3, 29));
     mut wide := tui_term::CellGrid::new(130, 30);
+    mut newer := resume_opts();
+    newer[4].detail = "running".bytes().to_vec();
+    newer.swap(0, 4);
+    p.replace_options(newer);
+    check(st, "resume updates activity without moving a row", p.options[0].id == "s0" && p.options[4].id == "s4" && p.options[4].detail == "running");
     mut q := tui_chrome::PickerState::new(.Resume, "Resume session", resume_opts());
     q.handle_key(&tui_term::key(.Down, 0));
     whits := tui_chrome::draw_picker(&mut wide, &mut q, 26, 126, 28, false);

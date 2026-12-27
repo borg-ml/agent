@@ -491,6 +491,23 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         attention_reason: s.attention_reason().to_string() })
 }
 
+// Seed the menus in cache order, then update rows in place. Background discoveries
+// follow surviving rows so progress in another thread cannot move a click target.
+pub fn keep_session_order(previous: &[Row], rows: &mut []Row) {
+    mut at: u64 = 0;
+    for old in previous {
+        for i in at..rows.len() {
+            if !rows[i].id.eq(&old.id) { continue; }
+            if i != at {
+                item := rows.remove(i);
+                rows.insert(at, item);
+            }
+            at += 1;
+            break;
+        }
+    }
+}
+
 // A phone opens a session with its newest messages and fetches the rest as they are scrolled to.
 fn page_phone(client: u64) { unsafe { ffi_client::borg_client_set_page(client, if ui_window::phone() { 80 } else { 200 }); } }
 
@@ -1234,11 +1251,15 @@ impl Browser {
         if id.len() != 16 { return false; }
         mut bytes: [16]u8 = [0; 16];
         for i in 16 { bytes[i] = id[i]; }
-        target := borg_types::Uuid { bytes };
+        self.select_row(borg_types::Uuid { bytes }) && self.resume()
+    }
+
+    pub fn select_row(&mut self, target: borg_types::Uuid) -> bool {
+        if target.is_nil() { return false; }
         for i in self.rows.len() {
             if self.rows[i].id.eq(&target) {
                 self.cursor = i;
-                return self.resume();
+                return true;
             }
         }
         false
@@ -3078,7 +3099,6 @@ impl Browser {
                 }
                 // Sessions opened and never used say nothing in the list.
                 if self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) && !(self.creating && id.bytes == self.command) { continue; }
-                if id.eq(&selected) { self.cursor = self.rows.len(); }
                 if item.unread > 0 && self.is_locally_read(id, item.updated_ms) {
                     item.unread = 0;
                 }
@@ -3089,6 +3109,8 @@ impl Browser {
                 self.rows.push(item);
             }
         }
+        keep_session_order(&prev_rows, &mut self.rows);
+        _ := self.select_row(selected);
         if !self.list_loaded && self.list_due == 0 && self.list_retry_at == 0 && self.online {
             self.refresh_sessions_list();
         }
