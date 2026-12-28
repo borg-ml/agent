@@ -41,6 +41,7 @@ struct Row {
     spacer: bool = false,
     turn_divider: bool = false,
     md_heading: bool = false,
+    md_snippet: bool = false,
     md_quote: bool = false,
     md_hr: bool = false,
     md_table: bool = false,
@@ -148,6 +149,13 @@ fn bezier_ease_out(t_in: f64) -> f64 {
     (((ay * u + by) * u + cy) * u).clamp(0.0, 1.0)
 }
 fn before(a: Point, b: Point) -> bool { a.block < b.block || (a.block == b.block && a.byte < b.byte) }
+
+fn text_baseline(row: &Row) -> i64 {
+    if row.md_snippet { return row.h / 2 + 4; }
+    if row.tool_row || row.group_row { return 15; }
+    if row.compact_hdr { return 18; }
+    17
+}
 
 fn edge(line: &ui_type::Line, at: u64, scale: f64) -> i64 {
     for c in &line.clusters {
@@ -2178,11 +2186,15 @@ fn plain(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Messa
                 if flines.len() == 0 {
                     rows.push(Row { code: true, block: msg.block_id, start: at + 1, text: raw_line.to_text_lossy(), heading: false, user: msg.user, h: 20, .. });
                 } else {
+                    // Check both fences in the message, not just the rows in the viewport.
+                    snippet := flines.len() == 1 && is_fence_delim(b[next_line_start(b, stop)..]) &&
+                        is_fence_delim(b[(prev_line_start(b, at) ?? at)..at]);
                     for shaped in flines {
                         mut l := shaped;
                         s0 := at + l.start;
                         localize(&mut l);
-                        rows.push(Row { code: true, block: msg.block_id, start: s0 + 1, text: b[s0..(s0 + l.end)].to_text_lossy(), heading: false, user: msg.user, h: 20, line: l, .. });
+                        rows.push(Row { code: true, block: msg.block_id, start: s0 + 1, text: b[s0..(s0 + l.end)].to_text_lossy(),
+                            heading: false, user: msg.user, h: if snippet { 36 } else { 20 }, line: l, md_snippet: snippet, .. });
                     }
                 }
             }
@@ -3198,6 +3210,10 @@ impl Reader {
     }
 
     pub fn top(&self) -> i64 { TOP_Y }
+
+    pub fn header_overlap(&self) -> i64 {
+        if self.above.len() > 0 { TOP_Y } else { self.shift }
+    }
 
     pub fn has_selection(&self) -> bool {
         self.fixed.block != self.head.block || self.fixed.byte != self.head.byte
@@ -4439,11 +4455,18 @@ impl Reader {
                 bi = bj;
                 continue;
             }
+            if r0.md_snippet {
+                tw := (r0.line.advance / w.scale).ceil().i64().min(width);
+                w.card(ui_geometry::Rect { x: left - 10, y: self.row_y(bi) + 3, w: tw + 20, h: r0.h - 6 },
+                    8.0, 3.0, 1.0, 0x221d21, 0.78, 0x1b171b, 0.78, 0xffffff, 0.08);
+                bi += 1;
+                continue;
+            }
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);
             if !is_code_blk { bi += 1; continue; }
             blk := r0.block;
             mut bj := bi + 1;
-            while bj < shown_n && self.rows[bj].block == blk && self.rows[bj].code && !self.rows[bj].spacer { bj += 1; }
+            while bj < shown_n && self.rows[bj].block == blk && self.rows[bj].code && !self.rows[bj].md_snippet && !self.rows[bj].spacer { bj += 1; }
             y0 := self.row_y(bi) - 3;
             y1 := self.row_y(bj - 1) + self.rows[bj - 1].h + 2;
             bg_top: u32 = if r0.output { 0x181316 } else { 0x1d171b };
@@ -4529,8 +4552,7 @@ impl Reader {
                     }
                     continue;
                 }
-                a_off: i64 = if ar.tool_row || ar.group_row { 15 } else if ar.compact_hdr { 18 } else if ar.borg_badge || (ar.heading && ar.user) { 17 } else { 17 };
-                ay := ay_top + a_off;
+                ay := ay_top + text_baseline(ar);
                 fade: f64 = 1.0;
                 w.set_text_alpha(fade);
                 if ar.group_row {
@@ -4632,8 +4654,7 @@ impl Reader {
                 }
                 continue;
             }
-            r_off: i64 = if row.tool_row || row.group_row { 15 } else if row.compact_hdr { 18 } else if row.borg_badge || (row.heading && row.user) { 17 } else { 17 };
-            y := row_top + r_off;
+            y := row_top + text_baseline(row);
             fade: f64 = 1.0;
             if fade <= 0.004 { continue; }
             w.set_text_alpha(fade);

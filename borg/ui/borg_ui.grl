@@ -1489,11 +1489,13 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 can_sidebar := ui_sidebar::effective_width(true, width, ui_window::phone()) > 0;
                 show_sb_toggle := sb_w == 0 && can_sidebar;
                 joined_nav := show_back_pill && show_sb_toggle;
-                // Bound the lens to the navigation rim: do not pull in the first transcript line.
+                // Keep the resting first line outside the lens. Widen it as the transcript scrolls under the title.
+                lens := if pill_t_show.len() > 0 { (reader.header_overlap().f64() / 16.0).clamp(0.0, 1.0) } else { 0.0 };
                 mut nav_glass := ui_glass::pill();
-                nav_glass.refraction_px = 1.0;
-                nav_glass.bevel_px = 5.0;
-                nav_glass.dispersion = 0.0;
+                nav_glass.refraction_px = 1.0 + 9.0 * lens;
+                nav_glass.bevel_px = 5.0 + 10.0 * lens;
+                nav_glass.blur_mix = 1.0 - 0.66 * lens;
+                nav_glass.dispersion = 0.08 * lens;
                 hdr_r := if show_back_pill { rect(sb_w + 16, 12, pill_w, 36) } else { rect(sb_w, 12, 0, 36) };
                 sb_toggle_rect = if show_sb_toggle {
                     rect(if show_back_pill { hdr_r.x + hdr_r.w + 1 } else { 16 }, 12, 36, 36)

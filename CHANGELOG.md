@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.32.4)
 
+- Short, single-line code blocks fit their text and center it vertically. Wrapped commands and multiline examples keep the full width.
+- The floating chat title refracts the conversation as you scroll instead of blurring it behind the label.
+
 ## 0.32.4 (2026-12-28)
 
 - Phones can now learn an existing computer’s Tailscale route when reconnecting over Wi-Fi, without pairing again. Connection shows which route is active and when mobile data needs Tailscale.
