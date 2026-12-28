@@ -1,6 +1,7 @@
 module ui_new;
 use borg_paths;
 @if target.env == .host { use fs; }
+use thread;
 use ui_edit;
 use ui_geometry;
 use ui_glass;
@@ -20,6 +21,7 @@ struct Choice {
     read_only: bool = false,
     current: bool = false,
     updated: u64 = 0,
+    rank: u8 = 0,
     box: ui_geometry::Rect = rect(0, 0, 0, 0),
     lines: []ui_type::Line = []
 }
@@ -37,12 +39,20 @@ pub struct Picker {
     owner: string = "".to_string(),
     local: bool = false,
     choices: []Choice = [],
+    recent: []Choice = [],
+    directory: string = "",
+    scan: thread::Thread<Listing>? = None,
+    listing: Listing = Listing { .. },
+    divider: u64 = 0,
     cursor: u64 = 0,
     scroll: i64 = 0,
     reveal: bool = true,
     path: ui_edit::Editor = ui_edit::empty(),
     card: ui_geometry::Rect = rect(0, 0, 0, 0),
     field: ui_geometry::Rect = rect(0, 0, 0, 0),
+    clear: ui_geometry::Rect = rect(0, 0, 0, 0),
+    up: ui_geometry::Rect = rect(0, 0, 0, 0),
+    offset: i64 = 0,
     choose: ui_geometry::Rect = rect(0, 0, 0, 0),
     cancel: ui_geometry::Rect = rect(0, 0, 0, 0),
     list: ui_geometry::Rect = rect(0, 0, 0, 0),
@@ -57,6 +67,50 @@ fn absolute(path: &[u8]) -> bool {
     if path.starts_with(b"/") || path.starts_with(b"\\\\") { return true; }
     path.len() >= 3 && ((path[0] >= 65 && path[0] <= 90) || (path[0] >= 97 && path[0] <= 122)) &&
         path[1] == 58 && (path[2] == 47 || path[2] == 92)
+}
+
+struct Listing {
+    names: []string = [],
+    failed: bool = false
+}
+
+// A single level, read once per parent off the event thread. Follow directory links,
+// but don't lose the entire list to one dangling link or a concurrent rename.
+@if target.env == .host {
+    fn folders(dir: &str) -> Listing {
+        names := fs::list_dir(dir.bytes()) ?? return Listing { failed: true, .. };
+        mut out := Listing { .. };
+        for name in &names {
+            if !name.is_utf8() || name.len() == 0 { continue; }
+            path := fs::join(dir.bytes(), name).bytes;
+            if !absolute(&path) { continue; }
+            if Ok(m) := fs::metadata(&path) {
+                if m.is_dir() { out.names.push(name.to_text_lossy()); }
+            }
+        }
+        out
+    }
+}
+
+fn prefix_len(path: &[u8]) -> u64 {
+    mut n := path.len();
+    while n > 0 && path[n-1] != b'/' && path[n-1] != b'\\' { n -= 1; }
+    n
+}
+
+fn with_slash(path: &str) -> string {
+    if path.ends_with("/") || path.ends_with("\\") { return path.to_string(); }
+    if path.bytes().find(b"\\").is_some() && path.bytes().find(b"/").is_none() { return f"{path}\\"; }
+    f"{path}/"
+}
+
+fn rank(name: &[u8], query: &[u8]) -> u8 {
+    if query.len() == 0 { return 1; }
+    lower := name.to_lower();
+    if lower[..] == query { return 0; }
+    if lower.starts_with(query) { return 1; }
+    if lower.find(query).is_some() { return 2; }
+    3
 }
 
 fn selector(w: &mut ui_window::Window, r: ui_geometry::Rect, label: &str, value: &str, detail: &str) {
@@ -95,6 +149,10 @@ impl Picker {
         self.target = "".to_string();
         self.run_on = run_on;
         self.choices.clear();
+        self.recent.clear();
+        self.directory = "";
+        self.listing = Listing { .. };
+        if Some(job) := self.scan.take() { job.detach(); }
         self.cursor = 0;
         self.scroll = 0;
         self.reveal = true;
@@ -168,48 +226,158 @@ impl Picker {
             if row.cwd == self.home_path { continue; }
             if !absolute(row.cwd.bytes()) { continue; }
             mut at: u64 = 0;
-            while at < self.choices.len() && self.choices[at].updated >= row.updated_ms && self.choices[at].label != row.cwd { at += 1; }
+            while at < self.recent.len() && self.recent[at].updated >= row.updated_ms && self.recent[at].label != row.cwd { at += 1; }
             if at >= 10 { continue; }
             mut skip := false;
-            for i in at..self.choices.len() {
-                if self.choices[i].label == row.cwd {
-                    if self.choices[i].updated >= row.updated_ms { skip = true; }
-                    else { self.choices.remove(i); }
+            for i in at..self.recent.len() {
+                if self.recent[i].label == row.cwd {
+                    if self.recent[i].updated >= row.updated_ms { skip = true; }
+                    else { self.recent.remove(i); }
                     break;
                 }
             }
             if skip { continue; }
-            self.choices.insert(at, Choice { label: row.cwd.to_string(), updated: row.updated_ms, .. });
-            if self.choices.len() > 10 { self.choices.pop(); }
+            self.recent.insert(at, Choice { label: row.cwd.to_string(), updated: row.updated_ms, .. });
+            if self.recent.len() > 10 { self.recent.pop(); }
         }
         @if target.env == .host {
             if self.local {
                 if Ok(dir) := fs::current_dir() {
                     cwd := borg_paths::slash(dir.bytes);
                     mut add := absolute(&cwd) && cwd[..] != self.home_path.bytes();
-                    for f in &self.choices { if f.label.bytes() == cwd[..] { add = false; } }
-                    if add { self.choices.push(Choice { label: cwd.to_text_lossy(), .. }); }
+                    for f in &self.recent { if f.label.bytes() == cwd[..] { add = false; } }
+                    if add { self.recent.push(Choice { label: cwd.to_text_lossy(), .. }); }
                 }
             }
         }
-        if absolute(self.home_path.bytes()) { self.choices.insert(0, Choice { label: self.home_path.to_string(), .. }); }
+        if absolute(app.cwd.bytes()) && app.cwd != self.home_path {
+            mut known := false;
+            for f in &self.recent { if f.label == app.cwd { known = true; break; } }
+            if !known { self.recent.insert(0, Choice { label: app.cwd.to_string(), .. }); }
+        }
+        if absolute(self.home_path.bytes()) { self.recent.insert(0, Choice { label: self.home_path.to_string(), .. }); }
+        self.changed();
         for i in self.choices.len() {
             if self.choices[i].label == app.cwd { self.cursor = i; break; }
         }
     }
 
+    fn compact(&self, path: &str) -> string {
+        if self.home_path.len() == 0 { return path.to_string(); }
+        if path == self.home_path { return "~".to_string(); }
+        home := with_slash(&self.home_path);
+        if !path.bytes().starts_with(home.bytes()) { return path.to_string(); }
+        rest := path.bytes()[home.len()..].to_text_lossy();
+        f"~/{rest}"
+    }
+
+    fn expanded(&self) -> string {
+        raw := self.path.text();
+        path := if self.local { borg_paths::slash(raw.to_vec()) } else { raw.to_vec() };
+        if absolute(&path) || !absolute(self.home_path.bytes()) { return path.to_text_lossy(); }
+        base := with_slash(&self.home_path);
+        if path == b"~" { return base; }
+        if path.starts_with(b"~/") || path.starts_with(b"~\\") { return f"{base}{path[2..].to_text_lossy()}"; }
+        f"{base}{path.to_text_lossy()}"
+    }
+
+    fn changed(&mut self) {
+        self.error = "";
+        self.scroll = 0;
+        self.reveal = true;
+        q := self.expanded();
+        n := prefix_len(q.bytes());
+        dir := q.bytes()[..n].to_text_lossy();
+        if self.directory != dir {
+            self.directory = dir.to_string();
+            self.listing = Listing { .. };
+            if Some(job) := self.scan.take() { job.detach(); }
+            @if target.env == .host {
+                if self.local && absolute(dir.bytes()) {
+                    match thread::spawn<Listing>(thread::config(), [move dir] |_ctx: &thread::Ctx| -> Listing { folders(&dir) }) {
+                        Ok(job) => { self.scan = Some(job); },
+                        Err(_) => { self.listing.failed = true; }
+                    }
+                }
+            }
+        }
+        self.filter();
+    }
+
+    pub fn poll(&mut self) -> bool {
+        if self.scan.is_none() { return false; }
+        if !self.open {
+            if Some(job) := self.scan.take() { job.detach(); }
+            return false;
+        }
+        if Some(scan) := &self.scan { if !scan.is_finished() { return false; } }
+        job := self.scan.take() ?? return false;
+        self.listing = job.join();
+        // A newly arrived listing must not move a choice made with the arrow keys.
+        keep := if self.cursor < self.choices.len() && (self.path.text().len() == 0 || self.cursor > 0) {
+            self.choices[self.cursor].label.to_string()
+        } else { "".to_string() };
+        self.filter();
+        if keep.len() > 0 {
+            for i in self.choices.len() { if self.choices[i].label == keep { self.cursor = i; break; } }
+        }
+        true
+    }
+
+    fn filter(&mut self) {
+        self.choices.clear();
+        raw := self.path.text();
+        q := self.expanded();
+        query := q.bytes()[self.directory.len()..].to_lower();
+        simple := prefix_len(raw) == 0 && raw != b"~";
+        // Remote paths come only from the selected computer's session catalog.
+        for f in &self.recent {
+            path := f.label.bytes();
+            if !simple && path[..prefix_len(path)] != self.directory.bytes() { continue; }
+            name := ui_sessions::path_basename(&f.label);
+            mut score := rank(name.bytes(), &query);
+            if simple && f.label == self.home_path { score = score.min(rank(b"Home", &query)); }
+            if score < 3 { self.choices.push(Choice { label: f.label.to_string(), rank: score, .. }); }
+        }
+        self.divider = if raw.len() == 0 { self.choices.len() } else { 0 };
+        for name in &self.listing.names {
+            if name.starts_with(".") && !query.starts_with(b".") { continue; }
+            score := rank(name.bytes(), &query);
+            if score >= 3 { continue; }
+            path := f"{self.directory}{name}";
+            mut duplicate := false;
+            for f in &self.recent { if f.label == path { duplicate = true; break; } }
+            if !duplicate { self.choices.push(Choice { label: path, rank: score, .. }); }
+        }
+        if query.len() > 0 {
+            for i in self.choices.len() {
+                if self.choices[i].label == q { self.choices[i].rank = 0; }
+                else { self.choices[i].rank += 1; }
+            }
+            self.choices.sort_by(|a, b| a.rank < b.rank);
+        }
+        // A trailing separator selects the directory itself, never its first child.
+        self.cursor = if raw.len() > 0 && (query.len() == 0 || (!self.local && !simple)) { self.choices.len() } else { 0 };
+    }
+
     fn activate(&mut self) -> string? {
-        if self.cursor >= self.choices.len() || !self.choices[self.cursor].enabled { return None; }
+        if self.cursor >= self.choices.len() {
+            if !self.run_on && self.path.text().len() > 0 {
+                raw := self.path.text();
+                if !self.local && !absolute(raw) && raw != b"~" && !raw.starts_with(b"~/") && !raw.starts_with(b"~\\") {
+                    self.error = "Enter a full folder path";
+                    return None;
+                }
+                return self.select(self.expanded());
+            }
+            return None;
+        }
+        if !self.choices[self.cursor].enabled { return None; }
         if self.run_on {
             self.target = self.choices[self.cursor].machine_id.to_string();
             return None;
         }
         self.select(self.choices[self.cursor].label.to_string())
-    }
-
-    fn typed(&mut self) -> string? {
-        if self.local { return self.select(borg_paths::slash(self.path.text().trim().to_vec()).to_text_lossy()); }
-        self.select(self.path.text().to_text_lossy())
     }
 
     fn select(&mut self, path: string) -> string? {
@@ -221,6 +389,10 @@ impl Picker {
             }
         }
         self.open = false;
+        b := path.bytes();
+        if b.len() > 1 && prefix_len(b) == b.len() && prefix_len(&b[..b.len()-1]) > 0 {
+            return Some(b[..b.len()-1].to_text_lossy());
+        }
         Some(path)
     }
 
@@ -228,17 +400,38 @@ impl Picker {
         w.layout(false, bytes, ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false }, 131072.0)
     }
 
+    fn fill_path(&mut self, text: &str) {
+        self.path.select_all();
+        if !self.path.insert(text.bytes()) { self.error = "Folder path is too long"; return; }
+        self.changed();
+    }
+
+    fn browse(&mut self, i: u64) {
+        if i >= self.choices.len() { return; }
+        path := with_slash(&self.compact(&self.choices[i].label));
+        self.fill_path(&path);
+    }
+
+    fn parent(&mut self) {
+        b := self.directory.bytes();
+        if b.len() <= 1 { return; }
+        n := prefix_len(&b[..b.len()-1]);
+        if n == 0 { return; }
+        up := self.compact(&b[..n].to_text_lossy());
+        self.fill_path(&up);
+    }
+
     pub fn input(&mut self, w: &mut ui_window::Window, mut e: ui_window::Event) -> string? {
         if e.kind == 0x403 {
-            self.scroll += (w.scrolled(&e, 54.0, false) * 54.0).round().i64();
+            self.scroll += (w.scrolled(&e, 44.0, false) * 44.0).round().i64();
             return None;
         }
         if !self.run_on && (e.kind == 0x302 || e.kind == 0x303) {
             marked := e.kind == 0x302;
             data := ui_window::input(e);
-            self.error = "".to_string();
             if marked { self.path.mark(&data.bytes); }
-            else if !self.path.insert(&data.bytes) { self.error = "Invalid folder path".to_string(); }
+            else if self.path.insert(&data.bytes) { self.changed(); }
+            else { self.error = "Invalid folder path"; }
             return None;
         }
         if e.kind == 0x400 || e.kind == 0x401 {
@@ -247,24 +440,46 @@ impl Picker {
             y := e.y.i64();
             click := e.kind == 0x401 && (e.code & 255) == 1;
             if click && !ui_window::phone() && !ui_geometry::contains(self.card, x, y) { self.open = false; return None; }
-            if !self.run_on && ui_geometry::contains(self.field, x, y) { w.cursor(.Text); return None; }
             if ui_geometry::contains(self.cancel, x, y) {
                 w.cursor(.Hand);
                 if click { self.open = false; }
                 return None;
             }
             if self.path.marked().len() > 0 { return None; }
-            if !self.run_on && ui_geometry::contains(self.choose, x, y) {
-                w.cursor(.Hand);
-                if click { return self.typed(); }
-                return None;
+            if !self.run_on {
+                if ui_geometry::contains(self.clear, x, y) {
+                    w.cursor(.Hand);
+                    if click { self.fill_path(""); }
+                    return None;
+                }
+                if ui_geometry::contains(self.up, x, y) {
+                    w.cursor(.Hand);
+                    if click { self.parent(); }
+                    return None;
+                }
+                if ui_geometry::contains(self.field, x, y) {
+                    w.cursor(.Text);
+                    if click {
+                        lines := self.line(w, self.path.text());
+                        if lines.len() > 0 { self.path.click(&lines[0], (x - self.field.x - 39 + self.offset).f64() * w.scale, false); }
+                    }
+                    return None;
+                }
+                if ui_geometry::contains(self.choose, x, y) {
+                    w.cursor(.Hand);
+                    if click { return self.activate(); }
+                    return None;
+                }
             }
             if ui_geometry::contains(self.list, x, y) {
                 for i in self.choices.len() {
                     if self.choices[i].enabled && ui_geometry::contains(self.choices[i].box, x, y) {
                         w.cursor(.Hand);
-                        self.cursor = i;
-                        if click { return self.activate(); }
+                        if click {
+                            if !self.run_on && x >= self.list.x + self.list.w - 44 { self.browse(i); return None; }
+                            self.cursor = i;
+                            return self.activate();
+                        }
                         return None;
                     }
                 }
@@ -276,13 +491,19 @@ impl Picker {
         code := e.code;
         if code == 41 && e.repeat == 0 { self.open = false; return None; }
         if self.path.marked().len() != 0 { return None; }
-        self.error = "".to_string();
-        if code == 40 && e.repeat == 0 {
-            if !self.run_on && (self.path.text().len() > 0 || self.choices.len() == 0) { return self.typed(); }
-            return self.activate();
+        self.error = "";
+        mods := e.y.to_bits();
+        shift := (mods & 3) != 0;
+        ctrl := (mods & 0xcc0) != 0;
+        if code == 40 && e.repeat == 0 { return self.activate(); }
+        if !self.run_on && (code == 43 || (code == 82 && (mods & 0x300) != 0)) {
+            if shift || code == 82 { self.parent(); }
+            else { self.browse(if self.cursor < self.choices.len() { self.cursor } else { 0 }); }
+            return None;
         }
         if code == 81 || code == 82 {
             mut next := self.cursor;
+            if next >= self.choices.len() && code == 81 && self.choices.len() > 0 { self.cursor = 0; }
             while (code == 81 && next + 1 < self.choices.len()) || (code == 82 && next > 0) {
                 if code == 81 { next += 1; } else { next -= 1; }
                 if self.choices[next].enabled { self.cursor = next; break; }
@@ -291,133 +512,241 @@ impl Picker {
             return None;
         }
         if self.run_on { return None; }
-        mods := e.y.to_bits();
-        ctrl := (mods & 0xc0) != 0;
+        before := self.path.text().to_vec();
         if ctrl && code == 25 {
             paste := ui_window::copied();
-            if !self.path.insert(if self.local { paste.trim() } else { paste[..] }) { self.error = "Invalid folder path".to_string(); }
+            if !self.path.insert(if self.local { paste.trim() } else { paste[..] }) { self.error = "Invalid folder path"; }
         } else if ctrl && code == 4 { self.path.select_all(); }
-        else if ctrl && code == 24 { self.path = ui_edit::empty(); }
+        else if ctrl && code == 24 { self.fill_path(""); return None; }
+        else if ctrl && (code == 6 || code == 27) {
+            if ui_window::clone(self.path.selected()) && code == 27 { _ := self.path.insert(b""); }
+        } else if code == 74 || code == 77 { self.path.move_edge(code == 77, shift); }
         else if code == 42 || code == 76 || code == 79 || code == 80 {
             lines := self.line(w, self.path.text());
-            if code == 42 || code == 76 { self.path.delete(&lines, code == 76); }
-            else { self.path.step(&lines, code == 79, (mods & 3) != 0); }
+            if code == 42 || code == 76 {
+                if ctrl { self.path.delete_word(code == 76); } else { self.path.delete(&lines, code == 76); }
+            } else if ctrl { self.path.step_word(code == 79, shift); }
+            else { self.path.step(&lines, code == 79, shift); }
         }
+        if before[..] != self.path.text() { self.changed(); }
         None
     }
 
     fn paint_path(&mut self, w: &mut ui_window::Window, x: i64, y: i64, width: i64) {
-        self.field = rect(x, y, width - 82, 44);
-        self.choose = rect(x + width - 74, y, 74, 44);
-        w.pill(self.field, 0xffffff, 0.08, 0xffffff, 0.04, 0xffffff, 0.14);
-        w.pill(self.choose, 0xf27d24, 0.25, 0xdc6418, 0.16, 0xffb570, 0.44);
-        w.label(self.choose.x + 18, y + 27, 50, "Open", ui_palette::TEXT_BRIGHT, 14.0, 560.0);
-        w.describe(.Button, "Open folder", "", false, self.choose.x, y, 74, 44);
+        self.field = rect(x, y, width, 44);
+        w.card(self.field, 12.0, 3.0, 1.0, 0x100e11, 0.88, 0x151215, 0.88, ui_palette::BORG_ORANGE, 0.54);
+        ink := ui_palette::TEXT_SECONDARY;
+        w.card(rect(x + 14, y + 14, 13, 13), 6.5, 2.0, 1.6, 0, 0.0, 0, 0.0, ink, 0.92);
+        for k in 5 { w.pill(rect(x + 24 + k.i64(), y + 24 + k.i64(), 2, 2), ink, 0.93, ink, 0.93, 0, 0.0); }
         display := self.path.display();
         lines := self.line(w, &display);
-        tx := x + 14;
-        tw := self.field.w - 28;
-        pos := self.path.caret() + self.path.marked().len();
-        caret := if lines.len() > 0 { (ui_edit::caret_x(&lines[0], pos) / w.scale).round().i64() } else { 0 };
-        offset := (caret - tw).max(0);
+        tx := x + 39;
+        tw := (width - if display.len() > 0 { 84.i64() } else { 51.i64() }).max(8);
+        pos := self.path.anchor().min(self.path.caret()) + self.path.marked().len();
+        at := if self.path.marked().len() > 0 { pos } else { self.path.caret() };
+        caret := if lines.len() > 0 { (ui_edit::caret_x(&lines[0], at) / w.scale).round().i64() } else { 0 };
+        self.offset = (caret - tw).max(0);
+        left := tx - self.offset;
         w.clip_rect(rect(tx, y, tw + 2, 44));
+        self.clear = rect(0, 0, 0, 0);
         if display.len() == 0 {
-            hint := if self.local { "Enter a folder path…" } else { "Full path on computer" };
-            w.label(tx, y + 27, tw, hint, ui_palette::TEXT_MUTED, 15.0, 400.0);
+            hint := if width < 360 { "Folder name or path" } else { "Search folders or paste a path" };
+            w.label(tx + 3, y + 27, tw, hint, ui_palette::TEXT_MUTED, 15.0, 400.0);
         } else {
-            w.label(tx - offset, y + 27, tw + offset, &display.to_text_lossy(), ui_palette::TEXT_BRIGHT, 15.0, 400.0);
+            if lines.len() > 0 && self.path.selected().len() > 0 && self.path.marked().len() == 0 {
+                anchor := (ui_edit::caret_x(&lines[0], self.path.anchor()) / w.scale).round().i64();
+                w.fill_alpha(rect(left + anchor.min(caret), y + 11, anchor.max(caret)-anchor.min(caret), 22), ui_palette::BORG_ORANGE, 0.32);
+            }
+            w.label(left, y + 27, tw + self.offset + 2, &display.to_text_lossy(), ui_palette::TEXT_BRIGHT, 15.0, 400.0);
+            if at == display.len() && self.path.selected().len() == 0 && self.path.marked().len() == 0 && self.cursor < self.choices.len() {
+                leaf := display[prefix_len(&display)..];
+                name := ui_sessions::path_basename(&self.choices[self.cursor].label);
+                if leaf.len() > 0 && leaf.len() < name.len() && name.bytes().starts_with(leaf) {
+                    suffix := name.bytes()[leaf.len()..].to_text_lossy();
+                    w.label(left + caret + 2, y + 27, (tw - caret - 2).max(0), &suffix, ui_palette::TEXT_MUTED, 15.0, 400.0);
+                }
+            }
+            self.clear = rect(x + width - 42, y, 42, 44);
         }
-        w.fill(rect(tx + caret - offset, y + 13, 2, 18), ui_palette::BORG_ORANGE);
+        w.fill(rect(left + caret, y + 13, 2, 18), ui_palette::BORG_ORANGE);
         w.unclip();
-        w.input_area(tx, y + 12, tw, caret - offset);
+        if self.clear.w > 0 {
+            w.label(self.clear.x + 14, y + 28, 22, "×", ink, 19.0, 490.0);
+            w.describe(.Button, "Clear path", "", false, self.clear.x, y, 42, 44);
+        }
+        w.input_area(tx, y + 12, tw, caret - self.offset);
         w.set_editor_rect(self.field);
         if w.accessible { w.describe(.Editor, &f"Folder path on {self.owner}", &display.to_text_lossy(), true, x, y, self.field.w, 44); }
-        if self.error.len() > 0 { w.label(x + 4, y + 72, width, &self.error, ui_palette::ERR_CORAL, 14.0, 500.0); }
-        else {
-            label := if self.choices.len() == 0 { "No recent projects" } else { "Folders" };
-            w.label(x + 4, y + 72, width, label, ui_palette::TEXT_SECONDARY, 14.0, 520.0);
+    }
+
+    fn paint_controls(&mut self, w: &mut ui_window::Window, mx: i64, my: i64) {
+        r := self.list;
+        empty := self.path.text().len() == 0;
+        none := self.choices.len() == 0;
+        self.up = rect(0, 0, 0, 0);
+        mut title := if empty && self.divider > 0 { "Quick access".to_string() }
+            else if self.local { "In Home".to_string() } else { "Recent folders".to_string() };
+        if !empty && self.directory.len() > 0 && (prefix_len(self.path.text()) > 0 || self.path.text() == b"~") {
+            title = self.compact(&self.directory);
+            if prefix_len(&self.directory.bytes()[..self.directory.len()-1]) > 0 {
+                self.up = rect(r.x, r.y - 39, 36, 39);
+                active := ui_geometry::contains(self.up, mx, my);
+                w.chevron(r.x + 9, r.y - 23, if active { ui_palette::BORG_ORANGE } else { ui_palette::TEXT_BRIGHT }, 0.96, 3.14159);
+                w.describe(.Button, "Parent folder", "", false, self.up.x, self.up.y, self.up.w, self.up.h);
+            }
+        } else if !empty { title = "Matching folders"; }
+        tx := if self.up.w > 0 { r.x + 36 } else { r.x + 4 };
+        short := ui_window::ellipsis(w, &title, r.w - 88, 12.5, 550.0);
+        w.label(tx, r.y - 13, r.w - 70, &short, ui_palette::TEXT_SECONDARY, 12.5, 550.0);
+        if self.scan.is_some() { w.spinner(r.x + r.w - 22, r.y - 21, ui_palette::BORG_ORANGE, 0.90); }
+        if none && self.scan.is_none() {
+            message := if !self.local && absolute(self.path.text()) { "No recent folders match. Open to use this path." }
+                else if !self.local { "Enter a full path on the selected computer" }
+                else if self.listing.failed { "Cannot read this folder" }
+                else if self.expanded() == self.directory { "No visible subfolders" }
+                else { "No matching folders" };
+            w.label(r.x + 5, r.y + 32, r.w - 10, message, ui_palette::TEXT_SECONDARY, 14.0, 460.0);
         }
+        bottom := r.y + r.h + 10;
+        w.fill_alpha(rect(r.x, bottom, r.w, 1), 0xffffff, 0.10);
+        self.choose = rect(r.x + r.w - 131, bottom + 11, 131, 44);
+        hover := ui_geometry::contains(self.choose, mx, my);
+        raw := self.path.text();
+        enabled := !none || (!empty && (if self.local { !self.listing.failed && self.expanded() == self.directory }
+            else { absolute(raw) || (raw.starts_with(b"~") && absolute(self.expanded().bytes())) }));
+        alpha := if enabled { 1.0 } else { 0.30 };
+        w.card(self.choose, 11.0, 3.0, 1.0, if hover { 0xffc48a } else { 0xffb779 }, alpha, 0xf59853, alpha, 0xffdaae, 0.45 * alpha);
+        w.label(self.choose.x + 22, self.choose.y + 27, 106, "Open project", if enabled { 0x281508 } else { ui_palette::TEXT_SECONDARY }, 14.0, 640.0);
+        w.describe(.Button, "Open project", "", false, self.choose.x, self.choose.y, self.choose.w, self.choose.h);
+        if self.error.len() > 0 {
+            w.label(r.x + 2, bottom + 38, r.w - 139, &self.error, ui_palette::ERR_CORAL, 13.0, 520.0);
+        } else if r.w > 358 && !ui_window::phone() {
+            for i in 2 {
+                bx := r.x + 2 + i.i64() * 96;
+                w.card(rect(bx, bottom + 23, 31, 21), 5.0, 2.0, 1.0, 0xffffff, 0.075, 0xffffff, 0.04, 0xffffff, 0.14);
+                w.label(bx + 5, bottom + 38, 27, if i == 0 { "↑↓" } else { "Tab" }, ui_palette::TEXT_PRIMARY, 12.0, 520.0);
+                w.label(bx + 38, bottom + 38, 56, if i == 0 { "Move" } else { "Browse" }, ui_palette::TEXT_SECONDARY, 12.0, 460.0);
+            }
+        }
+    }
+
+    fn paint_folder(&self, w: &mut ui_window::Window, r: ui_geometry::Rect, path: &str, focused: bool, hover: bool) {
+        mid := r.y + r.h / 2;
+        home := path == self.home_path;
+        title := if home { "Home".to_string() } else { ui_sessions::path_basename(path) };
+        room := (r.w - 96).max(4);
+        name := ui_window::ellipsis(w, &title, room, 14.5, 540.0);
+        tw := w.label_width(&name, 14.5, 540.0) ?? room;
+        x := r.x + 13;
+        color := if focused { 0xffae63.u32() } else { 0xe7a872.u32() };
+        w.card(rect(x, mid - 8, 9, 7), 2.3, 2.5, 0.0, color, 0.8, color, 0.72, 0, 0.0);
+        w.card(rect(x, mid - 6, 19, 13), 2.8, 3.0, 0.0, color, 0.85, color, 0.62, 0, 0.0);
+        w.card(rect(x, mid - 3, 19, 11), 2.5, 3.0, 0.7, if focused { 0xffc587 } else { 0xe9b888 }, 1.0, color, 1.0, 0xffdfb8, 0.50);
+        w.label(r.x + 44, mid + 5, room + 2, &name, ui_palette::TEXT_BRIGHT, 14.5, 540.0);
+        if room - tw > 84 && (self.path.text().len() == 0 || prefix_len(self.path.text()) == 0) {
+            detail := if home { path.to_string() } else { self.compact(path) };
+            short := ui_window::ellipsis(w, &detail, room - tw - 24, 12.5, 420.0);
+            dw := w.label_width(&short, 12.5, 420.0) ?? 0;
+            w.label(r.x + r.w - 46 - dw, mid + 4, dw + 2, &short, ui_palette::TEXT_MUTED, 12.5, 420.0);
+        }
+        if hover { w.card(rect(r.x + r.w - 34, mid - 13, 26, 26), 6.0, 2.5, 0.0, 0xffffff, 0.13, 0xffffff, 0.10, 0, 0.0); }
+        w.chevron(r.x + r.w - 26, mid - 5, if hover { ui_palette::BORG_ORANGE } else { ui_palette::TEXT_SECONDARY }, 0.84, 1.5708);
+        w.describe(.Option, path, "", focused, r.x, r.y, r.w - 44, r.h);
+        w.describe(.Button, "Browse folder", path, false, r.x + r.w - 44, r.y, 44, r.h);
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window) {
         phone := ui_window::phone();
-        width := if phone { w.width - 32 } else { (w.width - 80).min(if self.run_on { 310.i64() } else { 410.i64() }).max(160) };
+        width := if phone { w.width - 32 } else { (w.width - 72).min(if self.run_on { 310.i64() } else { 502.i64() }).max(160) };
         x := (w.width - width) / 2;
-        style := if self.run_on { ui_type::Style { px: 15.0 * w.scale, weight: 560.0, tabular: false } }
-            else { ui_type::Style { px: 13.0 * w.scale, weight: 420.0, tabular: false } };
-        text_width := width - if self.run_on { 98.i64() } else { 28.i64() };
+        (px, py) := w.pointer_pos();
+        mx := px.i64();
+        my := py.i64();
+        header: i64 = if self.run_on { 56 } else { 141 };
+        footer: i64 = if self.run_on { 18 } else { 74 };
         mut top: i64 = 0;
         for i in self.choices.len() {
             f := &mut self.choices[i];
-            f.lines = w.layout(false, f.label.bytes(), style, text_width.f64() * w.scale);
-            h := if self.run_on { 32 + f.lines.len().i64() * 20 } else { 42 + f.lines.len().i64() * 18 };
-            f.box = rect(x, top, width, h);
-            top += f.box.h;
+            mut rh: i64 = if phone { 49 } else { 41 };
+            if self.run_on {
+                style := ui_type::Style { px: 15.0 * w.scale, weight: 560.0, tabular: false };
+                f.lines = w.layout(false, f.label.bytes(), style, (width - 98).f64() * w.scale);
+                rh = 32 + f.lines.len().i64() * 20;
+            } else if self.divider > 0 && i == self.divider { top += 34; }
+            f.box = rect(x, top, width, rh);
+            top += rh;
         }
-        heading := if self.run_on { "Computer".to_string() } else { f"Project · {self.owner}" };
-        head_style := ui_type::Style { px: 14.0 * w.scale, weight: 520.0, tabular: false };
-        lines := w.layout(false, heading.bytes(), head_style, (width - 80).f64() * w.scale);
-        body := if lines.len() > 1 { 76.i64() } else { 56.i64() };
-        header := if self.run_on { body } else { body + 88 };
-        height := if phone { w.height } else { (top + header + 22).min(558).min(w.height - 32) };
-        y := (w.height - height) / 3;
+        max_height := (w.height - 32).min(538);
+        height := if phone { w.height } else { (top.max(82) + header + footer).min(max_height) };
+        // Keep the search field stationary as the number of matches changes.
+        y: i64 = if phone { 0 } else if self.run_on { (w.height - height) / 3 } else { (w.height - max_height) / 3 };
         self.card = rect(x - 20, y, width + 40, height);
         if !phone {
-            (px, py) := w.pointer_pos();
             w.set_layer(1);
-            w.fill_alpha(rect(0, 0, w.width, w.height), 0x090708, 0.52);
+            w.fill_alpha(rect(0, 0, w.width, w.height), 0x090708, 0.58);
             w.glass(self.card, 22.0, 4.0, ui_glass::sheet(), px, py, 0.25);
-            w.card(self.card, 22.0, 4.0, 1.0, 0x191519, ui_glass::POPOVER_FILL_TOP, 0x131014, ui_glass::POPOVER_FILL_BOT, 0xffffff, 0.11);
+            w.card(self.card, 22.0, 4.0, 1.0, 0x221e22, 0.98, 0x171418, 0.99, 0xffffff, 0.14);
         }
-        self.cancel = rect(x + width - 68, y + 10, 68, 40);
-        self.list = rect(x, y + header, width, (height - header - 18).max(0));
-        w.label(self.cancel.x + 10, y + 35, 58, "Cancel", ui_palette::TEXT_SECONDARY, 14.0, 500.0);
-        w.describe(.Button, "Cancel", "", false, self.cancel.x, y + 10, 68, 40);
-        for i in lines.len().min(2) {
-            // Keep both the machine and end of a long name visible.
-            l := &lines[if i == 0 { 0 } else { lines.len() - 1 }];
-            w.label(x + 4, y + 35 + i.i64() * 20, width - 78, &heading.bytes()[l.start..l.end].to_text_lossy(), ui_palette::TEXT_BRIGHT, 14.0, 520.0);
+        self.cancel = rect(x + width - 34, y + 9, 40, 40);
+        self.list = rect(x, y + header, width, (height - header - footer).max(0));
+        cancel_hover := ui_geometry::contains(self.cancel, mx, my);
+        w.pill(rect(x + width - 28, y + 15, 28, 28), 0xffffff, if cancel_hover { 0.18 } else { 0.07 }, 0xffffff, 0.04, 0xffffff, 0.08);
+        w.label(x + width - 20, y + 35, 18, "×", if cancel_hover { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_SECONDARY }, 19.0, 470.0);
+        w.describe(.Button, "Cancel", "", false, self.cancel.x, self.cancel.y, 40, 40);
+        heading := if self.run_on { "Choose computer" } else { "Choose project" };
+        w.label(x + 2, y + 35, width - 40, heading, ui_palette::TEXT_BRIGHT, 18.0, 640.0);
+        w.describe(.Heading, heading, "", false, x, y + 8, width - 40, 42);
+        if !self.run_on {
+            if width > 247 {
+                owner := ui_window::ellipsis(w, &self.owner, width - 210, 12.5, 490.0);
+                ox := x + width - 46 - (w.label_width(&owner, 12.5, 490.0) ?? 0);
+                ink := ui_palette::TEXT_SECONDARY;
+                w.card(rect(ox - 22, y + 22, 15, 11), 2.5, 2.0, 1.25, 0, 0.0, 0, 0.0, ink, 0.94);
+                w.fill_alpha(rect(ox - 15, y + 33, 1, 2), ink, 0.94);
+                w.fill_alpha(rect(ox - 19, y + 35, 9, 1), ink, 0.94);
+                w.label(ox, y + 34, x + width - ox - 40, &owner, ink, 12.5, 490.0);
+            }
+            self.paint_path(w, x, y + 57, width);
+            self.paint_controls(w, mx, my);
         }
-        w.describe(.Heading, &heading, "", false, x, y + 10, width - 78, body - 10);
-        if !self.run_on { self.paint_path(w, x, y + body, width); }
         if self.reveal && self.cursor < self.choices.len() {
             r := self.choices[self.cursor].box;
             self.scroll = self.scroll.max(r.y + r.h - self.list.h).min(r.y);
             self.reveal = false;
         }
         self.scroll = self.scroll.clamp(0, (top - self.list.h).max(0));
-        tx := x + 14;
         w.clip_rect(self.list);
         for i in self.choices.len() {
-            f := &mut self.choices[i];
-            f.box.y += self.list.y - self.scroll;
+            self.choices[i].box.y += self.list.y - self.scroll;
+            f := &self.choices[i];
             r := f.box;
-            if r.y + r.h <= self.list.y || r.y >= self.list.y + self.list.h { continue; }
-            focused := f.enabled && self.cursor == i && self.path.text().len() == 0 && self.path.marked().len() == 0;
-            if focused {
-                w.card(r, 12.0, 2.0, 1.0, 0xffffff, 0.065, 0xffffff, 0.035, 0xffffff, 0.075);
-                w.fill_alpha(rect(r.x + 4, r.y + 13, 2, r.h - 26), ui_palette::BORG_ORANGE, 0.6);
+            if !self.run_on && self.divider > 0 && i == self.divider && r.y >= self.list.y && r.y - 34 < self.list.y + self.list.h {
+                w.label(x + 4, r.y - 10, width, "In Home", ui_palette::TEXT_SECONDARY, 12.5, 550.0);
             }
-            b := f.label.bytes();
+            if r.y + r.h <= self.list.y || r.y >= self.list.y + self.list.h { continue; }
+            focused := f.enabled && self.cursor == i && self.path.marked().len() == 0;
+            hover := f.enabled && ui_geometry::contains(self.list, mx, my) && ui_geometry::contains(r, mx, my);
+            if focused {
+                w.card(r, 10.0, 3.0, 1.0, 0xf3a358, 0.15, 0xf8964d, 0.10, 0xf9aa68, 0.19);
+            } else if hover { w.card(r, 10.0, 3.0, 0.0, 0xffffff, 0.065, 0xffffff, 0.05, 0, 0.0); }
             if self.run_on {
                 status := if f.read_only { "View only" } else if !f.enabled { "Offline" } else if f.current { "Current" } else { "Online" };
                 color := if f.enabled { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_MUTED };
                 for j in f.lines.len() {
                     l := &f.lines[j];
-                    w.label(tx, r.y + 31 + j.i64() * 20, text_width, &b[l.start..l.end].to_text_lossy(), color, 15.0, 560.0);
+                    w.label(x + 14, r.y + 31 + j.i64() * 20, width - 98, &f.label.bytes()[l.start..l.end].to_text_lossy(), color, 15.0, 560.0);
                 }
                 w.label(x + width - 68, r.y + r.h / 2 + 5, 58, status, if f.enabled { ui_palette::TEXT_SECONDARY } else { ui_palette::TEXT_MUTED }, 13.0, 420.0);
                 if w.accessible { w.describe(if f.enabled { .Option } else { .Label }, &f"{f.label}, {status}", "", focused, x, r.y, r.w, r.h); }
                 continue;
             }
-            title := if f.label == self.home_path { "Home".to_string() } else { ui_sessions::path_basename(&f.label) };
-            w.label(tx, r.y + 23, text_width, &title, ui_palette::TEXT_BRIGHT, 15.0, 560.0);
-            for j in f.lines.len() {
-                l := &f.lines[j];
-                w.label(tx, r.y + 43 + j.i64() * 18, text_width, &b[l.start..l.end].to_text_lossy(), ui_palette::TEXT_SECONDARY, 13.0, 420.0);
-            }
-            w.describe(.Option, &f.label, "", focused, x, r.y, r.w, r.h);
+            self.paint_folder(w, r, &f.label, focused, hover && mx >= x + width - 44);
         }
         w.unclip();
+        if top > self.list.h && self.list.h > 0 {
+            h := (self.list.h * self.list.h / top).max(16);
+            sy := self.list.y + (self.list.h - h) * self.scroll / (top - self.list.h);
+            w.pill(rect(x + width + 7, sy, 3, h), 0xffffff, 0.21, 0xffffff, 0.21, 0, 0.0);
+        }
     }
 }

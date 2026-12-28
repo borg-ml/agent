@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.3)
 
+- The Project picker suggests matching folders as you type. Use Tab or the chevron to browse inside, Shift+Tab to go up, and Enter to open. Local projects include folders you haven’t used in Borg yet.
 - Sending a new message in an archived chat now restores it in the app even when the computer is still running a pre-0.32.1 daemon. Opening a chat or replaying a send leaves it archived.
 - Switching models now keeps supported reasoning levels and replaces unsupported ones. For example, switching from Astra’s persistent mode to Gemini 4 Neon selects high.
 - Remote shell results include the number of bytes omitted from stdout and stderr, just like local results.

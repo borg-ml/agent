@@ -31,9 +31,13 @@ immediately.
 For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 `borg` and `borgd`. The launcher starts the local daemon if needed.
 Press Ctrl+N or click **New** to draft a chat in the selected computer’s home
-folder. Use **Computer** to switch hosts and **Project** to choose Home, a recent
-folder, or an absolute path on that host. If an older host doesn’t report its
-home, choose a folder explicitly. The controls below the composer set the
+folder. Use **Computer** to switch hosts. In **Project**, type a name or path
+and use ↑/↓ and Enter or click a result. Tab or the row chevron browses inside;
+Shift+Tab goes up. Enter after a trailing slash chooses that folder. Local
+suggestions include directories in Home and under the path you type (`~/` works;
+type `.` to reveal hidden names). Paired computers suggest their own recent
+folders, not folders on the device running the app. You can also paste a full
+path on the selected computer. The controls below the composer set the
 model, effort, supported speed and access for this draft. The session is
 created on the first send, without changing the computer’s defaults.
 Press Ctrl+K in the picker or chat to filter sessions by

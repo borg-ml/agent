@@ -1071,6 +1071,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         if !app.pump() { return false; }
         network.pump(w, app);
         if network.detached { return false; }
+        if new_chat.poll() { app.dirty = true; }
         if app.dirty { new_chat.refresh(app); }
         if app.html_previews.poll(w) || app.previews.tick() { app.dirty = true; }
         if Some(body) := app.take_alert() {
