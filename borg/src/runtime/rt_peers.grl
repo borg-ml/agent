@@ -26,6 +26,10 @@ use net_mux;
 use net_tunnel;
 use rt_context;
 use client_sqlite;
+use client_peers;
+use client_peers::Stmt;
+use client_peers::PeerError;
+use client_peers::perr;
 
 
 const PEER_KIND_HELLO: u8 = 32;
@@ -54,8 +58,6 @@ pub const MAX_STATUS_TEXT_CHARS: u64 = 4000;
 const STALE_INSTANCE_GRACE_MS: u64 = 600000;
 const MAX_INSTANCES_PER_HOST: u64 = 512;
 
-const SQLITE_ROW: i32 = 100;
-const SQLITE_DONE: i32 = 101;
 const SQLITE_OPEN_READWRITE_CREATE: i32 = 6;
 const DIRECTORY_CHUNK_BYTES: u64 = 12000;
 const MAX_LINKED_REPLIES: u64 = 16;
@@ -101,14 +103,6 @@ CREATE TABLE IF NOT EXISTS peer_inbox_seen(
   preview TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS peer_inbox_reply ON peer_inbox_seen(reply_to);
 UPDATE peer_outbox SET next_retry_ms = 0 WHERE state IN ('pending', 'relayed');";
-
-pub struct PeerError {
-    pub message: string
-}
-
-fn perr(message: &str) -> PeerError {
-    PeerError { message: message.to_string() }
-}
 
 // ---- [remote] configuration -----------------------------------------------------------------
 
@@ -401,67 +395,6 @@ impl DeliveryState {
 
 // ---- SQLite ---------------------------------------------------------------------------------
 
-struct Stmt {
-    h: u64
-}
-
-impl Drop for Stmt {
-    fn drop(&mut self) {
-        unsafe {
-            client_sqlite::sqlite3_finalize(self.h);
-        }
-    }
-}
-
-impl Stmt {
-    fn text(&self, idx: i32, v: &[u8]) -> &Stmt {
-        z := net_tunnel::cz(v);
-        unsafe {
-            client_sqlite::sqlite3_bind_text(self.h, idx, (&z[0]).ptr().addr(), v.len().i32(), client_sqlite::SQLITE_TRANSIENT);
-        }
-        self
-    }
-
-    fn int(&self, idx: i32, v: u64) -> &Stmt {
-        unsafe {
-            client_sqlite::sqlite3_bind_int64(self.h, idx, v.i64());
-        }
-        self
-    }
-
-    // True while a row is available.
-    fn row(&self) -> PeerError!bool {
-        rc := unsafe { client_sqlite::sqlite3_step(self.h) };
-        if rc == SQLITE_ROW {
-            return true;
-        }
-        if rc == SQLITE_DONE {
-            return false;
-        }
-        perr("peers.db step failed")
-    }
-
-    fn col_text(&self, col: i32) -> string {
-        mut out := []u8();
-        unsafe {
-            p := client_sqlite::sqlite3_column_text(self.h, col);
-            n := client_sqlite::sqlite3_column_bytes(self.h, col);
-            if n > 0 {
-                out = from_exposed<u8>(p).to_vec(n.u64());
-            }
-        }
-        out.to_text_lossy()
-    }
-
-    fn col_u64(&self, col: i32) -> u64 {
-        v := unsafe { client_sqlite::sqlite3_column_int64(self.h, col) };
-        if v < 0 {
-            return 0;
-        }
-        v.u64()
-    }
-}
-
 // A paired peer host and how to reach it. `server_public_hex` is empty until the first pairing
 // handshake has verified the host's root certificate.
 pub struct PeerRecord {
@@ -561,7 +494,7 @@ pub struct LinkedReply {
 
 // Durable peer registry, outbox and inbound dedup set in `<data_dir>/peers.db`.
 $copy pub struct PeerStore {
-    db: u64
+    entries: client_peers::Database
 }
 
 const OUTBOX_COLUMNS: string = "msg_id, from_participant, to_participant, peer_host_hex, payload_json, delivery, wake, reply_to, state, attempts, next_retry_ms, created_at_ms, updated_at_ms, last_error";
@@ -585,114 +518,33 @@ fn outbox_row(st: &Stmt) -> OutboxRow {
     }
 }
 
-pub struct HostLabel {
-    pub id: string,
-    pub name: string
-}
-
-pub struct PeerAttachment {
-    pub name: string,
-    pub routes: [][]u8,
-    pub has_lan: bool,
-    pub host: []u8,
-    pub psk: []u8
-}
-
 impl PeerStore {
-    fn open_db(path: &[u8], flags: i32) -> PeerError!PeerStore {
-        mut h := client_sqlite::PtrOut { val: 0 };
-        mut rc: i32 = 0;
-        z := net_tunnel::cz(path);
-        unsafe {
-            rc = client_sqlite::sqlite3_open_v2((&z[0]).ptr().addr(), &mut h, flags, 0);
-        }
-        if rc != 0 {
-            unsafe {
-                client_sqlite::sqlite3_close(h.val);
-            }
-            return perr("cannot open peers.db");
-        }
-        PeerStore { db: h.val }
-    }
-
-    // A TUI must not run the daemon's schema migration or reset pending message retries.
-    pub fn reader(path: &[u8]) -> PeerError!PeerStore {
-        PeerStore::open_db(path, 1) // SQLITE_OPEN_READONLY
-    }
-
-    pub fn paired_hosts(&self) -> PeerError![]HostLabel {
-        st := self.prepare(b"SELECT host_id_hex, display_name FROM peers WHERE server_public_hex <> '' ORDER BY display_name, host_id_hex")?;
-        mut out := []HostLabel();
-        while st.row()? {
-            out.push(HostLabel { id: st.col_text(0), name: st.col_text(1) });
-        }
-        out
-    }
-
-    pub fn attachment(&self, id: &[u8]) -> PeerError!PeerAttachment {
-        st := self.prepare(b"SELECT display_name, direct_addr, tailscale_addr, relay_url, server_public_hex, psk_hex FROM peers WHERE host_id_hex = ?1 AND server_public_hex <> ''")?;
-        st.text(1, id);
-        if !st.row()? { return perr("host not paired"); }
-        host := net_tunnel::unhex(st.col_text(4).bytes()) ?? []u8();
-        key := net_tunnel::identity_from_public(&host);
-        if key == 0 { return perr("invalid peer identity"); }
-        actual := net_tunnel::hex(&net_tunnel::identity_device_id(key));
-        unsafe { ffi_crypto::borg_identity_free(key); }
-        if actual != id { return perr("peer identity mismatch"); }
-        mut routes := [][]u8();
-        for col in 1..3 {
-            addr := st.col_text(col.i32());
-            if addr.len() != 0 { routes.push(f"tls://{addr}".bytes().to_vec()); }
-        }
-        relay := st.col_text(3);
-        if relay.starts_with("wss://") { routes.push(relay.bytes().to_vec()); }
-        if routes.len() == 0 { return perr("peer has no secure route"); }
-        psk := net_tunnel::unhex(st.col_text(5).bytes()) ?? []u8();
-        if psk.len() != 32 { return perr("invalid peer pairing"); }
-        PeerAttachment { name: st.col_text(0), routes, has_lan: st.col_text(1).len() > 0, host, psk }
-    }
-
     pub fn open(path: &[u8]) -> PeerError!PeerStore {
-        store := PeerStore::open_db(path, SQLITE_OPEN_READWRITE_CREATE)?;
+        store := PeerStore { entries: client_peers::Database::open_db(path, SQLITE_OPEN_READWRITE_CREATE)? };
         store.exec(SCHEMA.bytes())?;
         // Migrate pre-existing peers.db files that lack `tailscale_addr`.
         store.exec(b"ALTER TABLE peers ADD COLUMN tailscale_addr TEXT NOT NULL DEFAULT ''") ?? ();
         store
     }
 
-    pub fn close(&mut self) {
-        unsafe {
-            client_sqlite::sqlite3_close(self.db);
-        }
-        self.db = 0;
-    }
+    pub fn close(&mut self) { self.entries.close(); }
 
     fn exec(&self, sql: &[u8]) -> PeerError!() {
         z := net_tunnel::cz(sql);
-        rc := unsafe { client_sqlite::sqlite3_exec(self.db, z.cstr(), 0, 0, 0) };
+        rc := unsafe { client_sqlite::sqlite3_exec(self.entries.db, z.cstr(), 0, 0, 0) };
         if rc != 0 {
             return perr("peers.db statement failed");
         }
         ()
     }
 
-    fn prepare(&self, sql: &[u8]) -> PeerError!Stmt {
-        z := net_tunnel::cz(sql);
-        mut h := client_sqlite::PtrOut { val: 0 };
-        rc := unsafe { client_sqlite::sqlite3_prepare_v2(self.db, z.cstr(), -1, &mut h, 0) };
-        if rc != 0 {
-            return perr("peers.db prepare failed");
-        }
-        Stmt { h: h.val }
-    }
-
     fn changes(&self) -> u64 {
-        n := unsafe { client_sqlite::sqlite3_changes(self.db) };
+        n := unsafe { client_sqlite::sqlite3_changes(self.entries.db) };
         n.u64()
     }
 
     pub fn put_peer(&self, p: &PeerRecord) -> PeerError!() {
-        st := self.prepare(b"INSERT INTO peers(host_id_hex, display_name, relay_url, direct_addr, tailscale_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(host_id_hex) DO UPDATE SET display_name = excluded.display_name, relay_url = excluded.relay_url, direct_addr = excluded.direct_addr, tailscale_addr = excluded.tailscale_addr, root_sha256_hex = excluded.root_sha256_hex, psk_hex = excluded.psk_hex, server_public_hex = excluded.server_public_hex, role = excluded.role")?;
+        st := self.entries.prepare(b"INSERT INTO peers(host_id_hex, display_name, relay_url, direct_addr, tailscale_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(host_id_hex) DO UPDATE SET display_name = excluded.display_name, relay_url = excluded.relay_url, direct_addr = excluded.direct_addr, tailscale_addr = excluded.tailscale_addr, root_sha256_hex = excluded.root_sha256_hex, psk_hex = excluded.psk_hex, server_public_hex = excluded.server_public_hex, role = excluded.role")?;
         st.text(1, p.host_id_hex.bytes()).text(2, p.display_name.bytes()).text(3, p.relay_url.bytes()).text(4, p.direct_addr.bytes()).text(5, p.tailscale_addr.bytes());
         st.text(6, p.root_sha256_hex.bytes()).text(7, p.psk_hex.bytes()).text(8, p.server_public_hex.bytes()).text(9, p.role.bytes()).int(10, p.added_at_ms);
         st.row()?;
@@ -700,14 +552,14 @@ impl PeerStore {
     }
 
     pub fn remove_peer(&self, host_id_hex: &[u8]) -> PeerError!bool {
-        st := self.prepare(b"DELETE FROM peers WHERE host_id_hex = ?1")?;
+        st := self.entries.prepare(b"DELETE FROM peers WHERE host_id_hex = ?1")?;
         st.text(1, host_id_hex);
         st.row()?;
         self.changes() > 0
     }
 
     pub fn peers(&self) -> PeerError![]PeerRecord {
-        st := self.prepare(b"SELECT host_id_hex, display_name, relay_url, direct_addr, tailscale_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms FROM peers ORDER BY added_at_ms, host_id_hex")?;
+        st := self.entries.prepare(b"SELECT host_id_hex, display_name, relay_url, direct_addr, tailscale_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms FROM peers ORDER BY added_at_ms, host_id_hex")?;
         mut out := []PeerRecord();
         while st.row()? {
             out.push(PeerRecord { host_id_hex: st.col_text(0), display_name: st.col_text(1), relay_url: st.col_text(2), direct_addr: st.col_text(3), tailscale_addr: st.col_text(4), root_sha256_hex: st.col_text(5), psk_hex: st.col_text(6), server_public_hex: st.col_text(7), role: st.col_text(8), added_at_ms: st.col_u64(9) });
@@ -716,7 +568,7 @@ impl PeerStore {
     }
 
     pub fn insert_outbox(&self, r: &OutboxRow) -> PeerError!() {
-        st := self.prepare(f"INSERT INTO peer_outbox({OUTBOX_COLUMNS}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)".bytes())?;
+        st := self.entries.prepare(f"INSERT INTO peer_outbox({OUTBOX_COLUMNS}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)".bytes())?;
         st.text(1, r.msg_id.bytes()).text(2, r.from_participant.bytes()).text(3, r.to_participant.bytes()).text(4, r.peer_host_hex.bytes()).text(5, r.payload_json.bytes());
         st.text(6, r.delivery.bytes()).int(7, r.wake.u64()).text(8, r.reply_to.bytes()).text(9, r.state.bytes()).int(10, r.attempts).int(11, r.next_retry_ms);
         st.int(12, r.created_at_ms).int(13, r.updated_at_ms).text(14, r.last_error.bytes());
@@ -725,7 +577,7 @@ impl PeerStore {
     }
 
     pub fn outbox(&self, msg_id: &[u8]) -> PeerError!(OutboxRow?) {
-        st := self.prepare(f"SELECT {OUTBOX_COLUMNS} FROM peer_outbox WHERE msg_id = ?1".bytes())?;
+        st := self.entries.prepare(f"SELECT {OUTBOX_COLUMNS} FROM peer_outbox WHERE msg_id = ?1".bytes())?;
         st.text(1, msg_id);
         mut row: OutboxRow? = None;
         if st.row()? {
@@ -736,7 +588,7 @@ impl PeerStore {
 
     // In-flight messages for `peer` whose retry time has come, oldest first.
     pub fn due(&self, peer: &[u8], now_ms: u64) -> PeerError![]OutboxRow {
-        st := self.prepare(f"SELECT {OUTBOX_COLUMNS} FROM peer_outbox WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed') AND next_retry_ms <= ?2 ORDER BY rowid LIMIT ?3".bytes())?;
+        st := self.entries.prepare(f"SELECT {OUTBOX_COLUMNS} FROM peer_outbox WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed') AND next_retry_ms <= ?2 ORDER BY rowid LIMIT ?3".bytes())?;
         st.text(1, peer).int(2, now_ms).int(3, DUE_BATCH);
         mut out := []OutboxRow();
         while st.row()? {
@@ -747,21 +599,21 @@ impl PeerStore {
 
     // Makes every in-flight message for `peer` due now; returns how many.
     pub fn rearm(&self, peer: &[u8]) -> PeerError!u64 {
-        st := self.prepare(b"UPDATE peer_outbox SET next_retry_ms = 0 WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed')")?;
+        st := self.entries.prepare(b"UPDATE peer_outbox SET next_retry_ms = 0 WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed')")?;
         st.text(1, peer);
         st.row()?;
         self.changes()
     }
 
     pub fn count_in_flight(&self, peer: &[u8]) -> PeerError!u64 {
-        st := self.prepare(b"SELECT COUNT(*) FROM peer_outbox WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed')")?;
+        st := self.entries.prepare(b"SELECT COUNT(*) FROM peer_outbox WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed')")?;
         st.text(1, peer);
         st.row()?;
         st.col_u64(0)
     }
 
     fn record_attempt(&self, msg_id: &[u8], state: &str, attempts: u64, next_retry_ms: u64, now_wall: u64) -> PeerError!() {
-        st := self.prepare(b"UPDATE peer_outbox SET state = ?2, attempts = ?3, next_retry_ms = ?4, updated_at_ms = ?5 WHERE msg_id = ?1")?;
+        st := self.entries.prepare(b"UPDATE peer_outbox SET state = ?2, attempts = ?3, next_retry_ms = ?4, updated_at_ms = ?5 WHERE msg_id = ?1")?;
         st.text(1, msg_id).text(2, state.bytes()).int(3, attempts).int(4, next_retry_ms).int(5, now_wall);
         st.row()?;
         ()
@@ -777,7 +629,7 @@ impl PeerStore {
         if !cur.can_advance(next) {
             return false;
         }
-        st := self.prepare(b"UPDATE peer_outbox SET state = ?2, updated_at_ms = ?3, last_error = ?4 WHERE msg_id = ?1 AND state = ?5")?;
+        st := self.entries.prepare(b"UPDATE peer_outbox SET state = ?2, updated_at_ms = ?3, last_error = ?4 WHERE msg_id = ?1 AND state = ?5")?;
         st.text(1, msg_id).text(2, next.name().bytes()).int(3, now_wall).text(4, detail).text(5, row.state.bytes());
         st.row()?;
         self.changes() == 1
@@ -785,7 +637,7 @@ impl PeerStore {
 
     // Records an inbound message id; false when it was already admitted.
     pub fn admit_once(&self, m: &PeerMessage, peer: &[u8], now_wall: u64) -> PeerError!bool {
-        st := self.prepare(b"INSERT OR IGNORE INTO peer_inbox_seen(msg_id, received_at_ms, peer_host_hex, from_participant, reply_to, preview) VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?;
+        st := self.entries.prepare(b"INSERT OR IGNORE INTO peer_inbox_seen(msg_id, received_at_ms, peer_host_hex, from_participant, reply_to, preview) VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?;
         st.text(1, m.msg_id.bytes()).int(2, now_wall).text(3, peer).text(4, m.from_participant.bytes()).text(5, m.reply_to.bytes());
         st.text(6, char_page(&m.text, 0, REPLY_PREVIEW_CHARS + 1).bytes());
         st.row()?;
@@ -793,7 +645,7 @@ impl PeerStore {
     }
 
     pub fn replies_to(&self, msg_id: &[u8], author: &[u8]) -> PeerError![]LinkedReply {
-        st := self.prepare(b"SELECT msg_id, from_participant, received_at_ms, preview FROM peer_inbox_seen WHERE reply_to = ?1 AND from_participant = ?2 ORDER BY received_at_ms, msg_id LIMIT ?3")?;
+        st := self.entries.prepare(b"SELECT msg_id, from_participant, received_at_ms, preview FROM peer_inbox_seen WHERE reply_to = ?1 AND from_participant = ?2 ORDER BY received_at_ms, msg_id LIMIT ?3")?;
         st.text(1, msg_id).text(2, author).int(3, MAX_LINKED_REPLIES);
         mut out := []LinkedReply();
         while st.row()? {

@@ -11,7 +11,7 @@ use borg_config;
 use borg_types;
 use project_command;
 use tool_extensions;
-use rt_peers;
+use client_peers;
 use json;
 use tui_term;
 use tui_state;
@@ -2059,7 +2059,7 @@ pub struct AppController {
     pub quit: bool,
     pub next_host: []u8,
     peer_id: []u8,
-    pub hosts: []rt_peers::HostLabel,
+    pub hosts: []client_peers::HostLabel,
     pub redraws: u64,
     pub last_ctrl_c_ms: u64,
     notice_until_ms: u64,
@@ -2230,7 +2230,7 @@ impl AppController {
             quit: false,
             next_host: []u8(),
             peer_id: []u8(),
-            hosts: []rt_peers::HostLabel(),
+            hosts: []client_peers::HostLabel(),
             redraws: 0,
             last_ctrl_c_ms: 0,
             notice_until_ms: 0,
@@ -12412,7 +12412,7 @@ pub fn cstring(s: &[u8]) -> []u8 {
 // ---- the tty loop ----
 
 pub struct RunOptions {
-    pub hosts: []rt_peers::HostLabel,
+    pub hosts: []client_peers::HostLabel,
     pub peer_id: []u8,
     pub peer_label: []u8,
     pub cache_path: []u8,

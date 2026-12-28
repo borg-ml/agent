@@ -11,7 +11,7 @@ use tui_term;
 use tui_widgets;
 use tui_qr;
 use tui_app;
-use rt_peers;
+use client_peers;
 use ffi_client;
 use ffi_crypto;
 use ffi_sys;
@@ -2761,7 +2761,7 @@ fn client_cache_fallback_reason(db: &[u8], db_dir_rc: i32) -> []u8 {
 }
 
 // Opens the client cache with this device's identity; client == 0 and a reason when it cannot.
-fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -> OpenedClient {
+fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &client_peers::PeerAttachment) -> OpenedClient {
     cfg := tui_app::config_dir();
     mut device := read_file(&cfg, if cli.peer.len() == 0 { "device.key" } else { "host.key" });
     if (device.len() == 0) && (cli.pair_uri.len() != 0) {
@@ -2979,15 +2979,15 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut []u8) -> u64 {
             reason = "borgd is not running (offline)".bytes().to_vec();
         }
     }
-    mut hosts := []rt_peers::HostLabel();
-    mut peer := rt_peers::PeerAttachment { name: "".to_string(), routes: [][]u8(), has_lan: false, host: []u8(), psk: []u8() };
+    mut hosts := []client_peers::HostLabel();
+    mut peer := client_peers::PeerAttachment { name: "".to_string(), routes: [][]u8(), has_lan: false, host: []u8(), psk: []u8() };
     mut db := if cli.db.len() != 0 { cli.db.clone() } else { tui_app::default_db() };
     if remote || (default_local && (cli.db.len() == 0)) {
         path := fs::join(&borg_paths::data_dir(), b"borgd/peers.db").bytes;
-        match rt_peers::PeerStore::reader(&path) {
+        match client_peers::Database::reader(&path) {
             Ok(store) => {
                 mut reader := store;
-                hosts = reader.paired_hosts() ?? []rt_peers::HostLabel();
+                hosts = reader.paired_hosts() ?? []client_peers::HostLabel();
                 if remote {
                     match reader.attachment(&cli.peer) {
                         Ok(p) => { peer = p; },
@@ -3009,7 +3009,7 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut []u8) -> u64 {
         id := cli.peer.to_text_lossy();
         db = fs::join(&borg_paths::data_dir(), f"peers/{id}/client.db".bytes()).bytes;
         if !has_saved_remote {
-            hosts.push(rt_peers::HostLabel { id: "local".to_string(), name: "this computer".to_string() });
+            hosts.push(client_peers::HostLabel { id: "local".to_string(), name: "this computer".to_string() });
         }
     }
     mut opened := open_client(cli, &db, &peer);
