@@ -1,4 +1,5 @@
 module tui_render;
+use client_labels;
 use mem;
 use strings;
 use tui_term;
@@ -1372,7 +1373,9 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     } else {
         b""
     };
-    if t.detail.len() != 0 {
+    clean := client_labels::message_detail(&t.source, &t.detail, &t.output);
+    detail := match clean.as_ref() { Some(s) => s.bytes(), None => t.detail[..] };
+    if detail.len() != 0 {
         padded := pad_op_name(&shown_name);
         spans.push(span(&padded, name_style));
         mut lead_w: u64 = 0;
@@ -1384,12 +1387,12 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
             avail := action_text_budget(width, 0);
             need := lead_w + 2 + tui_term::text_width(suffix);
             if avail > need {
-                d.append(&truncate_cells(&t.detail, avail - need));
+                d.append(&truncate_cells(detail, avail - need));
             } else {
-                d.append(&t.detail);
+                d.append(detail);
             }
         } else {
-            d.append(&t.detail);
+            d.append(detail);
         }
         spans.push(span(&d, tui_term::fg(tui_term::GRAY)));
     } else {
@@ -1606,26 +1609,6 @@ fn is_message_row(e: &RenderEntry) -> bool {
     (e.kind == .AgentMsg) || (e.kind == .PeerMsg)
 }
 
-fn message_sender_name(e: &RenderEntry) -> []u8 {
-    mut label := e.label.clone();
-    if e.kind == .PeerMsg {
-        if label.len() == 0 {
-            label = "Peer".bytes().to_vec();
-        }
-    } else if label.len() == 0 {
-        label = "Agent".bytes().to_vec();
-    }
-    // An agent path names the agent by its last segment.
-    mut cut := label.len();
-    while (cut > 0) && (label[cut - 1] != b'/') {
-        cut -= 1;
-    }
-    if (cut > 0) && (cut < label.len()) {
-        label = label[cut..label.len()].to_vec();
-    }
-    label
-}
-
 // A message row: `← <sender>` for an agent or peer message, then its text, first line only
 // until expanded.
 fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: bool, out: &mut Rows) {
@@ -1634,7 +1617,8 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
     if e.kind == .PeerMsg {
         color = tui_term::PEER_PURPLE;
     }
-    label := message_sender_name(e);
+    sender := client_labels::sender(&e.label, e.kind == .PeerMsg);
+    label := truncate_cells(sender.bytes(), (width / 3).clamp(4, 24));
     mut name := pad_op_name(&label);
     name.append("  ");
     lead := tui_term::text_width(prefix) + tui_term::text_width(glyph) + tui_term::text_width(&name);
@@ -1704,7 +1688,7 @@ fn same_action_type(left: &RenderEntry, right: &RenderEntry) -> bool {
         return true;
     }
     if is_message_row(left) {
-        return message_sender_name(left) == message_sender_name(right);
+        return left.label == right.label;
     }
     if left.kind == .Tool {
         return (left.tool.kind == right.tool.kind)
@@ -1762,7 +1746,7 @@ fn action_group_label_text(e: &RenderEntry) -> []u8 {
         return (if e.running { "Reasoning" } else { "Reasoned" }).bytes().to_vec();
     }
     if is_message_row(e) {
-        return message_sender_name(e);
+        return client_labels::sender(&e.label, e.kind == .PeerMsg).bytes().to_vec();
     }
     tool_display_label(&e.tool)
 }

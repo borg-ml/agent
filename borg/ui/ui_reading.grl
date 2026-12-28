@@ -3876,7 +3876,8 @@ impl Reader {
             mut am_name := "".to_string();
             mut nw: i64 = 0;
             if row.tool_name.len() > 0 && cx < end_x {
-                am_name = clip_ellipsis(w, &row.tool_name, (end_x - cx - 2).max(20), 12.5, 560.0);
+                budget := if row.tool_summary.len() == 0 { end_x - cx - 2 } else { ((end_x - cx) / 3).min(160) };
+                am_name = clip_ellipsis(w, &row.tool_name, budget.max(20), 12.5, 560.0);
                 nw = (w.label_width(&am_name, 12.5, 560.0) ?? 64).min(end_x - cx);
             }
             if nw > 0 {

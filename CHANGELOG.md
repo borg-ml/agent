@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.2)
 
+- Compact agent messages show the message and a short sender instead of a participant UUID. Delivery checks show the status instead of a message ID.
 - New session opens straight into a draft when the project is known. Tap **Run on** to change computer or folder without losing the draft.
 - Android Back dismisses the current panel or returns from a chat to Sessions. Navigating away no longer stops an active turn.
 - Desktop and mobile show sessions from all directly paired machines together. Pick where to run a new chat, and reopen it on its own machine after leaving the app. Offline and view-only machines cannot receive new work.

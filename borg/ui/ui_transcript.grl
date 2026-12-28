@@ -2,6 +2,7 @@ module ui_transcript;
 use strings;
 use borg_proto;
 use json;
+use client_labels;
 use borg_artifact;
 use borg_types;
 use ffi_client;
@@ -221,14 +222,6 @@ pub fn plan_summary_text(steps: &[PlanStep]) -> string {
 }
 
 // Team, task and peer messages are framed as `[<kind> from <sender>]\n<body>`.
-fn short_sender_name(sender: &str) -> string {
-    b := sender.bytes();
-    mut cut := b.len();
-    while cut > 0 && b[cut - 1] != b'/' { cut -= 1; }
-    if cut > 0 && cut < b.len() { return b[cut..b.len()].to_text_lossy(); }
-    sender.to_string()
-}
-
 fn parse_agent_or_peer_msg(raw: &[u8], code: &[u8]) -> (bool, bool, string, string) {
     // Returns (matched, is_peer, short_sender, body)
     mut is_peer := code == "peer_message";
@@ -248,7 +241,7 @@ fn parse_agent_or_peer_msg(raw: &[u8], code: &[u8]) -> (bool, bool, string, stri
             mut at := close + 1;
             if at < raw.len() && raw[at] == 13 { at += 1; }
             if at < raw.len() && raw[at] == 10 { at += 1; }
-            short := if sender.len() > 0 { short_sender_name(&sender) } else if is_peer { "Peer".to_string() } else { "Subagent".to_string() };
+            short := client_labels::sender(sender.bytes(), is_peer);
             return (true, is_peer, short, raw[at..raw.len()].to_text_lossy());
         }
     }
@@ -257,29 +250,6 @@ fn parse_agent_or_peer_msg(raw: &[u8], code: &[u8]) -> (bool, bool, string, stri
         return (true, is_peer, fallback, raw.to_text_lossy());
     }
     (false, false, "".to_string(), "".to_string())
-}
-
-fn team_notice(raw: &[u8], code: &[u8]) -> (string, string) {
-    mut kind := if code == "peer_message" { "Peer".to_string() } else { "Team".to_string() };
-    mut prefix_len: u64 = 0;
-    if raw.starts_with(b"[team message from ") { prefix_len = "[team message from ".len().u64(); kind = "Team".to_string(); }
-    else if raw.starts_with(b"[task from ") { prefix_len = "[task from ".len().u64(); kind = "Task".to_string(); }
-    else if raw.starts_with(b"[peer message from ") { prefix_len = "[peer message from ".len().u64(); kind = "Peer".to_string(); }
-    if prefix_len == 0 { return (kind, raw.to_text_lossy()); }
-    mut close := raw.len();
-    mut i := prefix_len;
-    while i < raw.len() {
-        if raw[i] == b']' { close = i; break; }
-        i += 1;
-    }
-    if close >= raw.len() { return (kind, raw.to_text_lossy()); }
-    sender := raw[prefix_len..close].trim().to_text_lossy();
-    mut at := close + 1;
-    if at < raw.len() && raw[at] == 13 { at += 1; }
-    if at < raw.len() && raw[at] == 10 { at += 1; }
-    mut label := kind.to_string();
-    if sender.len() > 0 { label.append(" · "); label.append(&sender); }
-    (label, raw[at..raw.len()].to_text_lossy())
 }
 
 fn notice_label(code: &[u8]) -> string {
@@ -1064,6 +1034,9 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
                 tsum = "".to_string();
             }
             }
+        }
+        if Some(clean) := client_labels::message_detail(low_tool.bytes(), raw_sum.bytes(), c.output_preview_bytes()) {
+            tsum = first_line_preview(&clean, 110);
         }
         tname := tool_lifecycle_label(&base_name, status);
         mut meta := "".to_string();

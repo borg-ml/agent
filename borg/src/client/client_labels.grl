@@ -1,0 +1,43 @@
+module client_labels;
+use json;
+
+// Keep routing addresses in the raw event, not the narrow action column.
+fn opaque(s: &[u8]) -> bool {
+    if s.starts_with(b"participant:") || s.starts_with(b"session:") || s.starts_with(b"message_id:") { return true; }
+    if s.len() != 36 && s.len() != 32 { return false; }
+    for c in s {
+        if c != 45 && !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) && !(c >= 65 && c <= 70) { return false; }
+    }
+    true
+}
+
+pub fn sender(raw: &[u8], peer: bool) -> string {
+    mut s := raw.trim();
+    if Some(i) := s.find(b" on host ") { s = s[..i]; }
+    mut start := s.len();
+    while start > 0 && s[start - 1] != 47 { start -= 1; }
+    if start < s.len() { s = s[start..]; }
+    if s.len() == 0 || opaque(s) {
+        return if peer || s.starts_with(b"participant:") { "Peer".to_string() } else { "Agent".to_string() };
+    }
+    s.to_text_lossy()
+}
+
+pub fn message_detail(action: &[u8], summary: &[u8], output: &[u8]) -> string? {
+    if action == b"get_message_status" {
+        if Ok(v) := json::parse(output) {
+            if Some(field) := v.get("status") {
+                if Some(s) := field.as_str() { return Some(s.to_string()); }
+            }
+        }
+        return Some("".to_string());
+    }
+    if action != b"send_message" && action != b"followup_task" { return None; }
+    if Some(i) := summary.find(b" · ") {
+        name := sender(summary[..i], false);
+        body := summary[i + 4..].to_text_lossy();
+        return Some(f"{name} · {body}");
+    }
+    if opaque(summary) || summary.starts_with(b"/root/") { return Some(sender(summary, false)); }
+    None
+}
