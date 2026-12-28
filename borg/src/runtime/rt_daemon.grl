@@ -25347,6 +25347,9 @@ impl Daemon {
             jm("max_output_bytes", jint(cap))
         ]);
         frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_EXEC_REQ, payload: json::to_text(&doc).bytes().to_vec() };
+        if frame.payload.len() > rt_peers::MAX_PEER_PAYLOAD {
+            return derr(f"remote.exec request for `{peer_name}` is too large ({frame.payload.len()} bytes encoded, limit {rt_peers::MAX_PEER_PAYLOAD}); split the command into smaller requests".bytes());
+        }
         if !self.send_peer_frame_to(inbound_cid, peer_host.bytes(), &frame) {
             return derr(f"could not send command to peer `{peer_name}` (link went offline)".bytes());
         }

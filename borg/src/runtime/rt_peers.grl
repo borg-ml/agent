@@ -48,7 +48,7 @@ const PEER_EXTENSION_ID: string = "borg.peer";
 const PEER_ROLE: string = "peer";
 const PEER_PROTO: u64 = 1;
 // InvokeExtension.payload carries at most 16384 bytes.
-const MAX_PEER_PAYLOAD: u64 = 16384;
+pub const MAX_PEER_PAYLOAD: u64 = 16384;
 const PEER_PING_MS: u64 = 15000;
 const PEER_DEAD_MS: u64 = 45000;
 const BACKOFF_MIN_MS: u64 = 2000;
