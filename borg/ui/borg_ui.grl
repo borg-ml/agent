@@ -234,7 +234,41 @@ fn list_travel(count: u64, row_h: i64, height: i64) -> f64 { (count.i64() * row_
 struct SessionArchHit {
     box: ui_geometry::Rect,
     id: borg_types::Uuid,
-    archived: bool
+    row: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    restore: bool = true
+}
+
+// Follow the session on the screen at touch-down, not its index after a refresh.
+struct SessionSwipe {
+    id: borg_types::Uuid = borg_types::Uuid::nil(),
+    restore: bool = false,
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+    horizontal: bool = false
+}
+
+impl SessionSwipe {
+    fn travel(&self) -> f64 { if self.restore { -self.dx } else { self.dx } }
+    fn ready(&self) -> bool { self.horizontal && self.travel() >= 96.0 }
+
+    fn reveal(&self, w: &mut ui_window::Window, r: ui_geometry::Rect) -> i64 {
+        amount := self.travel().round().i64().clamp(0, 130);
+        if !self.horizontal || amount == 0 { return 0; }
+        x := if self.restore { r.x } else { r.x + r.w - amount };
+        color: u32 = if self.restore { 0x7be3ca } else { 0xffb570 };
+        ink := if self.ready() { 0x201816.u32() } else { color };
+        opacity := if self.ready() { 0.94 } else { 0.18 };
+        w.card(rect(x, r.y + 4, amount, r.h - 8), 13.0, 3.0, 0.0, color, opacity, color, opacity * 0.9, 0, 0.0);
+        if amount >= 30 {
+            cx := x + amount / 2;
+            text := if self.restore { "Unarchive" } else { "Archive" };
+            tw := w.label_width(text, 12.5, 600.0) ?? 68;
+            named := amount >= tw + 12;
+            w.archive_icon(cx.f64(), r.y.f64() + (if named { 29.0 } else { 39.0 }), 10.0, ink, 1.0, self.restore);
+            if named { w.label(cx - tw / 2, r.y + 56, tw + 4, text, ink, 12.5, 600.0); }
+        }
+        if self.restore { amount } else { -amount }
+    }
 }
 
 fn sessions_total_rows(app: &ui_sessions::Browser, show_archived: bool) -> u64 {
@@ -244,8 +278,8 @@ fn sessions_total_rows(app: &ui_sessions::Browser, show_archived: bool) -> u64 {
 }
 
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
-    settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, pane: &ui_motion::Pane, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64,
-    show_archived: bool, arch_hits: &mut []SessionArchHit) -> ui_rows::View {
+    settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, pane: &mut ui_motion::Pane, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64,
+    show_archived: bool, arch_hits: &mut []SessionArchHit, swipe: &SessionSwipe) -> ui_rows::View {
     arch_hits.clear();
     width := w.width;
     height := w.height;
@@ -264,7 +298,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     list_w := if touch { (width - 16).max(200) } else if split { ((total_w * 50) / 100).min(700) } else { (width - 48).min(900) };
     list_x: i64 = if touch { 8 } else if split { total_x } else { (width - list_w) / 2 };
     row_h: i64 = if actions { 46 } else if touch { 78 } else { 62 };
-    at := pane.shown().min(list_travel(count, row_h, height) + 200.0);
+    if touch { pane.offset = pane.offset.min(list_travel(count, row_h, height)); }
+    at := pane.shown();
     list := if touch { ui_rows::scrolled(rect(list_x, 72, list_w, height - 118), row_h, count, at.floor().i64()) }
         else { ui_rows::reveal(rect(list_x, 72, list_w, height - 118), row_h, count, first, cursor) };
 
@@ -301,7 +336,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     }
     for i in list.first..list.end {
         index := if search.open { search.hits[i] } else { i };
-        r := ui_rows::row(list, i) ?? continue;
+        mut r := ui_rows::row(list, i) ?? continue;
         card_r := rect(r.x, r.y + 2, r.w, r.h - 4);
         hov_row := hov_idx == Some(i);
         if i != cursor && hov_row { w.card(card_r, 16.0, 4.0, 0.0, 0xffffff, 0.045, 0xffffff, 0.03, 0, 0.0); }
@@ -334,6 +369,18 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         }
         is_arch_row := !search.open && i > active_n;
         row := if is_arch_row { &app.archived_rows[i - active_n - 1] } else { &app.rows[index] };
+        if touch && !search.open && app.online {
+            restore := if is_arch_row { rect(r.x + r.w - 112, r.y + 13, 108, 52) } else { rect(0, 0, 0, 0) };
+            arch_hits.push(SessionArchHit { box: restore, id: row.id, row: r, restore: is_arch_row });
+            if row.id.eq(&swipe.id) && swipe.restore == is_arch_row { r.x += swipe.reveal(w, r); }
+            if is_arch_row {
+                r.w -= 112;
+                w.pill(rect(r.x + r.w, r.y + 21, 104, 36), 0x253933, 1.0, 0x182b26, 1.0, 0x79d9be, 0.36);
+                w.archive_icon((r.x + r.w + 17).f64(), (r.y + 39).f64(), 7.5, 0x8fe6cd, 1.0, true);
+                w.label(r.x + r.w + 32, r.y + 44, 71, "Unarchive", 0x8fe6cd, 12.5, 560.0);
+                w.describe(.Button, "Unarchive session", "", false, restore.x, restore.y, restore.w, restore.h);
+            }
+        }
         active := row.id.eq(&app.active);
         has_app := !is_arch_row && app.first_approval(&row.id).is_some();
         if w.accessible {
@@ -358,7 +405,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         mut right_edge := r.x + r.w - pad_x;
         if is_arch_row && !touch && (hov_row || i == cursor) {
             ab_r := rect(right_edge - 24, r.y + 10, 24, 24);
-            arch_hits.push(SessionArchHit { box: ab_r, id: row.id, archived: false });
+            arch_hits.push(SessionArchHit { box: ab_r, id: row.id, .. });
             hov_ab := has_ptr && ui_geometry::contains(ab_r, px.i64(), py.i64());
             if hov_ab {
                 w.card(ab_r, 6.0, 2.0, 1.0, 0xffffff, 0.14, 0xffffff, 0.09, 0xffffff, 0.24);
@@ -368,7 +415,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             w.archive_icon((ab_r.x + ab_r.w / 2).f64(), (ab_r.y + ab_r.h / 2).f64(), 6.8, if hov_ab { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_SECONDARY }, 0.94, true);
             w.describe(.Button, "Unarchive session", "", false, ab_r.x, ab_r.y, ab_r.w, ab_r.h);
             right_edge = ab_r.x - 10;
-        } else {
+        } else if !is_arch_row || !touch {
             ts_ms := if row.turn_at_ms > 0 { row.turn_at_ms } else { row.updated_ms };
             age_s := format_age(ts_ms, now_ms);
             if age_s.len() > 0 {
@@ -633,7 +680,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     } else if ui_window::phone() {
         // Where these sessions run, in place of the keys a phone does not have.
         hint := app.offline_route_hint();
-        name := if app.online { app.host.to_string() } else if hint.len() > 0 { hint.to_string() } else { f"{app.host} is offline. Reconnecting…" };
+        name := if app.online && app.notice.len() > 0 { app.notice.to_string() } else if app.online { app.host.to_string() } else if hint.len() > 0 { hint.to_string() } else { f"{app.host} is offline. Reconnecting…" };
         nw := (w.label_width(&name, 12.5, 450.0) ?? 80).min(width - 32);
         w.label((width - nw) / 2, height - 15, nw + 4, &name, MUTED, 12.5, 450.0);
     } else {
@@ -945,6 +992,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut reading := false;
     mut sessions_show_archived := false;
     mut sessions_arch_hits := []SessionArchHit();
+    mut swipe := SessionSwipe { .. };
     mut opening := borg_types::Uuid::nil();
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
@@ -1511,7 +1559,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if w.present() { terminal.resume_chat(); }
             } else {
-                list = draw(w, app, &mut search, &mut settings, keys, list.first, &pane, glow_state, &mut list_sel_y, dt, sessions_show_archived, &mut sessions_arch_hits);
+                list = draw(w, app, &mut search, &mut settings, keys, list.first, &mut pane, glow_state, &mut list_sel_y, dt, sessions_show_archived, &mut sessions_arch_hits, &swipe);
                 wide := w.width >= 1140 && !search.open;
                 corner_x := if wide { settings_button(w.width).x - 8 } else { w.width - 16 };
                 corner_y := if wide { 12.i64() } else { w.height - 48 };
@@ -1599,6 +1647,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             w.resize();
             reader.touching = false;
             app.dirty = true;
+        }
+        if ui_window::phone() && (e.kind == 0x400 || e.kind == 0x401 || e.kind == 0x20f || e.kind == 0x404 || e.kind == 0x206 || !app.online) {
+            if swipe.horizontal { app.dirty = true; }
+            swipe = SessionSwipe { .. };
         }
         if w.dialog_event(&e) { continue; }
         if new_chat.open {
@@ -1706,6 +1758,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 set_r := settings_button(w.width);
                 sc_r := search_close_button(w.width);
                 if !app.creating {
+                    if ui_window::phone() && !search.open && app.online && y >= 72 && y < w.height - 46 {
+                        for ah in &sessions_arch_hits {
+                            if ui_geometry::contains(ah.row, x, y) {
+                                swipe = SessionSwipe { id: ah.id, restore: ah.restore, .. };
+                                break;
+                            }
+                        }
+                    }
                     if search.open && ui_geometry::contains(sc_r, x, y) { shape = .Hand; hkey = 301; }
                     else if !search.open && st_r.w > 0 && ui_geometry::contains(st_r, x, y) { shape = .Hand; hkey = 302; }
                     else if !search.open && set_r.w > 0 && ui_geometry::contains(set_r, x, y) { shape = .Hand; hkey = 303; }
@@ -3192,7 +3252,35 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             app.dirty = true;
         }
         if e.kind == 0x403 && e.finger != 0 {
-            if pane.finger(e.finger_y.f64(), e.finger, list_travel(sess_total, if ui_window::phone() { 78 } else { 62 }, w.height), ui_window::ticks()) { w.stop_scroll(); }
+            mut scroll := e.finger_y.f64();
+            if !swipe.id.is_nil() {
+                if e.finger == ui_motion::FINGER_DRAG {
+                    swipe.dx += e.finger_x.f64();
+                    swipe.dy += scroll;
+                    if !swipe.horizontal {
+                        if swipe.dx.abs().max(swipe.dy.abs()) < 6.0 { continue; }
+                        swipe.horizontal = swipe.dx.abs() > 1.65 * swipe.dy.abs();
+                    }
+                    if swipe.horizontal { app.dirty = true; continue; }
+                    scroll = swipe.dy;
+                } else if swipe.horizontal {
+                    // The first fling is finger-up. Momentum must not add travel or scroll a new row.
+                    w.stop_scroll();
+                    if swipe.ready() && e.finger_cancelled == 0 {
+                        for ah in &sessions_arch_hits {
+                            if ah.id.eq(&swipe.id) && ah.restore == swipe.restore {
+                                _ := app.set_archived(ah.id, !swipe.restore);
+                                break;
+                            }
+                        }
+                    }
+                    swipe = SessionSwipe { .. };
+                    app.dirty = true;
+                    continue;
+                }
+                swipe = SessionSwipe { .. };
+            }
+            if pane.finger(scroll, e.finger, list_travel(sess_total, if ui_window::phone() { 78 } else { 62 }, w.height), ui_window::ticks()) { w.stop_scroll(); }
             app.dirty = true;
             continue;
         }
@@ -3209,8 +3297,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             acc_r := accounts_button(w.width);
             mut hit_unarch := false;
             for ah in &sessions_arch_hits {
+                if ui_window::phone() && (cy < 72 || cy >= w.height - 46) { break; }
                 if ui_geometry::contains(ah.box, cx, cy) {
-                    _ := app.set_archived(ah.id, ah.archived);
+                    _ := app.set_archived(ah.id, false);
                     last_hover_key = 0;
                     app.dirty = true;
                     hit_unarch = true;

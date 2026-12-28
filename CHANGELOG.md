@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.1)
 
+- On Android and iOS, swipe left on a session to archive it. Expand Archived and tap Unarchive or swipe right to restore the session without opening it.
 - Release uploads automatically recover from a stalled connection by checking the draft and retrying only unmatched files.
 
 ## 0.31.1 (2026-12-28)
