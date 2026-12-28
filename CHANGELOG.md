@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.32.0)
+## Unreleased (since 0.32.1)
+
+## 0.32.1 (2026-12-28)
 
 - Sessions and Archived scroll independently in the desktop sidebar. Both lists show counts, and the connection indicator shows how many paired machines are online.
 - Sending a new message in an archived chat brings it back to Sessions. Opening the chat or replaying an old send leaves it archived.
