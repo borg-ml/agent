@@ -1347,6 +1347,16 @@ fn test_remote_ui_sync_reconciliation_and_diagnostics() {
     host_hex := b"00112233445566778899aabbccddeeff";
     mut t_ts := client_link::parse_connect_target(b"tls://100.64.12.34:443", b"", host_hex).expect("ts");
     t_ts.tailscale = true;
+    learned := json::parse(b"{\"tailscale_hint\":\"100.64.12.34:443\"}") ?? panic("route json");
+    refreshed := client_host::tailscale_target(&learned).expect("paired host route");
+    assert_true(refreshed.tls && refreshed.tailscale && refreshed.addr == t_ts.addr, "route refresh uses direct TLS on the host's tailnet address");
+    legacy := json::parse(b"{\"remote_summary\":\"direct 100.64.12.34:443, 1 paired device(s)\"}") ?? panic("legacy route");
+    assert_true(client_host::tailscale_target(&legacy).is_some(), "a previously LAN-only pairing can learn a legacy host's address");
+    for invalid in ["100.63.1.1:443", "100.128.1.1:443", "100.64.1.1:65536", "100.64.1.1:0", "example.org:443", "100.64.1.1:443/other"] {
+        raw := f"{{\"tailscale_hint\":\"{invalid}\"}}";
+        doc := json::parse(raw.bytes()) ?? panic("invalid route");
+        assert_true(client_host::tailscale_target(&doc).is_none(), "never install arbitrary endpoints from host settings");
+    }
     t_lan := client_link::parse_connect_target(b"tls://192.168.1.50:8443", b"", host_hex).expect("lan");
     t_rel := client_link::parse_connect_target(b"wss://relay.borg.app/ws/client/00112233445566778899aabbccddeeff", b"", host_hex).expect("rel");
     red_ts := client_link::Link::redacted_route_label(&t_ts);
@@ -1418,12 +1428,12 @@ fn test_remote_ui_sync_reconciliation_and_diagnostics() {
     assert_true(diag.bytes().find(b"Catalog:").is_some() && diag.bytes().find(b"Stats:").is_some(), "diagnostics includes Catalog and Stats");
 
     b.online = false;
-    assert_true(b.offline_route_hint().len() == 0, "relay-paired clients must not get a direct-only warning");
+    assert_true(b.route_hint().len() == 0, "relay-paired clients must not get a direct-only warning");
     b.link.targets.pop();
-    assert_true(b.offline_route_hint().len() > 0 && b.diagnostics_text().bytes().find(b"Active route:").is_none(), "offline direct-only clients get help, not a stale active route");
+    assert_true(b.route_hint().len() > 0 && b.diagnostics_text().bytes().find(b"Active route:").is_none(), "offline direct-only clients get help, not a stale active route");
     // auth_blocked must NEVER be swallowed by pump().
     b.auth_blocked = true;
-    assert_true(b.offline_route_hint().len() == 0, "network advice must not mask a revoked pairing");
+    assert_true(b.route_hint().len() == 0, "network advice must not mask a revoked pairing");
     assert_true(!b.pump(), "pump() must return false when auth_blocked is set");
     b.retry_now();
     assert_true(!b.auth_blocked, "retry_now() clears auth_blocked for manual recovery");

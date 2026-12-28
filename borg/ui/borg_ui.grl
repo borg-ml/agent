@@ -695,7 +695,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         w.label(list_x + 18, height - 15, list_w - 36, &app.error, 0xff7b88, 12.5, 550.0);
     } else if ui_window::phone() {
         // Where these sessions run, in place of the keys a phone does not have.
-        hint := app.offline_route_hint();
+        hint := app.route_hint();
         name := if app.notice.len() > 0 { app.notice.to_string() }
             else if app.machines.len() > 1 {
                 mut online: u64 = 0;
@@ -3556,9 +3556,9 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser, offset
     cx := (w.width - cw) / 2;
     x := cx + 20;
     width := (cw - 40).max(1);
-    hint := app.offline_route_hint();
+    hint := app.route_hint();
     show_hosts := phone && app.machines.len() > 1;
-    show_routes := app.link.targets.len() > 1 || app.link.active_route_label.len() == 0;
+    show_routes := phone || app.link.targets.len() > 1 || app.link.active_route_label.len() == 0;
     style := ui_type::Style { px: 12.0 * w.scale, weight: 450.0, tabular: false };
     error_lines := w.layout(false, app.link.last_error.bytes(), style, width.f64() * w.scale);
     hint_lines := w.layout(false, hint.bytes(), style, width.f64() * w.scale);
@@ -3609,7 +3609,7 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser, offset
         }
     }
     if hint.len() > 0 {
-        w.label(x, y + 17, width, "No relay configured", GOLD, 12.5, 550.0);
+        w.label(x, y + 17, width, if phone { "Mobile data" } else { "No relay configured" }, GOLD, 12.5, 550.0);
         y += 24;
         for l in &hint_lines {
             w.label(x, y + 13, width, &hint.bytes()[l.start..l.end].to_text_lossy(), TEXT, 12.0, 450.0);

@@ -27080,7 +27080,8 @@ impl Daemon {
     pub fn settings_json(&mut self, si: u64?) -> json::Value {
         lsp_summary := jget_str(&self.lsp_status(), b"summary");
         mcp_summary := jget_str(&self.mcp_status(), b"summary");
-        remote_summary := jget_str(&self.remote_status(), b"summary");
+        remote := self.remote_status();
+        remote_summary := jget_str(&remote, b"summary");
         mut lanes := json::Value::Array([]json::Value());
         mut customs := json::Value::Array([]json::Value());
         match self.auth() {
@@ -27278,6 +27279,7 @@ impl Daemon {
             jm("lsp_summary", jstr(lsp_summary.bytes())),
             jm("mcp_summary", jstr(mcp_summary.bytes())),
             jm("remote_summary", jstr(remote_summary.bytes())),
+            jm("tailscale_hint", jstr(jget_str(&remote, b"tailscale_hint").bytes())),
             jm("has_any_credentials", jbool(any)),
             jm("utc_offset_s", json::Value::Int(utc_offset_s())),
             jm("watches_count", jint(watches_count)),
@@ -28687,6 +28689,11 @@ impl Daemon {
                 if Some(si_idx) := self.param_session(params) {
                     return self.session_settings_json(si_idx);
                 }
+            }
+            // Only a connecting phone asks for discovery. Never run network probes on
+            // the compact session status poll or a general settings refresh.
+            if jget_bool(params, b"refresh_routes") && self.direct_port() > 0 {
+                _ := self.cached_endpoints(false);
             }
             if self.cfg.warm_acp {
                 mut needs_warm := true;

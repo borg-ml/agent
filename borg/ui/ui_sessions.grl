@@ -2792,6 +2792,11 @@ impl Browser {
         result := doc.get("result") ?? return;
         // Global preferences apply even before opening a session (e.g. on the Sessions list).
         Browser::apply_global_prefs(&mut self.cfg, result);
+        @if target.env != .host {
+            if self.online && self.pending_pair.is_none() {
+                client_host::learn_tailscale(&mut self.link, &self.machine_id, result);
+            }
+        }
         if Some(home) := result.get("home") {
             if Some(path) := home.as_str() { self.home = path.to_string(); }
         }
@@ -3724,8 +3729,8 @@ impl Browser {
     }
 
     // Describe saved routes, not the phone's VPN state (which Borg cannot observe).
-    pub fn offline_route_hint(&self) -> &static str {
-        if self.online || self.auth_blocked || self.link_state == ffi_client::BorgLinkState::AuthBlocked.u32() { return ""; }
+    pub fn route_hint(&self) -> &static str {
+        if self.auth_blocked || self.link_state == ffi_client::BorgLinkState::AuthBlocked.u32() { return ""; }
         mut ts := false;
         mut lan := false;
         for t in &self.link.targets {
@@ -3735,8 +3740,13 @@ impl Browser {
             if !net_endpoints::is_lan_ipv4(&ip) { return ""; }
             lan = true;
         }
-        if ts { return "Off Wi-Fi? Check Tailscale on both devices."; }
-        if lan { return "LAN only. Join the host’s network."; }
+        if self.online {
+            if !ui_window::phone() || !lan || self.link.targets[0].tailscale { return ""; }
+            if ts { return "Tailscale saved. Keep it connected on both devices when you leave Wi-Fi."; }
+            return "LAN only. Connect Tailscale on both devices, then reconnect here on Wi-Fi to update routes.";
+        }
+        if ts { return "Off Wi-Fi? Connect Tailscale on both devices."; }
+        if lan { return "LAN only. Reconnect on Wi-Fi with Tailscale on."; }
         ""
     }
 
@@ -3757,7 +3767,7 @@ impl Browser {
             label := if self.online { "Active route" } else { "Last attempted route" };
             out.append(&f"{label}: {ar}\n");
         }
-        hint := self.offline_route_hint();
+        hint := self.route_hint();
         if hint.len() > 0 { out.append(&f"No relay. {hint}\n"); }
         if self.link.last_http_status != 0 { out.append(&f"Last HTTP status: {self.link.last_http_status}\n"); }
         if self.client != 0 {
@@ -3932,7 +3942,9 @@ impl Browser {
                     self.list_retry_at = 0;
                     self.hydrated_live = false;
                     self.prefs_loaded = true;
-                    self.refresh_catalog();
+                    if ui_window::phone() && self.link.targets.len() > 0 && self.link.targets[0].kind == .Direct && !self.link.targets[0].tailscale {
+                        _ := self.invoke_control("settings.get", "{\"refresh_routes\":true}", "settings.get");
+                    } else { self.refresh_catalog(); }
                     self.refresh_sessions_list();
                     if !self.active.is_nil() {
                         _ := self.reconcile_active_session(now);

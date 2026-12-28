@@ -8,6 +8,8 @@ use ffi_crypto;
 use ffi_push;
 use ffi_sys;
 use fs;
+use json;
+use net_endpoints;
 use net_tunnel;
 use client_peers;
 @if target.env != .host {
@@ -585,6 +587,60 @@ pub fn save(client: u64, label: &str, pending: &mut (Pending?)) -> bool {
     if !write_root(b"active_host", &hex) { return false; }
     pending.* = None;
     true
+}
+
+// Learn only a numeric Tailscale TLS endpoint from the authenticated host. Never
+// turn an arbitrary URL, hostname, or LAN address in settings into a new route.
+pub fn tailscale_target(result: &json::Value) -> client_link::ConnectTarget? {
+    mut address := "".to_string();
+    if Some(v) := result.get("tailscale_hint") {
+        address = (v.as_str() ?? return None).to_string();
+    } else {
+        // Pre-hint hosts advertised their best address as "direct host:port, ...".
+        summary := (result.get("remote_summary") ?? return None).as_str() ?? return None;
+        if !summary.starts_with("direct ") { return None; }
+        end := summary.bytes().find(b",") ?? return None;
+        address = summary.bytes()[7..end].to_text_lossy();
+    }
+    (ip, port) := net_tunnel::split_host_port(address.bytes()) ?? return None;
+    if !net_endpoints::is_tailscale_ipv4(&ip) { return None; }
+    (a, b, c, d) := net_endpoints::parse_ipv4(&ip) ?? return None;
+    p := net_tunnel::parse_dec(&port) ?? return None;
+    if p == 0 || p > 65535 || address != f"{a}.{b}.{c}.{d}:{p}" { return None; }
+    mut t := client_link::parse_connect_target(f"tls://{address}".bytes(), b"", b"") ?? return None;
+    t.tailscale = true;
+    Some(t)
+}
+
+@if target.env != .host {
+    pub fn learn_tailscale(link: &mut client_link::Link, id: &str, result: &json::Value) {
+        if !valid_host_id(id.bytes()) || link.targets.len() == 0 || link.targets[0].tailscale { return; }
+        target := tailscale_target(result) ?? return;
+        mut old := link.targets.len();
+        mut direct := false;
+        for i in link.targets.len() {
+            t := &link.targets[i];
+            if t.kind != .Direct { continue; }
+            direct = true;
+            if t.addr == target.addr { return; }
+            if t.tailscale { old = i; }
+        }
+        if !direct { return; }
+        saved := read_host(id.bytes(), b"routes");
+        if saved.len() == 0 { return; }
+        mut lines := f"tailscale+tls://{target.addr.to_text_lossy()}\n".bytes().to_vec();
+        for line in saved.split(b"\n") {
+            if line.len() == 0 || line.starts_with(b"tailscale+") { continue; }
+            lines.append(line);
+            lines.push(b'\n');
+        }
+        if unsafe { ffi_client::borg_client_set_route(link.client, client_link::Link::route_id(&target), 1) } != 0 { return; }
+        if old < link.targets.len() { link.targets[old] = target; }
+        else { link.targets.push(target); }
+        link.clear_race();
+        if write_host(id.bytes(), b"routes", &lines) { link.note("Updated Tailscale route"); }
+        else { link.note("Using updated Tailscale route for this connection only"); }
+    }
 }
 
 pub fn remember_host_route(id: &str, label: &str) {

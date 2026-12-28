@@ -20,11 +20,15 @@ native platform layers (`android/`, `ios/`, `phone/` in `graillang/grail-ui`).
   keeps working after you leave. Android Back returns to Sessions without stopping it.
   **Connection Details** still shows route latency, transport status and the Link Log.
   Each host has a separate cache under `hosts/<host_id>/`.
-- **Before leaving Wi-Fi:** Open **Connection → Routes** and check for a
-  Tailscale route or relay. Private LAN addresses alone do not normally work on
-  mobile data. If using Tailscale, connect both devices to the same network,
-  check that the host appears online in the phone app, then disable Wi-Fi on
-  the phone and tap **Retry now** in Borg. Check `borg remote status` on the host.
+- **Before leaving Wi-Fi:** Connect both devices to the same tailnet and check
+  `borg remote status` on the computer for its Tailscale address. Open Borg on
+  the phone while still on Wi-Fi. On connection, a previously LAN-only pairing
+  can learn the computer’s current Tailscale route without a new code. Tap the
+  host name under Sessions and look in **Connection → Routes**. A saved route
+  is not proof the VPN is running. Leave Tailscale connected on the phone,
+  switch off Wi-Fi and check **Active** for Tailscale. If it stays offline,
+  check mobile data and background access for Tailscale and Borg, then tap
+  **Retry now**. A private LAN address alone won’t work on mobile data.
 - **Secrets & push:** Device keys and PSKs are stored in hardware-backed storage
   (Android Keystore AES-256-GCM / iOS Keychain `AfterFirstUnlockThisDeviceOnly`,
   excluded from iCloud backups). Push tokens (FCM / APNs) register automatically
