@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.13)
+## Unreleased (since 0.31.0)
+
+## 0.31.0 (2026-12-28)
 
 - Sessions gains glass New and Find controls, a Settings shortcut and a named connection indicator that opens route details. Initial subagent briefs open in full below a calmer header. Active goals and working agents have motion-aware sweeps.
 - New chat opens a recent-project picker with a custom folder option. Choose a directory and compose a draft without creating an empty session. The first send creates the chat.
