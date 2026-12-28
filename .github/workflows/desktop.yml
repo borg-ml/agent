@@ -71,8 +71,10 @@ jobs:
           key: grail-native-linux-${{ steps.pins.outputs.grail }}
       - name: Compile Grail objects for iOS (arm64)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm lld
+          if ! type -P clang llvm-ar llvm-objcopy >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y clang llvm lld
+          fi
           export GRAIL_HOME="$PWD/.grail"
           export GRAIL_UI_DIR="$PWD/.grail-ui"
           GRAIL_BIN=$(cd .grail && bun tools/native.mjs build | tail -n1)
@@ -87,7 +89,9 @@ jobs:
 
   ios:
     needs: ios-codegen
-    runs-on: macos-26
+    # The iPhone SDK cross-compiles for arm64. Keep the scarce Apple Silicon
+    # runner for the desktop package that actually executes arm64 binaries.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -113,8 +117,11 @@ jobs:
       - uses: actions/cache@v4
         id: ios-deps
         with:
-          path: ios-deps
-          key: ios-deps-iphoneos-v1-${{ hashFiles('borg/phone/ios/deps.sh') }}
+          path: |
+            ios-deps/include
+            ios-deps/lib
+            ios-deps/cacert.pem
+          key: ios-deps-iphoneos-v2-${{ hashFiles('borg/phone/ios/deps.sh') }}
       - name: Build iOS static dependencies
         if: steps.ios-deps.outputs.cache-hit != 'true'
         run: |
@@ -125,6 +132,7 @@ jobs:
           mkdir -p Payload packages
           OBJECTS="$PWD/ios-objects" GRAIL_HOME="$PWD/.grail" GRAIL_UI_DIR="$PWD/.grail-ui" DEPS="$PWD/ios-deps" \
             bash borg/phone/ios/build.sh Payload/Borg.app iphoneos
+          xcrun lipo Payload/Borg.app/Borg -verify_arch arm64
           zip -qr packages/borg-ios-unsigned.ipa Payload
           python3 -c '
           import hashlib, pathlib
@@ -136,5 +144,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: borg-ios-unsigned
+          compression-level: 0
           path: packages/borg-ios-unsigned.*
           if-no-files-found: error

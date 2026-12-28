@@ -47,8 +47,10 @@ jobs:
           key: grail-native-linux-${{ steps.pins.outputs.grail }}
       - name: Build the desktop CLI, GUI, daemon and relay
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm lld
+          if ! type -P clang llvm-ar llvm-objcopy ld.lld lld-link >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y clang llvm lld
+          fi
           export GRAIL_HOME="$PWD/.grail"
           export GRAIL_UI_DIR="$PWD/.grail-ui"
           GRAIL_BIN=$(cd .grail && bun tools/native.mjs build | tail -n1)
@@ -125,5 +127,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: borg-${{ inputs.target }}
+          compression-level: 0
           path: packages/borg-${{ inputs.target }}.*
           if-no-files-found: error
