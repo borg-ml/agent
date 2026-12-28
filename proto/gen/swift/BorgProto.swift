@@ -3886,6 +3886,8 @@ public struct SessionSummary: ProtoStruct {
     public var hasAttentionReason: Bool { _s.has(8) }
     public var attentionReason: String { _s.text(8) }
     public var attentionReasonBytes: Data { _s.textBytes(8) }
+    public var runningSubagents: UInt16 { _s.u16(18) }
+    public var waitingSubagents: UInt16 { _s.u16(20) }
 }
 
 public struct SessionSummaryBuilder: ProtoStructBuilder {
@@ -3992,6 +3994,14 @@ public struct SessionSummaryBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setAttentionReason(_ v: Data) throws -> SessionSummaryBuilder {
         try _s.setText(8, bytes: v)
+        return self
+    }
+    @discardableResult public func setRunningSubagents(_ v: UInt16) throws -> SessionSummaryBuilder {
+        try _s.setU16(18, v)
+        return self
+    }
+    @discardableResult public func setWaitingSubagents(_ v: UInt16) throws -> SessionSummaryBuilder {
+        try _s.setU16(20, v)
         return self
     }
 }

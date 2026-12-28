@@ -601,6 +601,8 @@ struct SessionSummary $kind(65) $lane(l2BgSummary) $direction(daemonToClient) {
   speed @14 :Text $optional $maxLen(32);
   needsAttention @15 :Bool;
   attentionReason @16 :Text $optional $maxLen(256);
+  runningSubagents @17 :UInt16;
+  waitingSubagents @18 :UInt16;
 }
 
 struct RenderBlockDelta $kind(66) $lane(l1Focused) $direction(daemonToClient) {

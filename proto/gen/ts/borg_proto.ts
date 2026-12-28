@@ -4877,6 +4877,12 @@ export class SessionSummary {
   get attentionReasonBytes(): Uint8Array {
     return this._s.textBytes(8);
   }
+  get runningSubagents(): number {
+    return this._s.u16(18);
+  }
+  get waitingSubagents(): number {
+    return this._s.u16(20);
+  }
 }
 
 export class SessionSummaryBuilder {
@@ -4953,6 +4959,14 @@ export class SessionSummaryBuilder {
   }
   setAttentionReason(v: string | Uint8Array): this {
     this._s.setText(8, v);
+    return this;
+  }
+  setRunningSubagents(v: number): this {
+    this._s.setU16(18, v);
+    return this;
+  }
+  setWaitingSubagents(v: number): this {
+    this._s.setU16(20, v);
     return this;
   }
 }

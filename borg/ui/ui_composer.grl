@@ -1963,9 +1963,26 @@ impl Composer {
         self.history_stash_next_image = 1;
     }
 
+    pub fn project_command(&self) -> bool {
+        raw := self.editor.text().trim();
+        self.runtime.len() == 0 && raw.starts_with(b"/project") && (raw.len() == 8 || raw[8] <= 32)
+    }
+
     fn submit(&mut self, app: &mut ui_sessions::Browser) {
         if self.composing() { return; }
         trimmed := self.editor.text().trim();
+        if self.project_command() {
+            self.again = false;
+            if self.has_image() { app.toast("Remove attachments before using /project"); }
+            else if app.open_project(trimmed[8..].trim()) {
+                // Keep the command undoable in case borgd rejects a stale revision.
+                self.reset_history_nav();
+                self.editor.select_all();
+                self.editor.delete(&self.lines, true);
+                self.rejected = false;
+            }
+            return;
+        }
         if app.pending {
             self.again = self.runtime.len() == 0 && (trimmed.len() > 0 || self.images.len() > 0);
             return;

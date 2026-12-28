@@ -138,6 +138,8 @@ export interface SessionSummaryView {
   readonly model?: string;
   readonly needsAttention?: boolean;
   readonly attentionReason?: string;
+  readonly runningSubagents?: number;
+  readonly waitingSubagents?: number;
 }
 
 export interface ApprovalRequestView {

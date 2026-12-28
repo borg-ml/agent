@@ -409,6 +409,7 @@ pub struct PickerOption {
     pub id: []u8,
     pub label: []u8,
     pub detail: []u8,
+    pub detail_prefix_width: u64 = 0,
     pub shortcut: []u8,
     pub category: []u8,
     pub preview: []u8,
@@ -953,6 +954,7 @@ pub fn slash_commands() -> []PickerOption {
     cmd(&mut v, "/compact", "compact the current conversation context", "");
     cmd(&mut v, "/goal", "view or update the durable goal", "");
     cmd(&mut v, "/plan", "view or update the durable plan", "");
+    cmd(&mut v, "/project", "browse shared project work · /project help", "");
     cmd(&mut v, "/agents", "view and steer subagents", "");
     cmd(&mut v, "/main", "return to the current director thread", "");
     cmd(&mut v, "/director", "send text to the current director thread", "");
@@ -1893,10 +1895,13 @@ fn draw_option_row(grid: &mut tui_term::CellGrid, p: &PickerState, option: u64, 
         badge_w += 2;
     }
     avail := sub(right, cx + badge_w + 1);
-    // Resume keeps its right-aligned metadata (up to half the row) and shortens the title.
+    // Give Resume metadata up to half the row, but keep both live counts before the ellipsis.
     mut keep: u64 = 0;
     if (p.kind == .Resume) && (o.detail.len() > 0) {
         keep = (tui_term::text_width(&o.detail) + 3).min(avail / 2);
+        if o.detail_prefix_width != 0 {
+            keep = keep.max((o.detail_prefix_width + 4).min(sub(avail, 6)));
+        }
     }
     mut lab_w := tui_term::text_width(&o.label).min(sub(avail, keep));
     if (label_w > 2) && (o.detail.len() > 0) {

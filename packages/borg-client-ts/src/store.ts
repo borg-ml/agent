@@ -328,6 +328,8 @@ export function sessionSummaryView(m: P.SessionSummary): SessionSummaryView {
     model: optText(m.hasModel, m.model),
     needsAttention: m.needsAttention ? true : undefined,
     attentionReason: optText(m.hasAttentionReason, m.attentionReason),
+    runningSubagents: m.runningSubagents,
+    waitingSubagents: m.waitingSubagents,
   }) as SessionSummaryView;
 }
 

@@ -385,6 +385,8 @@ pub struct SessionRow {
     pub state: u16,
     pub unread: u32,
     pub pending: u32,
+    pub running_subagents: u16 = 0,
+    pub waiting_subagents: u16 = 0,
     pub cwd: []u8,
     pub model: []u8,
     pub updated_ms: u64,

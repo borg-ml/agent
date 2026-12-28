@@ -4245,6 +4245,8 @@ class SessionSummary(val _s: StructReader) {
     val hasAttentionReason: Boolean get() = _s.has(8)
     val attentionReason: String get() = _s.text(8)
     val attentionReasonBytes: ByteBuffer get() = _s.textBytes(8)
+    val runningSubagents: Int get() = _s.u16(18)
+    val waitingSubagents: Int get() = _s.u16(20)
 }
 
 class SessionSummaryBuilder(val _s: StructBuilder) {
@@ -4356,6 +4358,14 @@ class SessionSummaryBuilder(val _s: StructBuilder) {
     }
     fun setAttentionReason(v: ByteArray): SessionSummaryBuilder {
         _s.setText(8, v)
+        return this
+    }
+    fun setRunningSubagents(v: Int): SessionSummaryBuilder {
+        _s.setU16(18, v)
+        return this
+    }
+    fun setWaitingSubagents(v: Int): SessionSummaryBuilder {
+        _s.setU16(20, v)
         return this
     }
 }

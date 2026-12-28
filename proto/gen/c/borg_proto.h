@@ -1544,6 +1544,10 @@ static inline void borg_session_summary_set_needs_attention(BorgSessionSummaryBu
 static inline BorgText borg_session_summary_attention_reason(BorgSessionSummary r) { return borg_rd_text(r.s, 8u); }
 static inline void borg_session_summary_set_attention_reason(BorgSessionSummaryBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 8u, p, n); }
 static inline bool borg_session_summary_has_attention_reason(BorgSessionSummary r) { return borg_rd_has(r.s, 8u); }
+static inline uint16_t borg_session_summary_running_subagents(BorgSessionSummary r) { return (uint16_t)(borg_rd_u16(r.s, 18u)); }
+static inline void borg_session_summary_set_running_subagents(BorgSessionSummaryBuilder b, uint16_t v) { borg_wr_u16(b.s, 18u, (uint16_t)((uint16_t)v)); }
+static inline uint16_t borg_session_summary_waiting_subagents(BorgSessionSummary r) { return (uint16_t)(borg_rd_u16(r.s, 20u)); }
+static inline void borg_session_summary_set_waiting_subagents(BorgSessionSummaryBuilder b, uint16_t v) { borg_wr_u16(b.s, 20u, (uint16_t)((uint16_t)v)); }
 
 /* ---- RenderBlockDelta (kind 66, l1Focused) */
 #define BORG_RENDER_BLOCK_DELTA_DATA_WORDS 3u

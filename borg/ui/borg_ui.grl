@@ -337,7 +337,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         has_app := !is_arch_row && app.first_approval(&row.id).is_some();
         if w.accessible {
             state := if is_arch_row { "Archived" } else if has_app { "Approval requested" } else if active { "Current" } else { "" };
-            w.describe(.Option, &f"{row.title}, {row.cwd}, {row.model} {state}", "", i == cursor, r.x, r.y, r.w, r.h);
+            w.describe(.Option, &f"{row.title}, {row.cwd}, {row.model} {state}{ui_sidebar::agent_description(row)}", "", i == cursor, r.x, r.y, r.w, r.h);
         }
         // Subtle hairline separating live (running/waiting/approval) sessions from settled ones
         row_app := !is_arch_row && (has_app || row.pending_approvals > 0 || row.state == borg_proto::TURN_STATE_AWAITING_APPROVAL);
@@ -425,13 +425,15 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         else { row.prompt.to_string() };
         last := clean_one_line(&raw_last, 160);
         cwd_s := ui_composer::short_cwd(&row.cwd);
+        agents_w := ui_sidebar::agent_badge(w, row, r.x + r.w - pad_x, if touch { r.y + 44 } else { r.y + 46 });
+        meta_w := r.w - pad_x * 2 - agents_w;
         if touch {
             // Phone 3-line row: Line 2 = latest message preview (consistent x), Line 3 = ~/dir (left) + model (right)
             if has_app {
-                w.label(r.x + pad_x, r.y + 44, r.w - pad_x * 2, "Approval requested · Tap to review", GOLD, 12.5, 520.0);
+                w.label(r.x + pad_x, r.y + 44, meta_w, "Approval requested · Tap to review", GOLD, 12.5, 520.0);
             } else if last.len() > 0 {
-                p_s := ui_window::ellipsis(w, &last, r.w - pad_x * 2, 12.5, 420.0);
-                w.label(r.x + pad_x, r.y + 44, r.w - pad_x * 2, &p_s, 0xa89ea3, 12.5, 420.0);
+                p_s := ui_window::ellipsis(w, &last, meta_w, 12.5, 420.0);
+                w.label(r.x + pad_x, r.y + 44, meta_w, &p_s, 0xa89ea3, 12.5, 420.0);
             }
             mut l3_right := r.x + r.w - pad_x;
             if model_s.len() > 0 {
@@ -444,17 +446,17 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             cs := ui_window::ellipsis(w, &cwd_s, cw_room, 11.5, 450.0);
             w.label(r.x + pad_x, r.y + 63, cw_room, &cs, 0x8c8288, 11.5, 450.0);
         } else if has_app {
-            w.label(r.x + pad_x, r.y + 46, r.w - pad_x * 2, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
+            w.label(r.x + pad_x, r.y + 46, meta_w, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
         } else {
             mut meta_l := cwd_s.to_string();
             if model_s.len() > 0 {
                 if meta_l.len() > 0 { meta_l.append(" · "); }
                 meta_l.append(&model_s);
             }
-            mw := (w.label_width(&meta_l, 12.0, 450.0) ?? 80).min(r.w * 48 / 100);
+            mw := (w.label_width(&meta_l, 12.0, 450.0) ?? 80).min(r.w * 48 / 100).min(meta_w);
             ml := ui_window::ellipsis(w, &meta_l, mw, 12.0, 450.0);
             w.label(r.x + pad_x, r.y + 46, mw + 2, &ml, 0xb5a9ae, 12.0, 450.0);
-            tail_w := r.w - pad_x * 2 - mw - 12;
+            tail_w := meta_w - mw - 12;
             if tail_w > 60 && last.len() > 0 {
                 tail := ui_window::ellipsis(w, &last, tail_w, 12.5, 400.0);
                 w.label(r.x + pad_x + mw + 12, r.y + 46, tail_w, &tail, 0x857a7f, 12.5, 400.0);
@@ -1167,7 +1169,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         batching := burst != 0 && burst < 64 && ui_window::queued_typing();
         if !batching { burst = 0; }
-        if app.accounts.open {
+        if app.project.open {
+            if w.is_typing() { w.typing(false); }
+        } else if app.accounts.open {
             want_typing := app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code();
             if w.is_typing() != want_typing { w.typing(want_typing); }
         } else if file_view.open {
@@ -1470,6 +1474,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     hc := w.is_contrast();
         settings.paint(w, app, hc);
                 }
+                if app.project.open { app.project.paint(w); }
                 if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
                 if w.present() { terminal.resume_chat(); }
             } else {
@@ -1590,7 +1595,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             y := e.y.i64();
             mut shape := ui_window::Pointer::Default;
             mut hkey: u64 = 0;
-            if app.accounts.open {
+            if app.project.open {
+                hit := app.project.hit(x, y);
+                if hit != 0 { shape = .Hand; hkey = 60000 + hit; }
+            } else if app.accounts.open {
                 shape = app.accounts.pointer(x, y, w.width, w.height);
                 hkey = 900000 + ((y / 8).max(0).u64() * 32) + (x / 40).max(0).u64();
             } else if settings.open {
@@ -1731,6 +1739,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 || e.kind == 0x403 || e.kind == 0x703 {
             reader.touching = false;
+        }
+        if app.project.open {
+            if Some(payload) := app.project.input(w, &mut e) { _ := app.request_project(&payload); }
+            if !app.project.open { w.typing(reading && !search.open); }
+            app.dirty = true;
+            continue;
         }
         // Restart UI comes before whatever is open below it, so one click is always enough.
         if e.kind == 0x401 && (e.code & 255) == 1 && hdr_reload_rect.w > 0 && !app.accounts.open && !settings.open && !search.open
@@ -2287,6 +2301,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if goal_pop.open() { app.refresh_goal_now(); }
                 continue;
             }
+            if action == Action::Project && reading {
+                _ := app.open_project(b"");
+                continue;
+            }
             if action == Action::Plan && reading {
                 picker.close();
                 team_pop.close();
@@ -2486,7 +2504,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         app.dirty = true;
                         continue;
                     }
-                } else if e.code == 40 && q_nomod && !drafts[draft].has_image() {
+                } else if e.code == 40 && q_nomod && !drafts[draft].has_image() && !drafts[draft].project_command() {
                     custom_reply := drafts[draft].text().to_text_lossy();
                     act := app.question.apply_custom_text(&custom_reply);
                     drafts[draft].clear_text();

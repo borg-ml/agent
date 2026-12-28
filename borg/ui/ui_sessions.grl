@@ -6,6 +6,7 @@ use mem;
 use strings;
 use ui_bg;
 use ui_goal;
+use ui_project;
 use ui_question;
 use ui_team;
 use fs;
@@ -178,6 +179,8 @@ pub struct Row {
     pub updated_ms: u64 = 0,
     pub state: u16 = 0,
     pub pending_approvals: u16 = 0,
+    pub running_subagents: u16 = 0,
+    pub waiting_subagents: u16 = 0,
     pub unread: u32 = 0,
     pub needs_attention: bool = false,
     pub attention_reason: string = "".to_string(),
@@ -339,6 +342,7 @@ pub struct Browser {
     status_id: [16]u8 = [0; 16],
     status_due: u64 = 0,
     pub goal: ui_goal::State = ui_goal::empty(),
+    pub project: ui_project::Panel = ui_project::new(),
     pub question: ui_question::State = ui_question::empty(),
     goal_rpc_id: [16]u8 = [0; 16],
     goal_rpc_buf: []u8 = [],
@@ -498,6 +502,7 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         turn_at_ms: if s.turn_at_ms() > 0 { s.turn_at_ms() } else { s.updated_at_ms() },
         updated_ms: s.updated_at_ms(),
         state: s.state().u16(), pending_approvals: s.pending_approvals(),
+        running_subagents: s.running_subagents(), waiting_subagents: s.waiting_subagents(),
         unread: s.unread(), needs_attention: s.needs_attention(),
         attention_reason: s.attention_reason().to_string() })
 }
@@ -1018,6 +1023,29 @@ impl Browser {
         }
     }
 
+    pub fn open_project(&mut self, raw: &[u8]) -> bool {
+        self.dirty = true;
+        self.project = ui_project::new();
+        if Some(payload) := self.project.command(raw) { return self.request_project(&payload); }
+        !self.project.failed
+    }
+
+    pub fn request_project(&mut self, payload: &str) -> bool {
+        // A dismissed or timed-out request must not replace the new board.
+        for i in self.calls.len() {
+            if self.calls[i].kind == "project.work" { self.calls.remove(i); break; }
+        }
+        if self.active.is_nil() || !self.online || self.link.conn.failed {
+            self.project.fail("Not connected to a session");
+        } else if !self.invoke_control("project.work", payload, "project.work") {
+            self.project.fail("Could not queue project request");
+        } else {
+            self.project.deadline = net_tunnel::now_ms() + 15000;
+            return true;
+        }
+        false
+    }
+
     pub fn refresh_plan(&mut self) {
         if !self.online || self.link.conn.failed || self.active.is_nil() { return; }
         payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
@@ -1102,6 +1130,24 @@ impl Browser {
                     }
                     row_id := self.rows[i].id;
                     row_upd_ms := self.rows[i].updated_ms;
+                    updated := match it.get("updated_ms") { Some(v) => (v.as_i64() ?? 0).max(0).u64(), None => 0 };
+                    if updated >= row_upd_ms {
+                        if Some(v) := it.get("title") {
+                            title := v.as_str() ?? "";
+                            if title.len() > 0 && self.rows[i].title != title {
+                                self.rows[i].title = title.to_string();
+                                changed = true;
+                            }
+                        }
+                        if Some(v) := it.get("running_subagents") {
+                            n := (v.as_i64() ?? 0).clamp(0, 65535).u16();
+                            if self.rows[i].running_subagents != n { self.rows[i].running_subagents = n; changed = true; }
+                        }
+                        if Some(v) := it.get("waiting_subagents") {
+                            n := (v.as_i64() ?? 0).clamp(0, 65535).u16();
+                            if self.rows[i].waiting_subagents != n { self.rows[i].waiting_subagents = n; changed = true; }
+                        }
+                    }
                     eff_u := if u_cnt > 0 && self.is_locally_read(row_id, row_upd_ms) { 0u32 } else { u_cnt };
                     if has_u && self.rows[i].unread != eff_u {
                         self.rows[i].unread = eff_u;
@@ -1290,6 +1336,7 @@ impl Browser {
         self.hydrated_live = false;
         self.reset_status();
         self.reset_goal();
+        self.project = ui_project::new();
         self.active = target;
         self.focused_subagent = subagent;
         self.focused_agent_name = if subagent { ui_team::short_agent_name(name) } else { "".to_string() };
@@ -2610,6 +2657,11 @@ impl Browser {
     }
 
     fn read_ctrl(&mut self, kind: &str, data: &[u8]) {
+        if kind == "project.work" {
+            if self.project.open && self.project.deadline != 0 { self.project.receive(data); }
+            self.dirty = true;
+            return;
+        }
         doc := json::parse(data) ?? return;
         ok := (doc.get("ok") ?? return).as_bool() ?? false;
         if !ok {
@@ -2764,6 +2816,7 @@ impl Browser {
             offset := part.offset();
             data := part.data();
             if total == 0 || total > REPLY_LIMIT || offset > total || offset + data.len() > total {
+                if self.calls[i].kind == "project.work" { self.project.fail("Invalid or oversized project reply"); self.dirty = true; }
                 self.calls.remove(i);
                 return true;
             }
@@ -3154,6 +3207,7 @@ impl Browser {
         self.root_running = self.running;
         self.reset_status();
         self.reset_goal();
+        self.project = ui_project::new();
         self.team_due = 0;
         self.viewing = true;
         self.note_read_local(id, row_upd);
@@ -3625,6 +3679,13 @@ impl Browser {
                         msg := rejection(&e);
                         self.abort_account_call(&msg);
                     }
+                } else if e.type == ffi_client::BorgEventType::CommandAck.u32() && self.project.deadline != 0 && e.ack_status != borg_proto::ACK_STATUS_ACCEPTED.u32() {
+                    for call in &self.calls {
+                        if call.kind == "project.work" && call.id == e.cmd_id[..] {
+                            self.project.fail(&rejection(&e));
+                            self.dirty = true;
+                        }
+                    }
                 } else if e.type == ffi_client::BorgEventType::BlobChunk.u32() {
                     if !self.chunk(&e) {
                         self.cancel_review();
@@ -3742,6 +3803,10 @@ impl Browser {
             if self.token.len() != 0 && !self.reviewing() {
                 self.cancel_review();
                 self.fail("Cell review expired");
+            }
+            if self.project.deadline != 0 && (!self.online || now >= self.project.deadline) {
+                self.project.fail("No reply from borgd. Check the board before retrying a change.");
+                self.dirty = true;
             }
             if self.account_waiting && net_tunnel::now_ms() >= self.account_deadline {
                 self.abort_account_call("borgd did not answer the accounts request");

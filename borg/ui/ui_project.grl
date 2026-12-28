@@ -1,0 +1,322 @@
+module ui_project;
+use json;
+use project_command;
+use ui_buffer;
+use ui_geometry;
+use ui_glass;
+use ui_palette;
+use ui_rows;
+use ui_type;
+use ui_window;
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+fn text(v: &json::Value, key: &str) -> string {
+    f := v.get(key) ?? return "".to_string();
+    (f.as_str() ?? "").to_string()
+}
+
+fn number(v: &json::Value, key: &str, fallback: i64 = 0) -> i64 {
+    f := v.get(key) ?? return fallback;
+    f.as_i64() ?? fallback
+}
+
+fn flag(v: &json::Value, key: &str) -> bool {
+    f := v.get(key) ?? return false;
+    f.as_bool() ?? false
+}
+
+struct Button { box: ui_geometry::Rect, code: u32 }
+struct Row { id: string, title: string, meta: string, status: string, detail: string }
+
+pub struct Panel {
+    pub open: bool = false,
+    pub failed: bool = false,
+    pub deadline: u64 = 0,
+    action: string = "list".to_string(),
+    query: json::Value = json::Value::Object([]json::Member()),
+    heading: string = "Project work".to_string(),
+    root: string = "".to_string(),
+    rows: []Row = [],
+    offset: i64 = 0,
+    total: i64 = 0,
+    more: bool = false,
+    cursor: u64 = 0,
+    first: u64 = 0,
+    body: string = "".to_string(),
+    lines: []string = [],
+    line_width: i64 = 0,
+    line_scale: f64 = 0.0,
+    top: u64 = 0,
+    buttons: []Button = [],
+    box: ui_geometry::Rect = rect(0, 0, 0, 0),
+    list: ui_rows::View = ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0)
+}
+
+pub fn new() -> Panel { Panel { .. } }
+
+impl Panel {
+    pub fn command(&mut self, raw: &[u8]) -> string? {
+        self.open = true;
+        cmd := match project_command::parse_slash(raw) {
+            Ok(c) => c,
+            Err(e) => { self.fail(&f"{e}\n\nUse /project help for command syntax."); return None; }
+        };
+        if cmd.action == "help" { self.body = project_command::usage(true); return None; }
+        payload := json::to_text(&cmd.params);
+        self.action = cmd.action;
+        // Refresh and paging must never replay a change (including bind/unbind).
+        if self.action == "list" || self.action == "show" || self.action == "history" {
+            self.query = cmd.params;
+        } else if self.action != "bind" && self.action != "unbind" {
+            path := text(&cmd.params, "project");
+            if path.len() > 0 {
+                self.query = json::Value::Object([]json::Member[json::Member { key: "project".to_string(), value: json::Value::Str(path) }]);
+            }
+        }
+        Some(payload)
+    }
+
+    pub fn fail(&mut self, reason: &str) {
+        self.deadline = 0;
+        self.failed = true;
+        self.rows.clear();
+        self.body = reason.to_string();
+        self.line_width = 0;
+        self.top = 0;
+    }
+
+    pub fn receive(&mut self, wire: &[u8]) {
+        self.deadline = 0;
+        invalid := "Unreadable project reply from borgd";
+        doc := json::parse(wire) ?? return self.fail(invalid);
+        if !flag(&doc, "ok") {
+            msg := text(&doc, "error");
+            return self.fail(if msg.len() > 0 { &msg } else { invalid });
+        }
+        result := doc.get("result") ?? return self.fail(invalid);
+        items := (result.get("items") ?? return self.fail(invalid)).as_array() ?? return self.fail(invalid);
+        root := text(result, "root");
+        selected := if self.cursor < self.rows.len() && self.root == root { self.rows[self.cursor].id.to_string() } else { "".to_string() };
+        inspecting := self.body.len() > 0 && self.rows.len() > 0;
+        self.failed = false;
+        self.rows.clear();
+        self.body = "".to_string();
+        self.line_width = 0;
+        self.top = 0;
+        name := text(result, "project");
+        self.root = root;
+        self.heading = match &self.action {
+            "bind" => f"Bound to {name}", "unbind" => "Project unbound".to_string(),
+            "history" => f"History · {name}", _ => f"Project · {name}"
+        };
+        if self.action != "list" && self.action != "bind" && self.action != "unbind" {
+            self.body = project_command::format_result(result, &self.action);
+            return;
+        }
+        self.offset = number(result, "offset");
+        self.total = number(result, "total", items.len().i64());
+        self.more = flag(result, "has_more");
+        for item in items {
+            id := text(item, "id");
+            title := text(item, "title");
+            status := text(item, "status");
+            priority := number(item, "priority");
+            rev := number(item, "revision");
+            mut meta := f"P{priority}  ·  rev {rev}";
+            if flag(item, "ready") { meta.append("  ·  ready"); }
+            for key in ["area", "owner_label"] {
+                value := text(item, key);
+                if value.len() > 0 { meta.append(&f"  ·  {value}"); }
+            }
+            detail := project_command::format_item(item);
+            if id == selected {
+                self.cursor = self.rows.len();
+                if inspecting { self.body = detail.to_string(); }
+            }
+            self.rows.push(Row { title: f"{id}   {title}", id, status, meta, detail });
+        }
+        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn refresh(&mut self, step: i64) -> string {
+        self.action = text(&self.query, "action");
+        if self.action.len() == 0 { self.action = "list".to_string(); }
+        if step != 0 {
+            limit := number(&self.query, "limit", 50);
+            offset := if step < 0 { (self.offset - limit).max(0) } else { self.offset + self.rows.len().i64() };
+            self.first = 0;
+            self.cursor = 0;
+            match &mut self.query {
+                .Object(fields) => {
+                    for i in fields.len() { if fields[i].key == "offset" { fields.remove(i); break; } }
+                    fields.push(json::Member { key: "offset".to_string(), value: json::Value::Int(offset) });
+                },
+                _ => {}
+            }
+        }
+        json::to_text(&self.query)
+    }
+
+    pub fn hit(&self, x: i64, y: i64) -> u64 {
+        for b in &self.buttons { if ui_geometry::contains(b.box, x, y) { return b.code.u64(); } }
+        if self.body.len() == 0 && self.deadline == 0 {
+            if Some(i) := ui_rows::hit(self.list, x, y) { return 100 + i; }
+        }
+        0
+    }
+
+    pub fn input(&mut self, w: &mut ui_window::Window, e: &mut ui_window::Event) -> string? {
+        mut code := e.code;
+        mut step: i64 = 0;
+        if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(e) {
+            x := e.x.i64();
+            y := e.y.i64();
+            if !ui_geometry::contains(self.box, x, y) { self.open = false; return None; }
+            hit := self.hit(x, y);
+            if hit >= 100 { self.cursor = hit - 100; code = 40; } else { code = hit.u32(); }
+        } else if e.kind == 0x403 {
+            step = w.scrolled(e, if self.body.len() > 0 { 22.0 } else { 48.0 }, true).round().i64();
+            code = 0;
+        } else if e.kind != 0x300 { return None; }
+        if code == 41 {
+            if self.body.len() > 0 && self.rows.len() > 0 { self.body = "".to_string(); }
+            else { self.open = false; }
+            return None;
+        }
+        if self.deadline != 0 { return None; }
+        if code == 21 { return Some(self.refresh(0)); }
+        page := (self.list.end - self.list.first).i64();
+        if code == 81 { step = 1; }
+        if code == 82 { step = -1; }
+        if code == 75 { step = -page; }
+        if code == 78 { step = page; }
+        count := if self.body.len() > 0 { self.lines.len() } else { self.rows.len() };
+        if code == 74 { step = -count.i64(); }
+        if code == 77 { step = count.i64(); }
+        if self.body.len() > 0 {
+            self.top = (self.top.i64() + step).clamp(0, (count.i64() - page).max(0)).u64();
+        } else if code == 80 && self.offset > 0 { return Some(self.refresh(-1)); }
+        else if code == 79 && self.more { return Some(self.refresh(1)); }
+        else if count > 0 {
+            self.cursor = (self.cursor.i64() + step).clamp(0, count.i64() - 1).u64();
+            if e.kind == 0x403 { self.first = (self.first.i64() + step).max(0).u64(); }
+            if code == 40 || code == 88 {
+                self.body = self.rows[self.cursor].detail.to_string();
+                self.line_width = 0;
+                self.top = 0;
+            }
+        }
+        None
+    }
+
+    fn wrap(&mut self, w: &ui_window::Window, width: i64) {
+        if width == self.line_width && w.scale == self.line_scale { return; }
+        self.line_width = width;
+        self.line_scale = w.scale;
+        self.lines.clear();
+        style := ui_type::Style { px: 14.0 * w.scale, weight: 420.0, tabular: false };
+        bytes := self.body.bytes();
+        mut pos: u64 = 0;
+        while pos < bytes.len() {
+            end := ui_buffer::next_chunk_end(bytes, pos, ui_buffer::LAYOUT_CHUNK_BYTES);
+            part := bytes[pos..end];
+            shaped := w.layout(false, part, style, width.f64() * w.scale);
+            for line in &shaped { self.lines.push(part[line.start..line.end].to_text_lossy()); }
+            pos = end;
+        }
+    }
+
+    fn button(&mut self, w: &mut ui_window::Window, r: ui_geometry::Rect, label: &str, code: u32) {
+        (mx, my) := w.pointer_pos();
+        hot := ui_geometry::contains(r, mx.i64(), my.i64());
+        w.pill(r, 0xffffff, if hot { 0.14 } else { 0.06 }, 0xffffff, 0.04, 0xffffff, 0.14);
+        tw := w.label_width(label, 12.5, 540.0) ?? r.w;
+        w.label(r.x + (r.w - tw) / 2, r.y + 18, tw + 2, label, ui_palette::TEXT_PRIMARY, 12.5, 540.0);
+        if w.accessible { w.describe(.Button, label, "", false, r.x, r.y, r.w, r.h); }
+        self.buttons.push(Button { box: r, code });
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window) {
+        bw := (w.width - 32).min(700);
+        bh := (w.height - 48).min(588);
+        b := rect((w.width - bw) / 2, (w.height - bh) / 2, bw, bh);
+        self.box = b;
+        self.buttons.clear();
+        (mx, my) := w.pointer_pos();
+        w.set_layer(1);
+        w.fill_alpha(rect(0, 0, w.width, w.height), 0x090708, 0.48);
+        w.card(b, 18.0, 4.0, 1.0, 0x191519, ui_glass::MODAL_FILL_TOP, 0x131014, ui_glass::MODAL_FILL_BOT, 0xffffff, 0.08);
+        x := b.x + 18;
+        right := b.x + bw - 16;
+        foot := b.y + bh - 42;
+        details := self.body.len() > 0;
+        back := details && self.rows.len() > 0;
+        heading := ui_window::ellipsis(w, &self.heading, bw - 184, 16.0, 620.0);
+        w.label(x, b.y + 29, bw - 184, &heading, ui_palette::TEXT_BRIGHT, 16.0, 620.0);
+        if w.accessible { w.describe(.Heading, &self.heading, &self.root, false, x, b.y, bw - 184, 60); }
+        if self.deadline == 0 { self.button(w, rect(right - 142, b.y + 12, 72, 26), "Refresh", 21); }
+        self.button(w, rect(right - 62, b.y + 12, 62, 26), if back { "Back" } else { "Close" }, 41);
+        path := ui_window::ellipsis(w, &self.root, bw - 36, 12.5, 420.0);
+        w.label(x, b.y + 52, bw - 36, &path, ui_palette::TEXT_SECONDARY, 12.5, 420.0);
+        body := rect(b.x + 10, b.y + 64, bw - 22, bh - 112);
+        w.fill_alpha(rect(x, foot - 4, bw - 36, 1), 0xffffff, 0.09);
+        if self.deadline != 0 {
+            w.label(x, body.y + 24, body.w - 20, "Waiting for borgd…", ui_palette::TEXT_PRIMARY, 14.0, 440.0);
+            return;
+        }
+        if details { self.wrap(w, body.w - 20); }
+        count := if details { self.lines.len() } else { self.rows.len() };
+        self.list = if details { ui_rows::reveal(body, 22, count, self.top, self.top) }
+            else { ui_rows::reveal(body, 48, count, self.first, self.cursor) };
+        if details { self.top = self.list.first; } else { self.first = self.list.first; }
+        hot := self.hit(mx.i64(), my.i64());
+        for i in self.list.first..self.list.end {
+            r := ui_rows::row(self.list, i) ?? continue;
+            if details {
+                color := if self.failed { ui_palette::ERR_CORAL } else { ui_palette::TEXT_PRIMARY };
+                w.label(x, r.y + 16, r.w - 16, &self.lines[i], color, 14.0, 420.0);
+                if w.accessible { w.describe(.Label, &self.lines[i], "", false, x, r.y, r.w - 16, r.h); }
+                continue;
+            }
+            row := &self.rows[i];
+            selected := self.cursor == i;
+            if selected || hot == 100 + i {
+                tint := if selected { ui_palette::BORG_ORANGE } else { 0xffffff };
+                w.card(rect(r.x, r.y, r.w, r.h - 2), 8.0, 3.0, 1.0, tint, 0.10, tint, 0.05, tint, 0.18);
+            }
+            color := match &row.status {
+                "active" => ui_palette::GOAL_AMBER, "blocked" => ui_palette::ERR_CORAL,
+                "review" => ui_palette::SUBAGENT_PURPLE, "verified" => ui_palette::OK_GREEN,
+                "retired" => ui_palette::TEXT_MUTED, _ => ui_palette::WAITING_TEAL
+            };
+            title := ui_window::ellipsis(w, &row.title, r.w - 100, 14.0, 550.0);
+            meta := ui_window::ellipsis(w, &row.meta, r.w - 20, 12.5, 420.0);
+            w.label(x, r.y + 19, r.w - 100, &title, ui_palette::TEXT_BRIGHT, 14.0, 550.0);
+            w.label(right - 72, r.y + 19, 70, &row.status, color, 13.0, 560.0);
+            w.label(x, r.y + 37, r.w - 20, &meta, ui_palette::TEXT_SECONDARY, 12.5, 420.0);
+            if w.accessible { w.describe(.Option, &row.title, &f"{row.status} · {row.meta}", selected, r.x, r.y, r.w, r.h); }
+        }
+        visible := (self.list.end - self.list.first).i64();
+        if visible > 0 && visible < count.i64() {
+            h := (body.h * visible / count.i64()).max(18);
+            y := body.y + (body.h - h) * self.list.first.i64() / (count.i64() - visible);
+            w.fill_alpha(rect(right + 6, y, 3, h), ui_palette::TEXT_SECONDARY, 0.55);
+        }
+        if !details && count == 0 {
+            w.label(x, body.y + 24, body.w - 20, "No matching work items.", ui_palette::TEXT_PRIMARY, 14.0, 500.0);
+            w.label(x, body.y + 48, body.w - 20, "Use /project help for commands.", ui_palette::TEXT_SECONDARY, 13.0, 420.0);
+        }
+        mut edge := right;
+        if !details && self.more { edge -= 62; self.button(w, rect(edge, foot + 5, 62, 26), "Next", 79); }
+        if !details && self.offset > 0 { edge -= 74; self.button(w, rect(edge, foot + 5, 68, 26), "Prev", 80); }
+        position := if self.rows.len() > 0 { self.offset + self.cursor.i64() + 1 } else { 0 };
+        hint := if back { "Esc back  ·  R refresh".to_string() }
+            else if details || count == 0 { "Esc close  ·  /project help".to_string() }
+            else if edge - x < 280 { f"{position} / {self.total}  ·  Enter details" }
+            else { f"{position} / {self.total}   ·   Enter details   ·   R refresh" };
+        w.label(x, foot + 23, edge - x - 8, &hint, ui_palette::TEXT_SECONDARY, 12.5, 440.0);
+    }
+}

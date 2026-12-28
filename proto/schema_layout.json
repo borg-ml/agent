@@ -3346,6 +3346,22 @@
       "optional": true,
       "maxLen": 256
      }
+    },
+    {
+     "name": "runningSubagents",
+     "ordinal": 17,
+     "offset": 9,
+     "type": {
+      "kind": "uint16"
+     }
+    },
+    {
+     "name": "waitingSubagents",
+     "ordinal": 18,
+     "offset": 10,
+     "type": {
+      "kind": "uint16"
+     }
     }
    ]
   },

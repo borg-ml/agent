@@ -126,35 +126,53 @@ across process restart.
 
 ## Shared work
 
-Plans and shared todos use one underlying work record. The shared backlog contains
-workspace work; an agent's plan is its ordered assigned subset. Selecting an agent
-shows that agent's plan, not a second checklist. Goals remain objectives above the
-work rather than another copy of the todos.
+**Local project work is available now.** Use `borg project` in a checkout, or
+`/project` in an open desktop or terminal session. In desktop chat you can
+also open **Project work** with Ctrl+Shift+P. Use `R` to fetch fresh results,
+Enter for details, and left/right to page. `/project help` shows the syntax.
 
-Create and assign a todo in one operation. An intentionally omitted assignee leaves
-it in the unassigned backlog; agents can claim backlog work and a coordinating
-agent can reassign it. Assignment is distinct from execution: assigned work may be
-pending, in progress, blocked, awaiting review, or completed. Dependencies and
-parent/subtask relationships remain attached to the same work IDs.
+```sh
+borg project add "Preserve a loaded belt" --id LINE-1 --priority 0 --area factory \
+    --acceptance "Item counts and endpoints survive two reloads"
+borg project list --ready
+borg project claim LINE-1 --rev 1
+borg project submit LINE-1 --rev 2 --note "Patch ready; check both endpoints"
+borg project show LINE-1 --json
+borg project verify LINE-1 --rev 3 --evidence "Cold reload, two runs, identical inventory"
+borg project history LINE-1
+```
 
-`get_plan` reads the assigned view; `update_plan` edits those shared work records
-and their order. Removing an item from the plan unassigns it without deleting its
-history or dependencies. Updates check the observed revision so a stale plan cannot
-silently discard a newer assignment. Multiple items per assignee may be in progress.
-Session plan events and UI state are rebuildable read projections, not independent
-sources of task ownership or status.
+A board belongs to the canonical main checkout on one host. Linked worktrees
+and subdirectories share it. A directory outside Git uses its own canonical
+path. No name matching, remote URL matching, checked-in instructions, or
+peer replication is involved. Unsupported Git pointers (including detached
+administrative directories) fail rather than guessing. Moving a repository
+does not migrate its board; reusing a path reuses its board. Use `--project PATH`
+for one operation, or `/project bind /absolute/path` to pin this thread and its
+subagents, even from a home session. `/project unbind` goes back to the session
+directory. Binding does not change cwd, start turns or grant filesystem access.
 
-Messages carry discussion; typed events carry coordination:
+The CLI (no daemon required) and `borgd` use the same local `projects.db` in
+the daemon data directory. Use `--data-dir DIR` with custom daemon paths.
+Back up this SQLite database alongside the session data. The database keeps
+all revisions, and `history` shows the most recent 50 for one ID. The board
+is independent of the session goal and the ordered `/plan`. Replanning,
+archiving or restarting never discards claims or reopens work.
 
-- work item created, claimed, released, blocked, completed, or reviewed;
-- artifact published or revised with content hash and provenance;
-- decision proposed, accepted, superseded, or rejected;
-- escalation requested, accepted, resolved, or declined;
-- session and host attached, detached, or capability-changed.
-
-Claims are transactional. Dependencies reference durable work item IDs.
-Artifacts reference their producing participant, session, event, and revision.
-Decisions remain in history when superseded.
+- Agents call `get_project_work` (list/show/history) and `project_work` (one
+  action). Agent mutations are attributed to the actual session. Scouts can
+  only inspect. A path override by an agent requires full access.
+- `claim` requires an open task with verified prerequisites. Set dependencies
+  by ID (`--depends-on A,B`), not by title. Priorities run from 0 to 3.
+  Every change to an existing task checks `expected_revision` (`--rev`) and
+  ownership in the same transaction. Read again if a change is refused.
+- A claimant can hand off to another non-scout in the team via `handoff`
+  with `target` and a note, or `release` for another thread to claim. Send a
+  message separately to notify or wake the recipient. `recover` is an explicit
+  human action with a reason for an abandoned claim, never a timer.
+- `block` releases the claim and records a reason. `submit` means review,
+  not done. `verify` needs evidence and a different session or human reviewer.
+  `reopen` and `retire` take a reason. Nothing deletes the previous revision.
 
 ## Autonomous teams
 

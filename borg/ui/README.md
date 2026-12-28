@@ -134,6 +134,18 @@ to the clipboard. F7 is reserved for return.
 
 In chat, click the **goal** status pill, press **Ctrl+G**, or choose **Goal** from **Ctrl+Shift+P** to inspect or manage the session's durable goal: view active elapsed time and token budget/usage, create or edit the objective and optional token budget (`200k`, `1m`), and pause, resume, complete, or clear it.
 
+In chat, type `/project` or choose **Project work** from **Ctrl+Shift+P** to
+open the shared board. Use the wheel or Up/Down to scroll, click a row or
+press Enter for details, and use Left/Right for more pages. **R** refreshes
+without replaying a change. Esc goes back or closes the panel. Use
+`/project help` for filters and edits, `/project bind PATH` to select a
+project from a home session, or `/project unbind` to return to the session
+directory. Project commands never start a turn.
+
+The session list and sidebar show live **Agents** counts beside each thread:
+a purple play icon for running and a teal hourglass for waiting (including
+approvals). Zero counts are hidden.
+
 In chat, **F6** or **Agents** toggles a live, read-only list of child agents.
 Drag the divider or press Left Alt+Left/Right to resize. Alt+Page Up / Page
 Down page through longer teams.

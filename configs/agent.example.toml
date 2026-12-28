@@ -47,7 +47,8 @@ claude_refusal_fallback = false
 steer_reply_prompt = ["claude-fable-5-1", "claude-fable-5-2"]
 # `shared_work`, `presence`, `cloud_sync`, and `web_relay` are
 # reserved provider-neutral declarations in this CLI release. They do not
-# initialize a runtime or register tools yet.
+# initialize a runtime or register tools. Local `borg project` boards and
+# /project work independently of these optional cloud declarations.
 
 # Project-local extension manifests are untrusted by default because they can
 # declare stdio MCP commands. User-owned manifests remain eligible to start.

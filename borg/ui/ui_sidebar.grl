@@ -45,6 +45,33 @@ fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
 }
 
+// Shared by the rail and the full session picker. Reserve space on the metadata line only.
+pub fn agent_badge(w: &mut ui_window::Window, row: &ui_sessions::Row, right: i64, baseline: i64) -> i64 {
+    if row.running_subagents == 0 && row.waiting_subagents == 0 { return 0; }
+    mut x := right;
+    for waiting in [true, false] {
+        n := if waiting { row.waiting_subagents } else { row.running_subagents };
+        if n == 0 { continue; }
+        label := f"{n}";
+        color := if waiting { ui_palette::WAITING_TEAL } else { ui_palette::SUBAGENT_PURPLE };
+        width := w.label_width_tabular(&label, 12.0, 560.0) ?? 38;
+        x -= width;
+        w.label_tabular(x, baseline, width + 2, &label, color, 12.0, 560.0);
+        x -= 13;
+        if waiting { w.hourglass_icon(x, baseline - 9, color, 0.96); }
+        else { w.play_icon((x + 5).f64(), (baseline - 4).f64(), 4.8, color, 0.96); }
+        x -= 6;
+    }
+    aw := w.label_width("Agents", 11.5, 460.0) ?? 40;
+    w.label(x - aw, baseline, aw + 2, "Agents", ui_palette::TEXT_SECONDARY, 11.5, 460.0);
+    right - x + aw + 10
+}
+
+pub fn agent_description(row: &ui_sessions::Row) -> string {
+    if row.running_subagents == 0 && row.waiting_subagents == 0 { return "".to_string(); }
+    f", subagents: {row.running_subagents} running, {row.waiting_subagents} waiting"
+}
+
 fn attention(w: &mut ui_window::Window, x: i64, y: i64) {
     w.pill(rect(x - 6, y - 6, 12, 12), ATTN_CORAL, 0.96, 0xff4f24, 0.96, 0xffc8b0, 0.45);
     w.label(x - 2, y + 4, 8, "!", 0xffffff, 10.0, 720.0);
@@ -454,8 +481,9 @@ impl Sidebar {
                             // Line 2: balanced metadata (`folder · age`, omitting lone `~` for home sessions)
                             age := short_age(now_ms, row.updated_ms);
                             meta := row_meta(&e.folder, &age);
+                            agents_w := agent_badge(w, row, right_limit, sy2);
                             if meta.len() > 0 {
-                                mw := (right_limit - text_x).max(32);
+                                mw := (right_limit - text_x - agents_w).max(0);
                                 m_show := ui_window::ellipsis(w, &meta, mw, 11.5, 450.0);
                                 m_col: u32 = if is_arch_row {
                                     if is_active { 0x8f858a } else { 0x6c6368 }
@@ -467,7 +495,9 @@ impl Sidebar {
                                 w.label(text_x, sy2, mw + 2, &m_show, m_col, 11.5, 450.0);
                             }
 
-                            w.describe(.Option, &e.label, &meta, is_active, rr.x, rr.y, rr.w, rr.h);
+                            if w.accessible {
+                                w.describe(.Option, &e.label, &f"{meta}{agent_description(row)}", is_active, rr.x, rr.y, rr.w, rr.h);
+                            }
 
                             base_key: u64 = if is_arch_row { 20000 + e.row_idx } else { 10000 + e.row_idx };
                             self.hits.push(HitBox {

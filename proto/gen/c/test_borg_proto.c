@@ -866,6 +866,10 @@ static void dump_session_summary(Out *o, BorgSessionSummary r) {
     put(o, borg_session_summary_needs_attention(r) ? "true" : "false");
     put(o, ",\"attentionReason\":");
     if (borg_session_summary_has_attention_reason(r)) put_text(o, borg_session_summary_attention_reason(r)); else put(o, "null");
+    put(o, ",\"runningSubagents\":");
+    put_u64(o, borg_session_summary_running_subagents(r));
+    put(o, ",\"waitingSubagents\":");
+    put_u64(o, borg_session_summary_waiting_subagents(r));
     put(o, "}");
 }
 static void dump_render_block_delta(Out *o, BorgRenderBlockDelta r) {
@@ -1422,6 +1426,8 @@ static void build_32(BorgBuilder *b) { /* SessionSummary */
     borg_session_summary_set_speed(r, "speed \303\274\342\234\223\360\237\232\200 #856\012\"q\"\\", 25);
     borg_session_summary_set_needs_attention(r, false);
     borg_session_summary_set_attention_reason(r, "attentionReason \303\274\342\234\223\360\237\232\200 #998\012\"q\"\\", 35);
+    borg_session_summary_set_running_subagents(r, 9811u);
+    borg_session_summary_set_waiting_subagents(r, 31261u);
 }
 static void build_33(BorgBuilder *b) { /* RenderBlockDelta */
     BorgRenderBlockDeltaBuilder r = borg_render_block_delta_init_root(b);
@@ -1947,7 +1953,7 @@ static const Vector VECTORS[] = {
     {"Welcome", 64, build_31,
      "{\"protoVersion\":47544,\"serverVersion\":\"serverVersion \303\274\342\234\223\360\237\232\200 #314\\n\\\"q\\\"\\\\\",\"hostId\":\"44698eb3d8fd22476c91b6db00254a6f\",\"daemonEpoch\":17293822572452974125,\"heartbeatMs\":15000,\"initialCreditBytes\":2381676251,\"renderCaps\":3887434109,\"resumeToken\":\"30557a9fc4e90e33587d\"}"},
     {"SessionSummary", 65, build_32,
-     "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \303\274\342\234\223\360\237\232\200 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \303\274\342\234\223\360\237\232\200 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \303\274\342\234\223\360\237\232\200 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \303\274\342\234\223\360\237\232\200 #856\\n\\\"q\\\"\\\\\",\"needsAttention\":false,\"attentionReason\":\"attentionReason \303\274\342\234\223\360\237\232\200 #998\\n\\\"q\\\"\\\\\"}"},
+     "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \303\274\342\234\223\360\237\232\200 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \303\274\342\234\223\360\237\232\200 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \303\274\342\234\223\360\237\232\200 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \303\274\342\234\223\360\237\232\200 #856\\n\\\"q\\\"\\\\\",\"needsAttention\":false,\"attentionReason\":\"attentionReason \303\274\342\234\223\360\237\232\200 #998\\n\\\"q\\\"\\\\\",\"runningSubagents\":9811,\"waitingSubagents\":31261}"},
     {"RenderBlockDelta", 66, build_33,
      "{\"sessionId\":\"f0153a5f84a9cef3183d6287acd1f61b\",\"blockId\":17293822572874351650,\"seq\":17293822572096888785,\"op\":3,\"text\":null,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \303\274\342\234\223\360\237\232\200 #950\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \303\274\342\234\223\360\237\232\200 #351\\n\\\"q\\\"\\\\\",\"version\":4269881126,\"contentType\":\"contentType \303\274\342\234\223\360\237\232\200 #192\\n\\\"q\\\"\\\\\",\"payload\":\"3f6489aed3f81d42678cb1\"}},\"hasToolStatus\":true,\"toolStatus\":1}"},
     {"RenderBlockCommit", 67, build_34,

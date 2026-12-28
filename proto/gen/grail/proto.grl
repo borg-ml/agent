@@ -5899,6 +5899,12 @@ impl<a> SessionSummary<a> {
     pub fn attention_reason_bytes(&self) -> &a [u8] {
         return self.s.text_bytes(8);
     }
+    pub fn running_subagents(&self) -> u16 {
+        return self.s.read_u16(18).wrap_u16();
+    }
+    pub fn waiting_subagents(&self) -> u16 {
+        return self.s.read_u16(20).wrap_u16();
+    }
 }
 
 $copy pub struct SessionSummaryBuilder {
@@ -5960,6 +5966,12 @@ impl SessionSummaryBuilder {
     }
     pub fn set_attention_reason(&self, b: &mut Builder, v: &[u8]) -> Status!() {
         return self.s.set_text(b, 8, v);
+    }
+    pub fn set_running_subagents(&self, b: &mut Builder, v: u16) -> Status!() {
+        return self.s.set_u16(b, 18, v.u64());
+    }
+    pub fn set_waiting_subagents(&self, b: &mut Builder, v: u16) -> Status!() {
+        return self.s.set_u16(b, 20, v.u64());
     }
 }
 

@@ -9,6 +9,7 @@ use borg_alert;
 use borg_paths;
 use borg_config;
 use borg_types;
+use project_command;
 use tool_extensions;
 use rt_peers;
 use json;
@@ -2154,6 +2155,8 @@ pub struct AppController {
     pub goal_picker_requested: bool,
     // True when `plan.get`/`plan.add` was triggered explicitly by `/plan` (suppresses silent hydrate toasts).
     plan_cmd_requested: bool,
+    // Originating session and action of the outstanding /project request.
+    pending_project: ([]u8, string)?,
     // Objective passed to `/goal <objective>` on the launch screen, sent once CreateSession acks.
     pub pending_goal: []u8,
     // Deadline (`now_ms` clock) to flush a pending lone legacy ESC even during streaming.
@@ -2293,6 +2296,7 @@ impl AppController {
             history_loaded: false,
             goal_picker_requested: false,
             plan_cmd_requested: false,
+            pending_project: None,
             pending_goal: []u8(),
             esc_due_ms: 0,
             composer_was_empty: true,
@@ -4218,6 +4222,8 @@ impl AppController {
             self.goal_command(&arg);
         } else if (cmd == "/plan") || (cmd == "/todo") || (cmd == "/todos") {
             self.plan_command(&arg);
+        } else if cmd == "/project" {
+            self.project_command(&arg);
         } else if cmd == "/compact" {
             if self.require_session() {
                 self.rpc("session.compact", []json::Member());
@@ -4556,6 +4562,27 @@ impl AppController {
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
     }
 
+    fn project_command(&mut self, arg: &[u8]) {
+        cmd := match project_command::parse_slash(arg) {
+            Ok(c) => c,
+            Err(e) => {
+                self.push_card(f"/project: {e}".bytes());
+                return;
+            }
+        };
+        if cmd.action == "help" {
+            self.push_card(project_command::usage(true).bytes());
+        } else if self.session_id.len() != 16 {
+            self.push_card("/project needs a session · /resume to choose one");
+        } else if self.pending_project.is_some() {
+            self.push_card("/project: waiting for the previous request · try again when it finishes");
+        } else if self.call_rpc("project.work", json::to_text(&cmd.params).bytes()).len() == 0 {
+            self.push_card("/project: could not send request to borgd");
+        } else {
+            self.pending_project = Some((self.session_id.clone(), cmd.action));
+        }
+    }
+
     // `/team MESSAGE` and `/broadcast MESSAGE` steer the focused session's running subagents.
     fn team_command(&mut self, arg: &[u8]) {
         if arg.len() == 0 {
@@ -4708,7 +4735,8 @@ impl AppController {
             if (s.session_id == self.session_id) || (s.parent_session_id.len() != 0) || self.is_subagent_id(&s.session_id) {
                 continue;
             }
-            if ((s.title.len() == 0) || (s.title == "New session")) && (s.prompt.len() == 0) && (s.response.len() == 0) && (s.state == tui_widgets::TURN_IDLE) {
+            if ((s.title.len() == 0) || (s.title == "New session")) && (s.prompt.len() == 0) && (s.response.len() == 0) &&
+                (s.state == tui_widgets::TURN_IDLE) && (s.running_subagents == 0) && (s.waiting_subagents == 0) {
                 continue;
             }
             here := (self.model.cwd.len() != 0) && (s.cwd == self.model.cwd);
@@ -4727,6 +4755,12 @@ impl AppController {
             s := &self.model.sessions[i];
             title := if s.title.len() != 0 { s.title.clone() } else if s.prompt.len() != 0 { s.prompt.clone() } else { "untitled".bytes().to_vec() };
             mut parts := [][]u8();
+            mut counts_width: u64 = 0;
+            if (s.running_subagents != 0) || (s.waiting_subagents != 0) {
+                counts := f"running {s.running_subagents} · waiting {s.waiting_subagents}";
+                counts_width = tui_term::text_width(counts.bytes());
+                parts.push(counts.bytes().to_vec());
+            }
             if s.updated_ms != 0 {
                 parts.push(tui_chrome::time_ago(s.updated_ms, now));
             }
@@ -4778,6 +4812,7 @@ impl AppController {
             preview.append(&id);
             preview.append("`");
             mut o := tui_chrome::PickerOption::new(&id, &title, &detail);
+            o.detail_prefix_width = counts_width;
             o.preview = preview;
             if self.model.cwd.len() != 0 {
                 o.category = if s.cwd == self.model.cwd { "Current directory".bytes().to_vec() } else { "All directories".bytes().to_vec() };
@@ -4834,6 +4869,8 @@ impl AppController {
             r.model = text_of(it, "model");
             r.prompt = text_of(it, "latest_prompt");
             r.response = text_of(it, "latest_response");
+            r.running_subagents = (opt_u64(it, "running_subagents") ?? 0).min(65535).u16();
+            r.waiting_subagents = (opt_u64(it, "waiting_subagents") ?? 0).min(65535).u16();
             r.updated_ms = opt_u64(it, "updated_ms") ?? r.updated_ms;
         }
         prune := self.sessions_list_top_only || (self.client != 0);
@@ -5482,8 +5519,9 @@ impl AppController {
     // replaces the composer selection.
     pub fn paste(&mut self, data: []u8) {
         self.delete_composer_selection();
-        // Do not classify source as a file attachment or a collapsed prompt.
-        if self.state.composer.text.starts_with("/cell ") || data.starts_with("/cell ") {
+        // Keep cell source and project arguments literal, not file or paste chips.
+        if self.state.composer.text.starts_with("/cell ") || data.starts_with("/cell ") ||
+            self.state.composer.text.starts_with("/project ") || data.starts_with("/project ") {
             self.state.composer.insert(&data);
             self.edited(.Discrete);
             return;
@@ -6730,6 +6768,17 @@ impl AppController {
 
     // A `borg.control` reply: `result` is the method's result, or the error text when `!ok`.
     pub fn on_rpc_reply(&mut self, method: &[u8], ok: bool, result: &json::Value) {
+        if method == "project.work" {
+            Some((sid, action)) := mem::replace(&mut self.pending_project, None) else { return; };
+            if sid != self.session_id { return; }
+            if ok {
+                self.push_card(project_command::format_result(result, &action).bytes());
+            } else {
+                err := result.as_str() ?? "borgd refused the request";
+                self.push_card(f"/project {action}: {err}".bytes());
+            }
+            return;
+        }
         if method == "settings.context" {
             if ok && (self.session_id.len() == 16) && (text_of(result, "session_id") == format_uuid(&self.session_id))
                 && (text_of(result, "provider") == self.model.header.provider) && (text_of(result, "model") == self.model.header.model) {
@@ -10724,6 +10773,9 @@ impl AppController {
                 s := borg_proto::SessionSummary::root(&m);
                 id := s.session_id().to_vec();
                 k := self.session_row(&id);
+                row := &self.model.sessions[k];
+                changed := (row.title != s.title_bytes()) || (row.running_subagents != s.running_subagents()) ||
+                    (row.waiting_subagents != s.waiting_subagents());
                 fill_from_summary(&mut self.model.sessions[k], capnp);
                 if id == self.session_id {
                     self.model.header.title = s.title_bytes().to_vec();
@@ -10747,6 +10799,7 @@ impl AppController {
                     }
                 } else {
                     self.record_saved_thread_state(&id, s.state().u16());
+                    if changed { self.refresh_resume_picker(); }
                     self.state.dirty.mark(tui_state::DIRTY_STATUS);
                 }
                 self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
@@ -11941,6 +11994,8 @@ fn fill_from_summary(row: &mut tui_widgets::SessionRow, capnp: &[u8]) {
     row.state = s.state().u16();
     row.unread = s.unread();
     row.pending = s.pending_approvals().u32();
+    row.running_subagents = s.running_subagents();
+    row.waiting_subagents = s.waiting_subagents();
     row.cwd = s.cwd_bytes().to_vec();
     row.model = s.model_bytes().to_vec();
     row.updated_ms = s.updated_at_ms();
@@ -12541,6 +12596,12 @@ pub fn flush_outbox(app: &mut AppController, c: u64, now: u64) -> u64 {
             if app.cell.id.len() != 0 && o.cmd_id == app.cell.id { app.end_cell(); }
             mut msg := "command not queued: ".bytes().to_vec();
             msg.append(&ffi_client::strerror(rc));
+            for k in app.rpcs.len() {
+                if (app.rpcs[k].req_id == o.cmd_id) && (app.rpcs[k].method == "project.work") {
+                    app.fail_rpc(k, &msg);
+                    break;
+                }
+            }
             app.notice(&msg, true);
         }
     }
