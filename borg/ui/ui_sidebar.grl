@@ -285,8 +285,10 @@ impl Sidebar {
         mpx := px.i64();
         mpy := py.i64();
 
-        // Flush integrated rail surface + single crisp right hairline divider (no nested double borders).
+        // The rail is the glass backdrop, not an overlay that dims its highlights.
+        w.set_layer(0);
         w.fill_alpha(rect(0, 0, sb_w - 1, height), 0x09070c, 0.44);
+        w.set_layer(1);
         w.fill_alpha(rect(sb_w - 1, 0, 1, height), 0xffffff, 0.08);
 
         left: i64 = 10;
@@ -305,27 +307,20 @@ impl Sidebar {
 
         can_new := app.can_launch() && !app.creating;
         new_r := rect(right - 64, 14, 66, 28);
-        hov_new := can_new && has_ptr && ui_geometry::contains(new_r, mpx, mpy);
-        new_col: u32 = if !can_new { DIM } else if hov_new { 0xffffff } else { 0xd4c9cf };
-        // A shallow lens for the compact controls; keep the list surface flat.
-        mut lens := ui_glass::pill();
-        lens.refraction_px = 2.0;
-        lens.bevel_px = 6.0;
-        lens.tint_alpha = if can_new { 0.38 } else { 0.68 };
-        lens.rim_strength = if can_new { 0.24 } else { 0.10 };
-        w.glass(new_r, 14.0, 2.0, lens, px, py, if hov_new { 0.52 } else { 0.0 });
-        if hov_new { w.pill(new_r, 0xffffff, 0.09, 0xffffff, 0.04, 0xffffff, 0.10); }
-        plus_icon(w, new_r.x + 15, 28, new_col);
+        hov_new := if can_new {
+            w.glass_pill(new_r, 0xf27d24, 1.0)
+        } else {
+            w.glass(new_r, 14.0, 2.0, ui_glass::pill(), px, py, 0.0);
+            false
+        };
+        new_col: u32 = if !can_new { DIM } else if hov_new { 0xffffff } else { TEXT };
+        plus_icon(w, new_r.x + 15, 28, if can_new { ui_palette::BORG_ORANGE } else { DIM });
         w.label(new_r.x + 25, 32, 36, "New", new_col, 12.5, 540.0);
         if can_new { self.hits.push(HitBox { rect: new_r, action: ACT_NEW_DEFAULT, key: 1 }); }
         w.describe(.Button, "New thread", "", false, new_r.x, new_r.y, new_r.w, new_r.h);
 
         find_r := rect(left - 2, 49, (right - left) + 4, 30);
-        hov_find := has_ptr && ui_geometry::contains(find_r, mpx, mpy);
-        lens.tint_alpha = 0.42;
-        lens.rim_strength = 0.17;
-        w.glass(find_r, 13.0, 2.7, lens, px, py, if hov_find { 0.40 } else { 0.0 });
-        if hov_find { w.card(find_r, 13.0, 2.7, 1.0, 0xffffff, 0.06, 0xffffff, 0.03, 0xffffff, 0.09); }
+        hov_find := w.glass_pill(find_r, 0xffffff, 1.0);
         find_col: u32 = if hov_find { TEXT } else { 0xb9aeb3 };
         w.card(rect(icon_x - 1, find_r.y + 9, 10, 10), 5.0, 2.0, 1.35, 0, 0.0, 0, 0.0, find_col, 0.92);
         for k in 3 {
