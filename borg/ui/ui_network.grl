@@ -161,11 +161,17 @@ impl Network {
     }
 
     pub fn folders(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, picker: &mut ui_new::Picker, id: &str) -> bool {
-        if id == app.machine_id && app.online && app.can_operate { picker.folders_for(w, app); return true; }
+        if !self.launchable(app, id) { return false; }
+        if id == app.machine_id { picker.folders_for(w, app); return true; }
         Some(i) := self.index(id) else { return false; };
-        if !self.others[i].online || !self.others[i].can_operate { return false; }
         picker.folders_for(w, &mut self.others[i]);
         true
+    }
+
+    pub fn launchable(&self, app: &ui_sessions::Browser, id: &str) -> bool {
+        if id == app.machine_id { return app.online && app.can_operate; }
+        Some(i) := self.index(id) else { return false; };
+        self.others[i].online && self.others[i].can_operate && !self.others[i].auth_blocked
     }
 
     pub fn select(&mut self, app: &mut ui_sessions::Browser, id: &str, cached: bool) -> bool {

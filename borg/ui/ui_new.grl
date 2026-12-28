@@ -27,6 +27,8 @@ struct Choice {
 pub struct Picker {
     pub open: bool = false,
     pub target: string = "".to_string(),
+    pub destination: string = "".to_string(),
+    pub ready: string? = None,
     run_on: bool = false,
     owner: string = "".to_string(),
     local: bool = false,
@@ -53,6 +55,27 @@ fn absolute(path: &[u8]) -> bool {
         path[1] == 58 && (path[2] == 47 || path[2] == 92)
 }
 
+// One control, not a second start button. The destination is fixed until explicitly changed.
+pub fn destination(w: &mut ui_window::Window, app: &ui_sessions::Browser, left: i64, width: i64, bottom: i64) -> ui_geometry::Rect {
+    mut host := app.host.to_string();
+    for m in &app.machines { if m.active { host = m.label.to_string(); break; } }
+    if host.len() == 0 { host = if app.machine_id == "local" { "This computer".to_string() } else { app.machine_id.to_string() }; }
+    status := if !app.online { "Offline" } else if !app.can_operate { "View only" } else { "Run on" };
+    bw := (width - 40).min(540).max(0);
+    x := left + (width - bw) / 2;
+    y := (bottom / 3 - 10).clamp(62, 168);
+    r := rect(x, y, bw, 70);
+    (px, py) := w.pointer_pos();
+    hover := ui_geometry::contains(r, px.i64(), py.i64());
+    w.card(r, 16.0, 3.0, 1.0, 0xffffff, if hover { 0.095 } else { 0.06 }, 0xffffff, 0.025, 0xffffff, 0.10);
+    name := f"{status} · {host}";
+    w.label(x + 16, y + 28, bw - 52, &name, ui_palette::TEXT_BRIGHT, 15.0, 590.0);
+    w.label(x + 16, y + 51, bw - 52, &app.cwd, ui_palette::TEXT_SECONDARY, 13.0, 430.0);
+    w.label(x + bw - 29, y + 42, 16, "›", ui_palette::BORG_ORANGE, 23.0, 500.0);
+    if w.accessible { w.describe(.Button, &f"{name}, {app.cwd}. Change machine or folder", "", false, x, y, bw, r.h); }
+    r
+}
+
 impl Picker {
     fn begin(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, run_on: bool) {
         self.open = true;
@@ -66,6 +89,35 @@ impl Picker {
         self.error = "".to_string();
         w.typing(!run_on);
         app.dirty = true;
+    }
+
+    // Only the active host supplies a default. Never silently reroute a new session.
+    pub fn quick(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser) {
+        if app.pending || app.creating || !app.can_launch() { return; }
+        if app.online && app.can_operate {
+            self.local = !ui_window::phone() && app.machine_id == "local";
+            mut path := app.cwd.to_string();
+            if path.len() == 0 {
+                mut recent: u64 = 0;
+                for r in &app.rows {
+                    if (path.len() == 0 || r.updated_ms > recent) && absolute(r.cwd.bytes()) {
+                        recent = r.updated_ms;
+                        path = r.cwd.to_string();
+                    }
+                }
+            }
+            @if target.env == .host {
+                if path.len() == 0 && self.local {
+                    if Ok(dir) := fs::current_dir() { path = borg_paths::slash(dir.bytes).to_text_lossy(); }
+                }
+            }
+            if Some(cwd) := self.select(path) {
+                self.destination = app.machine_id.to_string();
+                self.ready = Some(cwd);
+                return;
+            }
+        }
+        self.show(w, app);
     }
 
     // Snapshot IDs and paths, not live list indices: summaries can move under a tap.
@@ -99,6 +151,7 @@ impl Picker {
     }
 
     pub fn folders_for(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser) {
+        self.destination = app.machine_id.to_string();
         self.local = !ui_window::phone() && app.machine_id == "local";
         // Background browsers don't have the directory's disambiguated labels.
         self.owner = if self.run_on && self.cursor < self.choices.len() && self.choices[self.cursor].machine_id == app.machine_id {

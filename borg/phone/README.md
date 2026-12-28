@@ -13,9 +13,13 @@ native platform layers (`android/`, `ios/`, `phone/` in `graillang/grail-ui`).
 `@if target.env != .host` isolates mobile-only hooks.
 
 - **Pairing & multi-host:** Run `borg pair` (or `borg up`) on the host computer
-  and scan the QR code or tap **Paste code**. Multiple paired hosts are stored
-  under `hosts/<host_id>/` and can be switched from **Connection Details** (which
-  also shows live route latency, transport status, and a 64-entry Link Log).
+  and scan the QR code or tap **Paste code**. Pair each computer you want to use.
+  Sessions lists them together, with the computer beside each chat. Tap a row to
+  open it on its own host. **New session** starts a draft immediately when a folder
+  is known. Tap **Run on** to change computer or folder before sending. The host
+  keeps working after you leave. Android Back returns to Sessions without stopping it.
+  **Connection Details** still shows route latency, transport status and the Link Log.
+  Each host has a separate cache under `hosts/<host_id>/`.
 - **Before leaving Wi-Fi:** Open **Connection → Routes** and check for a
   Tailscale route or relay. Private LAN addresses alone do not normally work on
   mobile data. If using Tailscale, connect both devices to the same network,

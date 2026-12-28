@@ -11,6 +11,7 @@ use fs;
 use json;
 use net_tunnel;
 use host;
+use mem;
 use ui_motion;
 use ui_window;
 use ui_glass;
@@ -1029,7 +1030,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     mut swipe := SessionSwipe { .. };
     mut opening := borg_types::Uuid::nil();
     mut opening_owner := "".to_string();
-    mut folder_owner := "".to_string();
+    mut destination_rect := rect(0, 0, 0, 0);
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
     mut new_chat := ui_new::new();
@@ -1216,6 +1217,50 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
             } else if reading && !editing { drafts[draft].attach_many(app, &raw_paths); }
         }
+        if Some(cwd) := mem::replace(&mut new_chat.ready, None) {
+            owner := new_chat.destination.to_string();
+            mut saved := drafts.len();
+            for i in drafts.len() {
+                if drafts[i].machine_id == owner && drafts[i].draft_cwd == cwd { saved = i; break; }
+            }
+            moving := reading && app.active.is_nil() && draft < drafts.len() &&
+                (drafts[draft].text().len() > 0 || drafts[draft].has_image());
+            if moving && saved < drafts.len() && saved != draft &&
+                (drafts[saved].text().len() > 0 || drafts[saved].has_image()) {
+                app.toast("That folder already has an unsent draft. Your draft hasn’t moved.");
+                w.typing(true);
+                continue;
+            }
+            if !network.launchable(app, &owner) || !network.select(app, &owner, false) {
+                app.toast("Machine unavailable. No session created.");
+                new_chat.show(w, app);
+                continue;
+            }
+            restore.pending = false;
+            app.draft_in(cwd);
+            reading = true;
+            editing = false;
+            reader = ui_reading::new();
+            team_pop.close();
+            picker.close();
+            goal_pop.close();
+            plan_pop.close();
+            bg_pop.close();
+            if moving {
+                if saved < drafts.len() && saved != draft {
+                    drafts.remove(saved);
+                    if saved < draft { draft -= 1; }
+                }
+                drafts[draft].machine_id = owner;
+            } else {
+                draft = saved;
+                if draft == drafts.len() { drafts.push(composer_for(app)); }
+            }
+            drafts[draft].draft_cwd = app.cwd.to_string();
+            _ := store.switch(&app.machine_id, app.active, false);
+            w.typing(true);
+            w.cursor(.Default);
+        }
         // A catalog update can land between the click and this pump. Open only that ID.
         requested := opening;
         opening = borg_types::Uuid::nil();
@@ -1349,9 +1394,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if chat > 0 {
                     bottom := if editing { cell.prepare(w, app, chat) } else { drafts[draft].prepare(w, app, chat) };
                     reader.paint(w, app, bottom, chat);
-                    if app.active.is_nil() && !app.creating {
-                        w.label(sb_w + 32, 96, chat - 64, "New chat", TEXT, 20.0, 600.0);
-                        draw_wrapped_preview(w, sb_w + 32, 124, chat - 64, &app.cwd, ui_palette::TEXT_SECONDARY, ((bottom - 124).max(19) / 19).u64());
+                    destination_rect = rect(0, 0, 0, 0);
+                    if app.active.is_nil() && !app.creating && !editing {
+                        destination_rect = ui_new::destination(w, app, sb_w, chat, bottom);
                     } else if app.live && app.transcript.len() == 0 {
                         empty_w := (chat - 64).max(240);
                         w.label(sb_w + (chat - empty_w) / 2, 102, empty_w, "No messages yet — ask Borg anything below.", MUTED, 15.0, 400.0);
@@ -1711,42 +1756,16 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         }
         if w.dialog_event(&e) { continue; }
         if new_chat.open {
-            if Some(cwd) := new_chat.input(w, e) {
-                if !network.select(app, &folder_owner, false) || !app.can_operate {
-                    folder_owner = "".to_string();
-                    app.toast("Machine unavailable. No session created.");
-                    new_chat.show(w, app);
-                    continue;
-                }
-                restore.pending = false;
-                app.draft_in(cwd);
-                reading = true;
-                reader = ui_reading::new();
-                team_pop.close();
-                picker.close();
-                goal_pop.close();
-                plan_pop.close();
-                bg_pop.close();
-                draft = drafts.len();
-                for i in drafts.len() {
-                    if drafts[i].machine_id == app.machine_id && drafts[i].draft_cwd == app.cwd { draft = i; break; }
-                }
-                if draft == drafts.len() {
-                    drafts.push(composer_for(app));
-                    drafts[draft].draft_cwd = app.cwd.to_string();
-                }
-                _ := store.switch(&app.machine_id, app.active, false);
-            }
+            new_chat.ready = new_chat.input(w, e);
             if new_chat.target.len() > 0 {
-                folder_owner = new_chat.target.to_string();
+                target := new_chat.target.to_string();
                 new_chat.target = "".to_string();
-                if !network.folders(w, app, &mut new_chat, &folder_owner) {
-                    folder_owner = "".to_string();
+                if !network.folders(w, app, &mut new_chat, &target) {
                     new_chat.show(w, app);
-                    app.toast("Machine offline. Choose another machine.");
+                    app.toast("Machine unavailable. Choose another machine.");
                 }
             }
-            if !new_chat.open { folder_owner = "".to_string(); w.typing(reading); w.cursor(.Default); }
+            if !new_chat.open && new_chat.ready.is_none() { w.typing(reading); w.cursor(.Default); }
             app.dirty = true;
             continue;
         }
@@ -1901,6 +1920,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         if team_pop.close_hit(x, y) { shape = .Hand; hkey = 7002; }
                         else if Some(ri) := team_pop.hit_row(x, y) { shape = .Hand; hkey = 7100 + ri; }
                         else { hkey = 7001; }
+                    } else if app.active.is_nil() && !app.pending && ui_geometry::contains(destination_rect, x, y) {
+                        shape = .Hand; hkey = 8007;
                     } else if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, x, y) {
                         shape = .Hand; hkey = 8001;
                     } else if !app.pending && sb_toggle_rect.w > 0 && ui_geometry::contains(sb_toggle_rect, x, y) {
@@ -2560,7 +2581,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if bg_pop.is_watchers() { app.refresh_watchers(); }
                 continue;
             }
-            if action == Action::Create { new_chat.show(w, app); }
+            if action == Action::Create { new_chat.quick(w, app); }
             if action == Action::Back {
                 app.dirty = true;
                 if reader.close_tool() {}
@@ -2911,7 +2932,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         opening_owner = res.machine_id.to_string();
                         opening = res.id;
                     } else if res.action == ui_sidebar::ACT_NEW_DEFAULT {
-                        if app.can_launch() { new_chat.show(w, app); }
+                        if app.can_launch() { new_chat.quick(w, app); }
                     } else if res.action == ui_sidebar::ACT_ARCHIVE {
                         if network.archive(app, &res.machine_id, res.id, true) {
                             was_cur := (res.machine_id.len() == 0 || res.machine_id == app.machine_id) && (res.id.eq(&app.active) || (!app.root_session.is_nil() && res.id.eq(&app.root_session)));
@@ -2963,6 +2984,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     app.refresh_sessions_list_now();
                     last_hover_key = 0;
                     app.dirty = true;
+                    continue;
+                }
+                if app.active.is_nil() && !app.pending && !app.creating && ui_geometry::contains(destination_rect, cx, cy) {
+                    new_chat.show(w, app);
                     continue;
                 }
                 if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, cx, cy) {
@@ -3398,7 +3423,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 w.typing(false);
                 app.dirty = true;
             } else if ui_geometry::contains(new_button(w.width), cx, cy) {
-                if app.can_launch() { new_chat.show(w, app); }
+                if app.can_launch() { new_chat.quick(w, app); }
                 else if ui_window::phone() && !app.online { conn_sheet = true; app.dirty = true; }
             } else if ui_window::phone() && cy >= w.height - 44 {
                 conn_sheet = true;
