@@ -1,0 +1,400 @@
+module borg_mesh;
+
+use json;
+
+pub struct Mesh {
+    pub points: [][3]f64,
+    pub faces: [][3]u32,
+}
+
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const LIMIT: u64 = 100000;
+
+pub fn parse(kind: &str, data: &[u8]) -> Mesh? {
+    if data.len() > MAX_BYTES { return None; }
+    mut mesh := Mesh { points: [][3]f64(), faces: [][3]u32() };
+    if kind == "obj" {
+        obj(&mut mesh, data)?;
+    } else if kind == "stl" {
+        stl(&mut mesh, data)?;
+    } else if kind == "glb" {
+        glb(&mut mesh, data)?;
+    } else {
+        return None;
+    }
+    if mesh.faces.len() == 0 || !normalize(&mut mesh) { return None; }
+    Some(mesh)
+}
+
+fn normalize(mesh: &mut Mesh) -> bool {
+    if mesh.points.len() == 0 { return false; }
+    mut low := mesh.points[0].clone();
+    mut high := low.clone();
+    for p in &mesh.points {
+        for i in 0..3 {
+            if !p[i].is_finite() { return false; }
+            if p[i] < low[i] { low[i] = p[i]; }
+            if p[i] > high[i] { high[i] = p[i]; }
+        }
+    }
+    // Scale before squaring so even extreme coordinates have a finite norm.
+    mut center: [3]f64 = [0.0; 3];
+    mut extent := 0.0;
+    for i in 0..3 {
+        center[i] = low[i] * 0.5 + high[i] * 0.5;
+        extent = extent.max(high[i] - center[i]).max(center[i] - low[i]);
+    }
+    if extent == 0.0 { return false; }
+    mut radius2 := 0.0;
+    for p in &mut mesh.points {
+        for i in 0..3 { p[i] = (p[i] - center[i]) / extent; }
+        radius2 = radius2.max(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+    }
+    radius := radius2.sqrt();
+    for p in &mut mesh.points {
+        for i in 0..3 { p[i] /= radius; }
+    }
+    true
+}
+
+// Borrow one line or word at a time: an input full of separators stays cheap.
+fn line<a>(data: &a [u8], at: &mut u64) -> &a [u8] {
+    start := at.*;
+    while at.* < data.len() && data[at.*] != 10 && data[at.*] != 13 { at.* += 1; }
+    end := at.*;
+    if end < data.len() { at.* += 1; }
+    data[start..end]
+}
+
+fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn word<a>(data: &a [u8], at: &mut u64) -> &a [u8] {
+    while at.* < data.len() && space(data[at.*]) { at.* += 1; }
+    start := at.*;
+    while at.* < data.len() && !space(data[at.*]) { at.* += 1; }
+    data[start..at.*]
+}
+
+fn vector(data: &[u8], at: &mut u64) -> [3]f64? {
+    mut p: [3]f64 = [0.0; 3];
+    for i in 0..3 {
+        token := word(data, at);
+        if token.len() > 64 { return None; }
+        p[i] = token.parse_f64()?;
+        if !p[i].is_finite() { return None; }
+    }
+    Some(p)
+}
+
+// Validate the unused texture/normal suffixes but never resolve them.
+fn obj_index(token: &[u8], count: i64) -> u32? {
+    slash := token.find("/") ?? token.len();
+    if slash < token.len() {
+        tail := token[slash + 1..];
+        if Some(next) := tail.find("/") {
+            if next != 0 && tail[..next].parse_i64()? == 0 { return None; }
+            if tail[next + 1..].parse_i64()? == 0 { return None; }
+        } else if tail.parse_i64()? == 0 { return None; }
+    }
+    index := token[..slash].parse_i64()?;
+    if index == 0 || index < -count || index > count { return None; }
+    if index < 0 { return Some((count + index).u32()); }
+    Some((index - 1).u32())
+}
+
+fn obj(mesh: &mut Mesh, data: &[u8]) -> ()? {
+    mut pos := 0u64;
+    while pos < data.len() {
+        row := line(data, &mut pos);
+        text := row[..row.find("#") ?? row.len()];
+        mut at := 0u64;
+        tag := word(text, &mut at);
+        if tag == "v" {
+            if mesh.points.len() >= LIMIT { return None; }
+            mesh.points.push(vector(text, &mut at)?);
+            // Optional weight or vertex colors are not used by the preview.
+            loop {
+                extra := word(text, &mut at);
+                if extra.len() == 0 { break; }
+                if extra.len() > 64 || !extra.parse_f64()?.is_finite() { return None; }
+            }
+        } else if tag == "f" {
+            count := mesh.points.len().i64();
+            first := obj_index(word(text, &mut at), count)?;
+            mut previous := obj_index(word(text, &mut at), count)?;
+            start := mesh.faces.len();
+            loop {
+                token := word(text, &mut at);
+                if token.len() == 0 { break; }
+                v := obj_index(token, count)?;
+                if mesh.faces.len() >= LIMIT { return None; }
+                mesh.faces.push([first, previous, v]);
+                previous = v;
+            }
+            if mesh.faces.len() == start { return None; }
+        }
+    }
+    Some(())
+}
+
+fn point(data: &[u8], at: u64) -> [3]f64 {
+    [f32::from_bits(data.load_u32_le(at)).f64(),
+     f32::from_bits(data.load_u32_le(at + 4)).f64(),
+     f32::from_bits(data.load_u32_le(at + 8)).f64()]
+}
+
+fn triangle(mesh: &mut Mesh) {
+    n := mesh.points.len().u32();
+    mesh.faces.push([n - 3, n - 2, n - 1]);
+}
+
+fn stl(mesh: &mut Mesh, data: &[u8]) -> ()? {
+    // The binary header is opaque and can also start with "solid".
+    if data.len() >= 84 {
+        count := data.load_u32_le(80).u64();
+        if data.len() == 84 + 50 * count {
+            if count > LIMIT / 3 { return None; }
+            for i in 0..count {
+                start := 84 + i * 50;
+                normal := point(data, start);
+                for x in normal { if !x.is_finite() { return None; } }
+                for j in 1..4 { mesh.points.push(point(data, start + j * 12)); }
+                triangle(mesh);
+            }
+            return Some(());
+        }
+    }
+    mut at := 0u64;
+    if word(data, &mut at) != "solid" { return None; }
+    line(data, &mut at);
+    loop {
+        tag := word(data, &mut at);
+        if tag == "endsolid" {
+            line(data, &mut at);
+            if word(data, &mut at).len() > 0 { return None; }
+            return Some(());
+        }
+        if tag != "facet" || word(data, &mut at) != "normal" { return None; }
+        vector(data, &mut at)?;
+        if word(data, &mut at) != "outer" || word(data, &mut at) != "loop" { return None; }
+        if mesh.points.len() + 3 > LIMIT { return None; }
+        for _ in 0..3 {
+            if word(data, &mut at) != "vertex" { return None; }
+            mesh.points.push(vector(data, &mut at)?);
+        }
+        if word(data, &mut at) != "endloop" || word(data, &mut at) != "endfacet" { return None; }
+        triangle(mesh);
+    }
+}
+
+// Every JSON integer used for addressing is at most 8 MiB. All subsequent
+// offsets, sums and stride products therefore fit u64 before range checks.
+fn number(v: &json::Value) -> u64? {
+    n := v.as_i64()?;
+    if n < 0 || n > MAX_BYTES.i64() { return None; }
+    Some(n.u64())
+}
+
+fn field(v: &json::Value, key: &str, fallback: u64) -> u64? {
+    if Some(x) := v.get(key) { return number(x); }
+    Some(fallback)
+}
+
+struct Accessor { start: u64, count: u64, stride: u64 }
+
+fn accessor(doc: &json::Value, id: &json::Value, size: u64, positions: bool) -> Accessor? {
+    // Instanced geometry can revisit the same objects many times. Keep
+    // linear JSON key lookups bounded independently of the document size.
+    a := doc.get("accessors")?.at(number(id)?)?;
+    if a.len() > 32 || a.get("sparse") != None { return None; }
+    if Some(norm) := a.get("normalized") { if norm.as_bool()? { return None; } }
+    view_id := number(a.get("bufferView")?)?;
+    view := doc.get("bufferViews")?.at(view_id)?;
+    if view.len() > 32 || number(view.get("buffer")?)? != 0 { return None; }
+    start := field(view, "byteOffset", 0)?;
+    length := number(view.get("byteLength")?)?;
+    offset := field(a, "byteOffset", 0)?;
+    count := number(a.get("count")?)?;
+    if start + length > size || count == 0 { return None; }
+    kind := a.get("type")?.as_str()?;
+    component := number(a.get("componentType")?)?;
+    mut width := 12u64;
+    if positions {
+        if kind != "VEC3" || component != 5126 { return None; }
+    } else {
+        if kind != "SCALAR" || view.get("byteStride") != None { return None; }
+        width = match component { 5121 => 1, 5123 => 2, 5125 => 4, _ => return None };
+    }
+    stride := field(view, "byteStride", width)?;
+    alignment := if positions { 4u64 } else { width };
+    if stride < width || stride > 252 || stride % alignment != 0 { return None; }
+    if start % alignment != 0 || offset % alignment != 0 { return None; }
+    if offset + (count - 1) * stride + width > length { return None; }
+    Some(Accessor { start: start + offset, count, stride })
+}
+
+fn primitive(mesh: &mut Mesh, doc: &json::Value, bin: &[u8], prim: &json::Value) -> ()? {
+    if prim.len() > 32 || field(prim, "mode", 4)? != 4 { return None; }
+    attrs := prim.get("attributes")?;
+    if attrs.len() > 32 { return None; }
+    positions := accessor(doc, attrs.get("POSITION")?, bin.len(), true)?;
+    base := mesh.points.len();
+    if base + positions.count > LIMIT { return None; }
+    mut indices := Accessor { start: 0, stride: 0, count: positions.count };
+    if Some(id) := prim.get("indices") { indices = accessor(doc, id, bin.len(), false)?; }
+    if indices.count % 3 != 0 || mesh.faces.len() + indices.count / 3 > LIMIT { return None; }
+    for i in 0..positions.count {
+        mesh.points.push(point(bin, positions.start + positions.stride * i));
+    }
+    for i in 0..indices.count / 3 {
+        mut face: [3]u32 = [0; 3];
+        for j in 0..3 {
+            k := 3 * i + j;
+            at := indices.start + indices.stride * k;
+            v := match indices.stride {
+                0 => k,
+                1 => bin[at].u64(),
+                2 => bin.load_u16_le(at).u64(),
+                _ => bin.load_u32_le(at).u64(),
+            };
+            if v >= positions.count { return None; }
+            face[j] = (base + v).u32();
+        }
+        mesh.faces.push(face);
+    }
+    Some(())
+}
+
+// glTF stores matrices in column-major order and quaternions as x, y, z, w.
+type Matrix = [16]f64;
+
+fn components(v: &json::Value, out: &mut [f64]) -> ()? {
+    values := v.as_array()?;
+    if values.len() != out.len() { return None; }
+    for i in 0..out.len() { out[i] = values[i].as_f64()?; }
+    Some(())
+}
+
+fn local(node: &json::Value) -> Matrix? {
+    node.as_object()?;
+    if Some(matrix) := node.get("matrix") {
+        if node.get("translation") != None || node.get("rotation") != None || node.get("scale") != None {
+            return None;
+        }
+        mut m: Matrix = [0.0; 16];
+        components(matrix, &mut m)?;
+        if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 { return None; }
+        return Some(m);
+    }
+    mut t: [3]f64 = [0.0; 3];
+    mut s: [3]f64 = [1.0; 3];
+    mut q: [4]f64 = [0.0, 0.0, 0.0, 1.0];
+    if Some(v) := node.get("translation") { components(v, &mut t)?; }
+    if Some(v) := node.get("scale") { components(v, &mut s)?; }
+    if Some(v) := node.get("rotation") { components(v, &mut q)?; }
+    x := q[0]; y := q[1]; z := q[2]; w := q[3];
+    if (x * x + y * y + z * z + w * w - 1.0).abs() > 0.001 { return None; }
+    Some([
+        s[0] * (1.0 - 2.0 * (y * y + z * z)), s[0] * 2.0 * (x * y + z * w), s[0] * 2.0 * (x * z - y * w), 0.0,
+        s[1] * 2.0 * (x * y - z * w), s[1] * (1.0 - 2.0 * (x * x + z * z)), s[1] * 2.0 * (y * z + x * w), 0.0,
+        s[2] * 2.0 * (x * z + y * w), s[2] * 2.0 * (y * z - x * w), s[2] * (1.0 - 2.0 * (x * x + y * y)), 0.0,
+        t[0], t[1], t[2], 1.0,
+    ])
+}
+
+fn compose(parent: &Matrix, child: &Matrix) -> Matrix? {
+    mut result: Matrix = [0.0; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            for k in 0..4 { result[col * 4 + row] += parent[k * 4 + row] * child[col * 4 + k]; }
+            if !result[col * 4 + row].is_finite() { return None; }
+        }
+    }
+    Some(result)
+}
+
+fn append_mesh(mesh: &mut Mesh, doc: &json::Value, bin: &[u8], item: &json::Value) -> ()? {
+    if item.len() > 32 { return None; }
+    prims := item.get("primitives")?.as_array()?;
+    if prims.len() == 0 { return None; }
+    for prim in prims { primitive(mesh, doc, bin, prim)?; }
+    Some(())
+}
+
+fn scene(mesh: &mut Mesh, doc: &json::Value, bin: &[u8], nodes: &[json::Value]) -> ()? {
+    if nodes.len() > 4096 { return None; }
+    meshes := doc.get("meshes")?;
+    mut world := []Matrix();
+    mut child := []bool[false; nodes.len()];
+    for node in nodes {
+        world.push(local(node)?);
+        if Some(list) := node.get("children") {
+            for id in list.as_array()? {
+                i := number(id)?;
+                if i >= nodes.len() || child[i] { return None; }
+                child[i] = true;
+            }
+        }
+    }
+    // Each child has one parent. Start only at roots, so cycles can never
+    // enter the work list, and a deep tree doesn't consume the call stack.
+    mut pending := []u64();
+    if Some(scenes) := doc.get("scenes") {
+        selected := scenes.at(field(doc, "scene", 0)?)?;
+        for id in selected.get("nodes")?.as_array()? {
+            i := number(id)?;
+            if i >= nodes.len() || child[i] { return None; }
+            child[i] = true;
+            pending.push(i);
+        }
+    } else {
+        if doc.get("scene") != None { return None; }
+        for i in 0..nodes.len() { if !child[i] { pending.push(i); } }
+    }
+    mut seen := 0u64;
+    while seen < pending.len() {
+        i := pending[seen];
+        seen += 1;
+        if Some(id) := nodes[i].get("mesh") {
+            start := mesh.points.len();
+            item := meshes.at(number(id)?)?;
+            append_mesh(mesh, doc, bin, item)?;
+            m := &world[i];
+            for j in start..mesh.points.len() {
+                p := &mut mesh.points[j];
+                x := p[0]; y := p[1]; z := p[2];
+                for r in 0..3 { p[r] = m[r] * x + m[4 + r] * y + m[8 + r] * z + m[12 + r]; }
+            }
+        }
+        if Some(list) := nodes[i].get("children") {
+            for id in list.as_array()? {
+                j := number(id)?;
+                product := compose(&world[i], &world[j])?;
+                world[j] = product;
+                pending.push(j);
+            }
+        }
+    }
+    if seen != nodes.len() && doc.get("scenes") == None { return None; }
+    Some(())
+}
+
+fn glb(mesh: &mut Mesh, data: &[u8]) -> ()? {
+    if data.len() < 28 || data[..4] != "glTF" || data.load_u32_le(4) != 2 { return None; }
+    if data.load_u32_le(8).u64() != data.len() || data[16..20] != "JSON" { return None; }
+    end := 20 + data.load_u32_le(12).u64();
+    if end > 20 + 512 * 1024 || end % 4 != 0 || end + 8 > data.len() { return None; }
+    size := data.load_u32_le(end).u64();
+    if size % 4 != 0 || end + 8 + size != data.len() || data[end + 4..end + 8] != "BIN\0" { return None; }
+    doc := json::parse_with(data[20..end], json::Options { max_depth: 24, .. }) ?? return None;
+    if doc.len() > 64 || doc.get("asset")?.get("version")?.as_str()? != "2.0" { return None; }
+    buffers := doc.get("buffers")?.as_array()?;
+    if buffers.len() != 1 || buffers[0].get("uri") != None { return None; }
+    length := number(buffers[0].get("byteLength")?)?;
+    if length > size || size - length > 3 { return None; }
+    bin := data[end + 8..end + 8 + length];
+    if Some(nodes) := doc.get("nodes") { return scene(mesh, &doc, bin, nodes.as_array()?); }
+    if doc.get("scenes") != None || doc.get("scene") != None { return None; }
+    for item in doc.get("meshes")?.as_array()? { append_mesh(mesh, &doc, bin, item)?; }
+    Some(())
+}

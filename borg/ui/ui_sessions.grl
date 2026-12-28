@@ -23,6 +23,7 @@ use time;
 use process;
 use ui_transcript;
 use ui_images;
+use ui_preview;
 use ui_attachment;
 use ui_accounts;
 use tui_chrome;
@@ -292,6 +293,7 @@ pub struct Browser {
     pub root_ultrafast: bool = false,
     pub root_running: bool = false,
     pub images: ui_images::Cache,
+    pub previews: ui_preview::Cards = ui_preview::Cards::new(),
     pub html_previews: ui_images::HtmlPreviewCache = ui_images::HtmlPreviewCache::new(),
     pub transcript: ui_transcript::Transcript,
     pub cursor: u64 = 0,
@@ -1426,6 +1428,8 @@ impl Browser {
             self.root_ultrafast = self.ultrafast;
             self.root_running = self.running;
         }
+        self.html_previews.stop();
+        self.previews.close();
         self.images.reset();
         self.cancel_review();
         c := self.client;
@@ -1534,6 +1538,18 @@ impl Browser {
         false
     }
 
+    pub fn draw_preview(&mut self, w: &mut ui_window::Window, m: &ui_transcript::Message, left: i64, top: i64, width: i64) {
+        online := self.online && self.live;
+        reduced := !w.animate_activity;
+        if self.previews.paint(w, m, left, top, width, online, reduced) {
+            self.images.fetch_preview(if online { self.client } else { 0 }, m.blob, m.preview_bytes);
+            if self.images.range_tx_needed {
+                self.images.range_tx_needed = false;
+                if online { self.flush_tx(net_tunnel::now_ms()); }
+            }
+        }
+    }
+
     pub fn inspect_image(&mut self, i: u64) {
         m := self.transcript.view(i);
         if (self.online && self.live) || self.images.has_cached(m.blob) {
@@ -1554,7 +1570,7 @@ impl Browser {
             mut i := cur;
             while i > 0 {
                 i -= 1;
-                if self.transcript.view(i).image_rows > 1 {
+                if self.transcript.view(i).image_rows > 1 && self.transcript.view(i).language != "preview" {
                     self.inspect_image(i);
                     return true;
                 }
@@ -1563,7 +1579,7 @@ impl Browser {
         }
         mut i := cur + 1;
         while i < self.transcript.len() {
-            if self.transcript.view(i).image_rows > 1 {
+            if self.transcript.view(i).image_rows > 1 && self.transcript.view(i).language != "preview" {
                 self.inspect_image(i);
                 return true;
             }
@@ -1675,6 +1691,7 @@ impl Browser {
 
     pub fn unfocus(&mut self) {
         self.html_previews.stop();
+        self.previews.hide();
         if !self.active.is_nil() && self.viewing {
             self.note_read_local(self.active, 0);
         }
@@ -2171,6 +2188,7 @@ impl Browser {
     }
 
     pub fn close(&mut self) {
+        self.previews.close();
         self.html_previews.close();
         self.images.reset();
         self.cancel_review();
@@ -3301,6 +3319,8 @@ impl Browser {
     }
 
     fn switch_view(&mut self, id: borg_types::Uuid, row_upd: u64, row_st: u16, row_model: string, row_cwd: string) {
+        self.html_previews.stop();
+        self.previews.close();
         self.images.reset();
         self.cancel_review();
         now := net_tunnel::now_ms();
@@ -3655,7 +3675,7 @@ impl Browser {
         } else if self.accounts.open && (self.account_due != 0 || self.login_due != 0 || self.accounts.signin_active()) {
             cap = 16;
         }
-        cap = cap.min(self.html_previews.delay());
+        cap = cap.min(self.html_previews.delay()).min(self.previews.delay());
         link_d := self.link.deadline_in(now);
         if link_d >= 0 && link_d < cap { cap = link_d; }
         if self.alert_due_ms != 0 {

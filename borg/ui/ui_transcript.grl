@@ -39,6 +39,8 @@ pub struct Message {
     pub blob: [32]u8 = [0; 32],
     // Zero for text, one for caption-only, otherwise reserved image lines.
     pub image_rows: u64 = 0,
+    pub preview_bytes: u64 = 0,
+    pub preview_kind: string = "".to_string(),
     // Byte starts after the first fragment. Common short messages need none.
     pub cuts: []u64 = [],
     pub detail: string = "".to_string(),
@@ -1114,6 +1116,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
     if block.has_system_notice() {
         notice := block.system_notice();
         user := notice.code_bytes() == "user_prompt";
+        if notice.code_bytes() == "preview.v1" { return preview_message(id, notice.text_bytes()); }
         if notice.code_bytes() == "goal" {
             raw := notice.text().to_string();
             (status_label, objective) := goal_notice(raw.bytes());
@@ -1240,6 +1243,30 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
     None
 }
 
+fn preview_message(id: u64, raw: &[u8]) -> Message? {
+    if raw.len() > 4096 { return None; }
+    v := json::parse(raw) ?? return None;
+    kind := json_str_field(&v, "kind");
+    n := v.get("bytes")?.as_i64()?;
+    (rows, limit) := match kind[..] {
+        "obj" | "stl" | "glb" => (13.u64(), 8.i64()),
+        "gif" | "apng" | "webp" | "svg" | "html" | "pdf" => (14, 16),
+        "docx" | "odt" | "csv" | "tsv" | "xlsx" | "ods" => (8, 16),
+        "mp4" | "mov" | "mkv" | "webm" | "m4a" | "mp3" | "ogg" | "flac" | "wav" | "aac" => (4, 32),
+        _ => { return None; }
+    };
+    if n <= 0 || n > limit * 1048576 { return None; }
+    hex := json_str_field(&v, "blob_id");
+    if hex.len() != 64 { return None; }
+    hash := net_tunnel::unhex(hex.bytes())?;
+    if hash.len() != 32 { return None; }
+    caption := first_line_preview(&json_str_field(&v, "caption"), 180);
+    mut row := Message { block_id: id, user: false, language: "preview", preview_kind: kind,
+        text: caption, streaming: false, image_rows: rows, preview_bytes: n.u64(), .. };
+    for i in 32 { row.blob[i] = hash[i]; }
+    Some(row)
+}
+
 fn cached(id: u64, bytes: &[u8]) -> Message? {
     m := borg_proto::Message::parse(bytes) ?? return None;
     m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
@@ -1319,7 +1346,7 @@ impl Transcript {
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
         m := &self.rows[index];
-        Some(Message { block_id: m.block_id, user: m.user, brief_from: m.brief_from.to_string(), language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, .. })
+        Some(Message { block_id: m.block_id, user: m.user, brief_from: m.brief_from.to_string(), language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, preview_kind: m.preview_kind.to_string(), preview_bytes: m.preview_bytes, .. })
     }
 
     pub fn clear(&mut self) {

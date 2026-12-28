@@ -133,6 +133,11 @@ not paths, up to four images and 4 MiB total. Successful runs publish the
 images to session readers without attaching them to model requests.
 This is separate from the agent SDK's path-based `borg.show_image`.
 
+For files, the agent can use `borg.show_preview("vase.glb")` to share a model
+that you can rotate in the chat. The same [preview API](docs/image-delivery.md#publishing-a-file-preview)
+handles animations, PDFs, documents, spreadsheets, video and audio. Media
+plays only when you choose **Play** (Linux viewers need `mpv`).
+
 ## Repository layout
 
 | Path | Description |

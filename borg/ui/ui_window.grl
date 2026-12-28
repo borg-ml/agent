@@ -70,6 +70,13 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
     extern "C" lib "grail_wl" fn gui_wl_take_net_changed(w: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
     extern "C" lib "grail_wl" fn gui_wl_open_url(w: u64, url: CStr) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_play_media(w: u64, path: CStr) -> i32;
+    pub fn play_media(path: &[u8]) -> bool {
+        unsafe {
+            wl := gui_wl_active();
+            wl != 0 && gui_wl_play_media(wl, ffi_client::cstring(path).cstr()) == 0
+        }
+    }
     extern "C" lib "grail_wl" fn gui_wl_dictate_start(w: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_dictate_stop(w: u64);
     extern "C" lib "grail_wl" fn gui_wl_dictate_cancel(w: u64);

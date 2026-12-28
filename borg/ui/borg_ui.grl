@@ -21,6 +21,8 @@ use ui_geometry;
 use ui_rows;
 use ui_palette;
 use ui_reading;
+use ui_play;
+use ui_preview;
 use ui_sessions;
 use ui_bg;
 use ui_goal;
@@ -736,6 +738,7 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
         reader.open_tool(block, app.transcript.view(i).is_running_tool());
         return false;
     }
+    if app.transcript.view(i).language == "preview" { app.previews.select(block); app.dirty = true; return false; }
     if app.transcript.view(i).image_rows > 1 { app.inspect_image(i); return false; }
     if app.transcript.view(i).language == "html" {
         app.error = viewer.open(app.transcript.view(i).text.bytes()).to_string();
@@ -1047,6 +1050,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     reduced := w.prefs.reduced;
     mut reader := ui_reading::new();
     mut viewer := client_html::new();
+    mut player := ui_play::Player::new();
     mut closing := false;
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     // Where a finger has scrolled the list to.
@@ -1073,7 +1077,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         network.pump(w, app);
         if network.detached { return false; }
         if app.dirty { new_chat.refresh(app); }
-        if app.html_previews.poll(w) { app.dirty = true; }
+        if app.html_previews.poll(w) || app.previews.tick() { app.dirty = true; }
         if Some(body) := app.take_alert() {
             mut title := "Borg".to_string();
             for r in &app.rows {
@@ -1332,7 +1336,23 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         visible := reading && !search.open && !settings.open && !new_chat.open && !app.accounts.open &&
             !app.project.open && !file_view.open && !sheet_view.open && !terminal.visible && app.images.preview == 0 &&
             consent.serial == 0 && !app.reviewing() && !conn_sheet && !viewer.is_open();
-        if !visible { app.html_previews.stop(); }
+        if !visible { app.html_previews.stop(); app.previews.hide(); }
+        if player.poll() { app.toast("Unable to play this file"); app.dirty = true; }
+        if visible {
+            if Some(c) := app.previews.opening() {
+                mut err := "".to_string();
+                if ui_preview::media(&c.kind) { err = player.play(c); }
+                else if ui_preview::sheet(&c.kind) {
+                    if !sheet_view.load_preview(&c.title, &c.data) { err = "Can’t read this sheet".to_string(); }
+                } else if ui_preview::document(&c.kind) {
+                    if !file_view.load_preview(&c.title, &c.data) { err = "Can’t read this document".to_string(); }
+                } else if !app.images.open_bytes(w, c.picture(), &c.title) { err = "Can’t open this page".to_string(); }
+                if err.len() > 0 { app.toast(&err); }
+                if file_view.open || sheet_view.open || app.images.preview != 0 { w.typing(false); }
+                app.dirty = true;
+            }
+        }
+
         if app.dirty && new_chat.open && ui_window::phone() {
             w.begin("Borg new chat");
             new_chat.paint(w);
@@ -1400,6 +1420,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     app.html_previews.begin(w, visible, reduced || !app.cfg.animations);
                     reader.paint(w, app, bottom, chat);
                     app.html_previews.finish();
+                    app.previews.finish(visible && (ui_window::phone() || w.foreground()));
                     destination_rect = rect(0, 0, 0, 0);
                     if app.active.is_nil() && !app.creating && !editing {
                         destination_rect = ui_new::destination(w, app, sb_w, chat, bottom);
@@ -2776,6 +2797,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
                 continue;
             }
+            if !team_pop.open() && app.previews.move_pointer(w, &e) { app.dirty = true; continue; }
             if reader.touching && e.device == u32::MAX && (e.kind == 0x400 || e.kind == 0x402) {
                 if (e.kind == 0x400 && (e.code & 1) == 0) || !w.coordinates(&mut e) {
                     reader.touching = false;
@@ -3302,6 +3324,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     app.dirty = true;
                     continue;
                 }
+                if !drafts[draft].composing() && app.previews.down(cx, cy) { app.dirty = true; continue; }
                 if e.device == u32::MAX && reader.touch(e.x.f64(), e.y.f64(), chat) {
                     app.dirty = true;
                     continue;

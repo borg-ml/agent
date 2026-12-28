@@ -619,6 +619,12 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
                     it = tui_widgets::Item::message(.User, block_id, n.text_bytes());
                 }
             }
+        } else if n.code_bytes() == "preview.v1" {
+            if n.text_bytes().len() > 4096 { return None; }
+            v := json::parse(n.text_bytes()) ?? return None;
+            it.text = "Preview · ".bytes().to_vec();
+            it.text.append(&text_of(&v, "caption"));
+            it.text.append(" · open in the app");
         } else if n.code_bytes() == "user_notice" {
             // Builds 0.25.0 committed `say` and `send_user_message` text as this notice; saved
             // sessions still hold them. They read as assistant messages.

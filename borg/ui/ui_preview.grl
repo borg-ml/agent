@@ -1,0 +1,385 @@
+module ui_preview;
+use borg_mesh;
+use ui_geometry;
+use ui_images;
+use ui_motion;
+use ui_orbit;
+use ui_transcript;
+use ui_window;
+
+// A small cache of decoded geometry and one current texture per card. No
+// animation timers, file access or player decisions live in the transcript.
+const TINT: u32 = 0x9fe5df;
+const TEXT: u32 = 0xe7dfdf;
+const DIM: u32 = 0xb9b2b6;
+
+pub fn media(kind: &str) -> bool {
+    match kind {
+        "mp4" | "mov" | "mkv" | "webm" | "m4a" | "mp3" | "ogg" | "flac" | "wav" | "aac" => true,
+        _ => false
+    }
+}
+fn model(kind: &str) -> bool { kind == "obj" || kind == "glb" || kind == "stl" }
+pub fn sheet(kind: &str) -> bool { kind == "csv" || kind == "tsv" || kind == "xlsx" || kind == "ods" }
+pub fn document(kind: &str) -> bool { kind == "docx" || kind == "odt" || sheet(kind) }
+
+$copy struct View { yaw: f64 = 0.62, pitch: f64 = 0.38, zoom: f64 = 1.0, wire: bool = false }
+$copy struct Frame { start: u64, size: u64 }
+
+fn u32le(b: &[u8]) -> u64 {
+    b[0].u64() | (b[1].u64() << 8) | (b[2].u64() << 16) | (b[3].u64() << 24)
+}
+fn u32be(b: &[u8]) -> u64 {
+    b[3].u64() | (b[2].u64() << 8) | (b[1].u64() << 16) | (b[0].u64() << 24)
+}
+
+fn frames(bytes: &[u8], limit: u64) -> []Frame {
+    if !bytes.starts_with(b"BPF1") { return []; }
+    mut out := []Frame();
+    mut at: u64 = 4;
+    while at < bytes.len() {
+        if at + 4 > bytes.len() || out.len() >= limit { return []; }
+        n := u32le(bytes[at..]);
+        at += 4;
+        if n < 45 || at + n > bytes.len() { return []; }
+        p := bytes[at..at + n];
+        if p[0] != 137 || p[1..8] != b"PNG\r\n\x1a\n" || u32be(p[8..]) != 13 || p[12..16] != b"IHDR" { return []; }
+        w := u32be(p[16..]);
+        h := u32be(p[20..]);
+        if w == 0 || h == 0 || w > 1536 || h > 1536 || w * h > 2097152 { return []; }
+        out.push(Frame { start: at, size: n });
+        at += n;
+    }
+    out
+}
+
+pub struct Card {
+    pub blob: [32]u8, pub kind: string, pub title: string, size: u64,
+    pub data: []u8 = [], mesh: borg_mesh::Mesh? = None,
+    pictures: []Frame = [], page: u64 = 0, paused: bool = false,
+    view: View = View { .. }, image: ui_window::Image = ui_window::Image::missing(),
+    redraw: bool = true, failed: bool = false, pub requested: bool = false,
+    shown: bool = false, block: u64 = 0,
+    rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+impl Card {
+    pub fn ready(&self) -> bool { self.mesh.is_some() || self.data.len() > 0 }
+    pub fn picture(&self) -> &[u8] {
+        if self.page >= self.pictures.len() { return b""; }
+        f := self.pictures[self.page];
+        self.data[f.start..f.start + f.size]
+    }
+    fn set(&mut self, data: []u8) {
+        self.redraw = true;
+        self.failed = true;
+        if data.len() != self.size { return; }
+        if model(&self.kind) {
+            self.mesh = borg_mesh::parse(&self.kind, &data);
+            self.failed = self.mesh.is_none();
+            return;
+        }
+        if !document(&self.kind) && !media(&self.kind) {
+            self.pictures = frames(&data, if self.kind == "pdf" { 10 } else { 32 });
+            if self.pictures.len() == 0 { return; }
+        }
+        self.data = data;
+        self.failed = false;
+    }
+    fn animating(&self) -> bool { self.shown && !self.paused && self.kind != "pdf" && self.pictures.len() > 1 }
+    fn advance(&mut self) {
+        if self.pictures.len() > 1 { self.page = (self.page + 1) % self.pictures.len(); self.redraw = true; }
+    }
+    fn orbit(&mut self, dx: f64, dy: f64) {
+        self.view.yaw += dx * 0.014;
+        self.view.pitch = (self.view.pitch + dy * 0.014).clamp(-1.57, 1.57);
+        self.redraw = true;
+    }
+}
+
+// Only render when an interaction changes the model or a frame advances.
+impl Card {
+    fn update_texture(&mut self, w: &ui_window::Window, width: i64, height: i64) {
+        if Some(mesh) := self.mesh.as_ref() {
+            factor: f64 = if ui_window::phone() { 1.5 } else { 1.0 };
+            tw := (width.f64() * factor).round().u32();
+            th := (height.f64() * factor).round().u32();
+            if !self.redraw && (self.failed || (self.image.width == tw && self.image.height == th)) { return; }
+            v := self.view;
+            pixels := ui_orbit::render(mesh, v.yaw, v.pitch, v.zoom, v.wire, tw.u64(), th.u64());
+            self.failed = !w.rgba(&mut self.image, tw, th, &pixels);
+        } else if self.redraw && self.pictures.len() > 0 {
+            self.image.release();
+            self.image = w.decode(self.picture(), false);
+            self.failed = !w.drawable(self.image);
+            if self.failed { self.paused = true; }
+        }
+        self.redraw = false;
+    }
+
+    fn excerpt(&self, w: &mut ui_window::Window, x: i64, y: i64, width: i64) {
+        // Bounded inset. Never shape an entire workbook or a giant line here.
+        text := self.data[..self.data.len().min(4096)].to_text_lossy();
+        rows := text.lines();
+        grid := sheet(&self.kind);
+        for i in rows.len().min(6) {
+            iy := y + 23 + i.i64() * 23;
+            if grid {
+                cols := rows[i].split("\t");
+                cw := (width - 20) / ((width - 20) / 98).clamp(2, 5);
+                for j in cols.len().min(5) {
+                    ix := 12 + j.i64() * cw;
+                    if ix + cw > width { break; }
+                    w.label(x + ix, iy, cw - 7, cols[j], if i == 0 { TINT } else { TEXT }, 12.5, if i == 0 { 620.0 } else { 430.0 });
+                }
+            } else { w.label(x + 12, iy, width - 24, rows[i], TEXT, 13.0, 430.0); }
+        }
+    }
+}
+
+fn chip(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, active: bool) {
+    r := ui_geometry::Rect { x: x + 2, y: y + 4, w: width - 4, h: 32 };
+    w.pill(r, TINT, if active { 0.16 } else { 0.07 }, TINT, 0.05, TINT, if active { 0.3 } else { 0.12 });
+    n := w.label_width(text, 13.0, 600.0) ?? 24;
+    w.label(x + ((width - n) / 2).max(4), y + 25, width - 6, text, if active { TINT } else { TEXT }, 13.0, 600.0);
+}
+
+impl Card {
+    fn paint(&mut self, w: &mut ui_window::Window, online: bool) {
+        r := self.rect;
+        x := r.x; y := r.y; width := r.w; h := r.h;
+        btn := y + h - 46;
+        w.card(ui_geometry::Rect { x, y, w: width, h: h - 5 }, 12.0, 3.0, 0.6,
+            0x1d1b20, 1.0, 0x19171b, 1.0, 0xffffff, 0.09);
+        if media(&self.kind) {
+            video := self.kind == "mp4" || self.kind == "webm" || self.kind == "mkv" || self.kind == "mov";
+            label := if self.failed { "Retry" } else if self.requested && !self.ready() { "Loading" } else { "▶  Play" };
+            chip(w, x + 12, y + 24, 80, label, true);
+            w.label(x + 104, y + 40, width - 116, if video { "Video" } else { "Audio" }, TEXT, 15.0, 600.0);
+            w.label(x + 104, y + 61, width - 116, &f"{self.kind}  ·  {(self.size + 1023) / 1024} KiB", DIM, 12.5, 450.0);
+            return;
+        }
+        if !self.ready() {
+            text := if self.failed { "Preview unavailable  ·  Retry" } else if online { "Loading preview…" } else { "Preview unavailable offline" };
+            w.label(x + 14, y + h / 2, width - 28, text, DIM, 13.0, 500.0);
+            return;
+        }
+        if document(&self.kind) {
+            self.excerpt(w, x, y, width);
+            w.label(x + 12, btn + 24, width - 104, if sheet(&self.kind) { "Sheet preview" } else { "Document preview" }, DIM, 12.5, 450.0);
+            chip(w, x + width - 86, btn, 80, "Read", true);
+            return;
+        }
+        self.update_texture(w, width - 12, h - 56);
+        if self.failed {
+            w.label(x + 14, y + h / 2, width - 28, "Couldn’t render this view", DIM, 13.0, 500.0);
+        } else {
+            fit := ((width - 12).f64() / self.image.width.f64()).min((h - 56).f64() / self.image.height.f64()).min(1.0);
+            px := x + (width - (fit * self.image.width.f64()).round().i64()) / 2;
+            py := y + (h - 44 - (fit * self.image.height.f64()).round().i64()) / 2;
+            w.picture(self.image, px, py, width - 12, h - 56, 0, w.height);
+        }
+        if Some(mesh) := self.mesh.as_ref() {
+            left := x + width - 219;
+            n := mesh.faces.len();
+            info := if width >= 492 { f"Drag to orbit   ·   {n} triangles" } else { f"{n} tris" };
+            w.label(x + 10, btn + 24, left - x - 13, &info, DIM, 12.0, 470.0);
+            chip(w, left, btn, 42, "−", false);
+            chip(w, left + 42, btn, 42, "+", false);
+            chip(w, left + 84, btn, 64, "Wire", self.view.wire);
+            chip(w, left + 148, btn, 64, "Reset", false);
+        } else {
+            total := self.pictures.len();
+            pdf := self.kind == "pdf";
+            info := if pdf { f"Page {self.page + 1} of {total}" } else if total > 1 { "Animation".to_string() } else { "Image".to_string() };
+            w.label(x + 12, btn + 24, width - 182, &info, DIM, 12.5, 450.0);
+            left := x + width - 161;
+            if total > 1 {
+                if pdf {
+                    chip(w, left, btn, 42, "‹", false);
+                    chip(w, left + 42, btn, 42, "›", false);
+                } else { chip(w, left, btn, 84, if self.paused { "Play" } else { "Pause" }, self.paused); }
+            }
+            chip(w, left + 84, btn, 70, "Zoom", true);
+        }
+    }
+}
+
+pub struct Cards {
+    cards: []Card = [], gen: u32 = 0, animate_at: u64 = 0,
+    pub selected: u64 = 0, drag: u64 = 0, last_x: f64 = 0.0, last_y: f64 = 0.0,
+    vertical: bool = false, bottom: i64 = 0
+}
+
+impl Cards {
+    pub fn new() -> Cards { Cards { .. } }
+    pub fn close(&mut self) {
+        for c in &self.cards { c.image.release(); }
+        self.cards.clear();
+        self.hide();
+    }
+    pub fn hide(&mut self) {
+        self.animate_at = 0;
+        self.selected = 0;
+        self.drag = 0;
+        self.vertical = false;
+        for c in &mut self.cards { c.shown = false; }
+    }
+    pub fn begin(&mut self, w: &ui_window::Window, bottom: i64, cache: &mut ui_images::Cache) {
+        self.bottom = bottom;
+        g := w.renderer_generation();
+        if g != self.gen {
+            self.cards.clear();
+            self.hide();
+            self.gen = g;
+        }
+        for c in &mut self.cards { c.shown = false; }
+        if Some((blob, data)) := cache.take_preview() {
+            for i in self.cards.len() {
+                if self.cards[i].blob == blob && !self.cards[i].ready() {
+                    self.cards[i].set(data);
+                    break;
+                }
+            }
+        }
+    }
+    pub fn finish(&mut self, active: bool) {
+        if !active { self.hide(); return; }
+        for c in &self.cards {
+            if c.animating() {
+                if self.animate_at == 0 { self.animate_at = ui_window::ticks() + 125; }
+                return;
+            }
+        }
+        self.animate_at = 0;
+    }
+    pub fn delay(&self) -> i32 {
+        if self.animate_at == 0 { return 2000; }
+        now := ui_window::ticks();
+        if self.animate_at <= now { return 0; }
+        (self.animate_at - now).min(125).i32()
+    }
+    pub fn tick(&mut self) -> bool {
+        if self.animate_at == 0 || self.delay() > 0 { return false; }
+        self.animate_at = 0;
+        for c in &mut self.cards { if c.animating() { c.advance(); } }
+        true
+    }
+    pub fn paint(&mut self, w: &mut ui_window::Window, m: &ui_transcript::Message, left: i64, top: i64,
+                 width: i64, online: bool, reduced: bool) -> bool {
+        h := m.image_rows.i64() * 24;
+        if top + h <= 0 || top >= self.bottom { return false; }
+        mut idx := self.cards.len();
+        for i in idx {
+            if self.cards[i].block == m.block_id && self.cards[i].blob == m.blob && self.cards[i].kind == m.preview_kind { idx = i; break; }
+        }
+        if idx == self.cards.len() {
+            if idx >= 6 {
+                mut at := idx;
+                for i in idx { if !self.cards[i].shown { at = i; break; } }
+                if at == idx { return false; }
+                self.cards.remove(at).image.release();
+                idx -= 1;
+            }
+            self.cards.push(Card { blob: m.blob, size: m.preview_bytes, kind: m.preview_kind.to_string(), title: m.text.to_string(),
+                block: m.block_id, paused: reduced, .. });
+        }
+        c := &mut self.cards[idx];
+        c.shown = true;
+        c.rect = ui_geometry::Rect { x: left, y: top, w: width.min(640), h };
+        c.paint(w, online);
+        !c.failed && !c.ready() && (!media(&c.kind) || c.requested)
+    }
+}
+
+impl Cards {
+    pub fn select(&mut self, block: u64) {
+        for c in &mut self.cards {
+            if c.shown && c.block == block {
+                if c.failed && !c.ready() { c.failed = false; }
+                if model(&c.kind) { c.view = View { .. }; c.redraw = true; return; }
+                c.requested = true;
+                self.selected = block;
+                return;
+            }
+        }
+    }
+    pub fn opening(&mut self) -> (&Card)? {
+        if self.selected == 0 { return None; }
+        for i in self.cards.len() {
+            if self.cards[i].block == self.selected && self.cards[i].shown && !self.cards[i].failed {
+                if !self.cards[i].ready() { return None; }
+                self.selected = 0;
+                return Some(&self.cards[i]);
+            }
+        }
+        self.selected = 0;
+        None
+    }
+    pub fn down(&mut self, x: i64, y: i64) -> bool {
+        if y >= self.bottom { return false; }
+        self.drag = 0;
+        for i in self.cards.len() {
+            c := &mut self.cards[i];
+            r := c.rect;
+            if !c.shown || !ui_geometry::contains(r, x, y) { continue; }
+            bar := y >= r.y + r.h - 46;
+            if c.mesh.is_some() {
+                if bar {
+                    k := x - (r.x + r.w - 219);
+                    if k < 0 { return true; }
+                    if k < 42 { c.view.zoom = (c.view.zoom / 1.25).max(0.35); }
+                    else if k < 84 { c.view.zoom = (c.view.zoom * 1.25).min(8.0); }
+                    else if k < 148 { c.view.wire = !c.view.wire; }
+                    else { c.view = View { .. }; }
+                    c.redraw = true;
+                } else if !ui_window::phone() {
+                    self.drag = c.block; self.last_x = x.f64(); self.last_y = y.f64();
+                }
+            } else if bar && c.pictures.len() > 1 && x < r.x + r.w - 77 {
+                if c.kind != "pdf" { c.paused = !c.paused; }
+                else if x < r.x + r.w - 119 {
+                    c.page = if c.page == 0 { c.pictures.len() - 1 } else { c.page - 1 }; c.redraw = true;
+                } else { c.advance(); }
+            } else if !media(&c.kind) || (x <= r.x + 98 && y >= r.y + 16 && y < r.y + 72) {
+                block := c.block;
+                self.select(block);
+            }
+            return true;
+        }
+        false
+    }
+    pub fn move_pointer(&mut self, w: &ui_window::Window, e: &ui_window::Event) -> bool {
+        if e.kind == 0x403 && e.finger != 0 {
+            if e.finger != ui_motion::FINGER_DRAG {
+                self.vertical = false;
+                if self.drag == 0 { return false; }
+                w.stop_scroll(); self.drag = 0; return true;
+            }
+            if self.vertical { return false; }
+            dx := -e.finger_x.f64(); dy := -e.finger_y.f64();
+            (px, py) := w.pointer_pos();
+            if self.drag == 0 && dx.abs() <= dy.abs() { self.vertical = true; return false; }
+            for c in &mut self.cards {
+                if !c.shown || c.mesh.is_none() { continue; }
+                if c.block == self.drag || (self.drag == 0 && py.i64() < self.bottom && ui_geometry::contains(c.rect, px.i64(), py.i64())) {
+                    self.drag = c.block;
+                    c.orbit(dx, dy);
+                    return true;
+                }
+            }
+            self.vertical = true;
+            return false;
+        }
+        if self.drag == 0 || ui_window::phone() || (e.kind != 0x400 && e.kind != 0x402) { return false; }
+        if e.kind == 0x402 || (e.code & 1) == 0 { self.drag = 0; return true; }
+        for c in &mut self.cards {
+            if c.block == self.drag && c.shown {
+                c.orbit(e.x.f64() - self.last_x, e.y.f64() - self.last_y);
+                self.last_x = e.x.f64(); self.last_y = e.y.f64();
+                break;
+            }
+        }
+        true
+    }
+}

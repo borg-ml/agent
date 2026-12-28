@@ -1,4 +1,5 @@
 module ui_images;
+use mem;
 use borg_paths;
 use borg_artifact;
 use ui_html;
@@ -178,6 +179,7 @@ pub struct Cache {
     entries: []Entry,
     retries: []RetryWait,
     vk_gen: u32 = 0,
+    preview_limit: u64 = 0,
     pub preview: u64 = 0,
     large: ui_window::Image? = None,
     pub lens: Lens = Lens { .. },
@@ -271,6 +273,7 @@ impl Cache {
 
     fn clear_request(&mut self) {
         self.id.clear();
+        self.preview_limit = 0;
         self.data.clear();
         self.total = 0;
         self.range_end = 0;
@@ -385,7 +388,7 @@ impl Cache {
             self.deadline = 0;
             return true;
         }
-        if n > ui_transcript::IMAGE_LIMIT || (self.total != 0 && self.total != n) || part.offset() != self.data.len() ||
+        if (self.preview_limit > 0 && n != self.preview_limit) || n > ui_transcript::IMAGE_LIMIT || (self.total != 0 && self.total != n) || part.offset() != self.data.len() ||
             part.data().len() == 0 || self.data.len() + part.data().len() > n {
             self.data.clear();
             self.timed_out = true;
@@ -418,9 +421,29 @@ impl Cache {
         true
     }
 
+    // Route a bounded, typed attachment through the same range and hash checks
+    // as images, without ever offering a model, spreadsheet or movie to a codec.
+    pub fn fetch_preview(&mut self, client: u64, blob: [32]u8, size: u64) {
+        if self.id.len() != 0 { return; }
+        self.fetch(client, blob);
+        if self.id.len() != 0 { self.preview_limit = size; }
+    }
+
+    pub fn take_preview(&mut self) -> ([32]u8, []u8)? {
+        if self.preview_limit == 0 || !self.has_pending_decode() { return None; }
+        blob := self.blob;
+        mut data := []u8();
+        if self.preview_limit == self.total && self.total == self.data.len() && self.data.sha256_digest() == blob[..] {
+            if self.id != b"disk" { save_disk(blob, &self.data); }
+            mem::swap(&mut self.data, &mut data);
+        }
+        self.clear_request();
+        Some((blob, data))
+    }
+
     pub fn prepare(&mut self, w: &ui_window::Window) {
         self.sync_renderer(w);
-        if self.id.len() == 0 || self.deadline != 0 { return; }
+        if self.id.len() == 0 || self.deadline != 0 || self.preview_limit != 0 { return; }
         mut image := ui_window::Image::missing();
         mut valid := false;
         if self.total > 0 && self.total == self.data.len() && self.data.sha256_digest() == self.blob[..] {

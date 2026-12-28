@@ -18,9 +18,9 @@ cleanup() {
     for pid in "$sandbox_pid" "$disp_pid"; do
         [ -n "$pid" ] || continue
         kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
     done
     rm -rf "$disp_dir"
+    wait 2>/dev/null || true
 }
 case $1 in
     --preview|--live)

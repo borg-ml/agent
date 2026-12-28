@@ -1,0 +1,71 @@
+module ui_play;
+use borg_artifact;
+use borg_paths;
+use ffi_client::cstring;
+use ffi_sys;
+use fs;
+use ui_preview;
+use sha256;
+use net_tunnel;
+@if target.env == .host { use host; }
+@if target.env != .host { use ui_window; }
+
+// A caption is never a filename or command. Only materialize verified local
+// content for the selected, allow-listed player after an explicit Play action.
+fn materialize(c: &ui_preview::Card) -> ([]u8)? {
+    if c.data.len() < 12 || c.data.len() > 33554432 || !ui_preview::media(&c.kind) ||
+        !borg_artifact::preview_header(&c.kind, &c.data) || c.data.sha256_digest() != c.blob[..] { return None; }
+    dir := fs::join(&borg_paths::config_dir(), b"blob-cache").bytes;
+    if !fs::path(&dir).is_absolute() { return None; }
+    name := f"{net_tunnel::hex(c.blob[..]).to_text_lossy()}.{c.kind}";
+    path := fs::join(&dir, name.bytes()).bytes;
+    unsafe {
+        _ := ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
+        if ffi_sys::borg_fs_write_atomic(cstring(&path).cstr(), &c.data, 0o600) != 0 { return None; }
+    }
+    Some(path)
+}
+
+pub struct Player { child: ffi_sys::BorgProc? = None }
+
+impl Player {
+    pub fn new() -> Player { Player { .. } }
+    pub fn poll(&mut self) -> bool {
+        Some(p) := self.child.as_ref() else { return false; };
+        mut status: ffi_sys::BorgExitStatus;
+        rc := unsafe { ffi_sys::borg_proc_try_wait(p.id, &mut status) };
+        if rc == 0 && status.state == ffi_sys::BORG_PROC_RUNNING { return false; }
+        self.child = None;
+        rc != 0 || (status.state == ffi_sys::BORG_PROC_EXITED && status.code != 0)
+    }
+
+    pub fn play(&mut self, c: &ui_preview::Card) -> string {
+        path := materialize(c) ?? return "Invalid media or unavailable cache".to_string();
+        @if target.env != .host {
+            if !ui_window::play_media(&path) { return "Unable to play this file".to_string(); }
+        } else {
+            if self.child.is_some() { return "Close the current player first".to_string(); }
+            mut argv := [][]u8();
+            @if target.os == .linux {
+                if !fs::exists(b"/usr/bin/mpv") { return "Install mpv to play audio and video".to_string(); }
+                for opt in ["/usr/bin/mpv", "--no-config", "--load-scripts=no", "--no-terminal", "--ytdl=no",
+                    "--title=Borg player", "--force-media-title=Borg player", "--autoload-files=no", "--access-references=no", "--resume-playback=no", "--save-position-on-quit=no",
+                    "--demuxer=lavf", "--demuxer-lavf-o=protocol_whitelist=file", "--force-window=yes", "--keep-open=yes"] {
+                    argv.push(opt.bytes().to_vec());
+                }
+                if host::env("BORG_NO_AUDIO") == "1" || host::env("SDL_AUDIODRIVER") == "dummy" { argv.push(b"--ao=null".to_vec()); }
+                argv.push(b"--".to_vec());
+            } else {
+                @if target.os == .windows {
+                    argv.push(b"rundll32.exe".to_vec());
+                    argv.push(b"url.dll,FileProtocolHandler".to_vec());
+                } else { argv.push(b"/usr/bin/open".to_vec()); }
+            }
+            argv.push(path);
+            p := ffi_sys::spawn_feed(&argv, None, ffi_sys::pdeathsig_flag()) ?? return "Player unavailable".to_string();
+            unsafe { ffi_sys::borg_fd_close(p.stdin_fd); }
+            self.child = Some(p);
+        }
+        "".to_string()
+    }
+}

@@ -4,6 +4,7 @@ module ui_file;
     use ffi_sys;
     use fs;
 }
+use mem;
 use net_tunnel;
 use sha256;
 use ui_buffer;
@@ -163,6 +164,7 @@ fn utf8_boundary(bytes: &[u8], i: u64) -> bool {
 
 pub struct FileViewer {
     pub open: bool = false,
+    read_only: bool = false,
     pub path: string = "".to_string(),
     pub name: string = "".to_string(),
     pub dir: string = "".to_string(),
@@ -235,6 +237,7 @@ impl FileViewer {
     pub fn cancel_drag(&mut self) { self.dragging_sel = false; }
 
     pub fn close(&mut self) {
+        if self.read_only { _ := mem::replace(self, new()); return; }
         self.open = false;
         self.editing = false;
         self.find_open = false;
@@ -261,6 +264,22 @@ impl FileViewer {
             if self.matches.len() == 0 { self.match_idx = 0; }
             else if self.match_idx >= self.matches.len() { self.match_idx = self.matches.len() - 1; }
         }
+    }
+
+    pub fn load_preview(&mut self, title: &str, data: &[u8]) -> bool {
+        if data.len() > ui_sheet::MAX_SHEET_BYTES { return false; }
+        mut view := new();
+        view.buf.max_bytes = ui_sheet::MAX_SHEET_BYTES;
+        view.buf.history(false);
+        if !view.buf.set_text(data) { return false; }
+        view.buf.set_caret(0);
+        view.line_starts = index_lines(view.buf.text());
+        view.crlf = detect_crlf(data);
+        view.name = title.to_string();
+        view.read_only = true;
+        view.open = true;
+        _ := mem::replace(self, view);
+        true
     }
 
     // Load raw text bytes directly (used by both open_file and unit tests).
@@ -346,7 +365,7 @@ impl FileViewer {
     }
 
     pub fn save(&mut self) -> bool {
-        if !self.open || self.path.len() == 0 { return false; }
+        if !self.open || self.read_only || self.path.len() == 0 { return false; }
         mut saved := false;
         @if target.env == .host {
             raw := self.buf.text();
@@ -508,12 +527,12 @@ impl FileViewer {
     pub fn click(&mut self, w: &mut ui_window::Window, x: i64, y: i64, shift: bool) -> u8 {
         if !self.open { return ACT_NONE; }
         if ui_geometry::contains(self.back_r, x, y) { return self.request_exit(ACT_CLOSED); }
-        if self.sheet_r.w > 0 && ui_geometry::contains(self.sheet_r, x, y) { return self.request_exit(ACT_OPEN_SHEET); }
+        if !self.read_only && self.sheet_r.w > 0 && ui_geometry::contains(self.sheet_r, x, y) { return self.request_exit(ACT_OPEN_SHEET); }
         if ui_geometry::contains(self.find_btn_r, x, y) {
             if self.find_open { self.find_open = false; } else { self.open_find(); }
             return ACT_NONE;
         }
-        if ui_geometry::contains(self.edit_btn_r, x, y) {
+        if !self.read_only && ui_geometry::contains(self.edit_btn_r, x, y) {
             self.editing = !self.editing;
             self.find_open = false;
             self.goal_col_byte = -1;
@@ -523,7 +542,7 @@ impl FileViewer {
             _ := self.save();
             return ACT_NONE;
         }
-        if ui_geometry::contains(self.ext_btn_r, x, y) {
+        if !self.read_only && ui_geometry::contains(self.ext_btn_r, x, y) {
             ui_sessions::open_external_file(&self.path);
             self.set_status("Opened externally");
             return ACT_OPEN_EXTERNAL;
@@ -624,7 +643,7 @@ impl FileViewer {
             _ := self.save();
             return ACT_NONE;
         }
-        if ctrl && !alt && code == 8 { // Ctrl+E toggles edit mode
+        if !self.read_only && ctrl && !alt && code == 8 { // Ctrl+E toggles edit mode
             self.editing = !self.editing;
             self.find_open = false;
             self.goal_col_byte = -1;
@@ -780,8 +799,11 @@ impl FileViewer {
         }
 
         // View mode navigation keys
+        if self.read_only && ctrl && code == 4 { self.buf.select_all(); return ACT_NONE; }
         if ctrl && code == 6 {
-            if self.hl_start > 0 {
+            if self.read_only && self.buf.selected().len() > 0 {
+                if ui_window::clone(self.buf.selected()) { self.set_status("Copied"); }
+            } else if self.hl_start > 0 {
                 r0 := (self.hl_start - 1).min(self.line_count().saturating_sub(1));
                 r1 := (self.hl_end.max(self.hl_start) - 1).min(self.line_count().saturating_sub(1));
                 (s0, _) := self.line_range(r0);
@@ -814,7 +836,7 @@ impl FileViewer {
         }
         lw := w.label_width(label, 13.0, 540.0) ?? 36;
         col: u32 = if accent { if hov { 0xffffff } else { 0xffdec0 } } else if hov || active { 0xfaf4f1 } else { 0xcac0c4 };
-        w.label(r.x + (r.w - lw) / 2, r.y + 20, r.w - 8, label, col, 13.0, 540.0);
+        w.label(r.x + (r.w - lw) / 2, r.y + r.h / 2 + 5, r.w - 8, label, col, 13.0, 540.0);
         w.describe(.Button, label, "", active, r.x, r.y, r.w, r.h);
     }
 
@@ -830,27 +852,29 @@ impl FileViewer {
         w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if has_ptr && py <= 68.0 { 0.28 } else { 0.0 });
 
         w.set_layer(1);
-        self.back_r = rect(24, 18, 78, 30);
+        self.back_r = if self.read_only { rect(20, 12, 82, 42) } else { rect(24, 18, 78, 30) };
         self.draw_pill(w, self.back_r, "‹  Back", true, false, px, py);
 
         // Right-side header action pills
         mut rx := hdr_r.x + hdr_r.w - 9;
-        ext_w: i64 = 34;
-        rx -= ext_w;
-        self.ext_btn_r = rect(rx, 18, ext_w, 30);
-        self.draw_pill(w, self.ext_btn_r, "↗", false, false, px, py);
+        if !self.read_only {
+            ext_w: i64 = 34;
+            rx -= ext_w;
+            self.ext_btn_r = rect(rx, 18, ext_w, 30);
+            self.draw_pill(w, self.ext_btn_r, "↗", false, false, px, py);
 
-        save_lbl := "Save";
-        save_w := (w.label_width(save_lbl, 13.0, 540.0) ?? 32) + 22;
-        rx -= save_w + 6;
-        self.save_btn_r = rect(rx, 18, save_w, 30);
-        self.draw_pill(w, self.save_btn_r, save_lbl, self.dirty, false, px, py);
+            save_lbl := "Save";
+            save_w := (w.label_width(save_lbl, 13.0, 540.0) ?? 32) + 22;
+            rx -= save_w + 6;
+            self.save_btn_r = rect(rx, 18, save_w, 30);
+            self.draw_pill(w, self.save_btn_r, save_lbl, self.dirty, false, px, py);
 
-        edit_lbl := if self.editing { "Editing" } else { "Edit" };
-        edit_w := (w.label_width(edit_lbl, 13.0, 540.0) ?? 34) + 22;
-        rx -= edit_w + 6;
-        self.edit_btn_r = rect(rx, 18, edit_w, 30);
-        self.draw_pill(w, self.edit_btn_r, edit_lbl, false, self.editing, px, py);
+            edit_lbl := if self.editing { "Editing" } else { "Edit" };
+            edit_w := (w.label_width(edit_lbl, 13.0, 540.0) ?? 34) + 22;
+            rx -= edit_w + 6;
+            self.edit_btn_r = rect(rx, 18, edit_w, 30);
+            self.draw_pill(w, self.edit_btn_r, edit_lbl, false, self.editing, px, py);
+        }
 
         find_lbl := "Find";
         find_w := (w.label_width(find_lbl, 13.0, 540.0) ?? 30) + 22;
@@ -859,7 +883,7 @@ impl FileViewer {
         self.draw_pill(w, self.find_btn_r, find_lbl, false, self.find_open, px, py);
 
         self.sheet_r = rect(0, 0, 0, 0);
-        if ui_sheet::is_sheet_path(&self.path) {
+        if !self.read_only && ui_sheet::is_sheet_path(&self.path) {
             sw := (w.label_width("Table", 13.0, 540.0) ?? 36) + 22;
             rx -= sw + 6;
             self.sheet_r = rect(rx, 18, sw, 30);
@@ -923,7 +947,7 @@ impl FileViewer {
                 bx -= cnt_w;
                 w.label_tabular(bx + 6, bar.y + 22, cnt_w, &cnt_txt, if self.matches.len() == 0 { 0xe58690 } else { 0xb8aeb2 }, 12.5, 500.0);
             }
-            box_w := (bx - bar.x - 16).max(120);
+            box_w := (bx - bar.x - 16).max(if self.read_only { 56 } else { 120 });
             self.find_box_r = rect(bar.x + 8, bar.y + 4, box_w, 28);
             w.card(self.find_box_r, 8.0, 2.0, 1.0, 0x120e10, 0.98, 0x120e10, 0.98, 0xf27d24, 0.55);
             q_str := self.find_buf.text().to_text_lossy();
@@ -1078,12 +1102,15 @@ impl FileViewer {
         fy := w.height - 10;
         eol := if self.crlf { "CRLF" } else { "LF" };
         mode_s := if self.editing { "EDIT" } else { "VIEW" };
-        left_st := f"Ln {caret_row + 1}, Col {caret_col + 1}   ·   {total} lines   ·   UTF-8   ·   {eol}   ·   {mode_s}";
+        left_st := if self.read_only { f"Read-only   ·   {total} lines" }
+            else { f"Ln {caret_row + 1}, Col {caret_col + 1}   ·   {total} lines   ·   UTF-8   ·   {eol}   ·   {mode_s}" };
         w.label_tabular(20, fy, (w.width / 2).max(200), &left_st, 0x9b9095, 12.0, 460.0);
 
         now := net_tunnel::now_ms();
         right_st := if self.status_msg.len() > 0 && now < self.status_until_ms {
             self.status_msg.to_string()
+        } else if self.read_only {
+            if w.width < 600 { "".to_string() } else { "Ctrl+F Find   ·   Ctrl+C Copy   ·   Esc Back".to_string() }
         } else if self.editing {
             "Ctrl+S Save   ·   Ctrl+Z Undo   ·   Ctrl+F Find   ·   Ctrl+E View   ·   Esc Back".to_string()
         } else {

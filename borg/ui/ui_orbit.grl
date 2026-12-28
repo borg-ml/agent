@@ -1,0 +1,149 @@
+module ui_orbit;
+use borg_mesh;
+
+$copy struct Point { x: f64, y: f64, z: f64 }
+
+// Ten bits per channel let us sum four subpixels without carrying between colors.
+fn rgb(r: f64, g: f64, b: f64) -> u32 {
+    r.min(255.0).u32() | (g.min(255.0).u32() << 10) | (b.min(255.0).u32() << 20)
+}
+
+fn ceramic(dx: f64, dy: f64, wire: bool) -> (u32, u32) {
+    // Face the viewer regardless of winding. Key light at upper left, aqua rim at right.
+    z := 1.0 / (1.0 + dx * dx + dy * dy).sqrt();
+    x := -dx * z;
+    y := -dy * z;
+    key := (0.32 - 0.36 * x - 0.54 * y + 0.39 * z).clamp(0.0, 1.0);
+    h := (-0.29 * x - 0.42 * y + 0.86 * z).max(0.0);
+    h4 := h * h * h * h;
+    h8 := h4 * h4;
+    gloss := 72.0 * h8 * h8 * h8;
+    if wire {
+        return (rgb(14.0 + 22.0 * key, 26.0 + 40.0 * key, 38.0 + 42.0 * key),
+            rgb(49.0 + 128.0 * key + gloss, 122.0 + 121.0 * key + gloss, 142.0 + 109.0 * key + gloss));
+    }
+    rim := (1.0 - z) * (1.0 - z) * (0.55 + 0.45 * x);
+    (rgb(32.0 + 127.0 * key + 54.0 * rim + gloss,
+         51.0 + 154.0 * key + 136.0 * rim + gloss,
+         73.0 + 148.0 * key + 121.0 * rim + gloss), 0)
+}
+
+fn over(sample: u32, bg: u32) -> u32 { if sample == 0 { bg } else { sample } }
+
+fn resolve(samples: &[u32], width: u64, height: u64) -> []u8 {
+    mut rgba := []u8[255; width * height * 4];
+    for y in height {
+        dy := y.f64() / height.f64() - 0.27;
+        for x in width {
+            dx := x.f64() / width.f64() - 0.46;
+            glow := (1.0 - 2.8 * dx * dx - 1.45 * dy * dy).max(0.0);
+            bg := rgb(13.0 + 11.0 * glow, 17.0 + 16.0 * glow, 24.0 + 19.0 * glow);
+            i := 4 * y * width + 2 * x;
+            j := i + 2 * width;
+            sum := over(samples[i], bg) + over(samples[i + 1], bg)
+                + over(samples[j], bg) + over(samples[j + 1], bg);
+            at := (y * width + x) * 4;
+            rgba[at] = ((sum >> 2) & 255).u8();
+            rgba[at + 1] = ((sum >> 12) & 255).u8();
+            rgba[at + 2] = ((sum >> 22) & 255).u8();
+        }
+    }
+    rgba
+}
+
+fn edge_threshold(a: Point, b: Point) -> f64 {
+    x := b.x - a.x;
+    y := b.y - a.y;
+    0.88 * (x * x + y * y).sqrt()
+}
+
+fn at_y(a: Point, b: Point, y: f64) -> f64 {
+    a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y))
+}
+
+// Orthographic, +Y up, +Z toward the viewer. Rasterize at twice the texture resolution.
+// Returns tightly packed RGBA8 or an empty buffer if the view exceeds preview limits.
+pub fn render(mesh: &borg_mesh::Mesh, yaw: f64, pitch: f64, zoom: f64, wire: bool, width: u64, height: u64) -> []u8 {
+    if width == 0 || height == 0 || width > 2048 || height > 2048 || width * height > 512_000 { return []; }
+    if !zoom.is_finite() || !(yaw.abs() <= 1e6 && pitch.abs() <= 1e6) { return []; }
+    if mesh.points.len() > 100_000 || mesh.faces.len() > 100_000 { return []; }
+    sy := yaw.sin();
+    cy := yaw.cos();
+    sp := pitch.sin();
+    cp := pitch.cos();
+    scale := 0.88 * width.min(height).f64() * zoom.clamp(0.1, 16.0);
+    mut points := []Point::with_capacity(mesh.points.len());
+    for p in &mesh.points {
+        x := cy * p[0] + sy * p[2];
+        z := cy * p[2] - sy * p[0];
+        points.push(Point {
+            x: width.f64() - 0.5 + scale * x,
+            y: height.f64() - 0.5 - scale * (cp * p[1] - sp * z),
+            z: scale * (2.0 + sp * p[1] + cp * z)
+        });
+    }
+    w := width * 2;
+    h := height * 2;
+    mut depth := []f32[0.0; w * h];
+    mut samples := []u32[0; w * h];
+    // Bound both covered samples and scanlines, even for coincident faces or long slivers.
+    mut budget: u64 = 5_000_000;
+    for f in &mesh.faces {
+        if f[0].u64() >= points.len() || f[1].u64() >= points.len() || f[2].u64() >= points.len() { continue; }
+        mut a := points[f[0].u64()];
+        mut b := points[f[1].u64()];
+        mut c := points[f[2].u64()];
+        // Split at the middle vertex; half-open spans assign shared edges only once.
+        if a.y > b.y { tmp := a; a = b; b = tmp; }
+        if b.y > c.y { tmp := b; b = c; c = tmp; }
+        if a.y > b.y { tmp := a; a = b; b = tmp; }
+        y0 := a.y.ceil().clamp(0.0, h.f64()).u64();
+        y1 := c.y.ceil().clamp(0.0, h.f64()).u64();
+        if y0 >= y1 || a.x.max(b.x).max(c.x) < 0.0 || a.x.min(b.x).min(c.x) >= w.f64() { continue; }
+
+        ux := b.x - a.x;
+        uy := b.y - a.y;
+        uz := b.z - a.z;
+        vx := c.x - a.x;
+        vy := c.y - a.y;
+        vz := c.z - a.z;
+        area := ux * vy - uy * vx;
+        if area.abs() < 1e-8 { continue; }
+        dx := (uz * vy - uy * vz) / area;
+        dy := (ux * vz - uz * vx) / area;
+        (color, line) := ceramic(dx, dy, wire);
+        ab := if wire { edge_threshold(a, b) } else { 0.0 };
+        ac := if wire { edge_threshold(a, c) } else { 0.0 };
+        bc := if wire { edge_threshold(b, c) } else { 0.0 };
+
+        for row in y0..y1 {
+            y := row.f64();
+            l := at_y(a, c, y);
+            r := if y < b.y { at_y(a, b, y) } else { at_y(b, c, y) };
+            x0 := l.min(r).ceil().clamp(0.0, w.f64()).u64();
+            x1 := l.max(r).ceil().clamp(0.0, w.f64()).u64();
+            cost := x1 - x0 + 3;
+            if cost > budget { return []; }
+            budget -= cost;
+            delta_y := y - a.y;
+            for col in x0..x1 {
+                x := col.f64() - a.x;
+                i := row * w + col;
+                z := (a.z + dx * x + dy * delta_y).f32();
+                if z <= depth[i] { continue; }
+                depth[i] = z;
+                mut shade := color;
+                if wire {
+                    // Barycentric numerators are edge distances scaled by projected length.
+                    u := x * vy - delta_y * vx;
+                    v := ux * delta_y - uy * x;
+                    if u.abs() < ac || v.abs() < ab || (area - u - v).abs() < bc {
+                        shade = line;
+                    }
+                }
+                samples[i] = shade;
+            }
+        }
+    }
+    resolve(&samples, width, height)
+}

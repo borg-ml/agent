@@ -96,6 +96,18 @@ fallbacks require bubblewrap. If a helper is missing, publish a PNG or text
 excerpt instead. Use `borg.show_html` for live Linux interaction rather than
 a portable frame sequence.
 
+In the app, drag an inline model to turn it. On touchscreens start the drag
+sideways; a vertical swipe scrolls the conversation. Use **−**, **+**,
+**Wire** and **Reset** under the view. Use the page arrows and **Zoom** for
+PDFs. **Read** opens a searchable text view or sortable, filterable table;
+shared previews never edit or save to a local file.
+
+Audio and video download on **Play**, not when scrolled into view. Android
+and iOS use native controls. On Linux install `mpv` at `/usr/bin/mpv` on the
+viewing machine; macOS and Windows use the associated player. As with other
+file attachments, preview content is cached in the viewer’s local blob cache.
+A terminal displays the caption instead of trying to open a player.
+
 ## Showing images to the user
 
 `show_image({"paths":["/absolute/path/capture.png"],"caption":"Optional caption"})`

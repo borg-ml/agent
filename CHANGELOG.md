@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.31.2)
 
+- Inspect 3D models in the conversation. Drag to orbit, zoom, switch to wireframe, or reset. No WebGL or game engine is needed.
+- Preview animated images and SVGs, page through PDFs, read documents and filter spreadsheets on desktop and phone. Shared documents stay read-only.
+- Play audio and video on demand with system playback controls on phones, mpv on Linux, and the associated player on macOS and Windows. No autoplay.
 - Code Mode can publish a bounded, durable file preview from Python or Bun with `borg.show_preview(path)`. The tool returns metadata instead of feeding binary data into the model.
 - Live HTML on Linux animates in the visible conversation, not just in the expanded view. A single isolated, muted renderer pauses when hidden and honors reduced motion.
 - Compact agent messages show the message and a short sender instead of a participant UUID. Delivery checks show the status instead of a message ID.

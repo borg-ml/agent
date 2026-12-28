@@ -18,7 +18,7 @@ pub struct Stream {
     sent: u64 = 0,
     frame: []u8 = [],
     used: u64 = 0,
-    last: u64 = 0
+    progress_ms: u64 = 0
 }
 
 impl Stream {
@@ -31,7 +31,7 @@ impl Stream {
         self.child = ffi_sys::spawn_feed(&argv, None, ffi_sys::pdeathsig_flag(), pipe_stdout: true);
         if self.child.is_none() { return false; }
         self.source = html.to_vec();
-        self.last = unsafe { ffi_sys::borg_mono_ms() };
+        self.progress_ms = unsafe { ffi_sys::borg_mono_ms() };
         true
     }
 
@@ -39,8 +39,8 @@ impl Stream {
         if self.child.is_none() { return 2000; }
         if self.source.len() > 0 { return 4; }
         if self.used > 0 { return 0; }
-        if self.pixels.len() != 0 && unsafe { ffi_sys::borg_mono_ms() } - self.last > 400 { return 200; }
-        24
+        if self.pixels.len() != 0 && unsafe { ffi_sys::borg_mono_ms() } - self.progress_ms > 400 { return 200; }
+        22
     }
 
     pub fn poll(&mut self) -> i32 {
@@ -52,7 +52,8 @@ impl Stream {
     fn pump(&mut self) -> i32 {
         Some(p) := self.child.as_mut() else { return 0; };
         now := unsafe { ffi_sys::borg_mono_ms() };
-        if self.pixels.len() == 0 && now - self.last > 12000 { return -1; }
+        // Static pages can be silent forever. Only time out an unfinished transfer.
+        if (self.pixels.len() == 0 || self.used > 0) && now - self.progress_ms > 12000 { return -1; }
         if p.stdin_fd >= 0 {
             n := ffi_sys::feed(p.stdin_fd, self.source[self.sent..]);
             if n < 0 { return -1; }
@@ -68,6 +69,7 @@ impl Stream {
         mut pfd: [8]u8 = [0; 8];
         for i in 4 { pfd[i] = (fd.u64() >> (8 * i)).wrap_u8(); }
         pfd[4] = 1; // POLLIN
+        // Once a frame starts, allow the writer to refill even an 8 KiB pipe.
         for _ in FRAME / 4096 {
             if unsafe { ffi_sys::borg_mono_ms() } - now >= 2 { return 0; }
             if self.used > 0 && unsafe { c_poll((&mut pfd[..]).cptr_mut(), 1, 1) } == 0 { return 0; }
@@ -79,10 +81,10 @@ impl Stream {
             }
             if n == 0 { return -1; }
             self.used += n.u64();
+            self.progress_ms = now;
             if self.used == FRAME {
                 mem::swap(&mut self.pixels, &mut self.frame);
                 self.used = 0;
-                self.last = now;
                 return 1;
             }
         }
