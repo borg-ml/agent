@@ -82,7 +82,7 @@ impl Picker {
         bw := (width - 32).clamp(0, 280);
         h: i64 = if ui_window::phone() { 44 } else { 36 };
         x := left + (width - bw) / 2;
-        y := (bottom / 3 - h).clamp(58, 158);
+        y := (bottom / 3 - h).clamp(58, 158).min((bottom - 2 * h - 8).max(50));
         self.computer = rect(x, y, bw, h);
         self.project = rect(x, y + h + 8, bw, h);
         project := if app.cwd == app.home { "Home".to_string() } else { ui_sessions::path_basename(&app.cwd) };

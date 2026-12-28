@@ -793,6 +793,13 @@ pub fn draw_hint_bar(w: &mut ui_window::Window, span: i64, y: i64, keys: &[strin
     }
 }
 
+struct AttachmentChip {
+    box: ui_geometry::Rect,
+    label: string,
+    meta: string,
+    label_w: i64
+}
+
 pub struct Composer {
     notice: string = "".to_string(), // last toast, kept while it fades out
     painted: []Painted = [],
@@ -813,7 +820,7 @@ pub struct Composer {
     images: []ui_attachment::Image = [],
     removed_images: []ui_attachment::Image = [],
     next_image: u32 = 1,
-    image_chip_rows: i64 = 0,
+    chips: []AttachmentChip = [],
     preview_gen: u32 = 0,
     preview_num: u32 = 0,
     preview_len: u64 = 0,
@@ -1189,7 +1196,6 @@ impl Composer {
             app.dirty = true;
             return false;
         };
-        fmt := if image.jpeg { "JPEG" } else { "PNG" };
         w_px := image.width;
         h_px := image.height;
         if !self.push_attached(image) {
@@ -1199,11 +1205,7 @@ impl Composer {
         }
         num := self.images[self.images.len() - 1].number;
         app.error = "".to_string();
-        if self.images.len() > 1 {
-            app.toast(&f"Pasted Image #{num} ({fmt} {w_px}×{h_px}) · {self.images.len()} images");
-        } else {
-            app.toast(&f"Pasted Image #{num} ({fmt} {w_px}×{h_px})");
-        }
+        app.toast(&f"Pasted Image #{num} · {w_px}×{h_px}");
         app.dirty = true;
         true
     }
@@ -1433,7 +1435,52 @@ impl Composer {
         w.layout(code, bytes, style, width)
     }
 
-    pub fn prepare(&mut self, w: &ui_window::Window, app: &ui_sessions::Browser, span: i64) -> i64 {
+    // Reserve all attachment rows before the transcript is laid out, including the first
+    // frame after a paste or resize. The same rectangles drive paint, preview and removal.
+    fn layout_chips(&mut self, w: &mut ui_window::Window, bottom: i64) -> i64 {
+        self.chips.clear();
+        multi := self.images.len() > 1;
+        // In short drafts, prefer the token number over covering the project controls.
+        compact := multi && bottom - self.images.len().i64() * 32 < (if self.id.is_nil() { 150.i64() } else { 60 });
+        mut x := self.left;
+        mut row: i64 = 0;
+        for i in self.images.len() {
+            im := &self.images[i];
+            img_fmt := if im.jpeg { "JPEG" } else { "PNG" };
+            fmt_s := if compact && im.is_image && im.number > 0 { f"#{im.number}" } else if im.is_image {
+                if im.number > 0 {
+                    f"Image #{im.number}"
+                } else {
+                    img_fmt.to_string()
+                }
+            } else {
+                raw_n := if im.name.len() > 0 { im.name.to_string() } else { "file".to_string() };
+                if multi { f"#{i + 1} {raw_n}" } else { raw_n }
+            };
+            kb := (im.bytes.len() + 512) / 1024;
+            sz_lbl := if kb >= 1024 {
+                f"{kb / 1024}.{(kb % 1024) * 10 / 1024} MB"
+            } else {
+                f"{kb.max(1)} KB"
+            };
+            meta_lbl := if compact { "".to_string() } else if !im.is_image { sz_lbl }
+                else if multi { f"{img_fmt} · {sz_lbl}" }
+                else { f"{img_fmt} · {im.width}×{im.height} · {sz_lbl}" };
+            meta_w := if compact { 0.i64() } else { w.label_width(&meta_lbl, 12.0, 440.0) ?? 64 };
+            label := ui_window::ellipsis(w, &fmt_s, (self.width - meta_w - 62).max(64).min(208), 12.0, 580.0);
+            label_w := w.label_width(&label, 12.0, 580.0) ?? 38;
+            meta := ui_window::ellipsis(w, &meta_lbl, self.width - label_w - 62, 12.0, 440.0);
+            cw := if compact { label_w + 54 } else { (label_w + (w.label_width(&meta, 12.0, 440.0) ?? 64) + 62).min(self.width) };
+            if x > self.left && x + cw > self.left + self.width { x = self.left; row += 32; }
+            self.chips.push(AttachmentChip { box: rect(x, row, cw, 26), label, meta, label_w });
+            x += cw + 8;
+        }
+        top := bottom - row - 26;
+        for chip in &mut self.chips { chip.box.y += top; }
+        top
+    }
+
+    pub fn prepare(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, span: i64) -> i64 {
         width := (span - 64).max(240);
         x := self.origin_x + (span - width) / 2;
         height := w.height;
@@ -1486,10 +1533,6 @@ impl Composer {
         self.top = height - 50 - count.i64() * 22;
         mut bot := self.top - 52;
         if code { bot = bot.min(self.top - 72); }
-        if self.images.len() > 0 {
-            rows_n := self.image_chip_rows.max(1);
-            bot = bot.min(self.top - 40 - rows_n * 32);
-        }
         if !code && app.first_approval(&app.active).is_some() { bot = bot.min(self.top - 94); }
         if !code && app.question.active() {
             dock_w := (span - 48).max(240);
@@ -1497,12 +1540,15 @@ impl Composer {
             extra_y: i64 = if app.first_approval(&app.active).is_some() { 94 } else { 52 };
             bot = bot.min(self.top - extra_y - qh - 10);
         }
+        if self.images.len() > 0 {
+            edge := if code || app.question.active() || app.first_approval(&app.active).is_some() { bot } else { self.top - 42 };
+            bot = self.layout_chips(w, edge) - 8;
+        } else { self.chips.clear(); }
         bot
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64,
-        pane_open: bool, btn_top: u32, btn_bot: u32, caret_col: u32, btn_brd: u32) -> i64 {
-        bottom := self.prepare(w, app, span);
+        pane_open: bool, btn_top: u32, btn_bot: u32, caret_col: u32, btn_brd: u32) {
         width := self.width;
         x := self.left;
         height := w.height;
@@ -1548,12 +1594,15 @@ impl Composer {
         }
         if app.notice.len() > 0 { self.notice = app.notice.to_string(); }
         in_n := w.presence(ui_window::FADE_NOTICE, app.notice.len() > 0 && !has_app_bar);
-        if in_n > 0.0 && !has_app_bar {
-            nw := w.label_width(&self.notice, 12.0, 560.0) ?? 110;
-            nr := rect(self.origin_x + (span - (nw + 32)) / 2, dock_r.y - 62 + ((1.0 - in_n) * 6.0).round().i64(), nw + 32, 32);
-            w.glass_pill(nr, 0xf29a4b, in_n);
+        edge := if self.chips.len() > 0 { self.chips[0].box.y - 8 } else if code { self.top - 68 } else { dock_r.y - 30 };
+        notice_bottom := if self.id.is_nil() && edge < 192 { edge.min(46) } else { edge };
+        if in_n > 0.0 && !has_app_bar && notice_bottom >= 40 && !app.question.active() {
+            label := ui_window::ellipsis(w, &self.notice, width - 32, 12.0, 560.0);
+            nw := (w.label_width(&label, 12.0, 560.0) ?? 110) + 32;
+            nr := rect(self.origin_x + (span - nw) / 2, notice_bottom - 32, nw, 32);
+            w.pill(nr, 0x30262a, in_n, 0x201a1e, in_n, 0xffb570, 0.26 * in_n);
             w.set_text_alpha(in_n);
-            w.label(nr.x + 16, nr.y + 20, nw + 4, &self.notice, 0xf6ede8, 12.0, 560.0);
+            w.label(nr.x + 16, nr.y + 20, nw - 28, &label, 0xf6ede8, 12.0, 560.0);
             w.set_text_alpha(1.0);
         }
         if code {
@@ -1567,62 +1616,9 @@ impl Composer {
             if hr { w.pill(rr, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb570, 0.38); }
             w.label(x, self.top - 46, width, title, if hr { 0xfaf4f1 } else { 0xf27d24 }, 13.0, 550.0);
         }
-        if self.images.len() != 0 {
-            multi := self.images.len() > 1;
-            mut chip_fmts := []string();
-            mut chip_metas := []string();
-            mut chip_fws := []i64();
-            mut chip_mws := []i64();
-            mut chip_ws := []i64();
-            mut chip_xs := []i64();
-            mut chip_rows := []i64();
-            mut cur_x: i64 = x - 2;
-            mut cur_row: i64 = 0;
-            max_x := x + width + 2;
-            for i in self.images.len() {
-                im := &self.images[i];
-                img_fmt := if im.jpeg { "JPEG" } else { "PNG" };
-                fmt_s := if im.is_image {
-                    if im.number > 0 {
-                        f"Image #{im.number}"
-                    } else {
-                        img_fmt.to_string()
-                    }
-                } else {
-                    raw_n := if im.name.len() > 0 { im.name.to_string() } else { "file".to_string() };
-                    short_n := if raw_n.len() > 22 { f"{raw_n.bytes()[0..19].to_text_lossy()}…" } else { raw_n };
-                    if multi { f"#{i + 1} {short_n}" } else { short_n }
-                };
-                kb := (im.bytes.len() + 512) / 1024;
-                sz_lbl := if kb >= 1024 {
-                    f"{kb / 1024}.{(kb % 1024) * 10 / 1024} MB"
-                } else {
-                    f"{kb.max(1)} KB"
-                };
-                meta_lbl := if !im.is_image { sz_lbl }
-                    else if multi { f"{img_fmt} · {sz_lbl}" }
-                    else { f"{img_fmt} · {im.width}×{im.height} · {sz_lbl}" };
-                fw := w.label_width(&fmt_s, 12.0, 580.0) ?? 38;
-                mw := w.label_width(&meta_lbl, 12.0, 440.0) ?? 64;
-                cw := (28 + fw + 8 + mw + 26).min(width);
-                if cur_x > x - 2 && cur_x + cw > max_x {
-                    cur_x = x - 2;
-                    cur_row += 1;
-                }
-                chip_fmts.push(fmt_s);
-                chip_metas.push(meta_lbl);
-                chip_fws.push(fw);
-                chip_mws.push(mw);
-                chip_ws.push(cw);
-                chip_xs.push(cur_x);
-                chip_rows.push(cur_row);
-                cur_x += cw + 8;
-            }
-            total_rows := cur_row + 1;
-            self.image_chip_rows = total_rows;
-            base_y := self.top - 66 - (total_rows - 1) * 32;
-            for i in self.images.len() {
-                ir := rect(chip_xs[i], base_y + chip_rows[i] * 32, chip_ws[i], 26);
+        if self.chips.len() > 0 {
+            for i, chip in &self.chips {
+                ir := chip.box;
                 rm_r := rect(ir.x + ir.w - 24, ir.y, 24, ir.h);
                 self.hits.image_removes.push(rm_r);
                 im_is_img := self.images[i].is_image && self.images[i].bytes.len() > 0;
@@ -1635,25 +1631,25 @@ impl Composer {
                 h_rm := hi && ui_geometry::contains(rm_r, px.i64(), py.i64());
                 h_body := hi && !h_rm && im_is_img;
                 w.card(ir, 13.0, 3.0, 1.0,
-                    if hi { 0x262025 } else { 0x1b161b }, if hi { 0.86 } else { 0.72 },
-                    if hi { 0x1f1a1e } else { 0x151116 }, if hi { 0.88 } else { 0.76 },
+                    if hi { 0x262025 } else { 0x1b161b }, 1.0,
+                    if hi { 0x1f1a1e } else { 0x151116 }, 1.0,
                     if h_body { ui_palette::BORG_ORANGE } else { 0xffffff }, if h_body { 0.34 } else if hi { 0.18 } else { 0.09 });
                 w.paperclip_icon(ir.x.f64() + 14.0, ir.y.f64() + 13.0, 6.2, if h_body { ui_palette::BORG_ORANGE } else if hi { 0xe6dedf } else { 0xa3989d }, 0.92);
-                w.label(ir.x + 26, ir.y + 17, chip_fws[i] + 4, &chip_fmts[i], if h_body { 0xffffff } else { 0xe8e0df }, 12.0, 580.0);
-                w.label(ir.x + 26 + chip_fws[i] + 8, ir.y + 17, chip_mws[i] + 4, &chip_metas[i], 0x9b9095, 12.0, 440.0);
+                w.label(ir.x + 26, ir.y + 17, chip.label_w + 4, &chip.label, if h_body { 0xffffff } else { 0xe8e0df }, 12.0, 580.0);
+                if chip.meta.len() > 0 {
+                    w.label(ir.x + 34 + chip.label_w, ir.y + 17, ir.w - chip.label_w - 58, &chip.meta, 0x9b9095, 12.0, 440.0);
+                }
                 if h_rm {
                     w.pill(rect(ir.x + ir.w - 22, ir.y + 4, 18, 18), ui_palette::ERR_CORAL, 0.22, ui_palette::ERR_CORAL, 0.14, ui_palette::ERR_CORAL, 0.42);
                 }
-                w.label(ir.x + chip_ws[i] - 17, ir.y + 17, 14, "×", if h_rm { ui_palette::ERR_CORAL } else if hi { 0xfaf4f1 } else { 0x8f8489 }, 14.0, 520.0);
+                w.label(ir.x + ir.w - 17, ir.y + 17, 14, "×", if h_rm { ui_palette::ERR_CORAL } else if hi { 0xfaf4f1 } else { 0x8f8489 }, 14.0, 520.0);
                 if im_is_img {
-                    pdesc := f"Preview attached {chip_fmts[i]} ({chip_metas[i]})";
+                    pdesc := f"Preview attached {chip.label} ({chip.meta})";
                     w.describe(.Button, &pdesc, "", false, ir.x, ir.y, (ir.w - 24).max(16), ir.h);
                 }
-                rdesc := f"Remove attached {chip_fmts[i]}";
+                rdesc := f"Remove attached {chip.label}";
                 w.describe(.Button, &rdesc, "", false, rm_r.x, rm_r.y, rm_r.w, rm_r.h);
             }
-        } else {
-            self.image_chip_rows = 0;
         }
         tx := x + (if code { 3.i64() } else { 36.i64() });
         tw_max := if code { (width - 108).max(120) } else { (width - 132).max(120) };
@@ -1861,9 +1857,10 @@ impl Composer {
                             self.preview_img = None;
                         }
                     }
-                    if Some(pimg) := self.preview_img {
-                        max_iw: f64 = 280.0;
-                        max_ih: f64 = 190.0;
+                    chip_top := if self.chips.len() > 0 { self.chips[0].box.y } else { dock_r.y - 26 };
+                    if Some(pimg) := self.preview_img && chip_top >= 94 {
+                        max_iw := (span - 40).max(48).min(280).f64();
+                        max_ih := (chip_top - 58).min(190).f64();
                         iw_f := pimg.width.f64().max(1.0);
                         ih_f := pimg.height.f64().max(1.0);
                         sc := (max_iw / iw_f).min(max_ih / ih_f).min(1.0);
@@ -1871,14 +1868,13 @@ impl Composer {
                         dh := (ih_f * sc).round().i64().max(36);
                         card_w := dw.max(176) + 16;
                         card_h := dh + 36;
-                        chip_top := if self.image_chip_rows > 0 { self.top - 66 - (self.image_chip_rows - 1) * 32 } else { dock_r.y - 26 };
                         ax := anchor.x + anchor.w / 2 - card_w / 2;
                         min_x := self.origin_x + 12;
                         max_x := (self.origin_x + span - card_w - 12).max(min_x);
                         card_x := ax.clamp(min_x, max_x);
                         card_y := (chip_top - card_h - 10).max(12);
                         card_r := rect(card_x, card_y, card_w, card_h);
-                        w.card(card_r, 12.0, 3.0, 1.0, 0x1a151c, 0.95, 0x120f15, 0.97, 0xffffff, 0.16);
+                        w.card(card_r, 12.0, 3.0, 1.0, 0x1a151c, 1.0, 0x120f15, 1.0, 0xffffff, 0.16);
                         img_x := card_x + (card_w - dw) / 2;
                         img_y := card_y + 8;
                         w.card(rect(img_x - 1, img_y - 1, dw + 2, dh + 2), 6.0, 2.0, 1.0, 0x0d0b10, 0.80, 0x0d0b10, 0.80, 0xffffff, 0.10);
@@ -1895,7 +1891,6 @@ impl Composer {
                 }
             }
         }
-        if has_app_bar { bottom - 34 } else { bottom }
     }
 
     pub fn input(&mut self, e: ui_window::Event) {
