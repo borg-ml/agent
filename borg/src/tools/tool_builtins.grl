@@ -1358,6 +1358,27 @@ pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
     )
 }
 
+// Preview bytes never pass through read_file's text/base64 truncation or a worker frame.
+pub fn read_preview(ctx: &ToolContext, path: &[u8], limit: u64) -> ToolError![]u8 {
+    abs := resolve(ctx, b"read_file", .ReadOnly, path)?;
+    parent := realpath(&borg_paths::dir_of(abs.bytes())) ?? return invalid(b"Cannot resolve preview directory");
+    gate(ctx, b"read_file", .ReadOnly, &parent)?;
+    real := realpath(abs.bytes()) ?? return invalid(b"Cannot resolve preview file");
+    if real != abs { gate(ctx, b"read_file", .ReadOnly, &real)?; }
+    md := fs::symlink_metadata(real.bytes()) ?? return invalid(b"Cannot stat preview file");
+    if !md.is_file() || md.size() == 0 { return invalid(b"Expected a nonempty regular file"); }
+    if md.size() > limit { return ToolError::Invalid(f"Preview input exceeds {limit} bytes"); }
+    mut file := fs::open(real.bytes()) ?? return invalid(b"Cannot open preview file");
+    defer { file.close() ?? (); }
+    stat := file.stat() ?? return invalid(b"Cannot stat open preview file");
+    if stat.kind != .File || stat.ino != md.inode() || stat.dev != md.device() || stat.size != md.size() {
+        return invalid(b"Preview file changed while opening");
+    }
+    data := file.read(md.size() + 1) ?? return invalid(b"Cannot read preview file");
+    if data.len() != md.size() { return invalid(b"Incomplete or changing preview file"); }
+    data
+}
+
 // ---------- inspect_image ----------
 
 pub struct ImageInfo {

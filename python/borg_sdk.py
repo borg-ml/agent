@@ -39,7 +39,7 @@ _BATCH_ALIASES = {
 # other name is a Borg tool routed through `borg_tool`.
 _HOST_OPERATIONS = frozenset({
     "read_file", "write_file", "edit_file", "search_files", "list_files",
-    "inspect_image", "capabilities", "mcp_call", "mcp_tools", "history",
+    "inspect_image", "show_preview", "capabilities", "mcp_call", "mcp_tools", "history",
     "runtime_status", "runtime_checkpoint", "runtime_restore",
     "retrieval_adapter", "plugin_store", "borg_tool",
 })
@@ -138,6 +138,13 @@ class _Calls:
         if snapshot is True:
             return self.call("snapshot_html", {"html": html})
         return self.tool("show_html", {"html": html})
+
+    def show_preview(self, path, *, caption=None):
+        """Publish a read-only file preview for the human. Returns metadata, not the file."""
+        arguments = {"path": os.fspath(path)}
+        if caption is not None:
+            arguments["caption"] = caption
+        return self.call("show_preview", arguments)
 
     def show_image(self, *paths, caption=None, **kwargs):
         """Show images in the human's transcript and attach their pixels for you to inspect: show_image('a.png') or show_image(paths=[...])."""

@@ -68,6 +68,34 @@ the local Wayland socket or local X11 display (not forwarded X11); unlike
 private preview, this depends on the desktop's own isolation. Prefer Wayland
 where available. Do not enter secrets into untrusted documents.
 
+## Publishing a file preview
+
+Use `borg.show_preview("vase.glb", caption="Handle study")` in Python or
+`await borg.show_preview("parts.xlsx", {caption: "Parts"})` in Bun. Use an
+ordinary file readable by the current session, not a URL, directory, symlink
+or device. `caption` defaults to the filename. The publication shares a copy
+with conversation readers; it does not ask a phone to open a server path.
+Only the kind, caption, blob ID and byte count come back to the model. The
+session holds up to eight image/preview publications per cell.
+
+| File | Shared content and limits |
+| --- | --- |
+| OBJ, STL, GLB 2.0 | Original file up to 8 MiB. Triangle geometry only, up to 100,000 vertices and 100,000 faces. No external resources, textures, animation or scripts. |
+| MP4, MOV, WebM, MKV, MP3, M4A, AAC, Ogg, FLAC, WAV | Original file up to 32 MiB. Playback depends on the viewer's codecs. |
+| DOCX, ODT | Plain document text, not original formatting. |
+| CSV, TSV, XLSX, ODS | First table as literal text. The first row supplies column labels; up to 2,000 rows and 128 columns. No macros or formula execution. |
+| PDF | Up to 10 page images via `pdftoppm`. |
+| GIF, animated WebP, APNG | Up to 32 frames at 8 fps via `ffmpeg` or isolated ImageMagick. Use the `.apng` extension for animated PNG. |
+| SVG, HTML | Inert frames for phone and desktop. HTML is limited to 48 KiB. Small animated SVGs and HTML use the Linux `borg-html` helper. Larger SVGs fall back to a still via isolated `rsvg-convert`. |
+
+Converted inputs and outputs are bounded at 16 MiB each (a page or frame
+sequence can stop early). The publisher needs Python 3 for conversion and
+the listed optional rasterizers on the **daemon** machine, not on the phone.
+The raster helpers use system locations under `/usr/bin`; SVG and ImageMagick
+fallbacks require bubblewrap. If a helper is missing, publish a PNG or text
+excerpt instead. Use `borg.show_html` for live Linux interaction rather than
+a portable frame sequence.
+
 ## Showing images to the user
 
 `show_image({"paths":["/absolute/path/capture.png"],"caption":"Optional caption"})`

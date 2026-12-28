@@ -5705,7 +5705,8 @@ impl Daemon {
                     fds.push(sfd);
                     ev.push(net_tunnel::POLLIN);
                 }
-                (eofd, eefd) := c.run.exec_poll_fds();
+                (eofd, eefd, eifd) := c.run.exec_poll_fds();
+                if eifd >= 0 { fds.push(eifd); ev.push(net_tunnel::POLLOUT); }
                 if eofd >= 0 {
                     fds.push(eofd);
                     ev.push(net_tunnel::POLLIN);
@@ -5736,7 +5737,8 @@ impl Daemon {
                         fds.push(sfd);
                         ev.push(net_tunnel::POLLIN);
                     }
-                    (eofd, eefd) := c.run.exec_poll_fds();
+                    (eofd, eefd, eifd) := c.run.exec_poll_fds();
+                    if eifd >= 0 { fds.push(eifd); ev.push(net_tunnel::POLLOUT); }
                     if eofd >= 0 {
                         fds.push(eofd);
                         ev.push(net_tunnel::POLLIN);
@@ -5754,7 +5756,8 @@ impl Daemon {
                 fds.push(sfd);
                 ev.push(net_tunnel::POLLIN);
             }
-            (eofd, eefd) := mc.run.exec_poll_fds();
+            (eofd, eefd, eifd) := mc.run.exec_poll_fds();
+            if eifd >= 0 { fds.push(eifd); ev.push(net_tunnel::POLLOUT); }
             if eofd >= 0 {
                 fds.push(eofd);
                 ev.push(net_tunnel::POLLIN);
@@ -14594,6 +14597,7 @@ impl Daemon {
 
     // One non-blocking poll of a cell, serving its host calls through the model's tools.
     fn poll_worker(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, run: &mut tool_codemode::EvalRun, ctx: &tool_builtins::ToolContext) -> bool {
+        run.publisher = Some(self.sessions[si].access);
         me := self;
         mut bridge := |op: &[u8], hargs: &json::Value| -> tool_codemode::HostReply {
             if op == b"mcp_tools" {
@@ -14624,13 +14628,29 @@ impl Daemon {
             }
             me.code_tool(si, jget_str(hargs, b"name").bytes(), inner)
         };
-        run.publisher = true;
         done := w.poll_eval(run, ctx, &mut bridge);
         if Some(snapshot) := mem::replace(&mut run.snapshot, None) {
-            reply := me.publish_snapshot(si, &snapshot.html, &snapshot.png);
+            reply := match &snapshot.source {
+                .Html(html) => me.publish_snapshot(si, html, &snapshot.data),
+                .File(file) => me.publish_preview(si, file, &snapshot.data)
+            };
             w.answer_snapshot(snapshot.id, reply);
         }
         done
+    }
+
+    fn publish_preview(&mut self, si: u64, file: &tool_codemode::FilePreview, data: &[u8]) -> tool_codemode::HostReply {
+        // A durable notice must never point to a memory-only fallback blob.
+        blob := self.store.put_blob(data, "application/octet-stream") ?? return tool_codemode::HostReply::Err("Cannot store preview".to_string());
+        meta := jobj([]json::Member[
+            jm("kind", jstr(file.kind.bytes())), jm("blob_id", jstr(blob.bytes())),
+            jm("bytes", jint(data.len())), jm("caption", jstr(file.caption.bytes()))
+        ]);
+        turn := self.sessions[si].turn.id;
+        if self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, json::to_text(&meta).bytes(), b"preview.v1") == 0 {
+            return tool_codemode::HostReply::Err("Displayed but not saved: journal write failed".to_string());
+        }
+        tool_codemode::HostReply::Ok(meta)
     }
 
     fn publish_snapshot(&mut self, si: u64, html: &[u8], png: &[u8]) -> tool_codemode::HostReply {

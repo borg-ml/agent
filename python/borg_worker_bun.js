@@ -128,7 +128,7 @@ function toolArguments(args, fields) {
 const ALIASES = {read: "read_file", write: "write_file", edit: "edit_file", search: "search_files",
   list: "list_files", ls: "list_files", sh: "exec"};
 const HOST_OPERATIONS = new Set(["read_file", "write_file", "edit_file", "search_files", "list_files",
-  "inspect_image", "capabilities", "mcp_call", "mcp_tools", "history", "runtime_status",
+  "inspect_image", "show_preview", "capabilities", "mcp_call", "mcp_tools", "history", "runtime_status",
   "runtime_checkpoint", "runtime_restore", "retrieval_adapter", "plugin_store", "borg_tool"]);
 
 function route(name, args) {
@@ -173,6 +173,7 @@ const borg = {
   show_code: (code, runtime = "javascript") => borg.tool("show_code", {code, runtime}),
   preview_html: (html) => hostCall("preview_html", {html}),
   show_html: (html, {snapshot = false} = {}) => snapshot === true ? hostCall("snapshot_html", {html}) : borg.tool("show_html", {html}),
+  show_preview: (path, {caption} = {}) => hostCall("show_preview", {path, caption}),
   show_image: (paths, options = {}) => {
     if (paths && typeof paths === "object" && !Array.isArray(paths)) return borg.tool("show_image", paths);
     return borg.tool("show_image", {...options, paths: flatPaths([paths])});

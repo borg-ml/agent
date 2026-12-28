@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.2)
 
+- Code Mode can publish a bounded, durable file preview from Python or Bun with `borg.show_preview(path)`. The tool returns metadata instead of feeding binary data into the model.
 - Live HTML on Linux animates in the visible conversation, not just in the expanded view. A single isolated, muted renderer pauses when hidden and honors reduced motion.
 - Compact agent messages show the message and a short sender instead of a participant UUID. Delivery checks show the status instead of a message ID.
 - New session opens straight into a draft when the project is known. Tap **Run on** to change computer or folder without losing the draft.

@@ -17,6 +17,7 @@ use ffi_sys;
 use fs;
 use host;
 use tool_builtins;
+use tool_registry;
 use rt_context;
 use json;
 
@@ -235,7 +236,57 @@ pub fn config_for_runtime(runtime: &[u8], python_script: &[u8], cwd: &[u8]) -> W
     c
 }
 
-// An in-flight non-blocking `borg.exec` child process invoked by a Code Mode cell.
+const EXPORT_LIMIT: u64 = 16 * 1024 * 1024;
+
+pub struct FilePreview { pub kind: string, pub caption: string }
+
+fn file_preview(args: &json::Value) -> string!(string, FilePreview, u64, bool) {
+    path := field_str(args, b"path").replace("\\", "/");
+    if path.len() == 0 || path.len() > 4096 || path.starts_with("//") || path.find("://").is_some() {
+        return "Expected one local file path".to_string();
+    }
+    p := fs::path(path.bytes());
+    kind := (p.extension() ?? []u8()).to_lower().to_text_lossy();
+    (limit, convert) := match kind.bytes() {
+        "obj" | "stl" | "glb" => (8u64 * 1024 * 1024, false),
+        "mp4" | "m4a" | "mov" | "webm" | "mkv" | "aac" | "mp3" | "ogg" | "flac" | "wav" => (32u64 * 1024 * 1024, false),
+        "pdf" | "gif" | "webp" | "apng" | "svg" | "docx" | "xlsx" | "csv" | "tsv" | "odt" | "ods" => (EXPORT_LIMIT, true),
+        "html" => (49152u64, true),
+        _ => return "Unsupported preview file extension".to_string()
+    };
+    mut caption := field_str(args, b"caption").trim().to_string();
+    if caption.len() == 0 { caption = (p.file_name() ?? []u8()).to_text_lossy(); }
+    if caption.len() == 0 || caption.len() > 512 { return "Expected a caption up to 512 bytes".to_string(); }
+    for b in caption.bytes() {
+        if b < 32 || b == 127 { return "Expected a single-line caption".to_string(); }
+    }
+    (path, FilePreview { kind, caption }, limit, convert)
+}
+
+// Use only installed siblings of the configured worker and daemon. The file is stdin, never argv.
+fn converter_argv(cfg: &WorkerConfig, kind: &str) -> string![]string {
+    script := fs::join(&borg_paths::dir_of(cfg.script.bytes()), b"borg_preview.py").to_bytes();
+    if !fs::path(&script).is_absolute() { return "Preview conversion needs an absolute worker path".to_string(); }
+    installed := fs::symlink_metadata(&script) ?? return "Install borg_preview.py beside the Code Mode worker".to_string();
+    if !installed.is_file() { return "Invalid preview converter".to_string(); }
+    mut python := "".to_string();
+    for bin in candidate_bins(b"python", cfg.python.bytes()) {
+        if fs::path(bin.bytes()).is_absolute() && is_exec_file(bin.bytes()) { python = bin; break; }
+    }
+    if python.len() == 0 { return "File conversion needs a trusted Python executable".to_string(); }
+    mut argv := []string[python, "-I".to_string(), "-S".to_string(), script.to_text_lossy(), kind.to_string()];
+    if kind == "svg" || kind == "html" {
+        exe := borg_paths::sibling(b"borg-html");
+        if fs::path(&exe).is_absolute() && is_exec_file(&exe) {
+            argv.push(exe.to_text_lossy());
+        } else if kind == "html" {
+            return "Install the optional borg-html helper beside borgd".to_string();
+        }
+    }
+    argv
+}
+
+// An in-flight `borg.exec` or preview helper process.
 struct PendingHostExec {
     pub call_id: string,
     pub proc: ffi_sys::BorgProc,
@@ -255,24 +306,60 @@ struct PendingHostExec {
     pub timed_out: bool,
     killing: bool,
     pub kill_at_ms: u64,
-    html: []u8,
+    input: []u8,
+    file: FilePreview? = None,
     publish: bool = false,
     written: u64
 }
 
-// The optional trusted helper writes PNG to stdout, JSON metadata to stderr.
-// Neither stream is terminal output. Return only metadata to the worker.
+// File exports are either UTF-8 text/TSV or length-prefixed PNG pages/frames.
+fn valid_export(kind: &str, data: &[u8]) -> bool {
+    if data.len() == 0 { return false; }
+    match kind {
+        "docx" | "odt" | "xlsx" | "ods" | "csv" | "tsv" => {
+            text := data.to_str() ?? return false;
+            return text.trim().len() > 0 && data.find_byte(0, 0).is_none();
+        },
+        _ => {}
+    }
+    if !data.starts_with(b"BPF1") { return false; }
+    limit := if kind == "pdf" { 10 } else { 32 };
+    mut frames: u64 = 0;
+    mut at: u64 = 4;
+    while at < data.len() {
+        if frames >= limit || data.len() - at < 4 { return false; }
+        n := data.load_u32_le(at).u64();
+        at += 4;
+        if n > data.len() - at || !data[at..at + n].starts_with(b"\x89PNG\r\n\x1a\n") { return false; }
+        frames += 1;
+        at += n;
+    }
+    frames > 0
+}
+
+// Neither helper stream is terminal output. Only metadata goes back to the worker.
 fn preview_result(pe: PendingHostExec, run: &mut EvalRun) -> HostReply {
+    if Some(file) := pe.file {
+        if pe.timed_out { return HostReply::Err("Preview conversion timed out".to_string()); }
+        if pe.exit_code != 0 || pe.signal != 0 {
+            msg := pe.stderr.trim();
+            if msg.len() > 0 && msg.len() <= 512 { return HostReply::Err(msg.to_text_lossy()); }
+            return HostReply::Err("Cannot convert preview".to_string());
+        }
+        if pe.out_open || pe.written != pe.input.len() || pe.stdout_dropped != 0 || !valid_export(&file.kind, &pe.stdout) {
+            return HostReply::Err("Invalid or oversized preview export".to_string());
+        }
+        run.queue_snapshot(pe.call_id, SnapshotSource::File(file), pe.stdout) ?? return HostReply::Err("Snapshot cancelled".to_string());
+        return HostReply::Defer;
+    }
     if pe.timed_out { return HostReply::Err("HTML preview timed out".to_string()); }
     if pe.exit_code != 0 || pe.signal != 0 || pe.stdout_dropped != 0 || pe.stderr.len() > 65536 ||
-        pe.written != pe.html.len() || !pe.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+        pe.written != pe.input.len() || !pe.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
         return HostReply::Err("Cannot render isolated HTML preview; check borg-html dependencies".to_string());
     }
     meta := json::parse(&pe.stderr) ?? return HostReply::Err("Invalid preview metadata".to_string());
     if pe.publish {
-        if run.cancel_sent || tool_builtins::now_ms() >= run.deadline_ms { return HostReply::Err("Snapshot cancelled".to_string()); }
-        run.snapshot = Some(Snapshot { id: pe.call_id, html: pe.html, png: pe.stdout });
-        run.published += 1;
+        run.queue_snapshot(pe.call_id, SnapshotSource::Html(pe.input), pe.stdout) ?? return HostReply::Err("Snapshot cancelled".to_string());
         return HostReply::Defer;
     }
     out := &mut run.outcome;
@@ -284,10 +371,11 @@ fn preview_result(pe: PendingHostExec, run: &mut EvalRun) -> HostReply {
     HostReply::Ok(meta)
 }
 
-pub struct Snapshot { pub id: string, pub html: []u8, pub png: []u8 }
+pub enum SnapshotSource { Html([]u8), File(FilePreview) }
+pub struct Snapshot { pub id: string, pub source: SnapshotSource, pub data: []u8 }
 
 pub struct EvalRun {
-    pub publisher: bool = false,
+    pub publisher: tool_registry::PermissionMode? = None,
     pub snapshot: Snapshot? = None,
     published: u64 = 0,
     pub id: string,
@@ -303,15 +391,58 @@ pub struct EvalRun {
 }
 
 impl EvalRun {
-    // Pollable stdout/stderr fds of any in-flight `borg.exec` child (-1 when none/closed).
-    pub fn exec_poll_fds(&self) -> (i32, i32) {
+    fn spawn_preview(&mut self, id: string, argv: &[string], input: []u8, publish: bool, file: FilePreview?) -> tool_builtins::ToolError!() {
+        proc := tool_builtins::spawn(argv, b"/", true)?;
+        started := tool_builtins::now_ms();
+        cap := if file.is_some() { EXPORT_LIMIT } else { 4194304 };
+        self.pending_exec.push(PendingHostExec {
+            call_id: id, proc, started_ms: started, deadline_ms: started + 15000, cap,
+            stdout: []u8(), stderr: []u8(), stdout_dropped: 0, stderr_dropped: 0,
+            out_open: true, err_open: true, exited: false, exited_at: 0, exit_code: -1,
+            signal: 0, timed_out: false, killing: false, kill_at_ms: 0,
+            input, file, publish, written: 0
+        });
+        ()
+    }
+
+    fn show_preview(&mut self, cfg: &WorkerConfig, root: &[u8], id: string, args: &json::Value) -> string!() {
+        mode := self.publisher ?? return "Preview publication requires a session".to_string();
+        if self.pending_exec.len() > 0 || self.snapshot.is_some() || self.published >= MAX_CELL_IMAGES {
+            return "Preview slot busy or publication limit reached".to_string();
+        }
+        (path, file, limit, convert) := file_preview(args)?;
+        // Unlike already approved host tools, publication must use this session's read policy.
+        ctx := tool_builtins::new_context(root, mode) ?? return "Cannot resolve workspace".to_string();
+        data := match tool_builtins::read_preview(&ctx, path.bytes(), limit) {
+            Ok(bytes) => bytes,
+            Err(e) => return e.show()
+        };
+        if convert {
+            argv := converter_argv(cfg, &file.kind)?;
+            self.spawn_preview(id, &argv, data, true, Some(file)) ?? return "Cannot start preview converter".to_string();
+        } else {
+            if !borg_artifact::preview_header(&file.kind, &data) { return "Unexpected media header".to_string(); }
+            self.queue_snapshot(id, SnapshotSource::File(file), data)?;
+        }
+        ()
+    }
+
+    fn queue_snapshot(&mut self, id: string, source: SnapshotSource, data: []u8) -> string!() {
+        if self.cancel_sent || tool_builtins::now_ms() >= self.deadline_ms { return "Snapshot cancelled".to_string(); }
+        self.snapshot = Some(Snapshot { id, source, data });
+        self.published += 1;
+        ()
+    }
+
+    // Child pipes: also wake on writable stdin while a large preview is still being fed.
+    pub fn exec_poll_fds(&self) -> (i32, i32, i32) {
         if self.pending_exec.len() == 0 {
-            return (-1, -1);
+            return (-1, -1, -1);
         }
         pe := &self.pending_exec[0];
         ofd := if pe.out_open && (pe.proc.stdout_fd >= 0) { pe.proc.stdout_fd.wrap_i32() } else { -1 };
         efd := if pe.err_open && (pe.proc.stderr_fd >= 0) { pe.proc.stderr_fd.wrap_i32() } else { -1 };
-        (ofd, efd)
+        (ofd, efd, pe.proc.stdin_fd.wrap_i32())
     }
 
     // Immediately closes pipes and detaches any in-flight `borg.exec` child for async reaping.
@@ -320,13 +451,9 @@ impl EvalRun {
             return None;
         }
         pe := self.pending_exec.remove(0);
-        if pe.html.len() != 0 && pe.proc.stdin_fd >= 0 { tool_builtins::close_fd(pe.proc.stdin_fd); }
-        if pe.out_open {
-            tool_builtins::close_fd(pe.proc.stdout_fd);
-        }
-        if pe.err_open {
-            tool_builtins::close_fd(pe.proc.stderr_fd);
-        }
+        tool_builtins::close_fd(pe.proc.stdin_fd);
+        tool_builtins::close_fd(pe.proc.stdout_fd);
+        tool_builtins::close_fd(pe.proc.stderr_fd);
         Some(pe.proc)
     }
 
@@ -862,25 +989,27 @@ impl CodeWorker {
             return;
         }
         mut pe := run.pending_exec.remove(0);
-        preview := pe.html.len() > 0;
+        preview := pe.input.len() > 0;
         if preview && pe.proc.stdin_fd >= 0 {
-            n := ffi_sys::feed(pe.proc.stdin_fd, pe.html[pe.written..]);
+            n := ffi_sys::feed(pe.proc.stdin_fd, pe.input[pe.written..]);
             if n > 0 { pe.written += n.u64(); }
-            if n < 0 || pe.written == pe.html.len() {
+            if n < 0 || pe.written == pe.input.len() {
                 tool_builtins::close_fd(pe.proc.stdin_fd);
                 pe.proc.stdin_fd = -1;
             }
         }
         prev_out := pe.stdout.len();
         if pe.out_open {
-            pe.out_open = tool_builtins::drain_fd(pe.proc.stdout_fd, &mut pe.stdout, pe.cap, &mut pe.stdout_dropped);
+            until := if pe.file.is_some() { tool_builtins::now_ms() + 5 } else { 0 };
+            pe.out_open = tool_builtins::drain_fd_until(pe.proc.stdout_fd, &mut pe.stdout, pe.cap, &mut pe.stdout_dropped, until);
             if !preview && pe.stdout.len() > prev_out {
                 run.push_live_output(&pe.stdout[prev_out..pe.stdout.len()]);
             }
         }
         prev_err := pe.stderr.len();
         if pe.err_open {
-            pe.err_open = tool_builtins::drain_fd(pe.proc.stderr_fd, &mut pe.stderr, pe.cap, &mut pe.stderr_dropped);
+            err_cap := if pe.file.is_some() { 1024 } else { pe.cap };
+            pe.err_open = tool_builtins::drain_fd(pe.proc.stderr_fd, &mut pe.stderr, err_cap, &mut pe.stderr_dropped);
             if !preview && pe.stderr.len() > prev_err {
                 run.push_live_output(&pe.stderr[prev_err..pe.stderr.len()]);
             }
@@ -917,14 +1046,10 @@ impl CodeWorker {
         if tool_builtins::group_alive(pe.proc.pgid) {
             tool_builtins::signal_group(&pe.proc, 9);
         }
-        if pe.out_open {
-            tool_builtins::close_fd(pe.proc.stdout_fd);
-        }
-        if pe.err_open {
-            tool_builtins::close_fd(pe.proc.stderr_fd);
-        }
+        tool_builtins::close_fd(pe.proc.stdout_fd);
+        tool_builtins::close_fd(pe.proc.stderr_fd);
         if preview {
-            if pe.proc.stdin_fd >= 0 { tool_builtins::close_fd(pe.proc.stdin_fd); }
+            tool_builtins::close_fd(pe.proc.stdin_fd);
             id := pe.call_id.to_string();
             reply := preview_result(pe, run);
             if run.snapshot.is_none() { self.send_host_reply(id, reply, b"preview_html"); }
@@ -962,7 +1087,7 @@ impl CodeWorker {
             self.step_pending_exec(run);
         }
         mut steps: u64 = 0;
-        while !run.result_received && steps < 32 {
+        while !run.result_received && run.snapshot.is_none() && steps < 32 {
             steps += 1;
             match self.read_frame(0) {
                 .Frame(m) => {
@@ -1125,13 +1250,22 @@ impl CodeWorker {
         op := field_str(m, b"operation");
         empty := json::Value::Object([]json::Member());
         args := m.get("arguments") ?? &empty;
+        if op == "show_preview" {
+            run.outcome.host_calls += 1;
+            id := field_str(m, b"id");
+            match run.show_preview(&self.config, ctx.root.bytes(), id.to_string(), args) {
+                Ok(()) => {},
+                Err(e) => self.send_host_reply(id, HostReply::Err(e), op.bytes())
+            }
+            return;
+        }
         if op == "preview_html" || op == "snapshot_html" {
             publish := op == "snapshot_html";
             run.outcome.host_calls += 1;
             id := field_str(m, b"id");
             html := field_str(args, b"html");
             exe := borg_paths::sibling(b"borg-html");
-            if publish && !run.publisher {
+            if publish && run.publisher.is_none() {
                 self.send_host_reply(id, HostReply::Err("Snapshot publication requires a session".to_string()), op.bytes());
             } else if !borg_artifact::valid(html.bytes()) {
                 self.send_host_reply(id, HostReply::Err("Expected nonblank HTML up to 48 KiB".to_string()), op.bytes());
@@ -1141,17 +1275,8 @@ impl CodeWorker {
                 self.send_host_reply(id, HostReply::Err("Install the optional borg-html helper beside borgd".to_string()), op.bytes());
             } else {
                 argv := []string[exe.to_text_lossy(), "--preview".to_string()];
-                match tool_builtins::spawn(&argv, b"/", true) {
-                    Ok(proc) => {
-                        started := tool_builtins::now_ms();
-                        run.pending_exec.push(PendingHostExec {
-                            call_id: id, proc, started_ms: started, deadline_ms: started + 15000,
-                            cap: 4194304, stdout: []u8(), stderr: []u8(), stdout_dropped: 0, stderr_dropped: 0,
-                            out_open: true, err_open: true, exited: false, exited_at: 0, exit_code: -1,
-                            signal: 0, timed_out: false, killing: false, kill_at_ms: 0,
-                            html: html.bytes().to_vec(), publish, written: 0
-                        });
-                    },
+                match run.spawn_preview(id.to_string(), &argv, html.bytes().to_vec(), publish, None) {
+                    Ok(()) => {},
                     Err(e) => { self.send_host_reply(id, HostReply::Err(e.show()), op.bytes()); }
                 }
             }
@@ -1210,7 +1335,7 @@ impl CodeWorker {
                     run.pending_exec.push(PendingHostExec {
                         call_id,
                         proc: spawned.0,
-                        html: []u8(), written: 0,
+                        input: []u8(), written: 0,
                         started_ms: started,
                         deadline_ms: started + spawned.1,
                         cap: spawned.2,
@@ -1508,7 +1633,7 @@ impl CodeWorker {
 
 // ---- runtime_exec: the model-facing Code Mode tool ----------------------------------------------
 
-const RUNTIME_EXEC_DESCRIPTION: string = "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker, as do 30 idle minutes: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths, show=None, caption=None)` (inspect PNG/JPEG/WebP/GIF pixels; auto-shows to the human on top-level sessions, pass `show=False` to inspect privately; subagents default to `show=False`), `borg.show_image(*paths, caption=None)` (show in transcript and inspect pixels), `borg.show_code(code, runtime)` (publish editable Python or Bun source), `borg.preview_html(html)` (optional isolated model-only screenshot, height and console), `borg.show_html(html)` (publish source for explicit opening; opt into a public PNG with snapshot=True in Python or {snapshot:true} in Bun), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).";
+const RUNTIME_EXEC_DESCRIPTION: string = "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker, as do 30 idle minutes: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths, show=None, caption=None)` (inspect PNG/JPEG/WebP/GIF pixels; auto-shows to the human on top-level sessions, pass `show=False` to inspect privately; subagents default to `show=False`), `borg.show_image(*paths, caption=None)` (show in transcript and inspect pixels), `borg.show_preview(path, caption=None)` (Bun: `await borg.show_preview(path, {caption})`; show one local mesh, media file, document, table, animation, SVG or HTML file read-only to the human; returns metadata only), `borg.show_code(code, runtime)` (publish editable Python or Bun source), `borg.preview_html(html)` (optional isolated model-only screenshot, height and console), `borg.show_html(html)` (publish source for explicit opening; opt into a public PNG with snapshot=True in Python or {snapshot:true} in Bun), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).";
 const SAY_FIELD: string = "Text for the user, shown to them verbatim as a message before this call runs. Put progress updates, replies, answers, questions and values here or in `send_user_message`, not in text before the call, which may reach them only as a summary. Supports markdown.";
 
 // The `runtime_exec` tool.

@@ -25,3 +25,17 @@ pub fn valid(source: &[u8]) -> bool {
     }
     true
 }
+
+// Both the publisher and the viewing client validate magic, not just the extension.
+pub fn preview_header(kind: &str, data: &[u8]) -> bool {
+    match kind {
+        "obj" | "stl" | "glb" => true,
+        "mp4" | "m4a" | "mov" => data.len() >= 12 && data[4..8] == b"ftyp",
+        "webm" | "mkv" => data.starts_with(b"\x1a\x45\xdf\xa3"),
+        "wav" => data.len() >= 12 && data.starts_with(b"RIFF") && data[8..12] == b"WAVE",
+        "ogg" => data.starts_with(b"OggS"),
+        "flac" => data.starts_with(b"fLaC"),
+        "aac" | "mp3" => data.starts_with(b"ID3") || (data.len() >= 4 && data[0] == 255 && (data[1] & 224) == 224),
+        _ => false
+    }
+}
