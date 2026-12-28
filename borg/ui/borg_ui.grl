@@ -28,6 +28,7 @@ use ui_team;
 use ui_terminal;
 use ui_drafts;
 use ui_new;
+use ui_network;
 use ui_switch;
 use ui_switch::Action;
 use ui_composer;
@@ -232,6 +233,7 @@ fn draw_restart(w: &mut ui_window::Window, right: i64, y: i64, shown: f64) -> ui
 fn list_travel(count: u64, row_h: i64, height: i64) -> f64 { (count.i64() * row_h - (height - 118)).max(0).f64() }
 
 struct SessionArchHit {
+    owner: string,
     box: ui_geometry::Rect,
     id: borg_types::Uuid,
     row: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -240,6 +242,7 @@ struct SessionArchHit {
 
 // Follow the session on the screen at touch-down, not its index after a refresh.
 struct SessionSwipe {
+    owner: string = "".to_string(),
     id: borg_types::Uuid = borg_types::Uuid::nil(),
     restore: bool = false,
     dx: f64 = 0.0,
@@ -272,9 +275,9 @@ impl SessionSwipe {
 }
 
 fn sessions_total_rows(app: &ui_sessions::Browser, show_archived: bool) -> u64 {
-    n := app.rows.len();
-    if app.archived_rows.len() == 0 { return n; }
-    n + 1 + (if show_archived { app.archived_rows.len() } else { 0 })
+    n := app.listed().len();
+    if app.listed_archived().len() == 0 { return n; }
+    n + 1 + (if show_archived { app.listed_archived().len() } else { 0 })
 }
 
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
@@ -285,10 +288,10 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     height := w.height;
     if search.open { search.refresh(app); }
     actions := search.actions.len() > 0;
-    active_n := app.rows.len();
-    arch_n := app.archived_rows.len();
+    active_n := app.listed().len();
+    arch_n := app.listed_archived().len();
     count := if search.open { search.hits.len() } else { sessions_total_rows(app, show_archived) };
-    raw_cursor := if search.open { search.cursor } else { app.cursor };
+    raw_cursor := if search.open { search.cursor } else { app.list_cursor() };
     cursor := if count == 0 { 0 } else { raw_cursor.min(count - 1) };
     position := (cursor + 1).min(count);
     split := !actions && width >= 940 && count > 0;
@@ -308,8 +311,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     has_ptr := px > 0.0 && py > 0.0;
     hov_idx := if has_ptr && py > 62.0 && !touch { ui_rows::hit(list, px.i64(), py.i64()) } else { None };
     now_ms := net_tunnel::wall_ms();
-    if (search.open || app.online) && count == 0 {
-        w.label(list_x + 18, 112, list_w - 36, if search.open { "No matches" } else { (if ui_window::phone() { "No sessions yet." } else { "No local sessions yet." }) }, MUTED, 14.5, 400.0);
+    if (search.open || app.can_launch()) && count == 0 {
+        w.label(list_x + 18, 112, list_w - 36, if search.open { "No matches" } else { (if ui_window::phone() || app.machines.len() > 1 { "No sessions yet." } else { "No local sessions yet." }) }, MUTED, 14.5, 400.0);
     }
     // Crisp 85ms critically-damped glide for the active selection card & accent bar
     if count > 0 && cursor >= list.first && cursor < list.end && !touch {
@@ -368,11 +371,11 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             continue;
         }
         is_arch_row := !search.open && i > active_n;
-        row := if is_arch_row { &app.archived_rows[i - active_n - 1] } else { &app.rows[index] };
-        if touch && !search.open && app.online {
+        row := if is_arch_row { &app.listed_archived()[i - active_n - 1] } else { &app.listed()[index] };
+        if touch && !search.open && !row.offline && row.can_operate && ((app.online && app.can_operate) || app.machines.len() > 1) {
             restore := if is_arch_row { rect(r.x + r.w - 112, r.y + 13, 108, 52) } else { rect(0, 0, 0, 0) };
-            arch_hits.push(SessionArchHit { box: restore, id: row.id, row: r, restore: is_arch_row });
-            if row.id.eq(&swipe.id) && swipe.restore == is_arch_row { r.x += swipe.reveal(w, r); }
+            arch_hits.push(SessionArchHit { owner: row.machine_id.to_string(), box: restore, id: row.id, row: r, restore: is_arch_row });
+            if row.machine_id == swipe.owner && row.id.eq(&swipe.id) && swipe.restore == is_arch_row { r.x += swipe.reveal(w, r); }
             if is_arch_row {
                 r.w -= 112;
                 w.pill(rect(r.x + r.w, r.y + 21, 104, 36), 0x253933, 1.0, 0x182b26, 1.0, 0x79d9be, 0.36);
@@ -381,11 +384,12 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 w.describe(.Button, "Unarchive session", "", false, restore.x, restore.y, restore.w, restore.h);
             }
         }
-        active := row.id.eq(&app.active);
-        has_app := !is_arch_row && app.first_approval(&row.id).is_some();
+        owned := row.machine_id.len() == 0 || row.machine_id == app.machine_id;
+        active := owned && row.id.eq(&app.active);
+        has_app := owned && !is_arch_row && app.first_approval(&row.id).is_some();
         if w.accessible {
             state := if is_arch_row { "Archived" } else if has_app { "Approval requested" } else if active { "Current" } else { "" };
-            w.describe(.Option, &f"{row.title}, {row.cwd}, {row.model} {state}{ui_sidebar::agent_description(row)}", "", i == cursor, r.x, r.y, r.w, r.h);
+            w.describe(.Option, &f"{row.title}, {row.machine_label} {row.cwd}, {row.model} {state}{ui_sidebar::agent_description(row)}", "", i == cursor, r.x, r.y, r.w, r.h);
         }
         // Subtle hairline separating live (running/waiting/approval) sessions from settled ones
         row_app := !is_arch_row && (has_app || row.pending_approvals > 0 || row.state == borg_proto::TURN_STATE_AWAITING_APPROVAL);
@@ -396,16 +400,16 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         row_unread := !is_arch_row && !active && row.unread > 0;
         row_live := row_app || row_attn || row_run || row_wait;
         if !search.open && !is_arch_row && i > 0 && !row_live {
-            pr := &app.rows[i - 1];
+            pr := &app.listed()[i - 1];
             prev_live := pr.pending_approvals > 0 || pr.state == borg_proto::TURN_STATE_AWAITING_APPROVAL || pr.state == borg_proto::TURN_STATE_RUNNING || pr.state == borg_proto::TURN_STATE_QUEUED || pr.state == borg_proto::TURN_STATE_AWAITING_INPUT;
             if prev_live {
                 w.fill_alpha(rect(r.x + pad_x, r.y, r.w - pad_x * 2, 1), 0xffffff, 0.08);
             }
         }
         mut right_edge := r.x + r.w - pad_x;
-        if is_arch_row && !touch && (hov_row || i == cursor) {
+        if is_arch_row && !touch && !row.offline && row.can_operate && (app.machines.len() > 1 || app.can_operate) && (hov_row || i == cursor) {
             ab_r := rect(right_edge - 24, r.y + 10, 24, 24);
-            arch_hits.push(SessionArchHit { box: ab_r, id: row.id, .. });
+            arch_hits.push(SessionArchHit { owner: row.machine_id.to_string(), box: ab_r, id: row.id, .. });
             hov_ab := has_ptr && ui_geometry::contains(ab_r, px.i64(), py.i64());
             if hov_ab {
                 w.card(ab_r, 6.0, 2.0, 1.0, 0xffffff, 0.14, 0xffffff, 0.09, 0xffffff, 0.24);
@@ -424,6 +428,15 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 right_edge = (right_edge - 30).min(right_edge - aw - 10);
             }
         }
+        if row.machine_label.len() > 0 {
+            name := if row.offline { f"Offline · {row.machine_label}" } else { row.machine_label.to_string() };
+            limit := ((right_edge - r.x - pad_x) * 2 / 5).min(180);
+            label := ui_window::ellipsis(w, &name, limit, 11.5, 550.0);
+            mw := (w.label_width(&label, 11.5, 550.0) ?? limit).min(limit);
+            tint: u32 = if row.offline { 0xff939b } else if row.machine_id == "local" { 0xb9acb2 } else { 0x8fe6cd };
+            w.label(right_edge - mw, r.y + 24, mw + 3, &label, tint, 11.5, 550.0);
+            right_edge -= mw + 12;
+        }
         st := if row_app { "approval" } else if row_attn { if touch { "" } else { "attention" } } else if row_run { if touch { "" } else { "running" } } else if row_wait { if touch { "" } else { "waiting" } } else if row_fail { "failed" } else { "" };
         scol: u32 = if row_app { ui_palette::WARN_AMBER } else if row_attn { 0xff6b35 } else if row_run { ui_palette::RUNNING_PEACH } else if row_wait { ui_palette::WAITING_TEAL } else { ui_palette::ERR_CORAL };
         if st.len() > 0 {
@@ -441,7 +454,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 w.label(br.x + 5, r.y + 24, 8, "!", 0xffffff, 11.5, 760.0);
                 attn_step: i64 = if st.len() == 0 { 22 } else { 18 };
                 right_edge -= attn_step;
-            } else if row_run && app.online {
+            } else if row_run && !row.offline && (app.online || !owned) {
                 w.spinner(right_edge - off_sp, r.y + 15, scol, 0.96);
                 right_edge -= if st.len() == 0 { 18 } else { 14 };
             } else if row_wait {
@@ -540,10 +553,10 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         } else {
             prev_is_arch := !search.open && prev_pos > active_n;
             srow := if prev_is_arch {
-                &app.archived_rows[prev_pos - active_n - 1]
+                &app.listed_archived()[prev_pos - active_n - 1]
             } else {
                 sel_idx := if search.open { search.hits[prev_pos] } else { prev_pos };
-                &app.rows[sel_idx]
+                &app.listed()[sel_idx]
             };
             mut cy: i64 = 100;
             pt := ui_window::ellipsis(w, &full_title(&srow.title), inner_w, 18.0, 600.0);
@@ -551,7 +564,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             cy += 24;
             scwd := ui_composer::short_cwd(&srow.cwd);
             sage := format_age(srow.updated_ms, now_ms);
-            mut meta_s := scwd;
+            mut meta_s := if srow.machine_label.len() > 0 { f"{srow.machine_label}  ·  {scwd}" } else { scwd };
             if srow.model.len() > 0 {
                 pm := ui_transcript::pretty_model(&srow.model);
                 meta_s.append(&f"  ·  {pm}");
@@ -645,7 +658,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             w.describe(.Button, "Accounts", "", false, acc_b.x, acc_b.y, acc_b.w, acc_b.h);
         }
         button := new_button(width);
-        ready := app.online && !app.creating;
+        ready := app.can_launch() && !app.creating;
         hover_new := w.glass_pill(button, if ready { 0xf27d24 } else { 0xffffff }, 1.0) && ready;
         if ready {
             w.describe(.Button, "+ New session Ctrl+N", "", count == 0, button.x, button.y, button.w, button.h);
@@ -662,7 +675,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 w.label(button.x + button.w - kw - 16, 35, kw + 4, "^N", 0xb8a8ae, 11.5, 500.0);
             }
         } else {
-            action := if app.creating { "Creating…" } else { "Connecting…" };
+            action := if app.creating { "Creating…" } else if app.online && !app.can_operate { "View only" } else { "Connecting…" };
             w.describe(.Button, action, "", count == 0, button.x, button.y, button.w, button.h);
             aw := w.label_width(action, 12.5, 520.0) ?? 80;
             w.label(button.x + (button.w - aw) / 2, 35, button.w - 12, action, MUTED, 12.5, 520.0);
@@ -680,7 +693,12 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     } else if ui_window::phone() {
         // Where these sessions run, in place of the keys a phone does not have.
         hint := app.offline_route_hint();
-        name := if app.online && app.notice.len() > 0 { app.notice.to_string() } else if app.online { app.host.to_string() } else if hint.len() > 0 { hint.to_string() } else { f"{app.host} is offline. Reconnecting…" };
+        name := if app.notice.len() > 0 { app.notice.to_string() }
+            else if app.machines.len() > 1 {
+                mut online: u64 = 0;
+                for machine in &app.machines { if machine.online { online += 1; } }
+                f"{online} of {app.machines.len()} machines online"
+            } else if app.online { app.host.to_string() } else if hint.len() > 0 { hint.to_string() } else { f"{app.host} is offline. Reconnecting…" };
         nw := (w.label_width(&name, 12.5, 450.0) ?? 80).min(width - 32);
         w.label((width - nw) / 2, height - 15, nw + 4, &name, MUTED, 12.5, 450.0);
     } else {
@@ -739,6 +757,7 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
 }
 
 struct HotRestore {
+    owner: string = "".to_string(),
     pending: bool = false,
     deadline_ns: u64 = 0,
     reading: bool = false,
@@ -781,6 +800,7 @@ fn load_hot_restore() -> HotRestore {
     out.pending = true;
     out.deadline_ns = ui_window::ticks() + 8_000_000_000;
     if Some(v) := doc.get("reading") { out.reading = v.as_bool() ?? false; }
+    if Some(v) := doc.get("owner") { if Some(s) := v.as_str() { out.owner = s.to_string(); } }
     if Some(v) := doc.get("active") { if Some(s) := v.as_str() { out.active_hex = s.to_string(); } }
     if Some(v) := doc.get("root") { if Some(s) := v.as_str() { out.root_hex = s.to_string(); } }
     if Some(v) := doc.get("subagent") { out.subagent = v.as_bool() ?? false; }
@@ -804,6 +824,7 @@ fn save_hot_restore(
     act := if !app.active.is_nil() { app.active.format() } else { "".to_string() };
     rt := if !app.root_session.is_nil() { app.root_session.format() } else { act.to_string() };
     doc := json::Value::Object([]json::Member[
+        json::Member { key: "owner".to_string(), value: json::Value::Str(app.machine_id.to_string()) },
         json::Member { key: "reading".to_string(), value: json::Value::Bool(reading) },
         json::Member { key: "active".to_string(), value: json::Value::Str(act) },
         json::Member { key: "root".to_string(), value: json::Value::Str(rt) },
@@ -942,7 +963,7 @@ fn open_local_viewer(path: &str, line_start: u64, line_end: u64, w: &ui_window::
 fn open_ui_link(url: &str, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, file_view: &mut ui_file::FileViewer, sheet_view: &mut ui_sheet::SheetViewer) {
     if url.starts_with("file://") {
         (path, l1, l2) := ui_sessions::parse_file_url(url);
-        if path.len() > 0 && open_local_viewer(&path, l1, l2, w, app, file_view, sheet_view) {
+        if app.machine_id == "local" && path.len() > 0 && open_local_viewer(&path, l1, l2, w, app, file_view, sheet_view) {
             w.typing(file_view.typing_active() || sheet_view.typing_active());
             app.dirty = true;
             return;
@@ -951,7 +972,20 @@ fn open_ui_link(url: &str, w: &mut ui_window::Window, app: &mut ui_sessions::Bro
     app.open_link(url);
 }
 
+fn composer_for(app: &ui_sessions::Browser) -> ui_composer::Composer {
+    mut composer := ui_composer::new(app.active);
+    composer.machine_id = app.machine_id.to_string();
+    composer
+}
+
 fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store, terminal: &mut ui_terminal::Terminal, startup_open: &str) -> bool {
+    mut network := ui_network::new();
+    ok := browse_network(w, app, store, terminal, startup_open, &mut network);
+    network.close();
+    ok
+}
+
+fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store, terminal: &mut ui_terminal::Terminal, startup_open: &str, network: &mut ui_network::Network) -> bool {
     w.resize();
     mut team_pop := ui_team::Popover { .. };
     mut team_eat_text := false;
@@ -994,6 +1028,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut sessions_arch_hits := []SessionArchHit();
     mut swipe := SessionSwipe { .. };
     mut opening := borg_types::Uuid::nil();
+    mut opening_owner := "".to_string();
+    mut folder_owner := "".to_string();
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
     mut new_chat := ui_new::new();
@@ -1026,13 +1062,16 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 bg_ms := ui_window::take_bg_ms();
                 kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
                 reason := if bg_ms >= 10000 { f"App resumed ({bg_ms / 1000}s bg)" } else { "App resumed".to_string() };
-                app.woke_ex(kind, bg_ms, &reason);
+                network.wake(app, kind, bg_ms, &reason);
             }
             if ui_window::take_net_changed() {
-                app.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
+                network.wake(app, ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
             }
         }
         if !app.pump() { return false; }
+        network.pump(w, app);
+        if network.detached { return false; }
+        if app.dirty { new_chat.refresh(app); }
         if app.html_previews.poll(w) { app.dirty = true; }
         if Some(body) := app.take_alert() {
             mut title := "Borg".to_string();
@@ -1045,7 +1084,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             w.alert(&title, &body, app.cfg.notifications, app.cfg.sound);
         }
         // Apply state-preserving hot-reload restore once the target session's summary arrives
-        if restore.pending && app.online {
+        if restore.pending && ui_window::ticks() >= restore.deadline_ns { restore.pending = false; }
+        if restore.pending && network.select(app, &restore.owner, false) {
             if !restore.reading || restore.root_hex.len() == 0 {
                 restore.pending = false;
                 if restore.settings_open { settings.show(app); }
@@ -1065,10 +1105,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     draft = drafts.len();
                     for i in drafts.len() {
-                        if drafts[i].matches(&app.active) { draft = i; break; }
+                        if drafts[i].machine_id == app.machine_id && drafts[i].matches(&app.active) { draft = i; break; }
                     }
-                    if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
-                    _ := store.switch(app.active, false);
+                    if draft == drafts.len() { drafts.push(composer_for(app)); }
+                    _ := store.switch(&app.machine_id, app.active, false);
                     if restore.draft.len() > 0 {
                         drafts[draft].restore_at(restore.draft.bytes(), restore.caret);
                     }
@@ -1098,15 +1138,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         // Keep this editor (including anything typed since Send) when its session arrives.
         if reading && !app.active.is_nil() && drafts[draft].bind_created(app.active) {
-            _ := store.switch(app.active, false);
+            _ := store.switch(&app.machine_id, app.active, false);
         }
         if reading && app.first_prompt_ready() { drafts[draft].send_first_prompt(app); }
-        if reading && !app.active.is_nil() && (draft >= drafts.len() || !drafts[draft].matches(&app.active)) {
+        if reading && !app.active.is_nil() && (draft >= drafts.len() || drafts[draft].machine_id != app.machine_id || !drafts[draft].matches(&app.active)) {
             draft = drafts.len();
             for i in drafts.len() {
-                if drafts[i].matches(&app.active) { draft = i; break; }
+                if drafts[i].machine_id == app.machine_id && drafts[i].matches(&app.active) { draft = i; break; }
             }
-            if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
+            if draft == drafts.len() { drafts.push(composer_for(app)); }
         }
         if ui_window::phone() {
             (dst, dmsg) := w.dictate_poll();
@@ -1179,7 +1219,16 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         // A catalog update can land between the click and this pump. Open only that ID.
         requested := opening;
         opening = borg_types::Uuid::nil();
-        if !requested.is_nil() && (app.online || ui_window::phone()) && app.select_row(requested) {
+        if !requested.is_nil() {
+            if !network.select(app, &opening_owner, ui_window::phone()) {
+                app.toast("Machine unavailable. Reconnect and try again.");
+                continue;
+            }
+            if !app.select_row(requested) {
+                app.toast("Session no longer available on this machine");
+                reading = false;
+                continue;
+            }
             reading = true;
             editing = false;
             last_hover_key = 0;
@@ -1197,11 +1246,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             reader = ui_reading::new();
             draft = drafts.len();
             for i in drafts.len() {
-                if drafts[i].matches(&app.active) { draft = i; break; }
+                if drafts[i].machine_id == app.machine_id && drafts[i].matches(&app.active) { draft = i; break; }
             }
             fresh := draft == drafts.len();
-            saved := store.switch(app.active, fresh);
-            if fresh { drafts.push(ui_composer::new(app.active)); }
+            saved := store.switch(&app.machine_id, app.active, fresh);
+            if fresh { drafts.push(composer_for(app)); }
             if saved.len() != 0 { drafts[draft].restore(&saved); }
             w.typing(true);
         }
@@ -1340,6 +1389,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                                 pill_title = full_title(&rr.title);
                                 break;
                             }
+                        }
+                    }
+                }
+                if app.machines.len() > 1 {
+                    for machine in &app.machines {
+                        if machine.active {
+                            pill_title = if pill_title.len() > 0 { f"{machine.label} · {pill_title}" } else { machine.label.to_string() };
+                            break;
                         }
                     }
                 }
@@ -1574,7 +1631,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         // Keep animations silky at 60fps ONLY while actively settling, 0% CPU when idle!
         mut list_anim := false;
         if (!reading || search.open) && list_sel_y >= 0.0 && !ui_window::phone() {
-            cur_c := if search.open { search.cursor } else { app.cursor };
+            cur_c := if search.open { search.cursor } else { app.list_cursor() };
             if Some(cr) := ui_rows::row(list, cur_c) {
                 if ((cr.y + 2).f64() - list_sel_y).abs() > 0.6 { list_anim = true; }
             }
@@ -1623,10 +1680,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 bg_ms := ui_window::take_bg_ms();
                 kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
                 reason := if bg_ms >= 10000 { f"App resumed ({bg_ms / 1000}s bg)" } else { "App resumed".to_string() };
-                app.woke_ex(kind, bg_ms, &reason);
+                network.wake(app, kind, bg_ms, &reason);
             }
             if ui_window::take_net_changed() {
-                app.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
+                network.wake(app, ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
             }
             // A code scanned while the app was open: the caller pairs with it.
             if event.kind == 0x20e { app.opened_link = ui_window::take_link(); if app.opened_link.len() != 0 { return true; } }
@@ -1648,13 +1705,19 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             reader.touching = false;
             app.dirty = true;
         }
-        if ui_window::phone() && (e.kind == 0x400 || e.kind == 0x401 || e.kind == 0x20f || e.kind == 0x404 || e.kind == 0x206 || !app.online) {
+        if ui_window::phone() && (e.kind == 0x400 || e.kind == 0x401 || e.kind == 0x20f || e.kind == 0x404 || e.kind == 0x206) {
             if swipe.horizontal { app.dirty = true; }
             swipe = SessionSwipe { .. };
         }
         if w.dialog_event(&e) { continue; }
         if new_chat.open {
             if Some(cwd) := new_chat.input(w, e) {
+                if !network.select(app, &folder_owner, false) || !app.can_operate {
+                    folder_owner = "".to_string();
+                    app.toast("Machine unavailable. No session created.");
+                    new_chat.show(w, app);
+                    continue;
+                }
                 restore.pending = false;
                 app.draft_in(cwd);
                 reading = true;
@@ -1666,15 +1729,24 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 bg_pop.close();
                 draft = drafts.len();
                 for i in drafts.len() {
-                    if drafts[i].draft_cwd == app.cwd { draft = i; break; }
+                    if drafts[i].machine_id == app.machine_id && drafts[i].draft_cwd == app.cwd { draft = i; break; }
                 }
                 if draft == drafts.len() {
-                    drafts.push(ui_composer::new(app.active));
+                    drafts.push(composer_for(app));
                     drafts[draft].draft_cwd = app.cwd.to_string();
                 }
-                _ := store.switch(app.active, false);
+                _ := store.switch(&app.machine_id, app.active, false);
             }
-            if !new_chat.open { w.typing(reading); w.cursor(.Default); }
+            if new_chat.target.len() > 0 {
+                folder_owner = new_chat.target.to_string();
+                new_chat.target = "".to_string();
+                if !network.folders(w, app, &mut new_chat, &folder_owner) {
+                    folder_owner = "".to_string();
+                    new_chat.show(w, app);
+                    app.toast("Machine offline. Choose another machine.");
+                }
+            }
+            if !new_chat.open { folder_owner = "".to_string(); w.typing(reading); w.cursor(.Default); }
             app.dirty = true;
             continue;
         }
@@ -1758,10 +1830,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 set_r := settings_button(w.width);
                 sc_r := search_close_button(w.width);
                 if !app.creating {
-                    if ui_window::phone() && !search.open && app.online && y >= 72 && y < w.height - 46 {
+                    if ui_window::phone() && !search.open && y >= 72 && y < w.height - 46 {
                         for ah in &sessions_arch_hits {
                             if ui_geometry::contains(ah.row, x, y) {
-                                swipe = SessionSwipe { id: ah.id, restore: ah.restore, .. };
+                                swipe = SessionSwipe { owner: ah.owner.to_string(), id: ah.id, restore: ah.restore, .. };
                                 break;
                             }
                         }
@@ -1770,7 +1842,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     else if !search.open && st_r.w > 0 && ui_geometry::contains(st_r, x, y) { shape = .Hand; hkey = 302; }
                     else if !search.open && set_r.w > 0 && ui_geometry::contains(set_r, x, y) { shape = .Hand; hkey = 303; }
                     else if !search.open && app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, x, y) { shape = .Hand; hkey = 304; }
-                    else if !search.open && app.online && ui_geometry::contains(new_button(w.width), x, y) { shape = .Hand; hkey = 305; }
+                    else if !search.open && app.can_launch() && ui_geometry::contains(new_button(w.width), x, y) { shape = .Hand; hkey = 305; }
                     else if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, x, y) { shape = .Hand; hkey = 8002; }
                     else if y > 62 {
                         mut hit_ab := false;
@@ -2282,8 +2354,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if e.kind == 0x403 {
                 delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
-                if delta > 0.0 && search.cursor + 1 < search.hits.len() { search.cursor += 1; app.dirty = true; }
-                else if delta < 0.0 && search.cursor > 0 { search.cursor -= 1; app.dirty = true; }
+                if delta > 0.0 && search.cursor + 1 < search.hits.len() { search.key(81, 0, app, w); app.dirty = true; }
+                else if delta < 0.0 && search.cursor > 0 { search.key(82, 0, app, w); app.dirty = true; }
                 continue;
             }
             if e.kind != 0x300 && e.kind != 0x302 && e.kind != 0x303 && e.kind != 0x401 { continue; }
@@ -2326,8 +2398,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if app.pending || app.creating || search.cursor >= search.hits.len() { continue; }
             index := search.hits[search.cursor];
             if search.actions.len() == 0 {
-                if !app.online || index >= app.rows.len() { continue; }
-                opening = app.rows[index].id;
+                if index >= app.listed().len() { continue; }
+                opening_owner = app.listed()[index].machine_id.to_string();
+                opening = app.listed()[index].id;
                 search = ui_switch::new();
                 reading = false;
                 continue;
@@ -2832,18 +2905,20 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if app.pending { continue; }
                     res := sidebar.click(cx, cy);
                     if res.action == ui_sidebar::ACT_SELECT {
-                        if app.online || ui_window::phone() { opening = res.id; }
+                        opening_owner = res.machine_id.to_string();
+                        opening = res.id;
                     } else if res.action == ui_sidebar::ACT_NEW_DEFAULT {
-                        if app.online { new_chat.show(w, app); }
+                        if app.can_launch() { new_chat.show(w, app); }
                     } else if res.action == ui_sidebar::ACT_ARCHIVE {
-                        if app.online && app.set_archived(res.id, true) {
-                            was_cur := res.id.eq(&app.active) || (!app.root_session.is_nil() && res.id.eq(&app.root_session));
+                        if network.archive(app, &res.machine_id, res.id, true) {
+                            was_cur := (res.machine_id.len() == 0 || res.machine_id == app.machine_id) && (res.id.eq(&app.active) || (!app.root_session.is_nil() && res.id.eq(&app.root_session)));
                             if was_cur && app.rows.len() > 0 {
+                                opening_owner = app.machine_id.to_string();
                                 opening = app.rows[0].id;
                             }
                         }
                     } else if res.action == ui_sidebar::ACT_UNARCHIVE {
-                        if app.online { _ := app.set_archived(res.id, false); }
+                        _ := network.archive(app, &res.machine_id, res.id, false);
                     } else if res.action == ui_sidebar::ACT_SEARCH {
                         search.begin(app);
                         w.typing(true);
@@ -3227,25 +3302,25 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if app.creating { continue; }
         sess_total := sessions_total_rows(app, sessions_show_archived);
-        if sess_total > 0 && app.cursor >= sess_total { app.cursor = sess_total - 1; }
+        mut session_cursor := app.list_cursor();
+        if sess_total > 0 && session_cursor >= sess_total { session_cursor = sess_total - 1; }
         if e.kind == 0x300 {
             if e.code == 41 { return true; }
-            if e.code == 82 && app.cursor > 0 { app.cursor -= 1; }
-            if e.code == 81 && app.cursor + 1 < sess_total { app.cursor += 1; }
+            if e.code == 82 && session_cursor > 0 { session_cursor -= 1; }
+            if e.code == 81 && session_cursor + 1 < sess_total { session_cursor += 1; }
             if e.code == 40 {
-                if app.archived_rows.len() > 0 && app.cursor == app.rows.len() {
+                if app.listed_archived().len() > 0 && session_cursor == app.listed().len() {
                     sessions_show_archived = !sessions_show_archived;
-                    if !sessions_show_archived && app.cursor > app.rows.len() { app.cursor = app.rows.len(); }
+                    if !sessions_show_archived && session_cursor > app.listed().len() { session_cursor = app.listed().len(); }
                     last_hover_key = 0;
-                } else if app.online && app.cursor < app.rows.len() {
-                    app.selected_archived = false;
-                    opening = app.rows[app.cursor].id;
-                } else if app.online && sessions_show_archived && app.cursor > app.rows.len() {
-                    ai := app.cursor - app.rows.len() - 1;
-                    if ai < app.archived_rows.len() {
-                        app.selected_archived = true;
-                        app.archived_cursor = ai;
-                        opening = app.archived_rows[ai].id;
+                } else if session_cursor < app.listed().len() {
+                    opening_owner = app.listed()[session_cursor].machine_id.to_string();
+                    opening = app.listed()[session_cursor].id;
+                } else if sessions_show_archived && session_cursor > app.listed().len() {
+                    ai := session_cursor - app.listed().len() - 1;
+                    if ai < app.listed_archived().len() {
+                        opening_owner = app.listed_archived()[ai].machine_id.to_string();
+                        opening = app.listed_archived()[ai].id;
                     }
                 }
             }
@@ -3268,8 +3343,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     w.stop_scroll();
                     if swipe.ready() && e.finger_cancelled == 0 {
                         for ah in &sessions_arch_hits {
-                            if ah.id.eq(&swipe.id) && ah.restore == swipe.restore {
-                                _ := app.set_archived(ah.id, !swipe.restore);
+                            if ah.owner == swipe.owner && ah.id.eq(&swipe.id) && ah.restore == swipe.restore {
+                                _ := network.archive(app, &ah.owner, ah.id, !swipe.restore);
                                 break;
                             }
                         }
@@ -3286,8 +3361,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if e.kind == 0x403 {
             delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
-            if delta > 0.0 && app.cursor + 1 < sess_total { app.cursor += 1; last_hover_key = 0; app.dirty = true; }
-            else if delta < 0.0 && app.cursor > 0 { app.cursor -= 1; last_hover_key = 0; app.dirty = true; }
+            if delta > 0.0 && session_cursor + 1 < sess_total { session_cursor += 1; last_hover_key = 0; app.dirty = true; }
+            else if delta < 0.0 && session_cursor > 0 { session_cursor -= 1; last_hover_key = 0; app.dirty = true; }
         }
         if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
             cx := e.x.i64();
@@ -3299,7 +3374,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             for ah in &sessions_arch_hits {
                 if ui_window::phone() && (cy < 72 || cy >= w.height - 46) { break; }
                 if ui_geometry::contains(ah.box, cx, cy) {
-                    _ := app.set_archived(ah.id, false);
+                    _ := network.archive(app, &ah.owner, ah.id, false);
                     last_hover_key = 0;
                     app.dirty = true;
                     hit_unarch = true;
@@ -3320,34 +3395,34 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 w.typing(false);
                 app.dirty = true;
             } else if ui_geometry::contains(new_button(w.width), cx, cy) {
-                if app.online { new_chat.show(w, app); }
+                if app.can_launch() { new_chat.show(w, app); }
                 else if ui_window::phone() && !app.online { conn_sheet = true; app.dirty = true; }
             } else if ui_window::phone() && cy >= w.height - 44 {
                 conn_sheet = true;
                 app.dirty = true;
             } else if Some(i) := ui_rows::hit(list, cx, cy) {
-                if app.archived_rows.len() > 0 && i == app.rows.len() {
+                if app.listed_archived().len() > 0 && i == app.listed().len() {
                     sessions_show_archived = !sessions_show_archived;
-                    app.cursor = i;
+                    session_cursor = i;
                     last_hover_key = 0;
                     app.dirty = true;
-                } else if i < app.rows.len() {
-                    app.cursor = i;
-                    app.selected_archived = false;
+                } else if i < app.listed().len() {
+                    session_cursor = i;
+                    opening_owner = app.listed()[i].machine_id.to_string();
                     app.dirty = true;
-                    if app.online || ui_window::phone() { opening = app.rows[i].id; }
-                } else if sessions_show_archived && i > app.rows.len() {
-                    ai := i - app.rows.len() - 1;
-                    if ai < app.archived_rows.len() {
-                        app.cursor = i;
-                        app.selected_archived = true;
-                        app.archived_cursor = ai;
+                    opening = app.listed()[i].id;
+                } else if sessions_show_archived && i > app.listed().len() {
+                    ai := i - app.listed().len() - 1;
+                    if ai < app.listed_archived().len() {
+                        session_cursor = i;
+                        opening_owner = app.listed_archived()[ai].machine_id.to_string();
                         app.dirty = true;
-                        if app.online || ui_window::phone() { opening = app.archived_rows[ai].id; }
+                        opening = app.listed_archived()[ai].id;
                     }
                 }
             }
         }
+        if app.machines.len() > 1 { app.directory_cursor = session_cursor; } else { app.cursor = session_cursor; }
     }
 }
 
@@ -3411,11 +3486,10 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> Con
     // Paired hosts switcher on phone (when 1+ hosts are paired)
     mut host_hits := []ConnHostHit();
     if ui_window::phone() {
-        hosts := client_host::list_hosts();
-        if hosts.len() > 1 {
+        if app.machines.len() > 1 {
             w.label(cx + 18, y + 4, cw - 36, "Paired hosts", 0xc8bfc3, 12.0, 560.0);
             y += 22;
-            for h in &hosts {
+            for h in &app.machines {
                 row_r := rect(cx + 18, y - 14, cw - 36, 26);
                 if h.active {
                     w.glass_pill(row_r, 0xf27d24, 0.55);
@@ -3555,7 +3629,15 @@ fn main() -> u64 {
     };
     mut w := window;
     mut terminal := ui_terminal::new();
-    ok := run(&mut w, &mut app, &mut terminal, &startup_open);
+    mut ok := run(&mut w, &mut app, &mut terminal, &startup_open);
+    while !ok && app.machine_id != "local" {
+        // Never reuse a disconnected peer's editor, pending commands or restore target locally.
+        Some(local) := ui_sessions::Browser::open() else { break; };
+        app.close();
+        app = local;
+        app.toast("Remote connection closed");
+        ok = run(&mut w, &mut app, &mut terminal, "");
+    }
     terminal.close();
     app.close();
     w.close();

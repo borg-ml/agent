@@ -13,16 +13,24 @@ fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
 }
 
-struct Folder {
-    path: string,
-    updated: u64,
+struct Choice {
+    label: string,
+    machine_id: string = "".to_string(),
+    enabled: bool = true,
+    read_only: bool = false,
+    current: bool = false,
+    updated: u64 = 0,
     box: ui_geometry::Rect = rect(0, 0, 0, 0),
     lines: []ui_type::Line = []
 }
 
 pub struct Picker {
     pub open: bool = false,
-    folders: []Folder = [],
+    pub target: string = "".to_string(),
+    run_on: bool = false,
+    owner: string = "".to_string(),
+    local: bool = false,
+    choices: []Choice = [],
     cursor: u64 = 0,
     scroll: i64 = 0,
     reveal: bool = true,
@@ -40,59 +48,116 @@ pub fn new() -> Picker { Picker { .. } }
 fn absolute(path: &[u8]) -> bool {
     if path.len() == 0 || path.len() > 4096 || !path.is_utf8() { return false; }
     for b in path { if b < 32 || b == 127 { return false; } }
-    // On a phone this is a path on the paired computer, not on this device.
     if path.starts_with(b"/") || path.starts_with(b"\\\\") { return true; }
     path.len() >= 3 && ((path[0] >= 65 && path[0] <= 90) || (path[0] >= 97 && path[0] <= 122)) &&
         path[1] == 58 && (path[2] == 47 || path[2] == 92)
 }
 
 impl Picker {
-    // Snapshot the paths, not session indices: live summaries can move under a tap.
-    pub fn show(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser) {
-        if app.pending { return; }
+    fn begin(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, run_on: bool) {
         self.open = true;
-        self.folders.clear();
+        self.target = "".to_string();
+        self.run_on = run_on;
+        self.choices.clear();
         self.cursor = 0;
         self.scroll = 0;
         self.reveal = true;
         self.path = ui_edit::empty();
         self.error = "".to_string();
+        w.typing(!run_on);
+        app.dirty = true;
+    }
+
+    // Snapshot IDs and paths, not live list indices: summaries can move under a tap.
+    pub fn show(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser) {
+        if app.pending { return; }
+        if app.machines.len() <= 1 { self.folders_for(w, app); return; }
+        self.begin(w, app, true);
+        self.cursor = app.machines.len();
+        for m in &app.machines {
+            if m.online && m.can_operate && (m.active || self.cursor == app.machines.len()) { self.cursor = self.choices.len(); }
+            label := if m.label.len() > 0 { m.label.to_string() } else { m.id.to_string() };
+            self.choices.push(Choice { label, machine_id: m.id.to_string(), enabled: m.online && m.can_operate, current: m.active, .. });
+        }
+    }
+
+    // Keep tap targets fixed, but never offer a host that disconnected mid-dialog.
+    pub fn refresh(&mut self, app: &ui_sessions::Browser) {
+        if !self.open || !self.run_on { return; }
+        for i in self.choices.len() {
+            self.choices[i].enabled = false;
+            self.choices[i].read_only = false;
+            for m in &app.machines {
+                if m.id == self.choices[i].machine_id {
+                    self.choices[i].enabled = m.online && m.can_operate;
+                    self.choices[i].read_only = m.online && !m.can_operate;
+                    if self.choices[i].enabled && self.cursor >= self.choices.len() { self.cursor = i; }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn folders_for(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser) {
+        self.local = !ui_window::phone() && app.machine_id == "local";
+        // Background browsers don't have the directory's disambiguated labels.
+        self.owner = if self.run_on && self.cursor < self.choices.len() && self.choices[self.cursor].machine_id == app.machine_id {
+            self.choices[self.cursor].label.to_string()
+        } else if app.machines.len() == 1 && app.machines[0].id == app.machine_id && app.machines[0].label.len() > 0 {
+            app.machines[0].label.to_string()
+        } else if self.local { "This computer".to_string() }
+        else if app.host.len() > 0 { app.host.to_string() }
+        else { app.machine_id.to_string() };
+        self.begin(w, app, false);
         for row in &app.rows {
             if !absolute(row.cwd.bytes()) { continue; }
             mut at: u64 = 0;
-            while at < self.folders.len() && self.folders[at].updated >= row.updated_ms && self.folders[at].path != row.cwd { at += 1; }
+            while at < self.choices.len() && self.choices[at].updated >= row.updated_ms && self.choices[at].label != row.cwd { at += 1; }
             if at >= 10 { continue; }
             mut skip := false;
-            for i in at..self.folders.len() {
-                if self.folders[i].path == row.cwd {
-                    if self.folders[i].updated >= row.updated_ms { skip = true; }
-                    else { self.folders.remove(i); }
+            for i in at..self.choices.len() {
+                if self.choices[i].label == row.cwd {
+                    if self.choices[i].updated >= row.updated_ms { skip = true; }
+                    else { self.choices.remove(i); }
                     break;
                 }
             }
             if skip { continue; }
-            self.folders.insert(at, Folder { path: row.cwd.to_string(), updated: row.updated_ms, .. });
-            if self.folders.len() > 10 { self.folders.pop(); }
+            self.choices.insert(at, Choice { label: row.cwd.to_string(), updated: row.updated_ms, .. });
+            if self.choices.len() > 10 { self.choices.pop(); }
         }
         @if target.env == .host {
-            if Ok(dir) := fs::current_dir() {
-                cwd := borg_paths::slash(dir.bytes);
-                mut add := absolute(&cwd);
-                for f in &self.folders { if f.path.bytes() == cwd[..] { add = false; } }
-                if add { self.folders.push(Folder { path: cwd.to_text_lossy(), updated: 0, .. }); }
+            if self.local {
+                if Ok(dir) := fs::current_dir() {
+                    cwd := borg_paths::slash(dir.bytes);
+                    mut add := absolute(&cwd);
+                    for f in &self.choices { if f.label.bytes() == cwd[..] { add = false; } }
+                    if add { self.choices.push(Choice { label: cwd.to_text_lossy(), current: true, .. }); }
+                }
             }
         }
-        w.typing(true);
-        app.dirty = true;
+    }
+
+    fn activate(&mut self) -> string? {
+        if self.cursor >= self.choices.len() || !self.choices[self.cursor].enabled { return None; }
+        if self.run_on {
+            self.target = self.choices[self.cursor].machine_id.to_string();
+            return None;
+        }
+        self.select(self.choices[self.cursor].label.to_string())
+    }
+
+    fn typed(&mut self) -> string? {
+        if self.local { return self.select(borg_paths::slash(self.path.text().trim().to_vec()).to_text_lossy()); }
+        self.select(self.path.text().to_text_lossy())
     }
 
     fn select(&mut self, path: string) -> string? {
         if !absolute(path.bytes()) { self.error = "Enter a full folder path".to_string(); return None; }
         @if target.env == .host {
-            exists := match fs::metadata(path.bytes()) { Ok(m) => m.is_dir(), Err(_) => false };
-            if !exists {
-                self.error = "Folder not found".to_string();
-                return None;
+            if self.local {
+                exists := match fs::metadata(path.bytes()) { Ok(m) => m.is_dir(), Err(_) => false };
+                if !exists { self.error = "Folder not found".to_string(); return None; }
             }
         }
         self.open = false;
@@ -108,7 +173,7 @@ impl Picker {
             self.scroll += (w.scrolled(&e, 54.0, false) * 54.0).round().i64();
             return None;
         }
-        if e.kind == 0x302 || e.kind == 0x303 {
+        if !self.run_on && (e.kind == 0x302 || e.kind == 0x303) {
             marked := e.kind == 0x302;
             data := ui_window::input(e);
             self.error = "".to_string();
@@ -122,24 +187,24 @@ impl Picker {
             y := e.y.i64();
             click := e.kind == 0x401 && (e.code & 255) == 1;
             if click && !ui_window::phone() && !ui_geometry::contains(self.card, x, y) { self.open = false; return None; }
-            if ui_geometry::contains(self.field, x, y) { w.cursor(.Text); return None; }
+            if !self.run_on && ui_geometry::contains(self.field, x, y) { w.cursor(.Text); return None; }
             if ui_geometry::contains(self.cancel, x, y) {
                 w.cursor(.Hand);
                 if click { self.open = false; }
                 return None;
             }
             if self.path.marked().len() > 0 { return None; }
-            if ui_geometry::contains(self.choose, x, y) {
+            if !self.run_on && ui_geometry::contains(self.choose, x, y) {
                 w.cursor(.Hand);
-                if click { return self.select(borg_paths::slash(self.path.text().trim().to_vec()).to_text_lossy()); }
+                if click { return self.typed(); }
                 return None;
             }
             if ui_geometry::contains(self.list, x, y) {
-                for i in self.folders.len() {
-                    if ui_geometry::contains(self.folders[i].box, x, y) {
+                for i in self.choices.len() {
+                    if self.choices[i].enabled && ui_geometry::contains(self.choices[i].box, x, y) {
                         w.cursor(.Hand);
                         self.cursor = i;
-                        if click { return self.select(self.folders[i].path.to_string()); }
+                        if click { return self.activate(); }
                         return None;
                     }
                 }
@@ -152,20 +217,25 @@ impl Picker {
         if code == 41 && e.repeat == 0 { self.open = false; return None; }
         if self.path.marked().len() != 0 { return None; }
         self.error = "".to_string();
-        mods := e.y.to_bits();
-        ctrl := (mods & 0xc0) != 0;
         if code == 40 && e.repeat == 0 {
-            if self.path.text().len() > 0 || self.folders.len() == 0 {
-                return self.select(borg_paths::slash(self.path.text().trim().to_vec()).to_text_lossy());
-            }
-            return self.select(self.folders[self.cursor].path.to_string());
+            if !self.run_on && (self.path.text().len() > 0 || self.choices.len() == 0) { return self.typed(); }
+            return self.activate();
         }
         if code == 81 || code == 82 {
-            if code == 81 && self.cursor + 1 < self.folders.len() { self.cursor += 1; }
-            if code == 82 && self.cursor > 0 { self.cursor -= 1; }
+            mut next := self.cursor;
+            while (code == 81 && next + 1 < self.choices.len()) || (code == 82 && next > 0) {
+                if code == 81 { next += 1; } else { next -= 1; }
+                if self.choices[next].enabled { self.cursor = next; break; }
+            }
             self.reveal = true;
-        } else if ctrl && code == 25 {
-            if !self.path.insert(ui_window::copied().trim()) { self.error = "Invalid folder path".to_string(); }
+            return None;
+        }
+        if self.run_on { return None; }
+        mods := e.y.to_bits();
+        ctrl := (mods & 0xc0) != 0;
+        if ctrl && code == 25 {
+            paste := ui_window::copied();
+            if !self.path.insert(if self.local { paste.trim() } else { paste[..] }) { self.error = "Invalid folder path".to_string(); }
         } else if ctrl && code == 4 { self.path.select_all(); }
         else if ctrl && code == 24 { self.path = ui_edit::empty(); }
         else if code == 42 || code == 76 || code == 79 || code == 80 {
@@ -176,19 +246,60 @@ impl Picker {
         None
     }
 
+    fn paint_path(&mut self, w: &mut ui_window::Window, x: i64, y: i64, width: i64) {
+        self.field = rect(x, y, width - 82, 44);
+        self.choose = rect(x + width - 74, y, 74, 44);
+        w.pill(self.field, 0xffffff, 0.08, 0xffffff, 0.04, 0xffffff, 0.14);
+        w.pill(self.choose, 0xf27d24, 0.25, 0xdc6418, 0.16, 0xffb570, 0.44);
+        w.label(self.choose.x + 18, y + 27, 50, "Open", ui_palette::TEXT_BRIGHT, 14.0, 560.0);
+        w.describe(.Button, "Open folder", "", false, self.choose.x, y, 74, 44);
+        display := self.path.display();
+        lines := self.line(w, &display);
+        tx := x + 14;
+        tw := self.field.w - 28;
+        pos := self.path.caret() + self.path.marked().len();
+        caret := if lines.len() > 0 { (ui_edit::caret_x(&lines[0], pos) / w.scale).round().i64() } else { 0 };
+        offset := (caret - tw).max(0);
+        w.clip_rect(rect(tx, y, tw + 2, 44));
+        if display.len() == 0 {
+            hint := if self.local { "Enter a folder path…" } else { "Full path on computer" };
+            w.label(tx, y + 27, tw, hint, ui_palette::TEXT_MUTED, 15.0, 400.0);
+        } else {
+            w.label(tx - offset, y + 27, tw + offset, &display.to_text_lossy(), ui_palette::TEXT_BRIGHT, 15.0, 400.0);
+        }
+        w.fill(rect(tx + caret - offset, y + 13, 2, 18), ui_palette::BORG_ORANGE);
+        w.unclip();
+        w.input_area(tx, y + 12, tw, caret - offset);
+        w.set_editor_rect(self.field);
+        if w.accessible { w.describe(.Editor, &f"Folder path on {self.owner}", &display.to_text_lossy(), true, x, y, self.field.w, 44); }
+        if self.error.len() > 0 { w.label(x + 4, y + 72, width, &self.error, ui_palette::ERR_CORAL, 14.0, 500.0); }
+        else {
+            label := if self.choices.len() == 0 { "No recent projects" } else { "Recent projects" };
+            w.label(x + 4, y + 72, width, label, ui_palette::TEXT_SECONDARY, 14.0, 520.0);
+        }
+    }
+
     pub fn paint(&mut self, w: &mut ui_window::Window) {
         phone := ui_window::phone();
         width := (w.width - if phone { 32.i64() } else { 80.i64() }).min(620).max(160);
         x := (w.width - width) / 2;
-        style := ui_type::Style { px: 13.0 * w.scale, weight: 420.0, tabular: false };
+        style := if self.run_on { ui_type::Style { px: 15.0 * w.scale, weight: 560.0, tabular: false } }
+            else { ui_type::Style { px: 13.0 * w.scale, weight: 420.0, tabular: false } };
+        text_width := width - if self.run_on { 98.i64() } else { 28.i64() };
         mut top: i64 = 0;
-        for i in self.folders.len() {
-            f := &mut self.folders[i];
-            f.lines = w.layout(false, f.path.bytes(), style, (width - 28).f64() * w.scale);
-            f.box = rect(x, top, width, 42 + f.lines.len().i64() * 18);
+        for i in self.choices.len() {
+            f := &mut self.choices[i];
+            f.lines = w.layout(false, f.label.bytes(), style, text_width.f64() * w.scale);
+            h := if self.run_on { 32 + f.lines.len().i64() * 20 } else { 42 + f.lines.len().i64() * 18 };
+            f.box = rect(x, top, width, h);
             top += f.box.h;
         }
-        height := if phone { w.height } else { (top + 168).min(558).min(w.height - 32) };
+        heading := if self.run_on { "Run on".to_string() } else { f"Run on {self.owner}" };
+        head_style := ui_type::Style { px: 14.0 * w.scale, weight: 520.0, tabular: false };
+        lines := w.layout(false, heading.bytes(), head_style, (width - 8).f64() * w.scale);
+        body := if lines.len() > 1 { 104.i64() } else { 84.i64() };
+        header := if self.run_on { body } else { body + 88 };
+        height := if phone { w.height } else { (top + header + 22).min(558).min(w.height - 32) };
         y := (w.height - height) / 3;
         self.card = rect(x - 20, y, width + 40, height);
         if !phone {
@@ -199,67 +310,56 @@ impl Picker {
             w.card(self.card, 22.0, 4.0, 1.0, 0x191519, ui_glass::POPOVER_FILL_TOP, 0x131014, ui_glass::POPOVER_FILL_BOT, 0xffffff, 0.11);
         }
         self.cancel = rect(x + width - 68, y + 10, 68, 40);
-        self.field = rect(x, y + 58, width - 82, 44);
-        self.choose = rect(x + width - 74, y + 58, 74, 44);
-        self.list = rect(x, y + 146, width, (height - 164).max(0));
+        self.list = rect(x, y + header, width, (height - header - 18).max(0));
         w.label(x, y + 36, width - 74, "New chat", ui_palette::TEXT_BRIGHT, 19.0, 620.0);
         w.label(self.cancel.x + 10, y + 35, 58, "Cancel", ui_palette::TEXT_SECONDARY, 14.0, 500.0);
         w.describe(.Button, "Cancel", "", false, self.cancel.x, y + 10, 68, 40);
-        w.pill(self.field, 0xffffff, 0.08, 0xffffff, 0.04, 0xffffff, 0.14);
-        w.pill(self.choose, 0xf27d24, 0.25, 0xdc6418, 0.16, 0xffb570, 0.44);
-        w.label(self.choose.x + 18, y + 85, 50, "Open", ui_palette::TEXT_BRIGHT, 14.0, 560.0);
-        w.describe(.Button, "Open folder", "", false, self.choose.x, y + 58, 74, 44);
-        display := self.path.display();
-        lines := self.line(w, &display);
-        tx := x + 14;
-        tw := self.field.w - 28;
-        pos := self.path.caret() + self.path.marked().len();
-        caret := if lines.len() > 0 { (ui_edit::caret_x(&lines[0], pos) / w.scale).round().i64() } else { 0 };
-        offset := (caret - tw).max(0);
-        w.clip_rect(rect(tx, y + 58, tw + 2, 44));
-        if display.len() == 0 {
-            hint := if ui_window::phone() { "Folder path on computer" } else { "Enter a folder path…" };
-            w.label(tx, y + 85, tw, hint, ui_palette::TEXT_MUTED, 15.0, 400.0);
-        } else {
-            w.label(tx - offset, y + 85, tw + offset, &display.to_text_lossy(), ui_palette::TEXT_BRIGHT, 15.0, 400.0);
+        for i in lines.len().min(2) {
+            // Keep both the machine and end of a long name visible.
+            l := &lines[if i == 0 { 0 } else { lines.len() - 1 }];
+            w.label(x + 4, y + 68 + i.i64() * 20, width - 8, &heading.bytes()[l.start..l.end].to_text_lossy(), ui_palette::TEXT_SECONDARY, 14.0, 520.0);
         }
-        w.fill(rect(tx + caret - offset, y + 71, 2, 18), ui_palette::BORG_ORANGE);
-        w.unclip();
-        w.input_area(tx, y + 70, tw, caret - offset);
-        w.set_editor_rect(self.field);
-        w.describe(.Editor, "Folder path", &display.to_text_lossy(), true, x, y + 58, self.field.w, 44);
-        if self.error.len() > 0 { w.label(x + 4, y + 130, width, &self.error, ui_palette::ERR_CORAL, 14.0, 500.0); }
-        else {
-            label := if self.folders.len() == 0 { "No recent projects" } else { "Recent projects" };
-            w.label(x + 4, y + 130, width, label, ui_palette::TEXT_SECONDARY, 14.0, 520.0);
-        }
-        if self.reveal && self.cursor < self.folders.len() {
-            r := self.folders[self.cursor].box;
+        w.describe(.Heading, &heading, "", false, x, y + 50, width, body - 58);
+        if !self.run_on { self.paint_path(w, x, y + body, width); }
+        if self.reveal && self.cursor < self.choices.len() {
+            r := self.choices[self.cursor].box;
             self.scroll = self.scroll.max(r.y + r.h - self.list.h).min(r.y);
             self.reveal = false;
         }
         self.scroll = self.scroll.clamp(0, (top - self.list.h).max(0));
+        tx := x + 14;
         w.clip_rect(self.list);
-        for i in self.folders.len() {
-            f := &mut self.folders[i];
+        for i in self.choices.len() {
+            f := &mut self.choices[i];
             f.box.y += self.list.y - self.scroll;
             r := f.box;
             if r.y + r.h <= self.list.y || r.y >= self.list.y + self.list.h { continue; }
-            focused := self.cursor == i && display.len() == 0;
+            focused := f.enabled && self.cursor == i && self.path.text().len() == 0 && self.path.marked().len() == 0;
             if focused {
                 w.card(r, 12.0, 2.0, 1.0, 0xffffff, 0.065, 0xffffff, 0.035, 0xffffff, 0.075);
                 w.fill_alpha(rect(r.x + 4, r.y + 13, 2, r.h - 26), ui_palette::BORG_ORANGE, 0.6);
             }
-            b := f.path.bytes();
+            b := f.label.bytes();
+            if self.run_on {
+                status := if f.read_only { "View only" } else if !f.enabled { "Offline" } else if f.current { "Current" } else { "Online" };
+                color := if f.enabled { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_MUTED };
+                for j in f.lines.len() {
+                    l := &f.lines[j];
+                    w.label(tx, r.y + 31 + j.i64() * 20, text_width, &b[l.start..l.end].to_text_lossy(), color, 15.0, 560.0);
+                }
+                w.label(x + width - 68, r.y + r.h / 2 + 5, 58, status, if f.enabled { ui_palette::TEXT_SECONDARY } else { ui_palette::TEXT_MUTED }, 13.0, 420.0);
+                if w.accessible { w.describe(if f.enabled { .Option } else { .Label }, &f"{f.label}, {status}", "", focused, x, r.y, r.w, r.h); }
+                continue;
+            }
             mut name := b.len();
             while name > 0 && b[name-1] != 47 && b[name-1] != 92 { name -= 1; }
-            title := if f.updated == 0 { "Current folder".to_string() } else if name == b.len() { f.path.to_string() } else { b[name..].to_text_lossy() };
-            w.label(tx, r.y + 23, tw + 54, &title, ui_palette::TEXT_BRIGHT, 15.0, 560.0);
+            title := if f.current { "Current folder".to_string() } else if name == b.len() { f.label.to_string() } else { b[name..].to_text_lossy() };
+            w.label(tx, r.y + 23, text_width, &title, ui_palette::TEXT_BRIGHT, 15.0, 560.0);
             for j in f.lines.len() {
                 l := &f.lines[j];
-                w.label(tx, r.y + 43 + j.i64() * 18, width - 28, &b[l.start..l.end].to_text_lossy(), ui_palette::TEXT_SECONDARY, 13.0, 420.0);
+                w.label(tx, r.y + 43 + j.i64() * 18, text_width, &b[l.start..l.end].to_text_lossy(), ui_palette::TEXT_SECONDARY, 13.0, 420.0);
             }
-            w.describe(.Option, &f.path, "", focused, x, r.y, r.w, r.h);
+            w.describe(.Option, &f.label, "", focused, x, r.y, r.w, r.h);
         }
         w.unclip();
     }

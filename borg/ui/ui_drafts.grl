@@ -58,12 +58,13 @@ pub fn new(enabled: bool) -> Store {
 }
 
 impl Store {
-    pub fn switch(&mut self, id: borg_types::Uuid, restore: bool) -> []u8 {
+    pub fn switch(&mut self, machine: &str, id: borg_types::Uuid, restore: bool) -> []u8 {
         if !self.enabled { return []; }
         self.save();
         self.text.clear();
         if id.is_nil() { self.path.clear(); return []; }
-        self.path = tui_select::draft_path(&tui_select::desktop_drafts(), id.format().bytes());
+        key := if machine == "local" || machine.len() == 0 { id.format() } else { f"{machine}-{id.format()}" };
+        self.path = tui_select::draft_path(&tui_select::desktop_drafts(), key.bytes());
         if !restore { return []; }
         self.files.wait_for(&self.path);
         self.text = tui_select::desktop_text(&self.path) ?? [];

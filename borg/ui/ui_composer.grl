@@ -798,6 +798,7 @@ pub struct Composer {
     painted: []Painted = [],
     id: borg_types::Uuid,
     pub draft_cwd: string = "".to_string(),
+    pub machine_id: string = "".to_string(),
     create_id: []u8 = [],
     editor: ui_buffer::Buffer,
     pub runtime: string,

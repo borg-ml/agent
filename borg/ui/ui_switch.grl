@@ -1,5 +1,4 @@
 module ui_switch;
-use strings;
 use borg_types;
 use borg_config;
 use borg_paths;
@@ -97,7 +96,8 @@ pub struct Search {
     pub clause: ui_window::Preedit = ui_window::Preedit { .. },
     pub hits: []u64,
     pub cursor: u64 = 0,
-    focus: borg_types::Uuid
+    focus: borg_types::Uuid,
+    focus_machine: string = "".to_string()
 }
 
 pub fn new() -> Search {
@@ -136,7 +136,12 @@ impl Search {
     // Keep the highlighted identity when live summaries reorder the list.
     // Ranked using Grail's AVX2 `lib/fuzzy` (`gfzf`) engine.
     pub fn refresh(&mut self, app: &ui_sessions::Browser) {
-        self.rank_rows(&app.rows);
+        self.rank_rows(app.listed());
+    }
+
+    fn focus_on(&mut self, row: &ui_sessions::Row) {
+        self.focus = row.id;
+        if self.focus_machine != row.machine_id { self.focus_machine = row.machine_id.to_string(); }
     }
 
     pub fn rank_rows(&mut self, rows: &[ui_sessions::Row]) {
@@ -178,24 +183,19 @@ impl Search {
         }
 
         self.cursor = 0;
-        if q.len() == 0 {
-            for i in rows.len() {
-                if rows[i].id.eq(&self.focus) { self.cursor = self.hits.len(); }
-                self.hits.push(i);
-            }
-            if self.hits.len() > 0 { self.focus = rows[self.hits[self.cursor]].id; }
-            return;
-        }
         mut scores := []i64();
         for i in rows.len() {
+            if q.len() == 0 { self.hits.push(i); continue; }
             row := &rows[i];
             (ok1, sc1) := fuzzy::score_line(row.title.bytes(), &pat);
             (ok2, sc2) := fuzzy::score_line(row.cwd.bytes(), &pat);
-            if ok1 || ok2 {
-                // Slightly prefer title matches over cwd matches on equal raw scores.
+            (ok3, sc3) := if row.machine_label.len() > 0 { fuzzy::score_line(row.machine_label.bytes(), &pat) } else { (false, i64::MIN) };
+            if ok1 || ok2 || ok3 {
+                // Slightly prefer title matches over folder or machine matches.
                 s1 := if ok1 { sc1 + 16 } else { i64::MIN };
                 s2 := if ok2 { sc2 } else { i64::MIN };
-                sc := s1.max(s2);
+                s3 := if ok3 { sc3 } else { i64::MIN };
+                sc := s1.max(s2).max(s3);
                 mut pos := self.hits.len();
                 while pos > 0 && scores[pos - 1] < sc { pos -= 1; }
                 self.hits.push(i);
@@ -211,17 +211,20 @@ impl Search {
             }
         }
         for hi in self.hits.len() {
-            if rows[self.hits[hi]].id.eq(&self.focus) {
+            row := &rows[self.hits[hi]];
+            if row.id.eq(&self.focus) && row.machine_id == self.focus_machine {
                 self.cursor = hi;
-                break;
+                return;
             }
         }
-        if self.hits.len() > 0 { self.focus = rows[self.hits[self.cursor]].id; }
+        if self.hits.len() > 0 { self.focus_on(&rows[self.hits[0]]); }
     }
 
     pub fn begin(&mut self, app: &ui_sessions::Browser) {
         self.open = true;
-        if app.cursor < app.rows.len() { self.focus = app.rows[app.cursor].id; }
+        rows := app.listed();
+        cursor := app.list_cursor();
+        if cursor < rows.len() { self.focus_on(&rows[cursor]); }
     }
 
     pub fn key(&mut self, code: u32, mods: u32, app: &ui_sessions::Browser, w: &ui_window::Window) {
@@ -237,6 +240,10 @@ impl Search {
         }
         if code == 82 && self.cursor > 0 { self.cursor -= 1; }
         if code == 81 && self.cursor + 1 < self.hits.len() { self.cursor += 1; }
-        if self.actions.len() == 0 && self.cursor < self.hits.len() { self.focus = app.rows[self.hits[self.cursor]].id; }
+        if self.actions.len() == 0 && self.cursor < self.hits.len() {
+            rows := app.listed();
+            index := self.hits[self.cursor];
+            if index < rows.len() { self.focus_on(&rows[index]); }
+        }
     }
 }

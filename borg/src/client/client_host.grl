@@ -9,6 +9,7 @@ use ffi_push;
 use ffi_sys;
 use fs;
 use net_tunnel;
+use client_peers;
 @if target.env != .host {
     extern "C" lib "grail_wl" fn gui_wl_active() -> u64;
     extern "C" lib "grail_wl" fn gui_wl_secret_set(w: u64, key: CStr, data: CPtr, len: u64) -> i32;
@@ -46,16 +47,19 @@ use net_tunnel;
     }
 }
 
-// The host a graphical client is attached to: this computer's daemon, or, on a phone, one or more
-// computers paired by their `borg-pair://` codes. Each paired host lives under `hosts/<host_hex>/`
-// (`host.pub`, `routes`, `label`, `last_route`, `cache.db`, plus `psk` in Keychain/Keystore on
-// mobile or file on desktop), with `active_host` and `hosts.list` tracking the active selection.
+// Desktop attaches to the local daemon and authenticated entries in borgd/peers.db.
+// A phone keeps each host's public identity, routes and cache in hosts/<host_hex>/,
+// with its PSK in Keychain/Keystore. active_host only selects the default connection.
 
 @if target.env == .android { const PLATFORM: u16 = borg_proto::PLATFORM_ANDROID; }
 @if target.env == .ios { const PLATFORM: u16 = borg_proto::PLATFORM_IOS; }
-@if target.env == .host { const PLATFORM: u16 = borg_proto::PLATFORM_DESKTOP; }
+@if target.env == .host {
+    const PLATFORM: u16 = borg_proto::PLATFORM_DESKTOP;
+    const LOCAL_LABEL: string = "This computer";
+}
 
 pub struct Attached {
+    pub id: string = "",
     pub client: u64,
     pub targets: []client_link::ConnectTarget,
     pub label: string,
@@ -67,8 +71,7 @@ pub struct Pending { device: []u8, psk: []u8, routes: [][]u8, host_hex: []u8 }
 
 pub struct HostEntry {
     pub id: string,
-    pub label: string,
-    pub active: bool
+    pub label: string
 }
 
 fn wipe(b: &mut []u8) { for i in b.len() { b[i] = 0; } }
@@ -127,8 +130,10 @@ fn write_root(name: &[u8], data: &[u8]) -> bool {
 }
 
 fn read_host(hex: &[u8], name: &[u8]) -> []u8 {
-    if hex.len() == 0 { return read_root(name); }
-    @if target.env != .host {
+    @if target.env == .host {
+        if hex.len() == 0 { return read_root(name); }
+    } else {
+        if !valid_host_id(hex) { return []; }
         if name == b"psk" {
             sk := psk_secret_key(hex);
             if Some(v) := secret_get(&sk) {
@@ -148,7 +153,7 @@ fn read_host(hex: &[u8], name: &[u8]) -> []u8 {
 }
 
 fn write_host(hex: &[u8], name: &[u8], data: &[u8]) -> bool {
-    if hex.len() == 0 { return write_root(name, data); }
+    if !valid_host_id(hex) { return false; }
     @if target.env != .host {
         if name == b"psk" {
             sk := psk_secret_key(hex);
@@ -187,11 +192,20 @@ fn host_id_of(host: &[u8]) -> []u8 {
     id
 }
 
+// IDs double as directory names and secret keys. Accept only the canonical device hex.
+fn valid_host_id(hex: &[u8]) -> bool {
+    if hex.len() != 32 { return false; }
+    for c in hex {
+        if !((c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')) { return false; }
+    }
+    true
+}
+
 fn read_host_list() -> [][]u8 {
     mut out := [][]u8();
     for line in read_root(b"hosts.list").split(b"\n") {
         t := line.trim().to_vec();
-        if t.len() == 0 { continue; }
+        if !valid_host_id(&t) { continue; }
         mut dup := false;
         for e in &out { if e[..] == t[..] { dup = true; break; } }
         if !dup { out.push(t); }
@@ -269,7 +283,7 @@ fn active_hex() -> []u8 {
     @if target.env != .host {
         migrate_legacy();
         cur := read_root(b"active_host").trim().to_vec();
-        if cur.len() > 0 { return cur; }
+        if cur.len() > 0 { return if valid_host_id(&cur) { cur } else { [] }; }
         ids := read_host_list();
         if ids.len() > 0 {
             _ := write_root(b"active_host", &ids[0]);
@@ -281,32 +295,47 @@ fn active_hex() -> []u8 {
     }
 }
 
+@if target.env == .host {
+    fn peer_db() -> []u8 { fs::join(&borg_paths::data_dir(), b"borgd/peers.db").bytes }
+}
+
+fn host_label(id: &str, name: &[u8]) -> string {
+    label := name.trim();
+    if label.len() > 0 { label.to_text_lossy() } else { id.to_string() }
+}
+
 pub fn list_hosts() -> []HostEntry {
-    @if target.env != .host {
-        migrate_legacy();
-        act := active_hex();
-        ids := read_host_list();
-        mut out := []HostEntry();
-        for hex in &ids {
-            if read_host(hex, b"host.pub").len() == 0 { continue; }
-            lbl := read_host(hex, b"label").trim().to_text_lossy();
-            id_str := hex.to_text_lossy();
-            out.push(HostEntry {
-                id: id_str.to_string(),
-                label: if lbl.len() > 0 { lbl } else { id_str },
-                active: hex[..] == act[..]
-            });
+    mut out := []HostEntry();
+    @if target.env == .host {
+        out.push(HostEntry { id: "local".to_string(), label: LOCAL_LABEL.to_string() });
+        if Ok(mut reader) := client_peers::Database::reader(&peer_db()) {
+            peers := reader.paired_hosts() ?? []client_peers::HostLabel();
+            reader.close();
+            for peer in peers {
+                if !valid_host_id(peer.id.bytes()) { continue; }
+                label := host_label(&peer.id, peer.name.bytes());
+                out.push(HostEntry { id: peer.id, label });
+            }
         }
-        return out;
     } else {
-        return [];
+        for hex in read_host_list() {
+            if read_host(&hex, b"host.pub").len() == 0 { continue; }
+            id := hex.to_text_lossy();
+            label := host_label(&id, &read_host(&hex, b"label"));
+            out.push(HostEntry { id, label });
+        }
     }
+    out
 }
 
 pub fn switch_host(id: &str) -> bool {
     @if target.env != .host {
         hex := id.bytes();
-        if read_host(hex, b"host.pub").len() == 0 || read_host(hex, b"psk").len() != 32 { return false; }
+        if !valid_host_id(hex) || read_host(hex, b"host.pub").len() == 0 { return false; }
+        mut psk := read_host(hex, b"psk");
+        paired := psk.len() == 32;
+        wipe(&mut psk);
+        if !paired { return false; }
         return write_root(b"active_host", hex);
     } else {
         _ := id;
@@ -336,17 +365,20 @@ fn new_device_key() -> []u8 {
     raw[..n.val].to_vec()
 }
 
-// Tailscale first: it works at home and away, and a stale LAN address costs a timeout.
-fn targets_of(routes: &[[]u8], host_id: &[u8]) -> []client_link::ConnectTarget {
+// Phone routes mark Tailscale explicitly. The desktop catalog returns LAN (if any), Tailscale, relay.
+fn targets_of(routes: &[[]u8], hex: &[u8], peer_lan: bool?) -> []client_link::ConnectTarget {
     mut out := []client_link::ConnectTarget();
-    hex := net_tunnel::hex(host_id);
-    for r in routes {
+    for i, r in routes {
         tailscale := r.starts_with(b"tailscale+");
         url := if tailscale { r[10..].to_vec() } else { r.clone() };
-        if Some(mut t) := client_link::parse_connect_target(&url, b"", &hex) {
+        if Some(mut t) := client_link::parse_connect_target(&url, b"", hex) {
             // A stored route never names a local socket or an unencrypted transport.
             if !t.tls || t.kind == .Local { continue; }
-            t.tailscale = tailscale;
+            if Some(has_lan) := peer_lan {
+                t.tailscale = t.kind == .Direct && (!has_lan || i != 0);
+            } else {
+                t.tailscale = tailscale;
+            }
             out.push(t);
         }
     }
@@ -369,12 +401,9 @@ fn arm(client: u64, targets: &[client_link::ConnectTarget]) -> bool {
 // Desktop uses an in-memory cache so the local TUI/CLI shell owns disk state.
 @if target.env != .host {
     fn cache_for(hex: &[u8]) -> []u8 {
-        if hex.len() > 0 {
-            dir := host_dir(hex);
-            unsafe { ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700); }
-            return host_file(hex, b"cache.db");
-        }
-        root_file(b"cache.db")
+        dir := host_dir(hex);
+        unsafe { ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700); }
+        host_file(hex, b"cache.db")
     }
 }
 @if target.env == .host { fn cache_for(_hex: &[u8]) -> []u8 { b":memory:".to_vec() } }
@@ -388,52 +417,75 @@ fn drop_cache_for(hex: &[u8]) {
     }
 }
 
-// Opens the active paired host, or this computer's daemon where one can run.
 pub fn open() -> Attached? {
-    hex := active_hex();
-    mut device := read_root(b"device.key");
-    host := read_host(&hex, b"host.pub");
-    mut psk := read_host(&hex, b"psk");
-    if device.len() == 0 || host.len() == 0 || psk.len() != 32 {
-        wipe(&mut device);
-        wipe(&mut psk);
-        return None;
-    }
-    host_id := host_id_of(&host);
+    @if target.env == .host { return open_host("local"); } else { return open_host(&active_hex().to_text_lossy()); }
+}
+
+// Opening a background connection never changes the selected phone host.
+pub fn open_host(id: &str) -> Attached? {
+    hex := id.bytes();
+    mut host: []u8;
+    mut device: []u8;
+    mut psk: []u8;
+    mut label: string;
     mut targets := []client_link::ConnectTarget();
-    @if target.env != .host {
-        mut routes := [][]u8();
-        for line in read_host(&hex, b"routes").split(b"\n") { if line.len() != 0 { routes.push(line.to_vec()); } }
-        targets = targets_of(&routes, &host_id);
-        last := read_host(&hex, b"last_route").trim().to_vec();
-        if last.len() > 0 {
-            for ti in 1..targets.len() {
-                if client_link::Link::route_label(&targets[ti]).bytes() == last[..] {
-                    targets.swap(0, ti);
-                    break;
-                }
-            }
+    @if target.env == .host {
+        if id == "local" {
+            host = read_root(b"host.pub");
+            device = read_root(b"device.key");
+            psk = read_root(b"psk");
+            label = LOCAL_LABEL.to_string();
+            targets.push(client_link::local_target(&borg_paths::socket_path()));
+        } else {
+            if !valid_host_id(hex) { return None; }
+            mut reader := client_peers::Database::reader(&peer_db()) ?? return None;
+            result := reader.attachment(hex);
+            reader.close();
+            peer := result ?? return None;
+            targets = targets_of(&peer.routes, hex, Some(peer.has_lan));
+            label = host_label(id, peer.name.bytes());
+            host = peer.host;
+            device = read_root(b"host.key");
+            psk = peer.psk;
         }
     } else {
-        targets.push(client_link::local_target(&borg_paths::socket_path()));
+        if !valid_host_id(hex) { return None; }
+        host = read_host(hex, b"host.pub");
+        device = read_root(b"device.key");
+        psk = read_host(hex, b"psk");
+        label = host_label(id, &read_host(hex, b"label"));
+        mut routes := [][]u8();
+        for line in read_host(hex, b"routes").split(b"\n") { if line.len() != 0 { routes.push(line.to_vec()); } }
+        targets = targets_of(&routes, hex, None);
     }
-    if targets.len() == 0 {
+    host_id := host_id_of(&host);
+    if device.len() == 0 || psk.len() != 32 || targets.len() == 0 || host_id.len() != 16 ||
+        (id != "local" && net_tunnel::hex(&host_id) != hex) {
         wipe(&mut device);
         wipe(&mut psk);
         return None;
+    }
+    if targets.len() > 1 {
+        last := read_host(hex, b"last_route").trim().to_vec();
+        for ti in 1..targets.len() {
+            if client_link::Link::route_label(&targets[ti]).bytes() == last[..] {
+                targets.swap(0, ti);
+                break;
+            }
+        }
     }
     mut out := ffi_client::PtrOut { val: 0 };
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
     cfg.identity_private_len = device.len();
     cfg.server_identity_public_len = host.len();
-    db := cstring(&cache_for(&hex));
+    db := cstring(&cache_for(hex));
     rc := unsafe {
         cfg.db_path = db.cptr();
         cfg.client_version = b"borg-ui\0".cptr();
         cfg.identity_private = device.cptr();
         cfg.server_identity_public = host.cptr();
         cfg.psk = psk.cptr();
-        if host_id.len() == 16 { cfg.relay_host_id = host_id.cptr(); }
+        cfg.relay_host_id = host_id.cptr();
         ffi_client::borg_client_new(cfg, &mut out)
     };
     wipe(&mut device);
@@ -446,7 +498,7 @@ pub fn open() -> Attached? {
         unsafe { ffi_client::borg_client_free(out.val); }
         return None;
     }
-    Some(Attached { client: out.val, targets, label: read_host(&hex, b"label").to_text_lossy(), pending: None })
+    Some(Attached { id: id.to_string(), client: out.val, targets, label, pending: None })
 }
 
 fn text(field: &[u8]) -> []u8 {
@@ -471,7 +523,8 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     host_hex := net_tunnel::hex(&host_id);
     root := info.root_pubkey_sha256[..].to_vec();
     psk := info.psk[..].to_vec();
-    label := text(&info.host_label).to_text_lossy();
+    id := host_hex.to_text_lossy();
+    label := host_label(&id, &text(&info.host_label));
     mut routes := [][]u8();
     for hint in [("tailscale+tls://", text(&info.tailscale_hint)), ("tls://", text(&info.lan_hint)), ("", text(&info.relay_url))] {
         if hint.1.len() == 0 { continue; }
@@ -480,7 +533,7 @@ pub fn pair(uri: &[u8]) -> string!Attached {
         routes.push(r);
     }
     unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
-    targets := targets_of(&routes, &host_id);
+    targets := targets_of(&routes, &host_hex, None);
     if targets.len() == 0 { return "This code has no address a phone can reach. Run `borg up`, then `borg pair`".to_string(); }
     @if target.env != .host {
         (dst, _) := secret_get_status(b"device.key");
@@ -510,7 +563,7 @@ pub fn pair(uri: &[u8]) -> string!Attached {
         unsafe { ffi_client::borg_client_free(out.val); }
         return "Could not start pairing".to_string();
     }
-    Attached { client: out.val, targets, label, pending: Some(Pending { device, psk, routes, host_hex }) }
+    Attached { id, client: out.val, targets, label, pending: Some(Pending { device, psk, routes, host_hex }) }
 }
 
 // Keeps a pairing once its host has proved itself. True when there is nothing left to save.
@@ -534,10 +587,9 @@ pub fn save(client: u64, label: &str, pending: &mut (Pending?)) -> bool {
     true
 }
 
-pub fn remember_route(label: &str) {
-    if label.len() > 0 {
-        hex := active_hex();
-        _ := write_host(&hex, b"last_route", label.bytes());
+pub fn remember_host_route(id: &str, label: &str) {
+    if label.len() > 0 && valid_host_id(id.bytes()) {
+        _ := write_host(id.bytes(), b"last_route", label.bytes());
     }
 }
 

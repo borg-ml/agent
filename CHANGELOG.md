@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.2)
 
+- Desktop and mobile show sessions from all directly paired machines together. Pick where to run a new chat, and reopen it on its own machine after leaving the app. Offline and view-only machines cannot receive new work.
 - Paired-device permissions now survive daemon restarts. View, approve and operate roles are enforced on session controls, and a failed save no longer changes live access.
 
 ## 0.31.2 (2026-12-28)

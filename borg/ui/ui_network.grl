@@ -1,0 +1,195 @@
+module ui_network;
+use borg_types;
+use client_host;
+use mem;
+use net_tunnel;
+use ui_new;
+use ui_sessions;
+use ui_window;
+
+// Only the directory is shared. Commands, event streams, pending approvals and
+// cached conversations always belong to exactly one authenticated client.
+fn collect(src: &[ui_sessions::Row], machine: &ui_sessions::Machine, dest: &mut []ui_sessions::Row) {
+    for r in src {
+        dest.push(ui_sessions::Row {
+            machine_id: machine.id.to_string(), machine_label: machine.label.to_string(), offline: !machine.online, can_operate: machine.can_operate,
+            id: r.id, title: r.title.to_string(), cwd: r.cwd.to_string(), model: r.model.to_string(),
+            effort: r.effort.to_string(), speed: r.speed.to_string(), prompt: r.prompt.to_string(), response: r.response.to_string(),
+            latest_text: r.latest_text.to_string(), latest_from_user: r.latest_from_user, turn_at_ms: r.turn_at_ms,
+            updated_ms: r.updated_ms, state: r.state, pending_approvals: r.pending_approvals,
+            running_subagents: r.running_subagents, waiting_subagents: r.waiting_subagents,
+            unread: r.unread, needs_attention: r.needs_attention, attention_reason: r.attention_reason.to_string(), archived: r.archived
+        });
+    }
+}
+
+pub struct Network {
+    others: []ui_sessions::Browser = [],
+    due: u64 = 0,
+    frozen: bool = false,
+    pub detached: bool = false
+}
+
+pub fn new() -> Network { Network { .. } }
+
+impl Network {
+    pub fn close(&mut self) {
+        for i in self.others.len() { self.others[i].close(); }
+        self.others.clear();
+    }
+
+    pub fn wake(&mut self, app: &mut ui_sessions::Browser, kind: u32, bg_ms: u64, reason: &str) {
+        app.woke_ex(kind, bg_ms, reason);
+        for i in self.others.len() { self.others[i].woke_ex(kind, bg_ms, reason); }
+    }
+
+    fn index(&self, id: &str) -> u64? {
+        for i in self.others.len() { if self.others[i].machine_id == id { return Some(i); } }
+        None
+    }
+
+    fn discover(&mut self, app: &mut ui_sessions::Browser) -> bool {
+        hosts := client_host::list_hosts();
+        mut changed := hosts.len() != app.machines.len();
+        @if target.env == .host {
+            // Forgetting a peer locally revokes the whole interactive client as well as its list.
+            self.detached = true;
+            for h in &hosts { if h.id == app.machine_id { self.detached = false; break; } }
+            if self.detached { return false; }
+        }
+        mut machines := []ui_sessions::Machine();
+        for h in &hosts {
+            active := h.id == app.machine_id;
+            if !active && self.index(&h.id).is_none() {
+                if Some(host) := client_host::open_host(&h.id) {
+                    self.others.push(ui_sessions::Browser::connect(host));
+                    changed = true;
+                }
+            }
+            mut label := if h.id == "local" { "This computer".to_string() } else { h.label.to_string() };
+            for other in &hosts {
+                if other.id != h.id && other.label == h.label && h.id.len() >= 6 {
+                    label = f"{h.id.bytes()[..6].to_text_lossy()} · {label}";
+                    break;
+                }
+            }
+            i := machines.len();
+            if i >= app.machines.len() || app.machines[i].id != h.id || app.machines[i].label != label { changed = true; }
+            machines.push(ui_sessions::Machine { id: h.id.to_string(), label, active, online: false, .. });
+        }
+        if changed {
+            mut i := self.others.len();
+            while i > 0 {
+                i -= 1;
+                mut paired := false;
+                for h in &hosts { if h.id == self.others[i].machine_id { paired = true; break; } }
+                if !paired { mut old := self.others.remove(i); old.close(); }
+            }
+            app.machines = machines;
+        }
+        changed
+    }
+
+    pub fn pump(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser) {
+        now := net_tunnel::now_ms();
+        mut changed := false;
+        if now >= self.due && app.pending_pair.is_none() {
+            self.due = now + 10000;
+            changed = self.discover(app);
+            if self.detached { return; }
+        }
+        for i in self.others.len() {
+            peer := &mut self.others[i];
+            if !peer.pump() {
+                peer.online = false;
+                if peer.auth_blocked && (peer.rows.len() > 0 || peer.archived_rows.len() > 0) {
+                    peer.rows.clear();
+                    peer.archived_rows.clear();
+                    peer.rows_version += 1;
+                }
+                continue;
+            }
+            if Some(body) := peer.take_alert() { w.alert(&peer.host, &body, peer.cfg.notifications, peer.cfg.sound); }
+        }
+        for i in app.machines.len() {
+            item := &mut app.machines[i];
+            active := item.id == app.machine_id;
+            (online, can_operate, version) := if active { (app.online, app.can_operate, app.rows_version) }
+                else if Some(j) := self.index(&item.id) { (self.others[j].online, self.others[j].can_operate, self.others[j].rows_version) }
+                else { (false, false, 0.u64()) };
+            if item.active != active || item.online != online || item.version != version || item.can_operate != can_operate {
+                item.can_operate = can_operate;
+                item.active = active;
+                item.online = online;
+                item.version = version;
+                changed = true;
+            }
+        }
+        if self.frozen && !app.freeze_row_order { changed = true; }
+        self.frozen = app.freeze_row_order;
+        if !changed { return; }
+        app.dirty = true;
+        if app.machines.len() <= 1 {
+            app.directory.clear(); app.directory_archived.clear();
+            return;
+        }
+        mut rows := []ui_sessions::Row();
+        mut archived := []ui_sessions::Row();
+        for machine in &app.machines {
+            if machine.active {
+                collect(&app.rows, machine, &mut rows);
+                collect(&app.archived_rows, machine, &mut archived);
+            } else if Some(j) := self.index(&machine.id) {
+                collect(&self.others[j].rows, machine, &mut rows);
+                collect(&self.others[j].archived_rows, machine, &mut archived);
+            }
+        }
+        ui_sessions::sort_rows_by_recency(&mut rows);
+        ui_sessions::sort_rows_by_recency(&mut archived);
+        if self.frozen {
+            ui_sessions::keep_session_order(&app.directory, &mut rows);
+            ui_sessions::keep_session_order(&app.directory_archived, &mut archived);
+        }
+        if app.directory_cursor < app.directory.len() {
+            cur := &app.directory[app.directory_cursor];
+            for i in rows.len() {
+                if rows[i].machine_id == cur.machine_id && rows[i].id.eq(&cur.id) { app.directory_cursor = i; break; }
+            }
+        }
+        app.directory = rows;
+        app.directory_archived = archived;
+    }
+
+    pub fn folders(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, picker: &mut ui_new::Picker, id: &str) -> bool {
+        if id == app.machine_id && app.online && app.can_operate { picker.folders_for(w, app); return true; }
+        Some(i) := self.index(id) else { return false; };
+        if !self.others[i].online || !self.others[i].can_operate { return false; }
+        picker.folders_for(w, &mut self.others[i]);
+        true
+    }
+
+    pub fn select(&mut self, app: &mut ui_sessions::Browser, id: &str, cached: bool) -> bool {
+        if id.len() == 0 || id == app.machine_id { return app.online || cached; }
+        Some(i) := self.index(id) else { return false; };
+        if app.pending || self.others[i].auth_blocked || (!cached && !self.others[i].online) { return false; }
+        @if target.env != .host { if !client_host::switch_host(id) { return false; } }
+        app.unfocus();
+        mut next := self.others.remove(i);
+        next.machines = mem::replace(&mut app.machines, []ui_sessions::Machine());
+        next.directory = mem::replace(&mut app.directory, []ui_sessions::Row());
+        next.directory_archived = mem::replace(&mut app.directory_archived, []ui_sessions::Row());
+        next.directory_cursor = app.directory_cursor;
+        for k in next.machines.len() { next.machines[k].active = next.machines[k].id == id; }
+        next.dirty = true;
+        self.others.push(mem::replace(app, next));
+        true
+    }
+
+    pub fn archive(&mut self, app: &mut ui_sessions::Browser, host: &str, id: borg_types::Uuid, archived: bool) -> bool {
+        if host.len() == 0 || host == app.machine_id { return app.set_archived(id, archived); }
+        Some(i) := self.index(host) else { return false; };
+        if !self.others[i].set_archived(id, archived) { return false; }
+        app.toast(if archived { "Archived session" } else { "Restored session" });
+        true
+    }
+}
