@@ -30,9 +30,12 @@ immediately.
 
 For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 `borg` and `borgd`. The launcher starts the local daemon if needed.
-In the session list, press Ctrl+N or click **+ New session** to start in
-Borg's launch directory with the daemon defaults. Press Ctrl+K in the picker
-or chat to filter sessions by title or directory (ASCII case-insensitive).
+Press Ctrl+N or click **New** to choose a recent project, the launch directory,
+or a different folder on the host. This opens a draft: the session is created
+on the first send. Press Ctrl+K in the picker or chat to filter sessions by
+title or directory (ASCII case-insensitive). The sidebar footer shows the Borg
+host connection, not provider availability. Click it for route details or use
+the adjacent cog for Settings.
 
 On wide layouts the chat header names the selected billing login reported by
 the daemon when you open a session and while the turn runs, including Claude,

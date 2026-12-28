@@ -165,10 +165,11 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     cell_run := app.transcript.running_cell() != 0;
     is_compact := app.compacting || app.transcript.has_active_compaction();
     // Blocked on subagents or watchers: same calm look as an idle session parked on them.
-    blocked := app.running && !is_compact && !cell_run && app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT;
+    blocked := app.running && !is_compact && !cell_run &&
+        (app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT || app.turn_state == borg_proto::TURN_STATE_AWAITING_APPROVAL);
     stopping := app.running && app.turn_state == borg_proto::TURN_STATE_CANCELLING;
     can_stop := (app.running || cell_run || is_compact) && !stopping;
-    is_run := can_stop && !blocked;
+    is_run := can_stop && !blocked && !has_app;
     mut st_col: u32 = if app.focused_subagent { ui_palette::SUBAGENT_PURPLE } else { ui_palette::TEXT_MUTED };
     mut st_txt := "idle".to_string();
     mut run_secs: u64 = 0;
@@ -257,7 +258,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             }
             cx += icon_w;
             if is_run {
-                do_sweep := app.cfg.animations && !hov_st;
+                do_sweep := w.animate_activity && app.live && !hov_st;
                 sb_col: u32 = if app.focused_subagent { 0x9b7bf7 } else { 0xff8470 };
                 txt_col: u32 = if do_sweep { sb_col } else { disp_col };
                 if do_sweep {
@@ -322,7 +323,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             ag_txt_col: u32 = if hover_ag || pane_open { 0xffffff }
                 else if ag_active { ui_palette::SUBAGENT_PURPLE }
                 else { ui_palette::SUBAGENT_MUTED };
+            if ag_run > 0 && !hover_ag && !pane_open { w.set_sweep_status(cx, aw, true); }
             w.label(cx, sy, aw + 2, &ag_lbl, ag_txt_col, 13.0, if ag_active { 540.0 } else { 500.0 });
+            w.clear_sweep();
             w.describe(.Button, &ag_lbl, "", false, tr.x, tr.y, tr.w, tr.h);
             cx += aw;
             has_prev = true;
@@ -337,7 +340,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
         to_lbl := f"to {app.focused_agent_name}";
         tw := (w.label_width(&to_lbl, 13.0, 560.0) ?? 56).min((end_x - cx).max(0));
+        if app.live && is_run { w.set_sweep_status(cx, tw, true); }
         w.label(cx, sy, tw + 2, &to_lbl, ui_palette::SUBAGENT_PURPLE, 13.0, 560.0);
+        w.clear_sweep();
         cx += tw;
         has_prev = true;
         back_lbl := "← director";
@@ -382,7 +387,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
                 w.play_icon(cx.f64() + 3.5, (sy - 5).f64() + 0.5, 4.5, ic_col, 0.96);
             }
             cx += g_icon_w;
+            if app.goal.is_active() && !hov_g { w.set_sweep_status(cx, gw, false); }
             w.label_tabular(cx, sy, gw + 2, &glbl, g_txt_col, 13.0, 520.0);
+            w.clear_sweep();
             w.describe(.Button, &glbl, "", false, gr.x, gr.y, gr.w, gr.h);
             cx += gw;
             has_prev = true;
@@ -789,6 +796,8 @@ pub struct Composer {
     notice: string = "".to_string(), // last toast, kept while it fades out
     painted: []Painted = [],
     id: borg_types::Uuid,
+    pub draft_cwd: string = "".to_string(),
+    create_id: []u8 = [],
     editor: ui_buffer::Buffer,
     pub runtime: string,
     clause: ui_window::Preedit = ui_window::Preedit { .. },
@@ -1246,6 +1255,18 @@ impl Composer {
 
     pub fn sending(&self) -> bool { self.sent }
 
+    pub fn bind_created(&mut self, id: borg_types::Uuid) -> bool {
+        if !self.sent || self.create_id[..] != id.as_slice() { return false; }
+        self.id = id;
+        self.draft_cwd = "".to_string();
+        self.create_id.clear();
+        true
+    }
+
+    pub fn send_first_prompt(&mut self, app: &mut ui_sessions::Browser) {
+        _ := app.send(self.id, &self.out_text[..].to_text_lossy(), &self.out_images);
+    }
+
     // The message left the editor when it was sent; one that failed comes back above what was
     // typed since.
     pub fn resolve(&mut self, delivered: bool) {
@@ -1254,7 +1275,10 @@ impl Composer {
             typed := self.editor.text().to_vec();
             if typed.len() > 0 { if text.len() > 0 { text.append("
 "); } text.append(&typed); }
+            // The failed send and follow-up can each fit but exceed the limit together.
+            self.editor.max_bytes = text.len().max(ui_buffer::CHAT_MAX_BYTES);
             self.restore_at(&text, text.len());
+            self.editor.max_bytes = ui_buffer::CHAT_MAX_BYTES;
             if self.images.len() == 0 {
                 self.images = mem::replace(&mut self.out_images, []ui_attachment::Image());
                 if self.next_image < self.out_next_image { self.next_image = self.out_next_image; }
@@ -1475,7 +1499,7 @@ impl Composer {
         // Switch to Layer 1: crisp typography, TUI-inspired clickable telemetry status strip, & controls above Liquid Glass
         w.set_layer(1);
         self.hits = StripHits { popover_y: dock_r.y - 30, .. };
-        draw_status_strip(w, app, dock_r, pane_open, &mut self.hits);
+        if !self.id.is_nil() { draw_status_strip(w, app, dock_r, pane_open, &mut self.hits); }
         self.team_rect = self.hits.team;
         has_app_bar := !code && app.first_approval(&app.active).is_some();
         if has_app_bar {
@@ -1758,6 +1782,9 @@ impl Composer {
             w.label(self.origin_x + (span - mw) / 2, height - 13, span - 48, msg, 0xffb830, 12.5, 500.0);
         } else if code || app.transcript.running_cell() != 0 {
             draw_cell_hints(w, self.origin_x, span, height - 13, code, &mut self.hits);
+        } else if self.id.is_nil() {
+            path := truncate_cwd(w, &app.cwd, width);
+            self.hits.cwd_path = config_item(w, x, height - 13, width, &path, &app.cwd, ui_palette::TEXT_SECONDARY);
         } else {
             draw_config_strip(w, app, dock_r, height - 13, &mut self.hits);
         }
@@ -2002,7 +2029,11 @@ impl Composer {
         self.sync_images_with_text();
         text := self.editor.text().to_text_lossy();
         if text.bytes().trim().len() == 0 && self.images.len() == 0 { return; }
-        if !app.send(self.id, &text, &self.images) { return; }
+        if self.id.is_nil() {
+            if text.len() > ui_buffer::CHAT_MAX_BYTES { self.rejected = true; return; }
+            if self.create_id.len() == 0 { self.create_id = net_tunnel::uuid_v7(); }
+            if !app.start_chat(&self.create_id) { return; }
+        } else if !app.send(self.id, &text, &self.images) { return; }
         self.sent = true;
         self.last_send_ms = net_tunnel::now_ms();
         self.out_text = text.bytes().to_vec();

@@ -293,11 +293,6 @@ impl Popover {
     pub fn open(&self) -> bool { self.shown }
     pub fn typing_active(&self) -> bool { self.shown && self.editing }
 
-    pub fn animating(&self) -> bool {
-        if !self.shown { return false; }
-        ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000
-    }
-
     pub fn close(&mut self) {
         self.shown = false;
         self.editing = false;
@@ -840,7 +835,8 @@ impl Popover {
         now_ns := ui_window::ticks();
         t_in := ((now_ns.saturating_sub(self.opened_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0);
         inv := 1.0 - t_in;
-        ease := if w.prefs.reduced { 1.0 } else { 1.0 - inv * inv * inv };
+        ease := if w.animate_activity { 1.0 - inv * inv * inv } else { 1.0 };
+        if ease < 1.0 { w.fading = true; }
         rise := ((1.0 - ease) * 6.0).round().i64();
         b := rect(self.box.x, self.box.y + rise, self.box.w, self.box.h);
         (mx, my) := w.pointer_pos();
@@ -999,7 +995,12 @@ impl Popover {
         mut cur_y := b.y + 39;
         el := format_duration(st.elapsed_ms(now_mono_ms));
         el_lbl := if st.is_active() { f"Active {el}" } else { f"Elapsed {el}" };
+        if st.is_active() {
+            ew := w.label_width_tabular(&el_lbl, 12.0, 500.0) ?? 80;
+            w.set_sweep_status(b.x + 16, ew.min(160), false);
+        }
         w.label_tabular(b.x + 16, cur_y + 11, 160, &el_lbl, 0x9b9095, 12.0, 500.0);
+        w.clear_sweep();
         bud_s := st.budget_summary();
         bsw := w.label_width_tabular(&bud_s, 12.0, 480.0) ?? 120;
         bcol_txt: u32 = if st.token_budget > 0 && st.tokens_used >= st.token_budget { 0xff7b88 }

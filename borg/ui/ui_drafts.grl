@@ -61,8 +61,9 @@ impl Store {
     pub fn switch(&mut self, id: borg_types::Uuid, restore: bool) -> []u8 {
         if !self.enabled { return []; }
         self.save();
-        self.path = tui_select::draft_path(&tui_select::desktop_drafts(), id.format().bytes());
         self.text.clear();
+        if id.is_nil() { self.path.clear(); return []; }
+        self.path = tui_select::draft_path(&tui_select::desktop_drafts(), id.format().bytes());
         if !restore { return []; }
         self.files.wait_for(&self.path);
         self.text = tui_select::desktop_text(&self.path) ?? [];

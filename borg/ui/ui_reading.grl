@@ -866,11 +866,14 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             is_borg := !msg.user && msg.language.len() == 0;
             role := if !msg.user { "borg" } else if msg.tool_meta == "steering" { "user · steering" } else if msg.tool_meta.len() > 0 { "user · queued" } else { "user" };
             output := msg.language == "result";
-            title: string = if output { "Cell output".to_string() } else if msg.language == "html" { extract_html_title(msg.text.bytes()) }
+            title: string = if msg.brief_from.len() > 0 {
+                from := if msg.brief_from == "root" { "Director" } else { &msg.brief_from };
+                ui_window::ellipsis(w, &f"Task brief   ·   {from}", (width - 56).max(64), 12.5, 620.0)
+            } else if output { "Cell output".to_string() } else if msg.language == "html" { extract_html_title(msg.text.bytes()) }
                 else if msg.language == "python" { "Python".to_string() } else if msg.language == "javascript" { "JavaScript".to_string() }
                 else if msg.language == "typescript" { "TypeScript".to_string() } else { role.to_string() };
             html := msg.language == "html";
-            tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
+            tint: u32 = if msg.brief_from.len() > 0 { ui_palette::SUBAGENT_PURPLE } else if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
                 else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
             mut tm := "".to_string();
@@ -3750,7 +3753,7 @@ impl Reader {
 
     fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64) {
         uw := w.label_width(&row.text, 12.5, 620.0) ?? 30;
-        w.label(left, y - 1, uw + 4, &row.text, 0x8cc8ff, 12.5, 620.0);
+        w.label(left, y - 1, uw + 4, &row.text, if row.tint != 0 { row.tint } else { 0x8cc8ff }, 12.5, 620.0);
         ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
         cx := left + uw + 10;
         if ts.len() > 0 && cx + 36 < left + width {
@@ -4746,7 +4749,17 @@ impl Reader {
                     tint: u32 = if row.tint != 0 { row.tint }
                         else if row.source { 0xe0d6d4 } else { 0xf27d24 };
                     label: i64 = if row.html { 120 } else if row.source || row.inspect { 56 } else { 0 };
+                    mut active_goal := false;
+                    if row.toggle && tint == ui_palette::GOAL_AMBER && app.goal.is_active() {
+                        idx := app.transcript.locate(row.block);
+                        if idx < app.transcript.len() {
+                            msg := app.transcript.view(idx);
+                            active_goal = msg.block_id == row.block && msg.language == "goal" && msg.text == app.goal.objective && msg.created_ms >= app.goal.created_ms;
+                        }
+                    }
+                    if active_goal { w.set_sweep_status(left, (w.label_width(&row.text, 12.5, 600.0) ?? width).min(width), false); }
                     w.label(left, y, width - label, &row.text, tint, 12.5, 600.0);
+                    if active_goal { w.clear_sweep(); }
                     if label > 0 {
                         act_col: u32 = if row.inspect { if row_hov { 0xc8bfc3 } else { 0x8f8489 } } else { 0xf27d24 };
                         w.label(left + width - label, y, label, action, act_col, 12.5, 550.0);

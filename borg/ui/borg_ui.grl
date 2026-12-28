@@ -27,6 +27,7 @@ use ui_plan;
 use ui_team;
 use ui_terminal;
 use ui_drafts;
+use ui_new;
 use ui_switch;
 use ui_switch::Action;
 use ui_composer;
@@ -947,6 +948,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut opening := borg_types::Uuid::nil();
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
+    mut new_chat := ui_new::new();
     mut drafts := []ui_composer::Composer();
     mut draft: u64 = 0;
     mut editing := false;
@@ -1044,7 +1046,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             }
         }
-        // Retire the saved draft on receipt, even if the editor is hidden.
+        // Keep this editor (including anything typed since Send) when its session arrives.
+        if reading && !app.active.is_nil() && drafts[draft].bind_created(app.active) {
+            _ := store.switch(app.active, false);
+        }
+        if reading && app.first_prompt_ready() { drafts[draft].send_first_prompt(app); }
         if reading && !app.active.is_nil() && (draft >= drafts.len() || !drafts[draft].matches(&app.active)) {
             draft = drafts.len();
             for i in drafts.len() {
@@ -1091,11 +1097,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
         }
         if reading && drafts[draft].sending() && !app.pending {
-            delivered := app.error.len() == 0;
+            delivered := app.delivered;
             drafts[draft].resolve(delivered);
             if !delivered { app.drop_echo(); }
             store.observe(drafts[draft].text());
-            if closing && delivered { return true; }
+            if closing && delivered && drafts[draft].text().len() == 0 && !drafts[draft].has_image() { return true; }
             closing = false;
         }
         if reading && !app.pending { drafts[draft].follow_up(app); }
@@ -1120,13 +1126,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             } else if reading && !editing { drafts[draft].attach_many(app, &raw_paths); }
         }
-        created_now := app.take_created();
         // A catalog update can land between the click and this pump. Open only that ID.
         requested := opening;
         opening = borg_types::Uuid::nil();
-        if created_now || (!requested.is_nil() && (app.online || ui_window::phone()) && app.select_row(requested)) {
+        if !requested.is_nil() && (app.online || ui_window::phone()) && app.select_row(requested) {
             reading = true;
-            if created_now { app.viewing = true; }
             editing = false;
             last_hover_key = 0;
             picker.close();
@@ -1181,7 +1185,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             want_typing := sheet_view.typing_active();
             if w.is_typing() != want_typing { w.typing(want_typing); }
         }
-        if app.dirty && app.accounts.open {
+        if app.dirty && new_chat.open && ui_window::phone() {
+            w.begin("Borg new chat");
+            new_chat.paint(w);
+            w.present();
+            app.dirty = false;
+        } else if app.dirty && app.accounts.open {
             w.begin("Borg accounts");
             app.accounts.paint(w, net_tunnel::wall_ms());
             w.present();
@@ -1199,8 +1208,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             terminal.paint(w);
             app.dirty = false;
         } else if app.dirty && !batching {
-            w.begin(if search.open { "Borg search" } else if !reading { "Borg sessions" }
+            w.begin(if new_chat.open { "Borg new chat" } else if search.open { "Borg search" } else if !reading { "Borg sessions" }
                 else if consent.serial != 0 { "Borg approval review" } else if app.reviewing() { "Borg code review" } else { "Borg conversation" });
+            w.animate_activity = app.online && app.cfg.animations && !reduced;
             if !reading || search.open {
                 app.set_row_order_frozen(true);
             }
@@ -1240,7 +1250,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if chat > 0 {
                     bottom := if editing { cell.prepare(w, app, chat) } else { drafts[draft].prepare(w, app, chat) };
                     reader.paint(w, app, bottom, chat);
-                    if app.live && app.transcript.len() == 0 {
+                    if app.active.is_nil() && !app.creating {
+                        w.label(sb_w + 32, 96, chat - 64, "New chat", TEXT, 20.0, 600.0);
+                        draw_wrapped_preview(w, sb_w + 32, 124, chat - 64, &app.cwd, ui_palette::TEXT_SECONDARY, ((bottom - 124).max(19) / 19).u64());
+                    } else if app.live && app.transcript.len() == 0 {
                         empty_w := (chat - 64).max(240);
                         w.label(sb_w + (chat - empty_w) / 2, 102, empty_w, "No messages yet — ask Borg anything below.", MUTED, 15.0, 400.0);
                     }
@@ -1293,6 +1306,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 can_sidebar := ui_sidebar::effective_width(true, width, ui_window::phone()) > 0;
                 show_sb_toggle := sb_w == 0 && can_sidebar;
                 joined_nav := show_back_pill && show_sb_toggle;
+                // Bound the lens to the navigation rim: do not pull in the first transcript line.
+                mut nav_glass := ui_glass::pill();
+                nav_glass.refraction_px = 1.0;
+                nav_glass.bevel_px = 5.0;
+                nav_glass.dispersion = 0.0;
                 hdr_r := if show_back_pill { rect(sb_w + 16, 12, pill_w, 36) } else { rect(sb_w, 12, 0, 36) };
                 sb_toggle_rect = if show_sb_toggle {
                     rect(if show_back_pill { hdr_r.x + hdr_r.w + 1 } else { 16 }, 12, 36, 36)
@@ -1302,15 +1320,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if joined_nav {
                     nav_pill_r := rect(hdr_r.x, hdr_r.y, hdr_r.w + 1 + sb_toggle_rect.w, 36);
                     hover_nav := has_ptr && ui_geometry::contains(nav_pill_r, px.i64(), py.i64());
-                    w.glass(nav_pill_r, 18.0, 2.0, ui_glass::pill(), px, py, if hover_nav { 0.45 } else { 0.0 });
+                    w.glass(nav_pill_r, 18.0, 2.0, nav_glass, px, py, if hover_nav { 0.45 } else { 0.0 });
                 } else {
                     if show_back_pill {
                         hover_hdr := has_ptr && ui_geometry::contains(hdr_r, px.i64(), py.i64());
-                        w.glass(hdr_r, 18.0, 2.0, ui_glass::pill(), px, py, if hover_hdr { 0.45 } else { 0.0 });
+                        w.glass(hdr_r, 18.0, 2.0, nav_glass, px, py, if hover_hdr { 0.45 } else { 0.0 });
                     }
                     if show_sb_toggle {
                         hover_sbt := has_ptr && ui_geometry::contains(sb_toggle_rect, px.i64(), py.i64());
-                        w.glass(sb_toggle_rect, 18.0, 2.0, ui_glass::pill(), px, py, if hover_sbt { 0.45 } else { 0.0 });
+                        w.glass(sb_toggle_rect, 18.0, 2.0, nav_glass, px, py, if hover_sbt { 0.45 } else { 0.0 });
                     }
                 }
 
@@ -1454,7 +1472,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     re := if app.focused_subagent && app.root_effort.len() > 0 { &app.root_effort } else { &app.effort };
                     rf := if app.focused_subagent { app.root_fast } else { app.fast };
                     ru := if app.focused_subagent { app.root_ultrafast } else { app.ultrafast };
-                    rr := if app.focused_subagent { app.root_running } else { app.running };
+                    rr := if app.focused_subagent { app.root_running }
+                        else { app.running && app.turn_state != borg_proto::TURN_STATE_AWAITING_INPUT && app.turn_state != borg_proto::TURN_STATE_AWAITING_APPROVAL };
                     team_pop.paint(w, drafts[draft].hits.team, &app.team, &app.active, rm, re, rf, ru, rr, app.focused_subagent);
                 }
                 if picker.open() && chat > 0 && !editing {
@@ -1476,6 +1495,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if app.project.open { app.project.paint(w); }
                 if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
+                if new_chat.open { new_chat.paint(w); }
                 if w.present() { terminal.resume_chat(); }
             } else {
                 list = draw(w, app, &mut search, &mut settings, keys, list.first, &pane, glow_state, &mut list_sel_y, dt, sessions_show_archived, &mut sessions_arch_hits);
@@ -1485,6 +1505,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 re_in := w.presence(ui_window::FADE_RESTART, update_ready && !settings.open);
                 hdr_reload_rect = if re_in > 0.0 { draw_restart(w, corner_x, corner_y + ((1.0 - re_in) * 6.0).round().i64(), re_in) } else { rect(0, 0, 0, 0) };
                 if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
+                if new_chat.open { new_chat.paint(w); }
                 w.present();
             }
             app.dirty = app.images.has_pending_decode();
@@ -1497,27 +1518,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if ((cr.y + 2).f64() - list_sel_y).abs() > 0.6 { list_anim = true; }
             }
         }
-        mut resume_running := false;
-        if !reading || ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone()) > 0 {
-            for r in &app.rows {
-                if r.state == borg_proto::TURN_STATE_RUNNING || r.state == borg_proto::TURN_STATE_QUEUED || r.state == borg_proto::TURN_STATE_CANCELLING {
-                    resume_running = true;
-                    break;
-                }
-            }
-        }
-        spinner_anim := app.online && ((reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || (app.viewing && !app.active.is_nil() && !app.live))) || resume_running);
         pulse_anim := reading && (app.dict_state == 1 || app.dict_state == 2);
-        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding();
+        anim_active := picker.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
             else if anim_active { app.wait_ms().min(14) }
             else if pulse_anim { app.wait_ms().min(33) }
-            else if spinner_anim { app.wait_ms().min(16) }
+            else if w.activity_visible { app.wait_ms().min(16) }
             else if !update_ready { app.wait_ms().min(2000) } // keep looking for an installed update
             else { app.wait_ms() };
-        if (pulse_anim || spinner_anim) && !app.dirty { app.dirty = true; }
+        if pulse_anim || w.activity_visible { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         @if target.env != .host {
             w.tapped(&event);
@@ -1551,6 +1562,31 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             app.dirty = true;
         }
         if w.dialog_event(&e) { continue; }
+        if new_chat.open {
+            if Some(cwd) := new_chat.input(w, e) {
+                restore.pending = false;
+                app.draft_in(cwd);
+                reading = true;
+                reader = ui_reading::new();
+                team_pop.close();
+                picker.close();
+                goal_pop.close();
+                plan_pop.close();
+                bg_pop.close();
+                draft = drafts.len();
+                for i in drafts.len() {
+                    if drafts[i].draft_cwd == app.cwd { draft = i; break; }
+                }
+                if draft == drafts.len() {
+                    drafts.push(ui_composer::new(app.active));
+                    drafts[draft].draft_cwd = app.cwd.to_string();
+                }
+                _ := store.switch(app.active, false);
+            }
+            if !new_chat.open { w.typing(reading); w.cursor(.Default); }
+            app.dirty = true;
+            continue;
+        }
         if conn_sheet {
             if e.kind == 0x300 && e.code == 41 { conn_sheet = false; app.dirty = true; continue; }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
@@ -1751,6 +1787,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             && !terminal.visible && app.images.preview == 0 && !file_view.open && !sheet_view.open && consent.serial == 0 {
             (px, py) := w.pointer_pos();
             if ui_geometry::contains(hdr_reload_rect, px.i64(), py.i64()) {
+                if reading && (drafts[draft].sending() || (app.active.is_nil() && (drafts[draft].text().len() > 0 || drafts[draft].has_image()))) {
+                    app.toast("Finish your message before restarting");
+                    continue;
+                }
                 mut rpath := "".to_string();
                 if reading && draft < drafts.len() {
                     rpath = save_hot_restore(true, app, drafts[draft].text(), drafts[draft].caret(), false, team_pop.pinned);
@@ -2206,7 +2246,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     app.dirty = true;
                     continue;
                 }
-                if e.code == 17 && (mods & 3) == 0 && !reading { action = Action::Create; }
+                if e.code == 17 && (mods & 3) == 0 { action = Action::Create; }
                 if e.code == 10 && (mods & 3) == 0 && reading { action = Action::Goal; }
                 if e.code == 5 && (mods & 3) == 0 && reading { action = Action::Background; }
                 if (e.code == 49 && (mods & 3) == 0) || (e.code == 5 && (mods & 3) != 0) { action = Action::Sidebar; }
@@ -2347,7 +2387,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if bg_pop.is_watchers() { app.refresh_watchers(); }
                 continue;
             }
-            if action == Action::Create { app.create(); }
+            if action == Action::Create { new_chat.show(w, app); }
             if action == Action::Back {
                 if reader.close_tool() {}
                 else if reader.target != 0 { reader.target = 0; }
@@ -2691,11 +2731,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                 }
                 if sb_w > 0 && cx < sb_w {
+                    if app.pending { continue; }
                     res := sidebar.click(cx, cy);
                     if res.action == ui_sidebar::ACT_SELECT {
                         if app.online || ui_window::phone() { opening = res.id; }
                     } else if res.action == ui_sidebar::ACT_NEW_DEFAULT {
-                        if app.online && !app.creating { app.create(); }
+                        if app.online { new_chat.show(w, app); }
                     } else if res.action == ui_sidebar::ACT_ARCHIVE {
                         if app.online && app.set_archived(res.id, true) {
                             was_cur := res.id.eq(&app.active) || (!app.root_session.is_nil() && res.id.eq(&app.root_session));
@@ -2712,16 +2753,16 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         app.cfg.ui_sidebar = false;
                         app.set_config_key("ui_sidebar", "false");
                         last_hover_key = 0;
-                    } else if res.action == ui_sidebar::ACT_ACCOUNTS {
-                        if app.online {
-                            picker.close();
-                            team_pop.close();
-                            goal_pop.close();
-                            plan_pop.close();
-                            bg_pop.close();
-                            app.open_accounts();
-                            w.typing(false);
-                        }
+                    } else if res.action == ui_sidebar::ACT_SETTINGS || res.action == ui_sidebar::ACT_CONNECTION {
+                        picker.close();
+                        team_pop.close();
+                        goal_pop.close();
+                        plan_pop.close();
+                        bg_pop.close();
+                        if res.action == ui_sidebar::ACT_SETTINGS { settings.show(app); }
+                        else { conn_sheet = true; }
+                        last_hover_key = 0;
+                        w.typing(false);
                     }
                     app.dirty = true;
                     continue;
@@ -3143,7 +3184,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 w.typing(false);
                 app.dirty = true;
             } else if ui_geometry::contains(new_button(w.width), cx, cy) {
-                if app.online && !app.creating { app.create(); app.dirty = true; }
+                if app.online { new_chat.show(w, app); }
                 else if ui_window::phone() && !app.online { conn_sheet = true; app.dirty = true; }
             } else if ui_window::phone() && cy >= w.height - 44 {
                 conn_sheet = true;

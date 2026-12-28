@@ -373,6 +373,7 @@ pub struct Browser {
     pub pending: bool = false,
     upload: ui_attachment::Upload? = None,
     pub creating: bool = false,
+    pub delivered: bool = false,
     pub error: string,
     pub review_cwd: string,
     pub review_runtime: string,
@@ -409,6 +410,15 @@ pub struct Browser {
     events_pending: bool = false,
     pub viewing: bool = false,
     pub dirty: bool = true
+}
+
+fn encode_create(cmd: &[u8], cwd: &str) -> borg_proto::Status![]u8 {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::CreateSessionBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd)?;
+    r.set_cwd(&mut b, cwd.bytes())?;
+    b.finish(borg_proto::Kind::CreateSession.u8().u64())?;
+    b.bytes().to_vec()
 }
 
 fn encode_extension(cmd: &[u8], target: borg_types::Uuid, extension: &[u8], action: &str, payload: &[u8]) -> borg_proto::Status![]u8 {
@@ -2050,57 +2060,26 @@ impl Browser {
         false
     }
 
-    pub fn create(&mut self) {
-        self.create_in("");
-    }
-
-    pub fn create_in(&mut self, dir: &str) {
-        if self.pending || self.creating { return; }
-        if !self.online || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
-            self.fail("Not connected");
-            return;
+    // The creation UUID also names the session. Replaying a lost ACK must not create another one.
+    pub fn start_chat(&mut self, cmd: &[u8]) -> bool {
+        if self.pending || !self.viewing || !self.active.is_nil() || self.cwd.len() == 0 { return false; }
+        if !self.online || self.link.conn.failed || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
+            return self.fail("Not connected");
         }
-        mut path := []u8();
-        if dir.len() > 0 {
-            path = borg_paths::slash(dir.bytes().to_vec());
-        } else {
-            @if target.env == .host {
-                path = match fs::current_dir() {
-                    Ok(p) => borg_paths::slash(p.bytes),
-                    Err(e) => { self.fail("Cannot read current directory"); return; }
-                };
-            }
-            @if target.env != .host {
-                // The folder is the computer's: the latest session's, else the daemon's own default.
-                if self.rows.len() != 0 { path = self.rows[0].cwd.bytes().to_vec(); }
-            }
-        }
-        if (path.len() == 0 && !ui_window::phone()) || !path.is_utf8() { self.fail("Invalid current directory"); return; }
-        cwd := ffi_client::cstring(&path);
-        mut cmd := []u8[0; 16];
-        unset := CPtr::null();
-        rc := unsafe { ffi_client::borg_client_create_session(self.client, cwd.cptr(), unset, unset, unset, unset,
-            net_tunnel::now_ms(), cmd.cptr_mut()) };
+        data := encode_create(cmd, &self.cwd) ?? return self.fail("Cannot encode new chat");
+        rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::CreateSession.u8().u32(),
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         self.creating = true;
-        if !self.queued(rc, &cmd, false) { self.creating = false; }
+        if !self.queued(rc, cmd, false) { self.creating = false; return false; }
+        true
     }
 
-    // Summary and ACK can arrive in either order. Never open by list position alone.
-    pub fn take_created(&mut self) -> bool {
-        if !self.creating || self.pending { return false; }
-        if self.online {
-            for i in self.rows.len() {
-                if self.rows[i].id.bytes == self.command {
-                    self.cursor = i;
-                    self.selected_archived = false;
-                    self.creating = false;
-                    return true;
-                }
-            }
-            if net_tunnel::now_ms() < self.deadline { return false; }
-        }
+    // Keep the command slot reserved through subscription; a create ACK is not a prompt receipt.
+    pub fn first_prompt_ready(&mut self) -> bool {
+        if !self.creating || self.active.is_nil() || !self.online || !self.live || !self.know_turn { return false; }
         self.creating = false;
-        self.fail("Session created. Restart the UI to refresh.")
+        self.pending = false;
+        true
     }
 
     fn start_upload(&mut self, mut upload: ui_attachment::Upload) -> bool {
@@ -2262,6 +2241,7 @@ impl Browser {
         for i in 16 { self.command[i] = cmd[i]; }
         self.deadline = net_tunnel::now_ms() + 15000;
         self.pending = true;
+        self.delivered = false;
         self.error = "".to_string();
         self.dirty = true;
         self.flush_tx(net_tunnel::now_ms());
@@ -3025,7 +3005,7 @@ impl Browser {
         self.running = false;
         self.know_turn = false;
         self.pending = false;
-        self.fail(if self.creating { "Creation uncertain. Check sessions before retrying." }
+        self.fail(if self.creating { "Message not sent. Reconnect and try again." }
             else { "Delivery unknown. Check the transcript before sending again." });
         self.creating = false;
         Some(host) := client_host::open() else { self.client = 0; return false; };
@@ -3162,6 +3142,25 @@ impl Browser {
             self.dirty = true;
             return true;
         }
+        self.switch_view(id, row_upd, row_st, row_model, row_cwd);
+        now := net_tunnel::now_ms();
+        c := self.client;
+        // Reconcile against engine truth (if already LIVE, hydrates immediately without stuck Syncing…).
+        _ := self.reconcile_active_session(now);
+        // When not yet LIVE on phone, show cached tail immediately while sync catches up.
+        if ui_window::phone() && c != 0 && !self.live { _ := self.load_active_transcript(c); }
+        if was_unread { self.mark_session_read(id); }
+        if self.online && !self.link.conn.failed { self.flush_tx(now); }
+        self.dirty = true;
+        true
+    }
+
+    pub fn draft_in(&mut self, cwd: string) {
+        self.unfocus();
+        self.switch_view(borg_types::Uuid::nil(), 0, 0, "".to_string(), cwd);
+    }
+
+    fn switch_view(&mut self, id: borg_types::Uuid, row_upd: u64, row_st: u16, row_model: string, row_cwd: string) {
         self.images.reset();
         self.cancel_review();
         now := net_tunnel::now_ms();
@@ -3172,7 +3171,9 @@ impl Browser {
                 _ := ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now);
             }
         }
+        self.live = false;
         self.know_turn = false;
+        self.turn = 0;
         self.turn_state = row_st;
         self.compacting = false;
         self.running = row_st >= borg_proto::TURN_STATE_QUEUED && row_st <= borg_proto::TURN_STATE_CANCELLING;
@@ -3210,16 +3211,8 @@ impl Browser {
         self.project = ui_project::new();
         self.team_due = 0;
         self.viewing = true;
-        self.note_read_local(id, row_upd);
+        if !id.is_nil() { self.note_read_local(id, row_upd); }
         self.active = id;
-        // Reconcile against engine truth (if already LIVE, hydrates immediately without stuck Syncing…).
-        _ := self.reconcile_active_session(now);
-        // When not yet LIVE on phone, show cached tail immediately while sync catches up.
-        if ui_window::phone() && c != 0 && !self.live { _ := self.load_active_transcript(c); }
-        if was_unread { self.mark_session_read(id); }
-        if self.online && !self.link.conn.failed { self.flush_tx(now); }
-        self.dirty = true;
-        true
     }
 
     fn is_gone(&self, id: &borg_types::Uuid) -> bool {
@@ -3661,7 +3654,12 @@ impl Browser {
                         if !self.advance(false, &rejection(&e)) { return self.client != 0; }
                     } else if self.creating {
                         if e.result_id != self.command { return self.uncertain(); }
-                        self.pending = false;
+                        self.active = borg_types::Uuid { bytes: e.result_id };
+                        self.root_session = self.active;
+                        self.director_session = self.active;
+                        self.deadline = net_tunnel::now_ms() + 15000;
+                        _ := self.select_row(self.active);
+                        _ := self.reconcile_active_session(now);
                     } else if !self.review_target.is_nil() {
                         self.accepted = true;
                         if !self.finish_review() {
@@ -3670,6 +3668,7 @@ impl Browser {
                         }
                     } else {
                         self.pending = false;
+                        self.delivered = true;
                         // Ask at once whether it was queued.
                         if self.echo.is_some() { self.echo_until = net_tunnel::now_ms() + 2000; self.reset_status(); }
                     }
@@ -3751,6 +3750,10 @@ impl Browser {
                         self.cancel_review();
                     }
                     if self.live {
+                        if self.creating && !self.know_turn {
+                            id := self.active;
+                            _ := self.apply_cached_turn(&id);
+                        }
                         if !self.hydrate_live_session(c) { return false; }
                     }
                     self.dirty = true;

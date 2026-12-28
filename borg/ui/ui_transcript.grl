@@ -31,6 +31,7 @@ pub struct PlanStep {
 pub struct Message {
     pub block_id: u64,
     pub user: bool,
+    pub brief_from: string = "".to_string(),
     pub language: &static str = "",
     pub text: string,
     pub streaming: bool,
@@ -1164,6 +1165,9 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             raw_u := notice.text();
             (is_msg, is_peer, sender, mbody) := parse_agent_or_peer_msg(raw_u.bytes(), b"user_prompt");
             if is_msg {
+                if raw_u.starts_with("[task from ") {
+                    return Some(Message { block_id: id, user: true, brief_from: sender, text: mbody, streaming: false, .. });
+                }
                 sum := first_line_preview(&mbody, 110);
                 lang: &static str = if is_peer { "peer_msg" } else { "agent_msg" };
                 return Some(Message {
@@ -1235,6 +1239,10 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         mut text := notice.text().to_string();
         if (code == "team_message") || (code == "peer_message") || (code == "task_message") {
             (_, is_peer, sender, mbody) := parse_agent_or_peer_msg(text.bytes(), code);
+            // A spawn brief starts the conversation; do not fold it into an action group.
+            if code == "task_message" || (code == "team_message" && text.starts_with("[task from ")) {
+                return Some(Message { block_id: id, user: true, brief_from: sender, text: mbody, streaming: false, .. });
+            }
             sum := first_line_preview(&mbody, 110);
             lang: &static str = if is_peer { "peer_msg" } else { "agent_msg" };
             return Some(Message {
@@ -1332,7 +1340,7 @@ impl Transcript {
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
         m := &self.rows[index];
-        Some(Message { block_id: m.block_id, user: m.user, language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, .. })
+        Some(Message { block_id: m.block_id, user: m.user, brief_from: m.brief_from.to_string(), language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, .. })
     }
 
     pub fn clear(&mut self) {
@@ -1480,22 +1488,6 @@ impl Transcript {
             if (m.language == "tool" || m.language == "diff")
                 && m.status == borg_proto::TOOL_STATUS_RUNNING {
                 return true;
-            }
-        }
-        false
-    }
-
-    pub fn has_active_tool(&self) -> bool {
-        mut i := self.rows.len();
-        mut checked: u64 = 0;
-        while i > 0 && checked < 24 {
-            i -= 1;
-            checked += 1;
-            r := &self.rows[i];
-            if r.language == "tool" || r.language == "diff" || r.language == "thinking" {
-                if r.status == borg_proto::TOOL_STATUS_PENDING || r.status == borg_proto::TOOL_STATUS_RUNNING {
-                    return true;
-                }
             }
         }
         false

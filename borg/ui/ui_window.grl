@@ -542,6 +542,8 @@ pub struct Window {
     glass_opacity: f32 = 1.0,
     fades: []Fade = [],
     pub fading: bool = false,
+    pub animate_activity: bool = false,
+    pub activity_visible: bool = false,
     sweep_mode: i32 = 0,
     sweep_center_x: f32 = 0.0,
     sweep_half_px: f32 = 0.0,
@@ -1060,14 +1062,22 @@ impl Window {
         1.0 - (1.0 - v) * (1.0 - v) * (1.0 - v)
     }
 
+    // Only a visible indicator in this frame should keep the activity timer awake.
+    fn note_activity(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if self.activity_visible || !self.animate_activity { return; }
+        (cx, cy, cw, ch) := self.active_clip();
+        self.activity_visible = cw > 0.0 && ch > 0.0 && x < cx + cw && x + w > cx && y < cy + ch && y + h > cy;
+    }
+
     // Smooth 60 fps native GPU anti-aliased Liquid Glass comet-ring spinner.
-    pub fn spinner(&self, x: i64, y: i64, rgb: u32, alpha: f64) {
+    pub fn spinner(&mut self, x: i64, y: i64, rgb: u32, alpha: f64) {
         if alpha <= 0.01 { return; }
         s := self.scale.f32();
         (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
-        phase := (((ticks() % 920_000_000).f64() / 920_000_000.0) * 6.28318530718).f32();
+        phase := if self.animate_activity { (((ticks() % 920_000_000).f64() / 920_000_000.0) * 6.28318530718).f32() } else { 0.0 };
         cx := ((x + self.origin_x).f32() + 4.5) * s;
         cy := (y.f32() + 4.5) * s;
+        self.note_activity(cx - 4.5 * s, cy - 4.5 * s, 9.0 * s, 9.0 * s);
         unsafe {
             gui_vk_push_spinner(self.vk, self.layer, cx, cy, 4.4 * s, 1.6 * s,
                 clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), phase);
@@ -1454,7 +1464,7 @@ impl Window {
 
     // TUI-style sunburst sweep for running status (3.555 s pass, 4.74 s cycle, salmon -> orange -> gold).
     pub fn set_sweep_status(&mut self, x: i64, span_w: i64, subagent: bool) {
-        if self.prefs.reduced || span_w <= 0 { self.sweep_mode = 0; return; }
+        if !self.animate_activity || span_w <= 0 { self.sweep_mode = 0; return; }
         phase_ms := (ticks() / 1_000_000) % STATUS_SWEEP_CYCLE_MS;
         Some(cx) := status_sweep_center(x, span_w, phase_ms) else { self.sweep_mode = 0; return; };
         self.sweep_mode = 2;
@@ -1554,7 +1564,15 @@ impl Window {
         if text.len() == 0 { return true; }
         if width <= 0 { return false; }
         i := self.label_slot_opts(text, size, weight, code, tabular) ?? return false;
-        self.blit(i, x + self.origin_x, baseline, width, rgb)
+        left := x + self.origin_x;
+        if self.sweep_mode == 2 && !self.activity_visible && !self.labels[i].color && self.text_alpha > 0.0 {
+            l := &self.labels[i];
+            s := self.scale.f32();
+            top := (baseline.f32() * s).round() - l.top.f32();
+            h := l.h.f32();
+            self.note_activity(left.f32() * s, top, width.f32() * s, h);
+        }
+        self.blit(i, left, baseline, width, rgb)
     }
 
     fn rebuild_width_buckets(&mut self) {
@@ -1880,6 +1898,7 @@ impl Window {
         self.layer = 0;
         self.text_alpha = 1.0;
         self.fading = false;
+        self.activity_visible = false;
         self.sweep_mode = 0;
         self.clip_on = false;
         // Linear clear color for deep warm obsidian #110e10 (translucent by default; 0.91 balances crisp dark contrast with subtle wallpaper blur)

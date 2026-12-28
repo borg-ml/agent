@@ -113,7 +113,7 @@ impl Search {
         self.actions.push(Item { action: .Contrast, title: "Toggle text contrast", hint: "" });
         if online { self.actions.push(Item { action: .Accounts, title: "Accounts and usage", hint: "" }); }
         if !reading {
-            self.actions.push(Item { action: .Create, title: "New local session", hint: "Ctrl+N" });
+            self.actions.push(Item { action: .Create, title: "New session…", hint: "Ctrl+N" });
             return;
         }
         self.actions.push(Item { action: .Attach, title: "Attach image…", hint: "" });

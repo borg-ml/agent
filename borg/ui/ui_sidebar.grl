@@ -5,6 +5,7 @@ use borg_proto;
 use borg_types;
 use ui_composer;
 use ui_geometry;
+use ui_glass;
 use ui_sessions;
 use ui_palette;
 use ui_window;
@@ -21,7 +22,8 @@ pub const ACT_SELECT: u8 = 1;
 pub const ACT_NEW_DEFAULT: u8 = 2;
 pub const ACT_SEARCH: u8 = 4;
 pub const ACT_TOGGLE: u8 = 5;
-pub const ACT_ACCOUNTS: u8 = 6;
+pub const ACT_CONNECTION: u8 = 6;
+pub const ACT_SETTINGS: u8 = 7;
 pub const ACT_ARCHIVE: u8 = 9;
 pub const ACT_UNARCHIVE: u8 = 10;
 pub const ACT_TOGGLE_ARCHIVED: u8 = 11;
@@ -56,7 +58,9 @@ pub fn agent_badge(w: &mut ui_window::Window, row: &ui_sessions::Row, right: i64
         color := if waiting { ui_palette::WAITING_TEAL } else { ui_palette::SUBAGENT_PURPLE };
         width := w.label_width_tabular(&label, 12.0, 560.0) ?? 38;
         x -= width;
+        if !waiting && !row.archived { w.set_sweep_status(x, width, true); }
         w.label_tabular(x, baseline, width + 2, &label, color, 12.0, 560.0);
+        w.clear_sweep();
         x -= 13;
         if waiting { w.hourglass_icon(x, baseline - 9, color, 0.96); }
         else { w.play_icon((x + 5).f64(), (baseline - 4).f64(), 4.8, color, 0.96); }
@@ -310,12 +314,14 @@ impl Sidebar {
         new_r := rect(right - 64, 14, 66, 28);
         hov_new := can_new && has_ptr && ui_geometry::contains(new_r, mpx, mpy);
         new_col: u32 = if !can_new { DIM } else if hov_new { 0xffffff } else { 0xd4c9cf };
-        w.card(
-            new_r, 8.0, 3.0, 1.0,
-            0xffffff, if hov_new { 0.125 } else if can_new { 0.06 } else { 0.028 },
-            0xffffff, if hov_new { 0.075 } else if can_new { 0.035 } else { 0.018 },
-            0xffffff, if hov_new { 0.22 } else if can_new { 0.105 } else { 0.055 }
-        );
+        // A shallow lens for the compact controls; keep the list surface flat.
+        mut lens := ui_glass::pill();
+        lens.refraction_px = 2.0;
+        lens.bevel_px = 6.0;
+        lens.tint_alpha = if can_new { 0.38 } else { 0.68 };
+        lens.rim_strength = if can_new { 0.24 } else { 0.10 };
+        w.glass(new_r, 14.0, 2.0, lens, px, py, if hov_new { 0.52 } else { 0.0 });
+        if hov_new { w.pill(new_r, 0xffffff, 0.09, 0xffffff, 0.04, 0xffffff, 0.10); }
         plus_icon(w, new_r.x + 15, 28, new_col);
         w.label(new_r.x + 25, 32, 36, "New", new_col, 12.5, 540.0);
         if can_new { self.hits.push(HitBox { rect: new_r, action: ACT_NEW_DEFAULT, cwd: "".to_string(), key: 1 }); }
@@ -323,13 +329,11 @@ impl Sidebar {
 
         find_r := rect(left - 2, 49, (right - left) + 4, 30);
         hov_find := has_ptr && ui_geometry::contains(find_r, mpx, mpy);
-        w.card(
-            find_r, 8.0, 3.0, 1.0,
-            0xffffff, if hov_find { 0.085 } else { 0.042 },
-            0xffffff, if hov_find { 0.055 } else { 0.026 },
-            0xffffff, if hov_find { 0.16 } else { 0.075 }
-        );
-        find_col: u32 = if hov_find { TEXT } else { 0x998e94 };
+        lens.tint_alpha = 0.42;
+        lens.rim_strength = 0.17;
+        w.glass(find_r, 13.0, 2.7, lens, px, py, if hov_find { 0.40 } else { 0.0 });
+        if hov_find { w.card(find_r, 13.0, 2.7, 1.0, 0xffffff, 0.06, 0xffffff, 0.03, 0xffffff, 0.09); }
+        find_col: u32 = if hov_find { TEXT } else { 0xb9aeb3 };
         w.card(rect(icon_x - 1, find_r.y + 9, 10, 10), 5.0, 2.0, 1.35, 0, 0.0, 0, 0.0, find_col, 0.92);
         for k in 3 {
             w.pill(rect(icon_x + 7 + k.i64(), find_r.y + 17 + k.i64(), 2, 2), find_col, 0.88, find_col, 0.88, 0, 0.0);
@@ -338,7 +342,7 @@ impl Sidebar {
         find_lbl_w := (find_r.x + find_r.w - text_x - (if kw > 0 { kw + 16 } else { 10 })).max(40);
         w.label(text_x, find_r.y + 20, find_lbl_w, "Find session", find_col, 12.5, 450.0);
         if kw > 0 {
-            w.label(find_r.x + find_r.w - kw - 10, find_r.y + 19, kw + 2, find_key, if hov_find { MUTED } else { 0x766c71 }, 11.0, 500.0);
+            w.label(find_r.x + find_r.w - kw - 10, find_r.y + 19, kw + 2, find_key, if hov_find { TEXT } else { 0x94898e }, 11.0, 500.0);
         }
         self.hits.push(HitBox { rect: find_r, action: ACT_SEARCH, cwd: "".to_string(), key: 2 });
         w.describe(.Button, "Find session", find_key, false, find_r.x, find_r.y, find_r.w, find_r.h);
@@ -534,30 +538,29 @@ impl Sidebar {
         // ---- Quiet connection footer aligned to the exact composer bottom-bar baseline (height - 13) ----
         fy := height - FOOTER_H;
         w.fill_alpha(rect(left, fy, right - left, 1), 0xffffff, 0.065);
-        acc_r := rect(left - 2, fy + 5, (right - left) + 4, 24);
-        hov_acc := app.online && has_ptr && ui_geometry::contains(acc_r, mpx, mpy);
+        settings_r := rect(right - 25, fy + 4, 27, 27);
+        acc_r := rect(left - 2, fy + 4, settings_r.x - left, 27);
+        hov_acc := has_ptr && ui_geometry::contains(acc_r, mpx, mpy);
         if hov_acc { w.card(acc_r, 7.0, 3.0, 0.0, 0xffffff, 0.07, 0xffffff, 0.04, 0, 0.0); }
-        dot_col: u32 = if !app.online { ERR_RED } else if app.live { 0x6ee2ae } else { GOLD };
+        syncing := app.online && app.viewing && !app.active.is_nil() && !app.live;
+        dot_col: u32 = if !app.online { ERR_RED } else if syncing { GOLD } else { 0x6ee2ae };
         dot_y := height - 20;
-        if app.live {
-            w.pill(rect(icon_x - 1, dot_y - 3, 12, 12), dot_col, 0.14, dot_col, 0.09, 0, 0.0);
-        }
+        w.pill(rect(icon_x - 1, dot_y - 3, 12, 12), dot_col, 0.14, dot_col, 0.09, 0, 0.0);
         w.pill(rect(icon_x + 2, dot_y, 6, 6), dot_col, 0.96, dot_col, 0.92, 0, 0.0);
-        conn_txt := if !app.online {
-            "Offline".to_string()
-        } else if !app.live {
-            "Connecting…".to_string()
-        } else if app.host.len() > 0 && app.host != "local" {
-            app.host.to_string()
-        } else {
-            "Connected".to_string()
-        };
-        conn_col: u32 = if !app.online { DIM } else if hov_acc { TEXT } else if !app.live { GOLD } else { 0x9b9095 };
-        conn_show := ui_window::ellipsis(w, &conn_txt, (right - text_x - 4).max(40), 12.5, 480.0);
-        w.label(text_x, height - 13, (right - text_x).max(40), &conn_show, conn_col, 12.5, 480.0);
-        if app.online {
-            self.hits.push(HitBox { rect: acc_r, action: ACT_ACCOUNTS, cwd: "".to_string(), key: 5 });
-        }
-        w.describe(.Button, "Connection and accounts", &conn_txt, false, acc_r.x, acc_r.y, acc_r.w, acc_r.h);
+        state := if !app.online { "Offline" } else if syncing { "Syncing…" } else { "Online" };
+        host := if app.host.len() == 0 || app.host == "local" { "Local Borg".to_string() } else { app.host.to_string() };
+        conn_txt := f"{host} · {state}";
+        conn_col: u32 = if !app.online { DIM } else if hov_acc { TEXT } else if syncing { GOLD } else { 0xb5aab0 };
+        avail := (settings_r.x - text_x - 5).max(40);
+        state_w := w.label_width(&f" · {state}", 12.5, 480.0) ?? 58;
+        name := ui_window::ellipsis(w, &host, (avail - state_w).max(20), 12.5, 480.0);
+        w.label(text_x, height - 13, avail, &f"{name} · {state}", conn_col, 12.5, 480.0);
+        self.hits.push(HitBox { rect: acc_r, action: ACT_CONNECTION, cwd: "".to_string(), key: 5 });
+        w.describe(.Button, "Borg connection", &conn_txt, false, acc_r.x, acc_r.y, acc_r.w, acc_r.h);
+        hov_set := has_ptr && ui_geometry::contains(settings_r, mpx, mpy);
+        if hov_set { w.pill(settings_r, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.10); }
+        w.cog_icon((settings_r.x + 13).f64(), (settings_r.y + 13).f64(), 7.3, if hov_set { TEXT } else { 0xb5aab0 }, 0.96);
+        self.hits.push(HitBox { rect: settings_r, action: ACT_SETTINGS, cwd: "".to_string(), key: 6 });
+        w.describe(.Button, "Settings", "Ctrl+,", false, settings_r.x, settings_r.y, settings_r.w, settings_r.h);
     }
 }

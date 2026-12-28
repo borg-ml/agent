@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.13)
 
+- Sessions gains glass New and Find controls, a Settings shortcut and a named connection indicator that opens route details. Initial subagent briefs open in full below a calmer header. Active goals and working agents have motion-aware sweeps.
+- New chat opens a recent-project picker with a custom folder option. Choose a directory and compose a draft without creating an empty session. The first send creates the chat.
 - Improved prompt cache reuse. Changes to live skill lists no longer rewrite native instructions. Codex subscription turns preserve earlier effort changes across follow-ups and restarts, while API-key requests keep using their own settings.
 - Active goals and working subagents now have gentle sweeps in the terminal. Disabled animations and reduced motion stop the sweeps and their redraw timers.
 - Fixed model switches after silent Gemini/Antigravity compaction. Borg now saves a portable summary and recent messages, retains the full journal, restores from damaged snapshots, and no longer reports a pre-trim count or transport details as chat status.
