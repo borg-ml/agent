@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.30.12)
+## Unreleased (since 0.30.13)
+
+## 0.30.13 (2026-12-28)
 
 - Coordinated `borg-ui` semantic colors with `borg` TUI across transcript actions, statusline, composer footer, sidebar, and popovers via a shared `ui_palette` module: distinct domain colors for running, waiting, subagents/delegation, watchers, peers, background shells, goals/to-dos, effort/speed/access modes, completed tool category micro-markers, failed/cancelled action-group badges, and subtle left containment rails on expanded action groups.
 - Fixed collapsed action groups in `borg-ui` rendering a phantom inner scrollbar and hijacking wheel scrolling; inner action scrollbars and scroll capture now activate only when an action group is expanded and overflowing.
