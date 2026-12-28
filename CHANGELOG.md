@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.0)
 
+- Pending prompts now show image previews, animated Sending, Queued or Steering badges and a Not sent yet label. ↑ restores the actual attachment to the desktop composer, even with an empty image cache. Background controls only appear on actions the daemon can detach.
 - An unfinished tool that stops generating no longer holds a human steer indefinitely. Healthy calls still finish normally. Pending recall can check the exact prompt before taking it, and the live session response identifies which actions can move to the background.
 - Terminal recall restores pending image chips even without local image data. Explicit `/queue` and `/steer` keep attachments, and partially generated calls no longer offer background actions.
 

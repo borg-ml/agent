@@ -1221,22 +1221,49 @@ impl Composer {
         true
     }
 
-    pub fn apply_recalled(&mut self, text: &str) {
+    pub fn apply_recalled(&mut self, text: &str, images: []ui_attachment::Image) {
         self.reset_history_nav();
-        if self.editor.text().trim().len() == 0 {
-            _ := self.editor.set_text(text.bytes());
-        } else {
-            end_pos := self.editor.text().len();
-            self.editor.set_caret(end_pos);
-            cur := self.editor.text();
-            if cur.len() > 0 && cur[cur.len() - 1] != 10 {
-                _ := self.editor.insert(b"
-");
-            }
-            _ := self.editor.insert(text.bytes());
+        if self.editor.text().trim().len() == 0 && self.images.len() == 0 {
+            self.editor.clear();
+            self.removed_images.clear();
+            self.next_image = 1;
         }
-        end_pos := self.editor.text().len();
-        self.editor.set_caret(end_pos);
+        end := self.editor.text().len();
+        self.editor.set_caret(end);
+        self.editor.max_bytes = (self.editor.text().len() + text.len() + 1 + images.len() * 24).max(ui_buffer::CHAT_MAX_BYTES);
+        if self.editor.text().len() > 0 && !self.editor.text().ends_with(b"\n") { _ := self.editor.insert(b"\n"); }
+        _ := self.editor.insert(text.bytes());
+        mut numbers := []u32();
+        // Upload order is token-number order, not necessarily caret order. Deleting
+        // an earlier attachment can leave gaps in the remaining inline markers.
+        for part in text.bytes().split(b"[Image #") {
+            if numbers.len() >= images.len() { break; }
+            Some(end) := part.find(b"]") else { continue; };
+            if end == 0 || end > 8 { continue; }
+            mut n: u32 = 0;
+            for b in part[..end] {
+                if b < 48 || b > 57 { n = 0; break; }
+                n = n * 10 + (b - 48).u32();
+            }
+            if n > 0 && find_image_token(text.bytes(), n).is_some() && n >= self.next_image { numbers.push(n); }
+        }
+        numbers.sort_by(|a, b| a < b);
+        mut i: u64 = 0;
+        for item in images {
+            mut image := item;
+            if image.is_image {
+                if i < numbers.len() && numbers[i] >= self.next_image {
+                    image.number = numbers[i];
+                    self.next_image = image.number + 1;
+                } else {
+                    image.number = self.alloc_image_number();
+                    _ := self.insert_image_token(image.number);
+                }
+                i += 1;
+            }
+            self.images.push(image);
+        }
+        self.editor.max_bytes = ui_buffer::CHAT_MAX_BYTES;
         self.rejected = false;
         self.sync_images_with_text();
     }
@@ -2050,7 +2077,7 @@ impl Composer {
         self.editor = ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
         self.editor.history(true);
         self.rejected = false;
-        app.echo_sent(&text);
+        app.echo_sent(&text, &self.out_images);
     }
 
     pub fn multiline(&self) -> bool { self.lines.len() > 1 || self.composing() }
@@ -2072,7 +2099,7 @@ impl Composer {
                     if code == 82 { _ := self.history_prev(app); } else { _ := self.history_next(); }
                     return;
                 }
-                if code == 82 && app.has_pending_prompts() && self.editor.text().trim().len() == 0 {
+                if code == 82 && app.has_pending_prompts() && self.editor.text().trim().len() == 0 && self.images.len() == 0 {
                     _ := app.recall_pending();
                     return;
                 }

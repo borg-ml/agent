@@ -101,11 +101,6 @@ impl Message {
         self.status == TOOL_STATUS_INACTIVE
     }
 
-    pub fn is_foreground_running_tool(&self) -> bool {
-        (self.language == "tool" || self.language == "diff")
-            && (self.status == borg_proto::TOOL_STATUS_PENDING || self.status == borg_proto::TOOL_STATUS_RUNNING)
-    }
-
     pub fn is_running_tool(&self) -> bool {
         (self.language == "tool" || self.language == "diff" || self.language == "thinking")
             && (self.status == borg_proto::TOOL_STATUS_PENDING
@@ -1288,12 +1283,13 @@ pub struct Transcript {
     pub auto_expand_tools: bool = false,
     pub auto_expand_thinking: bool = false,
     // Rows at the end that the journal does not hold yet: messages on their way or queued.
-    waiting: u64 = 0
+    waiting: u64 = 0,
+    pub recall_block: u64 = 0
 }
 
-pub struct Waiting { pub text: string, pub label: string }
+pub struct Waiting { pub text: string, pub label: string, pub blobs: [][32]u8 = [], pub id: string = "".to_string() }
 
-const WAITING_ID: u64 = 18446744073709551000;
+const WAITING_ID: u64 = 0xffff_ffff_0000_0000;
 
 impl Transcript {
     pub fn new() -> Transcript {
@@ -1324,12 +1320,22 @@ impl Transcript {
     pub fn set_waiting(&mut self, items: &[Waiting]) {
         if self.waiting == 0 && items.len() == 0 { return; }
         while self.waiting > 0 { self.rows.pop(); self.waiting -= 1; }
+        self.recall_block = 0;
         for k, m in items {
-            if k == 64 { break; }
-            self.rows.push(Message { block_id: WAITING_ID + k, user: true, text: m.text.to_string(), streaming: false,
-                tool_meta: m.label.to_string(), created_ms: net_tunnel::wall_ms(), .. });
+            // Always show the most recent (recallable) item when the tail is capped.
+            if items.len() - k > 64 { continue; }
+            block := WAITING_ID + self.waiting;
+            if k + 1 == items.len() && m.label.len() > 0 && m.id.len() > 0 { self.recall_block = block; }
+            self.rows.push(Message { block_id: block, user: true, text: m.text.to_string(), streaming: false,
+                tool_meta: m.label.to_string(), .. });
             self.waiting += 1;
             self.rows[self.rows.len() - 1].index_tail();
+            for i, blob in &m.blobs {
+                caption := if m.blobs.len() == 1 { "Pending image".to_string() } else { f"Pending image {i + 1} of {m.blobs.len()}" };
+                self.rows.push(Message { block_id: WAITING_ID + self.waiting, user: false, text: caption,
+                    streaming: false, blob: blob.*, image_rows: 5, .. });
+                self.waiting += 1;
+            }
         }
         self.revision += 1;
     }
@@ -1346,6 +1352,7 @@ impl Transcript {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.waiting = 0;
+        self.recall_block = 0;
         self.total_cached = 0;
         self.through = 0;
         self.running = 0;
@@ -1468,15 +1475,6 @@ impl Transcript {
             if r.status == TOOL_STATUS_BACKGROUND { return true; }
         }
         false
-    }
-
-    pub fn foreground_running_tool_block(&self) -> u64 {
-        mut i := self.rows.len();
-        while i > 0 {
-            i -= 1;
-            if self.rows[i].is_foreground_running_tool() { return self.rows[i].block_id; }
-        }
-        0
     }
 
     pub fn has_running_tool_since_user(&self) -> bool {

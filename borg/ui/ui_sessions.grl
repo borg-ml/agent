@@ -318,7 +318,9 @@ pub struct Browser {
     echo_after: u64 = 0,
     echo_until: u64 = 0,
     queued_items: []ui_transcript::Waiting = [],
-    recalled_prompt: string? = None,
+    recalled_prompt: Recalled? = None,
+    recall: Recall = Recall { .. },
+    echo_blobs: [][32]u8 = [],
     gone: []borg_types::Uuid = [],
     pub dict_state: u8 = 0,
     pub dict_enabled: bool = false,
@@ -354,6 +356,7 @@ pub struct Browser {
     pub plan_done: u64 = 0,
     plan_hydrated: bool = false,
     pub shells_count: u64 = 0,
+    foreground_blocks: []u64 = [],
     pub watches_count: u64 = 0,
     pub shells: []ui_bg::ShellRow = [],
     pub watchers: []ui_bg::WatcherRow = [],
@@ -448,6 +451,32 @@ fn rejection_text(wire: &[u8]) -> string {
 const REPLY_LIMIT: u64 = 8388608;
 
 // A `borg.control` request waiting for its reply.
+pub struct Recalled {
+    pub text: string = "".to_string(),
+    pub images: []ui_attachment::Image = []
+}
+
+// Pin an ↑ request to the exact prompt shown. Fetch its attachments before
+// asking the daemon to remove it; never pop a different message during a fetch.
+struct Recall {
+    id: string = "".to_string(),
+    until: u64 = 0,
+    request: []u8 = [],
+    images: []ui_attachment::Image = []
+}
+
+fn prompt_blobs(value: &json::Value) -> [][32]u8 {
+    mut out := [][32]u8();
+    for id in (texts(value, "blobs") ?? [][]u8()) {
+        raw := net_tunnel::unhex(&id) ?? continue;
+        if raw.len() != 32 { continue; }
+        mut blob: [32]u8 = [0; 32];
+        for i in 32 { blob[i] = raw[i]; }
+        out.push(blob);
+    }
+    out
+}
+
 struct ControlCall { id: []u8, kind: string, reply: []u8 }
 
 fn text(v: &json::Value, key: &str) -> []u8 {
@@ -987,6 +1016,7 @@ impl Browser {
         self.alert_turn_id = 0;
         self.pending_alert = None;
         self.shells_count = 0;
+        self.foreground_blocks.clear();
         self.watches_count = 0;
         self.shells.clear();
         self.watchers.clear();
@@ -1190,9 +1220,20 @@ impl Browser {
         _ := self.invoke_control("watchers.list", &payload, "watchers.list");
     }
 
+    pub fn can_background(&self, block_id: u64) -> bool {
+        if !self.running || !self.online || !self.live || block_id == 0 { return false; }
+        for id in &self.foreground_blocks { if id == block_id { return true; } }
+        false
+    }
+
     pub fn background_action(&mut self, block_id: u64, source: &str) -> bool {
         if !self.online || self.link.conn.failed || self.active.is_nil() {
             return self.fail("Not connected");
+        }
+        if (block_id != 0 && !self.can_background(block_id)) || (block_id == 0 && self.foreground_blocks.len() == 0) {
+            self.toast("Only running commands and code cells can move to the background");
+            self.status_due = 0;
+            return false;
         }
         es := Browser::json_escape_str(source);
         payload := if block_id != 0 {
@@ -1217,14 +1258,51 @@ impl Browser {
     }
 
     pub fn recall_pending(&mut self) -> bool {
-        if self.queued_items.len() == 0 || !self.online || self.link.conn.failed || self.active.is_nil() {
+        if self.queued_items.len() == 0 || !self.online || self.link.conn.failed || self.active.is_nil() || self.pending || self.recall.id.len() > 0 { return false; }
+        last := &self.queued_items[self.queued_items.len() - 1];
+        if last.id.len() == 0 || last.blobs.len() > ui_attachment::MAX_IMAGES {
+            self.toast("Could not restore all attachments. Message is still pending.");
             return false;
         }
-        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
-        self.invoke_control("pending.recall", &payload, "pending.recall")
+        self.recall = Recall { id: last.id.to_string(), until: net_tunnel::now_ms() + 30000, .. };
+        self.advance_recall();
+        true
     }
 
-    pub fn take_recalled_prompt(&mut self) -> string? {
+    fn advance_recall(&mut self) {
+        if self.recall.id.len() == 0 { return; }
+        if !self.online || net_tunnel::now_ms() >= self.recall.until {
+            self.recall = Recall { .. };
+            self.toast("Could not recall message. Check pending input and try again.");
+            return;
+        }
+        if self.recall.request.len() > 0 { return; }
+        count := self.queued_items.len();
+        if count == 0 || self.queued_items[count - 1].id != self.recall.id {
+            self.recall = Recall { .. };
+            return;
+        }
+        while self.recall.images.len() < self.queued_items[count - 1].blobs.len() {
+            blob := self.queued_items[count - 1].blobs[self.recall.images.len()].*;
+            Some(data) := ui_images::load_disk(blob) else {
+                if !self.images.fetching() && !self.images.has_pending_decode() { self.fetch_image(blob); }
+                return;
+            };
+            Some(image) := ui_attachment::from_upload(data) else {
+                self.recall = Recall { .. };
+                self.toast("Could not restore attachment. Message is still pending.");
+                return;
+            };
+            self.recall.images.push(image);
+        }
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"expected_id\":\"{Browser::json_escape_str(&self.recall.id)}\"}}";
+        if self.invoke_control("pending.recall", &payload, "pending.recall") {
+            self.recall.request = self.calls[self.calls.len() - 1].id.clone();
+        } else { self.recall = Recall { .. }; self.toast("Could not recall message"); }
+    }
+
+    pub fn take_recalled_prompt(&mut self) -> Recalled? {
+        self.advance_recall();
         mem::replace(&mut self.recalled_prompt, None)
     }
 
@@ -1340,6 +1418,7 @@ impl Browser {
         self.echo = None;
         self.queued_items = [];
         self.recalled_prompt = None;
+        self.recall = Recall { .. };
         self.transcript.clear();
         self.transcript_window = if ui_window::phone() { 160 } else { 0 };
         self.older_expand_due = 0;
@@ -2340,7 +2419,11 @@ impl Browser {
 
     // Shows a message as sent before the daemon has it. The journal's own copy, or the queue, takes
     // over from it.
-    pub fn echo_sent(&mut self, text: &str) {
+    pub fn echo_sent(&mut self, text: &str, images: &[ui_attachment::Image]) {
+        self.echo_blobs.clear();
+        for image in images {
+            if image.is_image { self.echo_blobs.push(ui_images::cache_upload(&image.bytes)); }
+        }
         self.echo = Some(if text.bytes().trim().len() == 0 { "Attached image.".to_string() } else { text.to_string() });
         self.echo_after = self.transcript.newest();
         self.echo_until = 0;
@@ -2375,9 +2458,9 @@ impl Browser {
     fn show_waiting(&mut self) {
         mut items := []ui_transcript::Waiting();
         for q in &self.queued_items {
-            items.push(ui_transcript::Waiting { text: q.text.to_string(), label: q.label.to_string() });
+            items.push(ui_transcript::Waiting { text: q.text.to_string(), label: q.label.to_string(), blobs: q.blobs.clone(), id: q.id.to_string() });
         }
-        if Some(t) := &self.echo { items.push(ui_transcript::Waiting { text: t.to_string(), label: "".to_string() }); }
+        if Some(t) := &self.echo { items.push(ui_transcript::Waiting { text: t.to_string(), label: "".to_string(), blobs: self.echo_blobs.clone(), .. }); }
         self.transcript.set_waiting(&items);
         self.dirty = true;
     }
@@ -2394,13 +2477,19 @@ impl Browser {
                             if ds == "steer" { lbl = "steering"; }
                         }
                     }
-                    next.push(ui_transcript::Waiting { text: v.to_string(), label: lbl.to_string() });
+                    blobs := prompt_blobs(item);
+                    mut id := text(item, "id").to_text_lossy();
+                    if Some(c) := item.get("image_count") {
+                        if (c.as_i64() ?? 0) > blobs.len().i64() { id = "".to_string(); }
+                    }
+                    next.push(ui_transcript::Waiting { text: v.to_string(), label: lbl.to_string(), id, blobs });
                 }
             }
         }
         mut changed := next.len() != self.queued_items.len();
         for i in next.len().min(self.queued_items.len()) {
-            if next[i].text != self.queued_items[i].text || next[i].label != self.queued_items[i].label {
+            if next[i].id != self.queued_items[i].id || next[i].blobs != self.queued_items[i].blobs ||
+                next[i].text != self.queued_items[i].text || next[i].label != self.queued_items[i].label {
                 changed = true;
             }
         }
@@ -2506,6 +2595,13 @@ impl Browser {
         sid := (result.get("session_id") ?? return).as_str() ?? return;
         if sid.len() == 0 || sid != self.active.format() { return; }
         self.apply_queue(result);
+        mut ids := []u64();
+        if Some(v) := result.get("backgroundable_blocks") {
+            if Some(a) := v.as_array() {
+                for n in a { if Some(b) := n.as_i64() { if b > 0 { ids.push(b.u64()); } } }
+            }
+        }
+        if ids != self.foreground_blocks { self.foreground_blocks = ids; self.dirty = true; }
         if Some(p) := result.get("provider") {
             if Some(ps) := p.as_str() {
                 if ps != self.provider { self.provider = ps.to_string(); self.dirty = true; }
@@ -2646,6 +2742,7 @@ impl Browser {
         ok := (doc.get("ok") ?? return).as_bool() ?? false;
         if !ok {
             if kind == "goal.control" { self.goal_busy = false; }
+            if kind == "pending.recall" { self.recall = Recall { .. }; }
             if kind == "dictation.start" || kind == "dictation.stop" || kind == "dictation.cancel" {
                 self.dict_state = 0;
                 self.dict_rec_id = "".to_string();
@@ -2771,17 +2868,13 @@ impl Browser {
             self.dirty = true;
         } else if kind == "pending.recall" {
             if Some(res) := doc.get("result") {
+                pending := mem::replace(&mut self.recall, Recall { .. });
                 self.apply_queue(res);
-                mut recalled := false;
                 if Some(rv) := res.get("recalled") {
-                    recalled = rv.as_bool() ?? false;
-                }
-                if recalled {
-                    if Some(tv) := res.get("text") {
-                        if Some(ts) := tv.as_str() {
-                            self.recalled_prompt = Some(ts.to_string());
-                        }
-                    }
+                    if rv.as_bool() ?? false {
+                        if text(res, "id").to_text_lossy() != pending.id { self.fail("Pending input changed during recall"); return; }
+                        self.recalled_prompt = Some(Recalled { text: text(res, "text").to_text_lossy(), images: pending.images });
+                    } else { self.toast("Pending input changed"); }
                 }
             }
             self.dirty = true;
@@ -2806,6 +2899,7 @@ impl Browser {
             }
             if self.calls[i].reply.len() == total {
                 done := self.calls.remove(i);
+                if done.kind == "pending.recall" && done.id != self.recall.request { return true; }
                 self.read_ctrl(&done.kind, &done.reply);
             }
             return true;
@@ -3192,6 +3286,7 @@ impl Browser {
         self.echo = None;
         self.queued_items = [];
         self.recalled_prompt = None;
+        self.recall = Recall { .. };
         self.transcript.clear();
         self.transcript_window = if ui_window::phone() { 160 } else { 0 };
         self.older_expand_due = 0;

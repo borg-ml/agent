@@ -497,11 +497,16 @@ fn test_composer_prompt_history() {
 
     // Recalling a pending prompt replaces an empty draft and appends cleanly to a non-empty draft.
     mut c_empty := ui_composer::new(borg_types::Uuid::nil());
-    c_empty.apply_recalled("recalled steer");
+    c_empty.apply_recalled("recalled steer", []ui_attachment::Image());
     assert_true(c_empty.text() == b"recalled steer", "apply_recalled into empty composer populates exact text");
-    c_empty.apply_recalled("second recall");
+    c_empty.apply_recalled("second recall", []ui_attachment::Image());
     assert_true(c_empty.text() == b"recalled steer\nsecond recall", "second recall appends on a new line");
 
+    png := tiny_png_bytes();
+    image := ui_attachment::from_upload(png.clone()) ?? panic("queued PNG");
+    c_empty.apply_recalled("check [Image #2]", [image]);
+    assert_true(c_empty.image_count() == 1 && c_empty.image_number(0) == 2 && c_empty.image_bytes() == png[..] &&
+        c_empty.text() == b"recalled steer\nsecond recall\ncheck [Image #2]", "Up restores the actual pending attachment without duplicating its inline marker");
     println("  ok test_composer_prompt_history");
 }
 

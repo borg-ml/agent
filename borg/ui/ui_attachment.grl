@@ -320,6 +320,22 @@ pub fn infer_mime(name: &str, bytes: &[u8]) -> string {
     "application/octet-stream".to_string()
 }
 
+// Do not recompress a previously uploaded JPEG or change its content identity.
+pub fn from_upload(data: []u8) -> Image? {
+    if data.len() == 0 || data.len() > LIMIT { return None; }
+    jpeg := data.starts_with(b"\xff\xd8\xff");
+    if jpeg || data.starts_with(b"\x89PNG") {
+        unsafe {
+            mut img: ffi_media::BorgImg;
+            if ffi_media::borg_img_decode(&data, &mut img) != 0 { return None; }
+            defer ffi_media::borg_img_free(&mut img);
+            if img.width == 0 || img.height == 0 || img.width.u64() * img.height.u64() > 67108864 { return None; }
+            return Some(Image { bytes: data, width: img.width, height: img.height, jpeg, .. });
+        }
+    }
+    load_file_bytes("attachment", &data)
+}
+
 pub fn load_file_bytes(name: &str, bytes: &[u8]) -> Image? {
     if bytes.len() == 0 || bytes.len() > LIMIT { return None; }
     if Some(mut img) := load_bytes(bytes) {

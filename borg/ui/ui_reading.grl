@@ -80,6 +80,7 @@ struct Row {
     meta_changed: bool = false,
     date_divider: bool = false,
     borg_badge: bool = false,
+    pending_prompt: bool = false,
     streaming_badge: bool = false,
     tool_row: bool = false,
     section_hdr: bool = false,
@@ -474,7 +475,8 @@ impl Pool {
     // `append`, from the pool when it holds the part. Shaping text is most of a frame.
     fn append(&mut self, rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], expanded: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
         msg := t.view(idx);
-        plain := msg.language.len() == 0 && msg.detail.len() == 0 && msg.image_rows == 0 && !msg.streaming;
+        // A waiting block ID can be reused for a different prompt of the same length.
+        plain := idx < t.journal_len() && msg.language.len() == 0 && msg.detail.len() == 0 && msg.image_rows == 0 && !msg.streaming;
         prev := if idx > 0 { t.view(idx - 1).block_id } else { 0 };
         stamp := (prev << 32) ^ (msg.text.len() << 8) ^ msg.tool_meta.len();
         for i in self.parts.len() {
@@ -864,7 +866,11 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 26, spacer: true, .. });
             }
             is_borg := !msg.user && msg.language.len() == 0;
-            role := if !msg.user { "borg" } else if msg.tool_meta == "steering" { "user · steering" } else if msg.tool_meta.len() > 0 { "user · queued" } else { "user" };
+            pending := idx >= t.journal_len();
+            (role, accent) := if !pending { (if msg.user { "user" } else { "borg" }, 0u32) }
+                else if msg.tool_meta == "queued" { ("Queued", ui_palette::WAITING_TEAL) }
+                else if msg.tool_meta == "steering" { ("Steering", ui_palette::RUNNING_WARM) }
+                else { ("Sending", ui_palette::SHELL_TEXT) };
             output := msg.language == "result";
             title: string = if msg.brief_from.len() > 0 {
                 from := if msg.brief_from == "root" { "Director" } else { &msg.brief_from };
@@ -873,7 +879,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 else if msg.language == "python" { "Python".to_string() } else if msg.language == "javascript" { "JavaScript".to_string() }
                 else if msg.language == "typescript" { "TypeScript".to_string() } else { role.to_string() };
             html := msg.language == "html";
-            tint: u32 = if msg.brief_from.len() > 0 { ui_palette::SUBAGENT_PURPLE } else if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
+            tint: u32 = if msg.brief_from.len() > 0 { ui_palette::SUBAGENT_PURPLE } else if !output { accent } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
                 else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
             mut tm := "".to_string();
@@ -888,7 +894,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             }
             rows.push(Row { code: code && !(html && ui_images::html_preview_available()), output, html, tint,
                 source: code && !output && !(html && ui_images::html_preview_available()), borg_badge: is_borg,
-                streaming_badge: is_borg && msg.streaming, h: 24,
+                streaming_badge: is_borg && msg.streaming, pending_prompt: pending, h: if pending { 28 } else { 24 },
                 created_ms: msg.created_ms, turn_end_ms: tend,
                 turn_meta: tm, meta_changed: mchg,
                 block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
@@ -3751,10 +3757,23 @@ impl Reader {
         if do_sweep { w.clear_sweep(); }
     }
 
-    fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64) {
+    fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
         uw := w.label_width(&row.text, 12.5, 620.0) ?? 30;
+        if row.pending_prompt {
+            badge := ui_geometry::Rect { x: left, y: y - 15, w: uw + 32, h: 20 };
+            w.pill(badge, row.tint, 0.13, row.tint, 0.07, row.tint, 0.24);
+            w.spinner(left + 8, y - 10, row.tint, 0.8 * fade);
+            w.label(left + 23, y - 1, uw + 4, &row.text, row.tint, 12.5, 620.0);
+            room := width - badge.w - 10 - 56;
+            recall := row.block == app.transcript.recall_block && !ui_window::phone()
+                && app.online && app.live && !app.pending && app.has_pending_prompts();
+            full := "Not sent yet  ·  ↑ Recall";
+            hint := if !recall { "Not sent yet" } else if (w.label_width(full, 12.0, 460.0) ?? 140) <= room { full } else { "↑ Recall" };
+            w.label(left + badge.w + 10, y - 1, room, hint, ui_palette::TEXT_SECONDARY, 12.0, 460.0);
+            return;
+        }
         w.label(left, y - 1, uw + 4, &row.text, if row.tint != 0 { row.tint } else { 0x8cc8ff }, 12.5, 620.0);
-        ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
+        ts := ui_transcript::format_hhmm(row.created_ms, app.utc_offset_s);
         cx := left + uw + 10;
         if ts.len() > 0 && cx + 36 < left + width {
             w.label(cx, y - 1, 44, &ts, 0x8c8288, 11.5, 450.0);
@@ -4516,7 +4535,7 @@ impl Reader {
                 } else if ar.borg_badge {
                     Reader::draw_borg_header(w, left, ay, width, ar, app, fade);
                 } else if ar.heading && ar.user {
-                    Reader::draw_user_header(w, left, ay, width, ar, app.utc_offset_s, fade);
+                    Reader::draw_user_header(w, left, ay, width, ar, app, fade);
                 } else if ar.heading {
                     atint: u32 = if ar.tint != 0 { ar.tint } else { 0xf27d24 };
                     w.label(left, ay, width, &ar.text, atint, 12.5, 600.0);
@@ -4672,7 +4691,7 @@ impl Reader {
                         }
                         w.label(cr.x + 10, cr.y + 15, 32, "Copy", if chov { 0xfaf4f1 } else { 0x9b9095 }, 12.0, 520.0);
                         rx -= 54;
-                        can_bg_s := !row.is_thinking && !row.is_agent_msg && !row.is_peer_msg && (row.tool_status == borg_proto::TOOL_STATUS_RUNNING || row.tool_status == borg_proto::TOOL_STATUS_PENDING);
+                        can_bg_s := row.tool_status == borg_proto::TOOL_STATUS_RUNNING && app.can_background(row.block);
                         if can_bg_s {
                             br := ui_geometry::Rect { x: rx - 48, y: row_top + 2, w: 48, h: 22 };
                             self.bg_rects.push(br);
@@ -4692,7 +4711,7 @@ impl Reader {
                         }
                     }
                 } else if row.tool_row {
-                    can_bg := !row.is_thinking && !row.is_agent_msg && !row.is_peer_msg && (row.tool_status == borg_proto::TOOL_STATUS_RUNNING || row.tool_status == borg_proto::TOOL_STATUS_PENDING);
+                    can_bg := row.tool_status == borg_proto::TOOL_STATUS_RUNNING && app.can_background(row.block);
                     if self.focused_tool != 0 {
                         // Hero header in fullscreen tool inspector with right-side Copy & optional Bg ↗ pill
                         res_w: i64 = if can_bg { 104 } else { 52 };
@@ -4736,7 +4755,7 @@ impl Reader {
                         w.label(cr.x + 10, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
                     }
                 } else if row.user {
-                    Reader::draw_user_header(w, left, y, width, row, app.utc_offset_s, fade);
+                    Reader::draw_user_header(w, left, y, width, row, app, fade);
                     cr := ui_geometry::Rect { x: left + width - 48, y: row_top + 3, w: 48, h: 19 };
                     self.copy_rects.push(cr);
                     self.copy_blocks.push(row.block);

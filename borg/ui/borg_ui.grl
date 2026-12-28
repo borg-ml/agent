@@ -1091,7 +1091,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             }
             if Some(rec) := app.take_recalled_prompt() {
-                drafts[draft].apply_recalled(&rec);
+                drafts[draft].apply_recalled(&rec.text, rec.images);
                 store.observe(drafts[draft].text());
                 app.dirty = true;
             }
@@ -2358,8 +2358,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 continue;
             }
             if action == Action::Background && reading {
-                bid := if reader.focused_tool != 0 { reader.focused_tool } else { app.transcript.foreground_running_tool_block() };
-                _ := app.background_action(bid, "shortcut");
+                _ := app.background_action(reader.focused_tool, "shortcut");
                 app.dirty = true;
                 continue;
             }

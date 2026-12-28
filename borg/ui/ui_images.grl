@@ -40,11 +40,19 @@ fn disk_path(blob: [32]u8) -> []u8 {
     fs::join(&cache_dir(), name.bytes()).bytes
 }
 
-fn load_disk(blob: [32]u8) -> ([]u8)? {
+pub fn load_disk(blob: [32]u8) -> ([]u8)? {
     data := fs::read(&disk_path(blob)) ?? return None;
     if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return None; }
     if data.sha256_digest() != blob[..] { return None; }
     Some(data)
+}
+
+pub fn cache_upload(data: &[u8]) -> [32]u8 {
+    hash := data.sha256_digest();
+    mut blob: [32]u8 = [0; 32];
+    for i in 32 { blob[i] = hash[i]; }
+    save_disk(blob, data);
+    blob
 }
 
 fn save_disk(blob: [32]u8, data: &[u8]) {
