@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.31.0)
+## Unreleased (since 0.31.1)
+
+## 0.31.1 (2026-12-28)
 
 - On Android, press and hold an empty composer or an existing draft to show Paste. Tap Paste to insert clipboard text without sending the message.
 - Release builds use a separate iOS runner pool, overlap native and end-to-end checks, transfer packages in parallel and verify every uploaded digest. Retries skip matching files.
