@@ -6,6 +6,7 @@ Git comparison.
 ## Unreleased (since 0.32.2)
 
 - Settings fills the window without showing chat text underneath. Descriptions and controls wrap to fit narrow windows.
+- Connection now fits the available space, keeps the log separate from the buttons, and uses an opaque panel.
 
 ## 0.32.2 (2026-12-28)
 
