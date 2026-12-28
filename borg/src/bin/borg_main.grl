@@ -25,6 +25,7 @@ use prov_acp;
 use prov_types;
 use borg_update;
 use cli_accounts;
+use cli_listen;
 use project_command;
 use rt_projects;
 use tui_settings;
@@ -54,6 +55,7 @@ Usage:
   borg --db <path>                client cache database
   borg login [PROVIDER] [--api-key] [--account NAME] [--auth-file PATH]  sign in or enter a provider key
   borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
+  borg listen --subscription --model gpt-6.3-astra PROMPT WAV [WAV]  analyze audio without playback
   borg project [ACTION] [--json]  list and manage local project work without starting borgd
   borg extensions [list|info|doctor|enable|disable|config|new|install|remove|reload]  manage Blu extensions
   borg config [path|init|validate|show|set|edit]  inspect, validate, and edit agent.toml
@@ -4412,6 +4414,9 @@ fn main() -> u64 {
             }
             return run_sibling("borg-ui", &[]);
         }
+    }
+    if !invoked_tui && (args.len() > 0) && (args[0] == "listen") {
+        return cli_listen::run(args[1..]);
     }
     if !invoked_tui && (args.len() > 0) && (args[0] == "project") {
         return project_cmd(args[1..]);

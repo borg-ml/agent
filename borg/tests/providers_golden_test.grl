@@ -658,6 +658,16 @@ fn openai_suite(t: &mut Suite) {
     t.eq(&api.url, "https://api.openai.com/v1/responses", "openai api url");
     t.check(api.header("chatgpt-account-id").is_none(), "openai api route has no account header");
 
+    // A native review may be used to replace a sound. Preserve the billing boundary
+    // and label order; reversing attachments would select the wrong file.
+    waves := []string["YQ==".to_string(), "Yg==".to_string()];
+    t.check(prov_openai::listen_request(&api_route, b"gpt-6.3-astra", b"compare", &waves, None).is_none(), "never bill listening to an API key");
+    audio := prov_openai::listen_request(&route, b"gpt-6.3-astra", b"compare", &waves, None).expect("subscription listening");
+    t.eq(&audio.url, &built.url, "same subscription route");
+    heard := json::parse(&audio.body).expect("listen request");
+    expected := schema("[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"compare\"},{\"type\":\"input_text\",\"text\":\"A\"},{\"type\":\"input_audio\",\"audio_url\":\"data:audio/wav;base64,YQ==\"},{\"type\":\"input_text\",\"text\":\"B\"},{\"type\":\"input_audio\",\"audio_url\":\"data:audio/wav;base64,Yg==\"}]}]");
+    t.check(prov_types::json_same(heard.get("input").expect("input"), &expected), "two native inputs in A/B order");
+
     normal := stream(t, 1, "openai/responses_stream_normal.sse");
     t.eq(
         &normal.text,

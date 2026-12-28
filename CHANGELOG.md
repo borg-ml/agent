@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.32.0)
 
+- Analyze one WAV or compare two with `borg listen --subscription --model gpt-6.3-astra`. Returns ordered input hashes, response ID and token use. No playback or fallback to API billing.
+
 ## 0.32.0 (2026-12-28)
 
 - Inspect 3D models in the conversation. Drag to orbit, zoom, switch to wireframe, or reset. No WebGL or game engine is needed.

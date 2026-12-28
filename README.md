@@ -107,6 +107,16 @@ A running Claude or Codex turn keeps its login across tool calls even if you
 change the selection in another session. Its footer shows that login until
 the turn ends or an automatic quota switch moves it.
 
+### Listen to one recording or compare two
+
+```sh
+borg listen --subscription --model gpt-6.3-astra 'Compare the attacks and tails; give times.' a.wav b.wav
+```
+
+This sends the WAVs to OpenAI using the selected ChatGPT subscription, not API billing. Use only material you can share for processing. The command accepts one or two local files (8 MiB each), never plays them, and does not send their paths. It makes one independent request without tools or chat history. There is no model fallback or retry. Usage counts against the signed-in plan.
+
+For structured results, put `--schema '<JSON Schema>'` before the prompt. Read `text` in the `borg.listen.v1` JSON response, with the actual `model`, `billing`, response `id`, token `usage`, and the ordered WAV SHA-256 values in `inputs` (A, then B). These identify what was sent, not whether a judgment is correct. The command analyzes sound; it does not generate it.
+
 ### Review and run a local cell
 
 Use `/cell copy` or `/html copy` to copy the latest published source of that

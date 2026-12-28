@@ -1,0 +1,103 @@
+// One-shot native audio analysis. No agent tools, conversation reuse or speaker playback.
+module cli_listen;
+use fs;
+use json;
+use net_http;
+use prov_auth;
+use prov_openai;
+use prov_router;
+use prov_types;
+use sha256;
+
+fn usage() {
+    println("Usage: borg listen --subscription --model gpt-6.3-astra [--schema JSON] PROMPT WAV [WAV]
+Uploads one or two local WAVs (up to 8 MiB each, in A/B order) to the signed-in ChatGPT subscription.
+Use only recordings cleared for processing. Prints a JSON receipt. No API-key fallback or playback.");
+}
+
+fn read_wave(path: &[u8]) -> ([]u8)? {
+    info := fs::metadata(path) ?? return None;
+    if !info.is_file() || (info.size() < 44) || (info.size() > 8388608) { return None; }
+    mut file := fs::open(path) ?? return None;
+    wav := match file.read(info.size() + 1) {
+        Ok(data) => { data },
+        Err(_) => { file.close().ignore(); return None; }
+    };
+    file.close() ?? return None;
+    if (wav.len() != info.size()) || (wav[0..4] != b"RIFF") || (wav[8..12] != b"WAVE") { return None; }
+    Some(wav)
+}
+
+pub fn run(args: &[[]u8]) -> u64 {
+    if (args.len() == 1) && ((args[0] == "--help") || (args[0] == "-h")) { usage(); return 0; }
+    if (args.len() < 5) || (args[0] != "--subscription") || (args[1] != "--model") || (args[2] != "gpt-6.3-astra") {
+        usage(); return 2;
+    }
+    model := args[2].to_text_lossy();
+    mut pos := 3u64;
+    mut schema: json::Value? = None;
+    if args[pos] == "--schema" {
+        schema = prov_types::parse_json(&args[pos+1]);
+        if schema.is_none() { println("Invalid JSON schema"); return 2; }
+        pos += 2;
+    }
+    if (args.len() < pos + 2) || (args.len() > pos + 3) || (args[pos].len() == 0) { usage(); return 2; }
+    mut hashes := []json::Value();
+    mut waves := []string();
+    for path in args[pos+1..] {
+        Some(wav) := read_wave(path) else { println("Expected a readable WAV up to 8 MiB"); return 2; };
+        hashes.push(prov_types::jstr(&wav.sha256_hex_digest()));
+        waves.push(net_http::base64_encode(&wav).to_text_lossy());
+    }
+    auth := match prov_auth::AuthManager::from_process() {
+        Ok(a) => { a },
+        Err(_) => { println("Could not load Borg login"); return 1; }
+    };
+    cred := match prov_router::ensure_fresh_credential(&auth, .OpenAI, b"", prov_auth::now_ms()) {
+        Ok(c) => { c },
+        Err(e) => { println(f"ChatGPT login required ({e.code()})"); return 1; }
+    };
+    if cred.billing != .Subscription { println("ChatGPT subscription required; API keys are not used"); return 1; }
+    route := match prov_router::responses_route(&cred) {
+        Ok(r) => { r },
+        Err(_) => { println("ChatGPT account unavailable"); return 1; }
+    };
+    http := prov_openai::listen_request(&route, &model, &args[pos], &waves, schema) ?? return 1;
+    mut policy := prov_router::default_retry();
+    policy.max_attempts = 1;
+    mut stream := prov_router::start_turn(.Responses, http, policy, prov_router::default_limits());
+    events := stream.collect();
+    mut result := "".to_string();
+    mut id := "".to_string();
+    mut usage := prov_types::UsageStats {};
+    mut done := false;
+    for ev in &events {
+        match ev {
+            .StreamStart(info) => {
+                if (info.model != model) || (id.len() != 0) { println("Unexpected response model or stream"); return 1; }
+                id = info.id.to_string();
+            },
+            .TextDelta(text) => { result.append(text); },
+            .UsageUpdate(u) => { usage = u.*; },
+            .TurnDone(reason) => { done = reason.u8() == prov_types::StopReason::EndTurn.u8(); },
+            .ProviderError(_) | .RateLimited(_) => { println(f"Listening request failed (HTTP {stream.status}); not retrying"); return 1; },
+            _ => {}
+        }
+    }
+    if !done || stream.truncated || (id.len() == 0) || (result.len() == 0) || (usage.input_tokens == 0) || (usage.output_tokens == 0) {
+        println("Incomplete listening response"); return 1;
+    }
+    mut tokens := prov_types::JsonObject::new();
+    tokens.set("input_tokens", prov_types::jint(usage.input_tokens));
+    tokens.set("output_tokens", prov_types::jint(usage.output_tokens));
+    mut receipt := prov_types::JsonObject::new();
+    receipt.str("schema", "borg.listen.v1");
+    receipt.str("billing", "subscription");
+    receipt.str("model", &model);
+    receipt.str("id", &id);
+    receipt.set("inputs", .Array(hashes));
+    receipt.str("text", &result);
+    receipt.set("usage", tokens.value());
+    println(f"{json::to_text(&receipt.value())}");
+    0
+}
