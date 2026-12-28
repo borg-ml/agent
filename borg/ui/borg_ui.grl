@@ -284,7 +284,7 @@ fn sessions_total_rows(app: &ui_sessions::Browser, show_archived: bool) -> u64 {
 }
 
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
-    settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, pane: &mut ui_motion::Pane, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64,
+    keys: ui_switch::Keys, first: u64, pane: &mut ui_motion::Pane, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64,
     show_archived: bool, arch_hits: &mut []SessionArchHit, swipe: &SessionSwipe) -> ui_rows::View {
     arch_hits.clear();
     width := w.width;
@@ -711,10 +711,6 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         hk.push("Enter".to_string()); hl.push("Open".to_string());
         hk.push("Esc".to_string()); hl.push("Quit".to_string());
         ui_composer::draw_hint_bar(w, width, height - 15, &hk, &hl);
-    }
-    if settings.open {
-        hc := w.is_contrast();
-        settings.paint(w, app, hc);
     }
     list
 }
@@ -1375,6 +1371,12 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         } else if app.dirty && terminal.visible {
             terminal.paint(w);
             app.dirty = false;
+        } else if app.dirty && settings.open && !batching {
+            w.begin("Borg settings");
+            hc := w.is_contrast();
+            settings.paint(w, app, hc);
+            w.present();
+            app.dirty = false;
         } else if app.dirty && !batching {
             w.begin(if new_chat.open { "Borg new chat" } else if search.open { "Borg search" } else if !reading { "Borg sessions" }
                 else if consent.serial != 0 { "Borg approval review" } else if app.reviewing() { "Borg code review" } else { "Borg conversation" });
@@ -1668,11 +1670,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if bg_pop.open() && chat > 0 && !editing {
                     bg_pop.paint(w, &app.shells, &app.watchers, width, height, app.cfg.animations);
                 }
-                // Floating Liquid Glass Settings modal (Ctrl+, or Settings cog)
-                if settings.open {
-                    hc := w.is_contrast();
-        settings.paint(w, app, hc);
-                }
                 if app.project.open { app.project.paint(w); }
                 if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
                 if new_chat.open { new_chat.paint(w); }
@@ -1689,11 +1686,11 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 }
                 if w.present() { terminal.resume_chat(); }
             } else {
-                list = draw(w, app, &mut search, &mut settings, keys, list.first, &mut pane, glow_state, &mut list_sel_y, dt, sessions_show_archived, &mut sessions_arch_hits, &swipe);
+                list = draw(w, app, &mut search, keys, list.first, &mut pane, glow_state, &mut list_sel_y, dt, sessions_show_archived, &mut sessions_arch_hits, &swipe);
                 wide := w.width >= 1140 && !search.open;
                 corner_x := if wide { settings_button(w.width).x - 8 } else { w.width - 16 };
                 corner_y := if wide { 12.i64() } else { w.height - 48 };
-                re_in := w.presence(ui_window::FADE_RESTART, update_ready && !settings.open);
+                re_in := w.presence(ui_window::FADE_RESTART, update_ready);
                 hdr_reload_rect = if re_in > 0.0 { draw_restart(w, corner_x, corner_y + ((1.0 - re_in) * 6.0).round().i64(), re_in) } else { rect(0, 0, 0, 0) };
                 if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
                 if new_chat.open { new_chat.paint(w); }
@@ -1710,8 +1707,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             }
         }
         pulse_anim := reading && (app.dict_state == 1 || app.dict_state == 2);
-        anim_active := picker.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding();
-        if anim_active || reader.moving() { app.dirty = true; }
+        anim_active := if settings.open { settings.animating() } else { picker.animating() || plan_pop.animating() || bg_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding() };
+        if anim_active || (!settings.open && reader.moving()) { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
             else if anim_active { app.wait_ms().min(14) }

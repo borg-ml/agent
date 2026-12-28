@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.32.2)
 
+- Settings fills the window without showing chat text underneath. Descriptions and controls wrap to fit narrow windows.
+
 ## 0.32.2 (2026-12-28)
 
 - **New** starts in the selected computer’s home folder, not the open chat’s folder. Compact **Computer** and **Project** pickers let you change either before sending.

@@ -1,7 +1,7 @@
 module ui_settings;
 use ui_geometry;
 use ui_window;
-use ui_glass;
+use ui_type;
 use ui_sessions;
 
 pub const ACT_NONE: u8 = 0;
@@ -40,7 +40,48 @@ struct SettingItem {
     selected: u64 = 0,
     opts: []string = [],
     action_label: string = "".to_string(),
-    value_text: string = "".to_string()
+    value_text: string = "".to_string(),
+    controls: []ui_geometry::Rect = [],
+    lines: []ui_type::Line = [],
+    text_width: i64 = 0,
+    height: i64 = 0
+}
+
+impl SettingItem {
+    // Measure in row coordinates before scrolling so painting and hit testing use the same boxes.
+    fn layout(&mut self, w: &mut ui_window::Window, width: i64, narrow: bool) {
+        inner := (width - 32).max(1);
+        mut used: i64 = 0;
+        if self.kind == 1 {
+            for opt in &self.opts {
+                cw := ((w.label_width(opt, 12.0, 580.0) ?? 48) + 22).min(inner);
+                if used > 0 { used += 6; }
+                self.controls.push(rect(0, 0, cw, if narrow { 34 } else { 28 }));
+                used += cw;
+            }
+        } else {
+            used = if self.kind == 0 { 42.i64() } else if self.kind == 2 {
+                ((w.label_width(&self.action_label, 12.5, 560.0) ?? 80) + 26).min(inner)
+            } else { (w.label_width(&self.value_text, 12.5, 500.0) ?? 90).min(inner) };
+            self.controls.push(rect(0, 0, used, if self.kind == 0 { 24 } else { 32 }));
+        }
+        title_w := w.label_width(&self.title, 14.0, 560.0) ?? 160;
+        beside := inner - used - 24;
+        stacked := beside < title_w.max(if self.kind == 0 { 120 } else { 280 });
+        self.text_width = if stacked { inner } else { beside };
+        style := ui_type::Style { px: 12.5 * w.scale, weight: 420.0, tabular: false };
+        self.lines = w.layout(false, self.desc.bytes(), style, self.text_width.f64() * w.scale);
+        self.height = 52 + self.lines.len().i64() * 18;
+        mut x := if stacked { 16.i64() } else { width - 16 - used };
+        mut y := self.height - 2;
+        for c in &mut self.controls {
+            if stacked && x + c.w > width - 16 { x = 16; y += c.h + 6; }
+            c.x = x;
+            c.y = if stacked { y } else { (self.height - c.h) / 2 };
+            x += c.w + 6;
+            if stacked { self.height = y + c.h + 14; }
+        }
+    }
 }
 
 struct HitOpt {
@@ -55,7 +96,6 @@ pub struct Settings {
     pub scroll: i64 = 0,
     max_scroll: i64 = 0,
     opened_ns: u64 = 0,
-    modal_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     close_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     nav_rects: []ui_geometry::Rect = [],
     row_rects: []ui_geometry::Rect = [],
@@ -454,7 +494,7 @@ impl Settings {
 
     pub fn click(&mut self, x: i64, y: i64, app: &mut ui_sessions::Browser) -> u8 {
         if !self.open { return ACT_NONE; }
-        if ui_geometry::contains(self.close_r, x, y) || !ui_geometry::contains(self.modal_r, x, y) {
+        if ui_geometry::contains(self.close_r, x, y) {
             self.close();
             return ACT_CLOSE;
         }
@@ -484,58 +524,41 @@ impl Settings {
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
 
-        // Crisp 115ms cubic-out scale/rise entrance
-        t_in := if self.opened_ns > 0 {
-            ((ui_window::ticks().saturating_sub(self.opened_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0)
+        // Settings owns the frame; no transcript or composer is drawn underneath.
+        w.fill(rect(0, 0, sw, sh), 0x131014);
+        narrow := sw < 680 || sh < 330;
+        side_w: i64 = if narrow { 0 } else { (sw / 5).clamp(170, 224) };
+        hdr_h: i64 = 58;
+        gap: i64 = if narrow { 12 } else { (sw / 45).clamp(18, 30) };
+        cw := (sw - side_w - 2 * gap).min(1050).max(1);
+        cx := side_w + (sw - side_w - cw) / 2;
+        if !narrow {
+            w.fill(rect(0, 0, side_w, sh), 0x181418);
+            w.fill_alpha(rect(side_w, 0, 1, sh), 0xffffff, 0.06);
+        }
+        w.fill_alpha(rect(0, hdr_h, sw, 1), 0xffffff, 0.06);
+        ease := if app.cfg.animations && self.opened_ns > 0 {
+            ((ui_window::ticks().saturating_sub(self.opened_ns)).f64() / 120_000_000.0).clamp(0.0, 1.0)
         } else { 1.0 };
-        inv := 1.0 - t_in;
-        ease := 1.0 - inv * inv * inv;
-        rise := ((1.0 - ease) * 10.0).round().i64();
-
-        // Subtle dark obsidian backdrop scrim
-        w.set_layer(1);
-        w.fill_alpha(rect(0, 0, sw, sh), 0x090708, 0.56 * ease);
-
-        // Centered floating Liquid Glass Settings sheet
-        // A window too narrow for a sidebar: the whole of it, sections as chips under the title and
-        // each row's choices under its text.
-        narrow := sw < 640;
-        mw := if narrow { sw } else { (sw - 96).min(900).max(540) };
-        mh := if narrow { sh } else { (sh - 96).min(620).max(380) };
-        mx := (sw - mw) / 2;
-        my := (sh - mh) / 2 + rise;
-        mr := rect(mx, my, mw, mh);
-        self.modal_r = mr;
-
-        // Main dark frosted panel + crisp specular rim
-        w.card(mr, 20.0, 4.0, 1.0, 0x191519, ui_glass::MODAL_FILL_TOP * ease, 0x131014, ui_glass::MODAL_FILL_BOT * ease, 0xffffff, 0.08 * ease);
-
-        // Header bar inside modal
-        hdr_h: i64 = 52;
-        w.fill_alpha(rect(mx + 1, my + hdr_h, mw - 2, 1), 0xffffff, 0.025 * ease);
         w.set_text_alpha(ease);
-        w.label(mx + 22, my + 32, 180, "Settings", 0xf7f1ee, 16.0, 620.0);
-        sec_t := section_name(self.section);
-        if !narrow { w.label(mx + 210, my + 32, mw - 280, sec_t, 0xa89ea3, 14.0, 520.0); }
-
-        // Close button (×)
-        cr := rect(mx + mw - 40, my + 12, 28, 28);
+        w.label(22, 36, 144, "Settings", 0xf7f1ee, 17.0, 620.0);
+        if !narrow { w.label(cx + 2, 36, cw - 58, section_name(self.section), 0xe9e0e4, 15.0, 560.0); }
+        cr := rect(sw - 52, 12, 34, 34);
         self.close_r = cr;
         chov := has_ptr && ui_geometry::contains(cr, px.i64(), py.i64());
         w.pill(cr, 0xffffff, (if chov { 0.14 } else { 0.05 }) * ease, 0xffffff, (if chov { 0.09 } else { 0.03 }) * ease, 0xffffff, (if chov { 0.28 } else { 0.10 }) * ease);
-        w.label(cr.x + 9, cr.y + 19, 14, "×", if chov { 0xffffff } else { 0xc6bac0 }, 15.0, 550.0);
+        xw := w.label_width("×", 17.0, 550.0) ?? 12;
+        w.label(cr.x + (cr.w - xw) / 2, cr.y + 23, xw + 4, "×", if chov { 0xffffff } else { 0xc6bac0 }, 17.0, 550.0);
+        w.describe(.Button, "Close settings", "", false, cr.x, cr.y, cr.w, cr.h);
 
-        // Left category sidebar (190px)
-        side_w: i64 = if narrow { 0 } else { 188 };
-        if !narrow { w.fill_alpha(rect(mx + side_w, my + hdr_h + 1, 1, mh - hdr_h - 2), 0xffffff, 0.025 * ease); }
         self.nav_rects.clear();
-        mut chip_x := mx + 14;
-        mut chip_y := my + hdr_h + 12;
+        mut chip_x := gap;
+        mut chip_y := hdr_h + 12;
         for i in SEC_COUNT {
-            mut nr := rect(mx + 12, my + hdr_h + 14 + i.i64() * 38, side_w - 24, 32);
+            mut nr := rect(10, hdr_h + 12 + i.i64() * 38, side_w - 20, 34);
             if narrow {
                 nw := (w.label_width(section_name(i), 13.5, 580.0) ?? 70) + 26;
-                if chip_x + nw > mx + mw - 14 { chip_x = mx + 14; chip_y += 42; }
+                if chip_x + nw > sw - gap { chip_x = gap; chip_y += 40; }
                 nr = rect(chip_x, chip_y, nw, 36);
                 chip_x += nw + 6;
             }
@@ -548,105 +571,85 @@ impl Settings {
                 w.card(nr, 9.0, 4.0, 0.0, 0xffffff, 0.036 * ease, 0xffffff, 0.022 * ease, 0, 0.0);
             }
             lbl := section_name(i);
+            w.describe(.Button, lbl, "", sel, nr.x, nr.y, nr.w, nr.h);
             col: u32 = if sel { 0xfaf4f1 } else if nhov { 0xe6dce0 } else { 0xa89ea3 };
             w.label(nr.x + 12, nr.y + nr.h / 2 + 5, nr.w - 12, lbl, col, 13.5, if sel { 580.0 } else { 480.0 });
         }
-        // Bottom hint in sidebar
-        if !narrow { w.label(mx + 22, my + mh - 18, side_w - 32, "Ctrl+,  ·  Esc", 0x6f666b, 11.5, 450.0); }
+        if !narrow && sh >= 392 { w.label(22, sh - 20, side_w - 32, "Ctrl+,  ·  Esc", 0x867c81, 11.5, 450.0); }
 
-        // Right scrollable content pane
-        pad: i64 = if narrow { 12 } else { 18 };
-        cx := mx + side_w + pad;
-        cw := mw - side_w - 2 * pad;
-        cy0 := if narrow { chip_y + 48 } else { my + hdr_h + 12 };
-        ch := my + mh - 12 - cy0;
-        row_h: i64 = if narrow { 106 } else { 66 };
-        total_h := self.items.len().i64() * row_h;
+        cy0 := if narrow { chip_y + 50 } else { hdr_h + 18 };
+        ch := (sh - 12 - cy0).max(1);
+        mut total_h: i64 = 0;
+        for it in &mut self.items {
+            it.layout(w, cw, narrow);
+            total_h += it.height + 8;
+        }
         self.max_scroll = (total_h - ch).max(0);
         self.scroll = self.scroll.clamp(0, self.max_scroll);
-
         self.row_rects.clear();
         self.opt_hits.clear();
-        w.clip_rows(cy0, ch.max(1));
+        w.clip_rows(cy0, ch);
+        mut ry := cy0 - self.scroll;
         for i in self.items.len() {
             it := &self.items[i];
-            ry := cy0 + i.i64() * row_h - self.scroll;
-            if ry + row_h < cy0 || ry > cy0 + ch { continue; }
-            rr := rect(cx, ry, cw, row_h - 6);
-            self.row_rects.push(rr);
-            rhov := has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
+            rr := rect(cx, ry, cw, it.height);
+            ry += it.height + 8;
+            if rr.y + rr.h < cy0 || rr.y > cy0 + ch { continue; }
+            visible := rect(rr.x, rr.y.max(cy0), rr.w, (rr.y + rr.h).min(cy0 + ch) - rr.y.max(cy0));
+            self.row_rects.push(visible);
+            rhov := has_ptr && ui_geometry::contains(visible, px.i64(), py.i64());
             w.card(rr, 12.0, 4.0, 1.0, 0xffffff, (if rhov { 0.026 } else { 0.014 }) * ease,
                 0xffffff, (if rhov { 0.018 } else { 0.009 }) * ease, 0xffffff, (if rhov { 0.055 } else { 0.024 }) * ease);
 
-            // Control on right side
-            mut ctrl_left := rr.x + rr.w - 14;
-            if it.kind == 0 {
-                // Apple-style toggle switch pill (42x24)
-                tw: i64 = 42; th: i64 = 24;
-                tr := rect(rr.x + rr.w - 14 - tw, rr.y + (rr.h - th) / 2, tw, th);
-                self.opt_hits.push(HitOpt { item_idx: i, opt_idx: 0, rect: tr });
-                thov := has_ptr && ui_geometry::contains(tr, px.i64(), py.i64());
-                if it.on {
-                    w.pill(tr, 0xf27d24, (if thov { 0.92 } else { 0.80 }) * ease, 0xdc6418, (if thov { 0.88 } else { 0.76 }) * ease, 0xffb570, 0.55 * ease);
-                    w.pill(rect(tr.x + tw - 21, tr.y + 3, 18, 18), 0xffffff, 0.98 * ease, 0xf5ece8, 0.98 * ease, 0, 0.0);
-                } else {
-                    w.pill(tr, 0xffffff, (if thov { 0.14 } else { 0.08 }) * ease, 0xffffff, (if thov { 0.10 } else { 0.05 }) * ease, 0xffffff, (if thov { 0.28 } else { 0.16 }) * ease);
-                    w.pill(rect(tr.x + 3, tr.y + 3, 18, 18), 0xc8bec2, 0.92 * ease, 0xafa5aa, 0.92 * ease, 0, 0.0);
-                }
-                ctrl_left = tr.x - 14;
-            } else if it.kind == 1 {
-                // Right-aligned segmented choice pills
-                mut rx := rr.x + rr.w - 12;
-                pill_h: i64 = if narrow { 34 } else { 26 };
-                if narrow {
-                    mut all: i64 = 0;
-                    for o in &it.opts { all += (w.label_width(o, 12.0, 540.0) ?? 48) + 24; }
-                    rx = rr.x + 8 + all;
-                }
-                mut oi := it.opts.len();
-                while oi > 0 {
-                    oi -= 1;
-                    lbl := &it.opts[oi];
-                    lw := (w.label_width(lbl, 12.0, 540.0) ?? 48) + 18;
-                    pr := rect(rx - lw, if narrow { rr.y + 56 } else { rr.y + (rr.h - pill_h) / 2 }, lw, pill_h);
-                    self.opt_hits.push(HitOpt { item_idx: i, opt_idx: oi, rect: pr });
-                    sel := oi == it.selected;
-                    phov := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
-                    if sel {
-                        w.pill(pr, 0xf27d24, (if phov { 0.34 } else { 0.24 }) * ease, 0xdc6418, (if phov { 0.22 } else { 0.15 }) * ease, 0xffb570, (if phov { 0.72 } else { 0.50 }) * ease);
-                        w.label(pr.x + 9, pr.y + pill_h / 2 + 4, lw - 12, lbl, 0xfaf4f1, 12.0, 580.0);
-                    } else {
-                        w.pill(pr, 0xffffff, (if phov { 0.11 } else { 0.04 }) * ease, 0xffffff, (if phov { 0.07 } else { 0.025 }) * ease, 0xffffff, (if phov { 0.24 } else { 0.09 }) * ease);
-                        w.label(pr.x + 9, pr.y + pill_h / 2 + 4, lw - 12, lbl, if phov { 0xf2e9e6 } else { 0xa89ea3 }, 12.0, 500.0);
-                    }
-                    rx -= lw + 6;
-                }
-                ctrl_left = if narrow { rr.x + rr.w - 14 } else { rx - 10 };
-            } else if it.kind == 2 {
-                // Action pill button
-                lw := ((w.label_width(&it.action_label, 12.5, 560.0) ?? 80) + 22).min(210);
-                ar := rect(rr.x + rr.w - 14 - lw, rr.y + (rr.h - 28) / 2, lw, 28);
-                self.opt_hits.push(HitOpt { item_idx: i, opt_idx: 0, rect: ar });
-                ahov := has_ptr && ui_geometry::contains(ar, px.i64(), py.i64());
-                w.pill(ar, 0xf27d24, (if ahov { 0.30 } else { 0.18 }) * ease, 0xdc6418, (if ahov { 0.18 } else { 0.11 }) * ease, 0xffb570, (if ahov { 0.70 } else { 0.44 }) * ease);
-                w.label(ar.x + 11, ar.y + 18, lw - 16, &it.action_label, 0xfaf4f1, 12.5, 560.0);
-                ctrl_left = ar.x - 14;
-            } else {
-                // Info summary value on right
-                vw := ((w.label_width(&it.value_text, 12.5, 500.0) ?? 90)).min(220);
-                w.label(rr.x + rr.w - 14 - vw, rr.y + 34, vw + 4, &it.value_text, 0x9c9196, 12.5, 500.0);
-                ctrl_left = rr.x + rr.w - 14 - vw - 14;
+            w.label(rr.x + 16, rr.y + 27, it.text_width, &it.title, 0xf4edea, 14.0, 560.0);
+            for k in it.lines.len() {
+                l := &it.lines[k];
+                desc := it.desc.bytes()[l.start..l.end].to_text_lossy();
+                w.label(rr.x + 16, rr.y + 48 + k.i64() * 18, it.text_width, &desc, 0xa89ea3, 12.5, 420.0);
             }
-
-            txt_w := (ctrl_left - (rr.x + 14)).max(100);
-            w.label(rr.x + 14, rr.y + 24, txt_w, &it.title, 0xf4edea, 14.0, 560.0);
-            w.label(rr.x + 14, rr.y + 44, txt_w, &it.desc, 0x8d8287, 11.8, 420.0);
+            for oi in it.controls.len() {
+                c := it.controls[oi];
+                pr := rect(rr.x + c.x, rr.y + c.y, c.w, c.h);
+                top := pr.y.max(cy0);
+                bottom := (pr.y + pr.h).min(cy0 + ch);
+                if bottom <= top { continue; }
+                hit := rect(pr.x, top, pr.w, bottom - top);
+                if it.kind != 3 { self.opt_hits.push(HitOpt { item_idx: i, opt_idx: oi, rect: hit }); }
+                hov := has_ptr && ui_geometry::contains(hit, px.i64(), py.i64());
+                if it.kind == 0 {
+                    if it.on {
+                        w.pill(pr, 0xf27d24, (if hov { 0.92 } else { 0.80 }) * ease, 0xdc6418, (if hov { 0.88 } else { 0.76 }) * ease, 0xffb570, 0.55 * ease);
+                        w.pill(rect(pr.x + pr.w - 21, pr.y + 3, 18, 18), 0xffffff, 0.98 * ease, 0xf5ece8, 0.98 * ease, 0, 0.0);
+                    } else {
+                        w.pill(pr, 0xffffff, (if hov { 0.14 } else { 0.08 }) * ease, 0xffffff, (if hov { 0.10 } else { 0.05 }) * ease, 0xffffff, (if hov { 0.28 } else { 0.16 }) * ease);
+                        w.pill(rect(pr.x + 3, pr.y + 3, 18, 18), 0xc8bec2, 0.92 * ease, 0xafa5aa, 0.92 * ease, 0, 0.0);
+                    }
+                    w.describe(.Button, &it.title, if it.on { "On" } else { "Off" }, it.on, hit.x, hit.y, hit.w, hit.h);
+                } else if it.kind == 3 {
+                    value := ui_window::ellipsis(w, &it.value_text, pr.w, 12.5, 500.0);
+                    w.label(pr.x, pr.y + pr.h / 2 + 4, pr.w, &value, 0xb5aaaf, 12.5, 500.0);
+                } else {
+                    sel := it.kind == 2 || oi == it.selected;
+                    if sel {
+                        w.pill(pr, 0xf27d24, (if hov { 0.34 } else { 0.24 }) * ease, 0xdc6418, (if hov { 0.22 } else { 0.15 }) * ease, 0xffb570, (if hov { 0.72 } else { 0.50 }) * ease);
+                    } else {
+                        w.pill(pr, 0xffffff, (if hov { 0.11 } else { 0.05 }) * ease, 0xffffff, (if hov { 0.07 } else { 0.03 }) * ease, 0xffffff, (if hov { 0.24 } else { 0.11 }) * ease);
+                    }
+                    label := if it.kind == 2 { &it.action_label } else { &it.opts[oi] };
+                    size := if it.kind == 2 { 12.5 } else { 12.0 };
+                    weight := if sel { 560.0 } else { 500.0 };
+                    text := ui_window::ellipsis(w, label, pr.w - 16, size, weight);
+                    tw := w.label_width(&text, size, weight) ?? pr.w;
+                    w.label(pr.x + (pr.w - tw) / 2, pr.y + pr.h / 2 + 4, tw + 3, &text, if sel || hov { 0xfaf4f1 } else { 0xbaafb4 }, size, weight);
+                    w.describe(.Button, label, &it.title, it.kind == 1 && sel, hit.x, hit.y, hit.w, hit.h);
+                }
+            }
         }
         w.unclip();
 
         // Mini scrollbar on right pane if overflowing
         if self.max_scroll > 0 {
-            sb_x := mx + mw - 10;
+            sb_x := cx + cw + 6;
             sb_h := (ch - 8).max(32);
             th := ((sb_h.f64() * ch.f64() / total_h.max(1).f64()).round().i64()).max(28).min(sb_h);
             ty := cy0 + 4 + ((sb_h - th).f64() * self.scroll.f64() / self.max_scroll.f64()).round().i64();
