@@ -1189,18 +1189,19 @@ impl ViewportState {
 // ---- stream pulse ----
 
 // Spinner glyphs (§0.2), 120 ms per frame, phase from wall-clock so all spinners agree.
-const SPINNER_FRAME_MS: u64 = 120;
+pub const SPINNER_FRAME_MS: u64 = 120;
 pub const SPINNER: [8]u32 = [10251, 10265, 10297, 10296, 10300, 10292, 10278, 10279];
 
 $copy pub struct StreamPulse {
     pub streaming: bool,
     pub warming: bool,
+    pub goal_wake_ms: u64?,
     pub frame: u8
 }
 
 impl StreamPulse {
     pub fn idle() -> StreamPulse {
-        StreamPulse { streaming: false, warming: false, frame: 0 }
+        StreamPulse { streaming: false, warming: false, goal_wake_ms: None, frame: 0 }
     }
     pub fn is_active(&self) -> bool {
         self.streaming || self.warming
@@ -1211,21 +1212,17 @@ impl StreamPulse {
     fn phase(unix_ms: u64) -> u8 {
         ((unix_ms / SPINNER_FRAME_MS) % 8).u8()
     }
-    // Advances the glyph for the focused session or a working background child.
     pub fn tick(&mut self, unix_ms: u64, child_working: bool) -> bool {
-        if !self.is_active() && !child_working {
+        if self.next_wake_ms(unix_ms, child_working) != Some(unix_ms) {
             return false;
         }
-        phase := StreamPulse::phase(unix_ms);
-        if phase == self.frame {
-            return false;
-        }
-        self.frame = phase;
+        self.frame = StreamPulse::phase(unix_ms);
         true
     }
-    // A missed frame is due now; None while neither the session nor its children are working.
+    // A visible goal may outlive the stream. Let it sleep between passes when nothing spins.
     pub fn next_wake_ms(&self, unix_ms: u64, child_working: bool) -> u64? {
         if !self.is_active() && !child_working {
+            if Some(next) := self.goal_wake_ms { return Some(next.max(unix_ms)); }
             return None;
         }
         if self.frame != StreamPulse::phase(unix_ms) {

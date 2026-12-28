@@ -2403,6 +2403,10 @@ impl StatusInput {
         }
     }
 
+    pub fn sweep_goal(&self) -> bool {
+        self.animations && !self.is_hovered(.Goal) && ((self.goal_status == "active") || self.goal_status.starts_with("▶"))
+    }
+
     pub fn ctx_left_percent(&self) -> u64 {
         budget := self.context.budget(self.ctx_max);
         if budget == 0 {
@@ -2426,6 +2430,7 @@ struct Seg {
     spans: []tui_markdown::StyledSpan,
     kind: PillKind,
     clickable: bool,
+    sweep: bool = false,
     prio: u64
 }
 
@@ -2955,7 +2960,7 @@ fn fit_status_segs(segs: &mut []Seg, sep_w: u64, budget: u64, input: &StatusInpu
     (segs_width(segs, sep_w), dropped)
 }
 
-fn pill_visible(visible: &[PillHit], kind: PillKind) -> bool {
+pub fn pill_visible(visible: &[PillHit], kind: PillKind) -> bool {
     for h in visible {
         if h.kind == kind {
             return true;
@@ -3092,6 +3097,9 @@ fn draw_segs(grid: &mut tui_term::CellGrid, segs: &[Seg], x0: u64, y: u64, max_x
         } else {
             x = draw_spans(grid, x, y, max_x, &segs[i].spans, tui_term::RESET);
         }
+        if segs[i].sweep && input.animations {
+            sweep_cells(grid, start.u16(), x.u16(), y.u16(), input.phase_ms);
+        }
         if segs[i].clickable && (x > start) {
             hits.push(PillHit { x: start.u16(), y: y.u16(), w: (x - start).u16(), h: 1, kind: segs[i].kind, tooltip: pill_tooltip(segs[i].kind, input) });
         }
@@ -3137,10 +3145,11 @@ fn status_seg(input: &StatusInput) -> Seg {
         spans.push(sp(&e, st(fgc, tui_term::RESET, attrs)));
     }
     // Running sweep (OG `apply_running_status_shimmer`): per cell sunburst color, bold.
-    if (input.state == .Busy) && !waiting && !input.focused_subagent && input.animations && !highlight {
+    sweep := (input.state == .Busy) && input.animations && !highlight;
+    if sweep && !input.focused_subagent {
         spans = shimmer_spans(&spans, input.phase_ms);
     }
-    Seg { spans, kind: .Status, clickable: actionable, prio: 1000 }
+    Seg { spans, kind: .Status, clickable: actionable, sweep: sweep && input.focused_subagent, prio: 1000 }
 }
 
 fn shimmer_spans(spans: &[tui_markdown::StyledSpan], phase_ms: u64) -> []tui_markdown::StyledSpan {
@@ -3203,7 +3212,7 @@ fn agents_seg(input: &StatusInput) -> Seg {
     spans.push(sp(&label, interactive_style(hovered, tui_term::SUBAGENT_PURPLE)));
     // The team menu's entry outlasts the informational pills, so a narrow row (a subagent's adds
     // `to <name>` and the back button) never strands the user without team navigation.
-    Seg { spans, kind: .Agents, clickable: true, prio: 920 }
+    Seg { spans, kind: .Agents, clickable: true, sweep: (input.agents_running > 0) && !hovered, prio: 920 }
 }
 
 fn cwd_display(input: &StatusInput) -> []u8 {
@@ -3238,7 +3247,9 @@ fn core_segs(input: &StatusInput, launch: bool) -> []Seg {
         }
         // An active/paused goal pill is both a live run-mode indicator and the pause/resume/clear
         // mouse control, so it outlasts informational pills on crowded subagent status rows.
-        segs.push(value_seg(input, .Goal, &g, tui_term::TODO_ORANGE, 910));
+        mut goal := value_seg(input, .Goal, &g, tui_term::TODO_ORANGE, 910);
+        goal.sweep = input.sweep_goal();
+        segs.push(goal);
     }
     if input.model.len() > 0 {
         segs.push(value_seg(input, .Model, &input.model, tui_term::GRAY, 900));
@@ -3281,6 +3292,7 @@ fn core_segs(input: &StatusInput, launch: bool) -> []Seg {
         to_lbl.append(&input.focused_agent_name);
         mut fseg := seg(&to_lbl, st(tui_term::SUBAGENT_PURPLE, tui_term::RESET, tui_term::ATTR_BOLD), .Agents, 950);
         fseg.clickable = false;
+        fseg.sweep = input.state == .Busy;
         segs.push(fseg);
     }
     segs
@@ -3733,6 +3745,29 @@ pub fn shimmer_color(base: tui_term::Color, pos: u64, len: u64, phase_ms: u64) -
     }
     k := intensity * 65 / 100;
     tui_term::Color::rgb(lift(b.r, k), lift(b.g, k), lift(b.b, k))
+}
+
+pub fn next_sweep_ms(now_ms: u64, frame_ms: u64) -> u64 {
+    phase := now_ms % TOOL_SHIMMER_INTERVAL_MS;
+    if phase >= SHIMMER_CYCLE_MS {
+        return now_ms + (TOOL_SHIMMER_INTERVAL_MS - phase);
+    }
+    (now_ms / frame_ms + 1) * frame_ms
+}
+
+// Tint only the visible cells after label fitting, without splitting spans or changing hitboxes.
+pub fn sweep_cells(grid: &mut tui_term::CellGrid, start: u16, end: u16, y: u16, phase_ms: u64) {
+    if (start >= end) || (phase_ms % TOOL_SHIMMER_INTERVAL_MS >= SHIMMER_CYCLE_MS) {
+        return;
+    }
+    for x in start..end {
+        mut c := grid.get(x, y);
+        fg := shimmer_color(c.fg, (x - start).u64(), (end - start).u64(), phase_ms);
+        if fg != c.fg {
+            c.fg = fg;
+            grid.set(x, y, c);
+        }
+    }
 }
 
 // OG `sunburst_color`: salmon at rest, through orange to gold at the crest (intensity 0..1000).

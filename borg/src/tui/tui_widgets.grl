@@ -1,4 +1,5 @@
 module tui_widgets;
+use host;
 use mem;
 use strings;
 use json;
@@ -826,6 +827,9 @@ pub struct Model {
     render_next_link: u32,
     // Pre-indexed running header rows and image row indices rebuilt by `ensure_rendered`.
     running_rows: []u64,
+    active_goal_row: u64,
+    goal_pill_sweep: bool,
+    reduced_motion: bool,
     image_rows: []u64,
     // Last drawn tooltip rect and hover target, so clearing/moving tooltips repaints only covered regions.
     pub last_tooltip_rect: tui_term::Rect,
@@ -844,6 +848,7 @@ pub struct Model {
 
 impl Model {
     pub fn new() -> Model {
+        reduced := host::env("BORG_UI_REDUCED_MOTION");
         Model {
             header: Header { workspace: []u8(), title: []u8(), provider: []u8(), model: []u8(), context_used: 0, context_max: 0, context: tui_chrome::ContextPolicy::empty(), sync: .Offline, rtt_ms: 0, outbox: 0 },
             items: []Item(),
@@ -937,6 +942,9 @@ impl Model {
             render_segs: []RenderSegCache(),
             render_next_link: 0,
             running_rows: []u64(),
+            active_goal_row: tui_render::NO_INDEX,
+            goal_pill_sweep: false,
+            reduced_motion: (reduced == "1") || (reduced == "true") || (reduced == "TRUE") || (reduced == "yes"),
             image_rows: []u64(),
             last_tooltip_rect: tui_term::Rect { .. },
             last_tooltip_hover: .None,
@@ -950,6 +958,10 @@ impl Model {
             todo_status_expanded: false,
             pending_question: PendingQuestionState::empty()
         }
+    }
+
+    pub fn sweeps_enabled(&self) -> bool {
+        self.settings.values.animations && !self.reduced_motion
     }
 
     // When to wake for the next shimmer frame; None unless an `ultrathink` animates.
@@ -1935,14 +1947,20 @@ fn rebuild_transcript_indices(m: &mut Model) {
         }
     }
     m.image_rows.clear();
+    m.active_goal_row = tui_render::NO_INDEX;
     for ri, r in &m.rendered.rows {
         if (r.entry_idx < m.entry_running.len()) && m.entry_running[r.entry_idx] {
             m.running_rows.push(r.start);
         }
         if r.entry_idx < m.entry_items.len() {
             item_i := m.entry_items[r.entry_idx];
-            if (item_i < m.items.len()) && (m.items[item_i].kind == .Image) {
-                m.image_rows.push(ri);
+            if item_i < m.items.len() {
+                it := &m.items[item_i];
+                if it.kind == .Image {
+                    m.image_rows.push(ri);
+                } else if (it.kind == .Goal) && (it.status == tui_render::GOAL_ACTIVE) {
+                    m.active_goal_row = r.start;
+                }
             }
         }
     }
@@ -2316,7 +2334,7 @@ fn running_header(m: &Model, row: u64) -> bool {
 
 // ---- drawing primitives ----
 
-fn draw_line_clip(grid: &mut tui_term::CellGrid, x: u16, y: u16, fill_w: u16, clip_w: u16, line: &tui_markdown::StyledLine) {
+fn draw_line_clip(grid: &mut tui_term::CellGrid, x: u16, y: u16, fill_w: u16, clip_w: u16, line: &tui_markdown::StyledLine) -> u16 {
     fill := line.fill;
     max_x := (x.u64() + clip_w.u64()).min(grid.cols().u64()).u16();
     fill_end := (x.u64() + fill_w.u64()).min(grid.cols().u64()).u16();
@@ -2334,6 +2352,7 @@ fn draw_line_clip(grid: &mut tui_term::CellGrid, x: u16, y: u16, fill_w: u16, cl
     if cx < fill_end {
         grid.fill(cx, y, fill_end - cx, 1, st(tui_term::RESET, fill, 0));
     }
+    cx
 }
 
 fn put(grid: &mut tui_term::CellGrid, x: u16, y: u16, max_x: u16, text: &[u8], style: tui_term::Style) -> u16 {
@@ -2797,7 +2816,7 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
         blank_r0 := r0.max(content_end);
         grid.fill(lay.x0, lay.transcript_y + blank_r0.u16(), lay.w, (r1 - blank_r0).u16(), tui_term::PLAIN);
     }
-    pulse := m.settings.values.animations;
+    pulse := m.sweeps_enabled();
     spin := tui_chrome::spinner_frame_glyph(s.pulse.frame).bytes();
     for r in r0..content_end {
         row := first + r;
@@ -2812,7 +2831,10 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
             tui_render::apply_running_pulse(&mut l, m.now_ms);
             draw_line_clip(grid, lay.x0, y, lay.w, lay.text_w, &l);
         } else {
-            draw_line_clip(grid, lay.x0, y, lay.w, lay.text_w, &m.rendered.lines[row]);
+            end := draw_line_clip(grid, lay.x0, y, lay.w, lay.text_w, &m.rendered.lines[row]);
+            if pulse && (row == m.active_goal_row) {
+                tui_chrome::sweep_cells(grid, lay.x0, end, y, m.now_ms);
+            }
         }
         if (m.hovered_entry != tui_render::NO_INDEX) && (m.rendered.meta[row].entry_idx == m.hovered_entry) {
             mut is_img_row := false;
@@ -3228,7 +3250,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
         }
     }
     i.phase_ms = m.now_ms;
-    i.animations = v.animations;
+    i.animations = m.sweeps_enabled();
     i.hint_context = if m.picker.is_some() { tui_chrome::HintContext::Picker } else if m.find.is_some() { tui_chrome::HintContext::Find } else if s.viewport.selection.is_some() { tui_chrome::HintContext::Selecting } else if m.turn_active { tui_chrome::HintContext::Busy } else if !s.composer.is_empty() { tui_chrome::HintContext::Composing } else { tui_chrome::HintContext::Idle };
     i.jump_to_bottom = jump_visible(s);
     if resolve_focused_tool(m).is_some() {
@@ -3436,6 +3458,7 @@ fn draw_pending_input(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
 
 fn draw_status_row(grid: &mut tui_term::CellGrid, m: &mut Model, input: &tui_chrome::StatusInput) {
     m.pills = tui_chrome::draw_active_status_bar(grid, m.layout.status_y, input);
+    m.goal_pill_sweep = input.sweep_goal() && tui_chrome::pill_visible(&m.pills, .Goal);
     // Thread find sits on the blank row between the transcript and the status line.
     lay := m.layout;
     if lay.status_y > lay.transcript_y + lay.transcript_h {
@@ -4527,6 +4550,7 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
         r := &m.team_rows[idx];
         ry := box.y + 2 + k.u16();
         hovered := active_hl == idx;
+        working := (r.state_label == "working") || (r.state_label == "starting");
         mut row_st := st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0);
         if hovered {
             row_st = st(tui_term::BLACK, tui_term::SUBAGENT_PURPLE, tui_term::ATTR_BOLD);
@@ -4534,7 +4558,7 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
             row_st = st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
         } else if r.is_waiting {
             row_st = st(tui_term::SUBAGENT_WAITING, tui_term::COMMAND_PANEL_BG, 0);
-        } else if (r.state_label == "working") || (r.state_label == "starting") {
+        } else if working {
             row_st = st(tui_term::RUNNING_STATUS_PEACH, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
         } else if r.state_label == "approval" {
             row_st = st(tui_term::YELLOW, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
@@ -4555,7 +4579,10 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
                 marker = "› ".bytes().to_vec();
             }
             line := format_roster_row(&marker, &r.name, &r.model, &r.effort, &r.mode, &r.state_label, &r.usage, nw, mw, ew, mdw, sw, uw);
-            put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
+            end := put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
+            if working && (r.target_kind == TEAM_TARGET_CHILD) && !hovered && m.sweeps_enabled() {
+                tui_chrome::sweep_cells(grid, box.x + 1, end, ry, m.now_ms);
+            }
         }
         s.viewport.push_hit(tui_term::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .TeamRow(idx.u32()));
     }
@@ -4849,6 +4876,7 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         return 0;
     }
     mut d := s.dirty.take();
+    s.pulse.goal_wake_ms = None;
     if overlay_is_full_screen(s) {
         m.last_tooltip_rect = tui_term::Rect { .. };
         m.last_tooltip_hover = .None;
@@ -4894,6 +4922,12 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         } else if tip_band_clear {
             draw_transcript_band(grid, m, s, tip_r0, tip_r1, false);
         }
+        // The goal can outlive a turn. On status ticks repaint just its visible header.
+        goal_visible := (m.active_goal_row >= m.first_visible) && (m.active_goal_row < m.first_visible + lay.transcript_h.u64());
+        if goal_visible && m.sweeps_enabled() && d.has(tui_state::DIRTY_STATUS) && !d.has(tui_state::DIRTY_TRANSCRIPT) {
+            row := m.active_goal_row - m.first_visible;
+            draw_transcript_band(grid, m, s, row, row + 1, false);
+        }
         push_transcript_hits(m, s);
         jump := jump_visible(s);
         if d.has(tui_state::DIRTY_STATUS) || (jump != m.drawn_jump) {
@@ -4903,6 +4937,9 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
             draw_pending_input(grid, m, s);
             draw_status_row(grid, m, &input);
             draw_footer_row(grid, m, &input);
+        }
+        if m.sweeps_enabled() && (m.goal_pill_sweep || goal_visible) {
+            s.pulse.goal_wake_ms = Some(tui_chrome::next_sweep_ms(m.now_ms, tui_state::SPINNER_FRAME_MS));
         }
         push_pill_hits(m, s);
         if d.has(tui_state::DIRTY_COMPOSER) || d.has(tui_state::DIRTY_CURSOR) {

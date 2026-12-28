@@ -11831,7 +11831,7 @@ impl AppController {
     }
 
     fn animate_child_spinner(&self) -> bool {
-        if self.model.settings.values.animations {
+        if self.model.sweeps_enabled() {
             for t in &self.model.team {
                 if !t.is_root && t.is_working() {
                     return true;
@@ -11843,7 +11843,7 @@ impl AppController {
 
     // Sweeps and pulses animate while the stream pulse is active and animations are on.
     fn animating(&self) -> bool {
-        self.model.settings.values.animations && self.state.pulse.is_active()
+        self.model.sweeps_enabled() && self.state.pulse.is_active()
     }
 
     fn active_refresh_fps(&self) -> u64 {

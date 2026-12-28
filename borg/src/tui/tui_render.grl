@@ -2150,11 +2150,16 @@ fn render_run(o: &mut Out, entries: &[RenderEntry], a: u64, b: u64, opts: &Rende
 
 // ---- cards ----
 
-fn card_header(accent: tui_term::Color, title: &[u8], meta: &[u8]) -> tui_markdown::StyledLine {
+fn card_header(accent: tui_term::Color, title: &[u8], meta: &[u8], running: bool, opts: &RenderOptions) -> tui_markdown::StyledLine {
     mut t := []u8();
     t.append("▌ ");
     t.append(title);
-    line_of([]tui_markdown::StyledSpan[span(&t, sty(accent, tui_term::ATTR_BOLD)), span(meta, tui_term::fg(tui_term::DARK_GRAY))])
+    mut l := line_of([]tui_markdown::StyledSpan[span(&t, sty(accent, tui_term::ATTR_BOLD)), span(meta, tui_term::fg(tui_term::DARK_GRAY))]);
+    if running && opts.animate {
+        l.spans.insert(0, span("", tui_term::PLAIN));
+        apply_running_pulse(&mut l, opts.pulse_phase_ms);
+    }
+    l
 }
 
 // Where an indented card row's wrapped text continues (OG card_hanging_indent): after a `• `
@@ -2361,7 +2366,7 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
         if title.len() == 0 {
             title.append(if e.steps.len() == 0 { "Plan cleared" } else { "Plan" });
         }
-        l := card_header(tui_term::TODO_ORANGE, &title, &meta);
+        l := card_header(tui_term::TODO_ORANGE, &title, &meta, false, opts);
         m := text_meta(idx, &l);
         o.push(l, m);
         if e.text.len() != 0 {
@@ -2386,7 +2391,7 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
             meta.append(" · ");
             meta.append(&el);
         }
-        l := card_header(tui_term::TODO_ORANGE, "Goal", &meta);
+        l := card_header(tui_term::TODO_ORANGE, "Goal", &meta, e.status == GOAL_ACTIVE, opts);
         m := text_meta(idx, &l);
         o.push(l, m);
         mut st := tui_term::fg(tui_term::WHITE);
@@ -2446,16 +2451,11 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
             }
             meta.append(&el);
         }
-        mut l := card_header(tui_term::TODO_ORANGE, &title, &meta);
+        mut l := card_header(tui_term::TODO_ORANGE, &title, &meta, (e.status == COMPACT_RUNNING) && e.running, opts);
         if e.status == COMPACT_FAILED {
             l.spans[1].style.fg = tui_term::RED;
         }
-        mut m := text_meta(idx, &l);
-        if (e.status == COMPACT_RUNNING) && e.running && opts.animate {
-            l.spans.insert(0, span("", tui_term::PLAIN));
-            apply_running_pulse(&mut l, opts.pulse_phase_ms);
-        }
-        m.content_end = l.width();
+        m := text_meta(idx, &l);
         o.push(l, m);
         if e.text.len() != 0 {
             body_st := if e.status == COMPACT_FAILED { tui_term::fg(tui_term::LIGHT_RED) } else { tui_term::fg(tui_term::GRAY) };
@@ -2492,16 +2492,11 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
                 title.append("Subagent");
             }
         }
-        mut l := card_header(accent, &title, &meta);
+        mut l := card_header(accent, &title, &meta, e.status == AGENT_RUNNING, opts);
         if e.status == AGENT_FAILED {
             l.spans[1].style.fg = tui_term::RED;
         }
-        mut m := text_meta(idx, &l);
-        if (e.status == AGENT_RUNNING) && opts.animate {
-            l.spans.insert(0, span("", tui_term::PLAIN));
-            apply_running_pulse(&mut l, opts.pulse_phase_ms);
-        }
-        m.content_end = l.width();
+        m := text_meta(idx, &l);
         o.push(l, m);
         card_text(o, idx, &e.text, w, tui_term::fg(accent));
     } else {
