@@ -471,12 +471,24 @@ if [[ $release_kind == resume ]]; then
   tag_commit="$(git rev-parse "refs/tags/$tag^{commit}")"
   [[ $raw_version == "$requested_version" ]] ||
     die "resume requires workspace version $requested_version (got $raw_version)"
-  if [[ "$tag_commit" != "$local_head" ]]; then
-    git merge-base --is-ancestor "$tag_commit" "$local_head" &&
-      git diff --quiet "$tag_commit" "$local_head" -- ':!scripts/release.sh' ||
-      die "resume requires the original release commit for $tag (or only scripts/release.sh fixes on top) at the tip of $branch"
-  fi
   git diff --quiet HEAD -- || die "resume requires a clean release checkout"
+  git merge-base --is-ancestor "$tag_commit" "$remote_head" || die "$tag is not part of $remote/$branch"
+  # The initial publish unlocks main before waiting on CI. Landings can then
+  # advance it, so package the exact pushed tree, not the current checkout.
+  remote_tag=$(git ls-remote --exit-code --refs "$remote" "refs/tags/$tag" | cut -f1)
+  [[ $remote_tag == "$(git rev-parse "refs/tags/$tag")" ]] || die "remote tag differs for $tag"
+  resume_root=$repo_root
+  release_tree=$(mktemp -d "${TMPDIR:-/tmp}/borg-resume.XXXXXX")
+  git worktree add --quiet --detach "$release_tree" "$tag_commit"
+  trap 'cd "$resume_root"; git worktree remove --force "$release_tree"' EXIT
+  cd "$release_tree"
+  repo_root=$PWD
+  script_dir=$repo_root/scripts
+  unset BORG_OUT_DIR BORG_BIN_DIR BORG_SKIP_NATIVE_REBUILD GRAIL_CACHE_DIR
+  [[ $(git rev-parse HEAD) == "$tag_commit" && $(workspace_version) == "$requested_version" ]] ||
+    die "resume checkout does not match $tag"
+  if [[ -n ${landing_lock_fd:-} ]]; then flock -u "$landing_lock_fd"; fi
+  echo "Resuming from isolated $tag ($tag_commit); leaving $branch at $local_head."
   python3 "$script_dir/release-notes.py" verify "$current_version" CHANGELOG.md
   publish_github_release "$current_version" "$tag"
   echo "Published $tag ($REPOSITORY_URL/releases/tag/$tag)."

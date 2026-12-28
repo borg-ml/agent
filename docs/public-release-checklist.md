@@ -52,9 +52,11 @@ with default parallelism to catch races hidden by the serial workspace gate.
   upgrade and the new CLI's local RPC connection to the packaged daemon.
   All five archives and their checksums must upload before the draft goes public.
 - To retry a transient failure, rerun the failed jobs on the **tag push** run
-  and use `scripts/release.sh --resume-publish vX.Y.Z` from the original clean
-  release commit at the tip of main. Never move a tag or overwrite a public
-  release. If fixes are needed, make a new patch release.
+  and use `scripts/release.sh --resume-publish vX.Y.Z` from clean, up-to-date
+  main at that same version. If main has advanced since tagging, the publisher
+  checks the remote tag and its ancestry, then builds in an isolated worktree
+  at the exact release commit. Never move a tag or overwrite a public release.
+  If fixes are needed, make a new patch release.
 - When phone-app changes are included, rebuild the signed ARM64 APK and update
   the `android` pre-release (plus `borg-android.apk.sha256`) with
   `borg/phone/android/publish.sh` (see [`borg/phone/README.md`](../borg/phone/README.md)).
