@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.3)
 
+- Switching models now keeps supported reasoning levels and replaces unsupported ones. For example, switching from Astra’s persistent mode to Gemini 4 Neon selects high.
 - Remote shell results include the number of bytes omitted from stdout and stderr, just like local results.
 - Remote shell requests over the 16 KiB peer limit now report the encoded size and how to split the command instead of saying the peer went offline.
 
