@@ -1234,13 +1234,14 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 w.typing(true);
                 continue;
             }
+            changing_project := new_chat.changing && app.machine_id == owner;
             if !network.launchable(app, &owner) || !network.select(app, &owner, false) {
                 app.toast("Machine unavailable. No session created.");
                 new_chat.show(w, app);
                 continue;
             }
             restore.pending = false;
-            app.draft_in(cwd);
+            app.draft_in(cwd, changing_project);
             reading = true;
             editing = false;
             reader = ui_reading::new();

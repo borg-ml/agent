@@ -546,7 +546,7 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     ctx := if budget > 0 { f"context {left_pct}% left" } else { "".to_string() };
     ql := app.accounts.compact_limits(&app.provider, &app.model);
     q_lbl := if ql.text.len() > 0 { f"quota {ql.text}" } else { "".to_string() };
-    model_lbl := ui_transcript::pretty_model(&app.model);
+    model_lbl := if app.model.len() == 0 && app.active.is_nil() { "Model".to_string() } else { ui_transcript::pretty_model(&app.model) };
 
     mut mw := w.label_width(&model_lbl, 13.0, 480.0) ?? 0;
     mut ew := w.label_width(&app.effort, 13.0, 480.0) ?? 0;
@@ -1820,9 +1820,6 @@ impl Composer {
             w.label(self.origin_x + (span - mw) / 2, height - 13, span - 48, msg, 0xffb830, 12.5, 500.0);
         } else if code || app.transcript.running_cell() != 0 {
             draw_cell_hints(w, self.origin_x, span, height - 13, code, &mut self.hits);
-        } else if self.id.is_nil() {
-            path := truncate_cwd(w, &app.cwd, width);
-            self.hits.cwd_path = config_item(w, x, height - 13, width, &path, &app.cwd, ui_palette::TEXT_SECONDARY);
         } else {
             draw_config_strip(w, app, dock_r, height - 13, &mut self.hits);
         }

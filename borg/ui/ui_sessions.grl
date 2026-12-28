@@ -399,6 +399,12 @@ pub struct Browser {
     pub pending: bool = false,
     upload: ui_attachment::Upload? = None,
     pub creating: bool = false,
+    // Only explicit draft selections travel with the first send. Never change host defaults.
+    draft_model: bool = false,
+    draft_effort: bool = false,
+    draft_access: i64 = -1,
+    draft_speed: i64 = -1,
+    applying: []u8 = [],
     pub delivered: bool = false,
     pub error: string,
     pub review_cwd: string,
@@ -438,11 +444,16 @@ pub struct Browser {
     pub dirty: bool = true
 }
 
-fn encode_create(cmd: &[u8], cwd: &str) -> borg_proto::Status![]u8 {
+fn encode_create(cmd: &[u8], app: &Browser) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     r := borg_proto::CreateSessionBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd)?;
-    r.set_cwd(&mut b, cwd.bytes())?;
+    r.set_cwd(&mut b, app.cwd.bytes())?;
+    if app.draft_model {
+        if app.provider.len() > 0 { r.set_provider(&mut b, app.provider.bytes())?; }
+        r.set_model(&mut b, app.model.bytes())?;
+    }
+    if (app.draft_model || app.draft_effort) && app.effort.len() > 0 { r.set_effort(&mut b, app.effort.bytes())?; }
     b.finish(borg_proto::Kind::CreateSession.u8().u64())?;
     b.bytes().to_vec()
 }
@@ -947,9 +958,23 @@ impl Browser {
     }
 
     pub fn set_model(&mut self, provider: &str, model: &str) {
-        if self.active.is_nil() || model.len() == 0 { return; }
+        if model.len() == 0 || self.creating { return; }
         em := Browser::json_escape_str(model);
         ep := Browser::json_escape_str(provider);
+        if self.active.is_nil() {
+            self.model = model.to_string();
+            self.provider = provider.to_string();
+            self.draft_model = true;
+            self.efforts.clear();
+            for e in &tui_chrome::default_efforts_for(model.bytes()) { self.efforts.push(e.to_text_lossy()); }
+            self.fast_offered = false;
+            self.ultrafast_offered = false;
+            ee := Browser::json_escape_str(&self.effort);
+            payload := f"{{\"draft_model\":\"{em}\",\"provider\":\"{ep}\",\"effort\":\"{ee}\"}}";
+            _ := self.invoke_control("settings.get", &payload, "draft.offers");
+            self.dirty = true;
+            return;
+        }
         payload := if provider.len() > 0 {
             f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"model\",\"value\":\"{em}\",\"provider\":\"{ep}\"}}"
         } else {
@@ -964,7 +989,13 @@ impl Browser {
     }
 
     pub fn set_effort(&mut self, effort: &str) {
-        if self.active.is_nil() || effort.len() == 0 { return; }
+        if effort.len() == 0 || self.creating { return; }
+        if self.active.is_nil() {
+            self.draft_effort = true;
+            self.effort = effort.to_string();
+            self.dirty = true;
+            return;
+        }
         ee := Browser::json_escape_str(effort);
         payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"effort\",\"value\":\"{ee}\"}}";
         if self.invoke_control("settings.set", &payload, "settings.set") {
@@ -975,7 +1006,13 @@ impl Browser {
     }
 
     pub fn set_access(&mut self, access_val: i64, label: &str) {
-        if self.active.is_nil() { return; }
+        if self.creating { return; }
+        if self.active.is_nil() {
+            self.draft_access = access_val;
+            self.access = access_val;
+            self.dirty = true;
+            return;
+        }
         payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"access\",\"value\":\"{access_val}\"}}";
         if self.invoke_control("settings.set", &payload, "settings.set") {
             self.access = access_val;
@@ -985,7 +1022,14 @@ impl Browser {
     }
 
     pub fn set_speed(&mut self, mode: u8) {
-        if self.active.is_nil() { return; }
+        if self.creating { return; }
+        if self.active.is_nil() {
+            self.draft_speed = mode.i64();
+            self.fast = mode == 1;
+            self.ultrafast = mode == 2;
+            self.dirty = true;
+            return;
+        }
         if mode == 2 {
             payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"ultrafast\",\"value\":\"true\"}}";
             if self.invoke_control("settings.set", &payload, "settings.set") {
@@ -2211,7 +2255,7 @@ impl Browser {
         if !self.online || self.link.conn.failed || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
             return self.fail("Not connected");
         }
-        data := encode_create(cmd, &self.cwd) ?? return self.fail("Cannot encode new chat");
+        data := encode_create(cmd, self) ?? return self.fail("Cannot encode new chat");
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::CreateSession.u8().u32(),
             cmd.cptr(), &data, net_tunnel::now_ms()) };
         self.creating = true;
@@ -2221,9 +2265,48 @@ impl Browser {
 
     // Keep the command slot reserved through subscription; a create ACK is not a prompt receipt.
     pub fn first_prompt_ready(&mut self) -> bool {
-        if !self.creating || self.active.is_nil() || !self.online || !self.live || !self.know_turn { return false; }
+        if !self.creating || self.active.is_nil() || !self.online { return false; }
+        // CreateSession carries the model and effort. Confirm session-only access and speed
+        // before any prompt or attachments can reach the new session.
+        if self.applying.len() > 0 { return false; }
+        if self.draft_access >= 0 || self.draft_speed >= 0 {
+            key := if self.draft_access >= 0 { "access" } else { "speed" };
+            value := if self.draft_access >= 0 { f"{self.draft_access}" }
+                else if self.draft_speed == 2 { "ultrafast".to_string() } else if self.draft_speed == 1 { "fast".to_string() } else { "standard".to_string() };
+            payload := f"{{\"session_id\":\"{self.active.format()}\",\"session_only\":true,\"key\":\"{key}\",\"value\":\"{value}\"}}";
+            if !self.invoke_control("settings.set", &payload, "draft.apply") { return self.draft_failed(); }
+            self.applying = self.calls[self.calls.len() - 1].id.clone();
+            self.deadline = net_tunnel::now_ms() + 15000;
+            return false;
+        }
+        if !self.live || !self.know_turn { return false; }
         self.creating = false;
         self.pending = false;
+        true
+    }
+
+    fn draft_failed(&mut self) -> bool {
+        self.applying.clear();
+        self.creating = false;
+        self.pending = false;
+        self.fail("Message not sent. Check the new chat’s access and speed settings.")
+    }
+
+    fn confirm_draft(&mut self, data: &[u8]) -> bool {
+        doc := json::parse(data) ?? return false;
+        res := doc.get("result") ?? return false;
+        if text(res, "session_id") != self.active.format().bytes() { return false; }
+        if self.draft_access >= 0 {
+            if ((res.get("access") ?? return false).as_i64() ?? -1) != self.draft_access { return false; }
+            self.draft_access = -1;
+        } else {
+            fast := (res.get("fast") ?? return false).as_bool() ?? return false;
+            ultra := (res.get("ultrafast") ?? return false).as_bool() ?? return false;
+            if ultra != (self.draft_speed == 2) || (!ultra && fast != (self.draft_speed == 1)) { return false; }
+            self.draft_speed = -1;
+        }
+        self.applying.clear();
+        self.apply_status(&doc);
         true
     }
 
@@ -2641,6 +2724,46 @@ impl Browser {
         }
     }
 
+    // Catalog refreshes supply defaults, never overwrite a local choice. A live status
+    // or a model-specific preview supplies the effective options for its own model.
+    fn apply_selectors(&mut self, result: &json::Value, defaults: bool) {
+        if !defaults || !self.draft_model {
+            if Some(p) := result.get("provider") {
+                if Some(s) := p.as_str() { if s != self.provider { self.provider = s.to_string(); self.dirty = true; } }
+            }
+            if Some(m) := result.get("model") {
+                if Some(s) := m.as_str() { if s.len() > 0 && s != self.model { self.model = s.to_string(); self.dirty = true; } }
+            }
+            if Some(levels) := texts(result, "efforts") {
+                self.efforts.clear();
+                for level in &levels { if level.len() > 0 { self.efforts.push(level.to_text_lossy()); } }
+                if self.active.is_nil() && self.draft_effort {
+                    self.effort = tui_chrome::clamp_effort_to(&levels, self.effort.bytes(), false).to_text_lossy();
+                }
+            }
+            if !self.active.is_nil() || !self.draft_effort {
+                if Some(ef) := result.get("effort") {
+                    if Some(s) := ef.as_str() { if s != self.effort { self.effort = s.to_string(); self.dirty = true; } }
+                }
+            }
+            if Some(fo) := result.get("fast_offered") { self.fast_offered = fo.as_bool() ?? false; }
+            if Some(uo) := result.get("ultrafast_offered") { self.ultrafast_offered = uo.as_bool() ?? false; }
+        }
+        if !defaults || self.draft_speed < 0 {
+            if Some(fv) := result.get("fast") {
+                if Some(fb) := fv.as_bool() { if fb != self.fast { self.fast = fb; self.dirty = true; } }
+            }
+            if Some(uv) := result.get("ultrafast") {
+                if Some(ub) := uv.as_bool() { if ub != self.ultrafast { self.ultrafast = ub; self.dirty = true; } }
+            }
+        }
+        if !defaults || self.draft_access < 0 {
+            if Some(ac) := result.get("access") {
+                if Some(av) := ac.as_i64() { if av != self.access { self.access = av; self.dirty = true; } }
+            }
+        }
+    }
+
     fn apply_status(&mut self, doc: &json::Value) {
         ok := doc.get("ok") ?? return;
         if !(ok.as_bool() ?? false) { return; }
@@ -2662,7 +2785,11 @@ impl Browser {
             }
         }
         sid := (result.get("session_id") ?? return).as_str() ?? return;
-        if sid.len() == 0 || sid != self.active.format() { return; }
+        if sid.len() == 0 {
+            if self.active.is_nil() && self.viewing { self.apply_selectors(result, true); }
+            return;
+        }
+        if sid != self.active.format() { return; }
         self.apply_queue(result);
         mut ids := []u64();
         if Some(v) := result.get("backgroundable_blocks") {
@@ -2671,49 +2798,7 @@ impl Browser {
             }
         }
         if ids != self.foreground_blocks { self.foreground_blocks = ids; self.dirty = true; }
-        if Some(p) := result.get("provider") {
-            if Some(ps) := p.as_str() {
-                if ps != self.provider { self.provider = ps.to_string(); self.dirty = true; }
-            }
-        }
-        if Some(m) := result.get("model") {
-            if Some(ms) := m.as_str() {
-                if ms.len() > 0 && ms != self.model { self.model = ms.to_string(); self.dirty = true; }
-            }
-        }
-        if Some(ef) := result.get("effort") {
-            if Some(es) := ef.as_str() {
-                if es != self.effort { self.effort = es.to_string(); self.dirty = true; }
-            }
-        }
-        if Some(efs) := result.get("efforts") {
-            if Some(arr) := efs.as_array() {
-                mut next_eff := []string();
-                for item in arr {
-                    if Some(sv) := item.as_str() {
-                        if sv.len() > 0 { next_eff.push(sv.to_string()); }
-                    }
-                }
-                if next_eff.len() > 0 { self.efforts = next_eff; }
-            }
-        }
-        if Some(fv) := result.get("fast") {
-            if Some(fb) := fv.as_bool() { if fb != self.fast { self.fast = fb; self.dirty = true; } }
-        }
-        if Some(uv) := result.get("ultrafast") {
-            if Some(ub) := uv.as_bool() { if ub != self.ultrafast { self.ultrafast = ub; self.dirty = true; } }
-        }
-        if Some(fo) := result.get("fast_offered") {
-            if Some(fb) := fo.as_bool() { self.fast_offered = fb; }
-        }
-        if Some(uo) := result.get("ultrafast_offered") {
-            if Some(ub) := uo.as_bool() { self.ultrafast_offered = ub; }
-        }
-        if Some(ac) := result.get("access") {
-            if Some(av) := ac.as_i64() {
-                if av != self.access { self.access = av; self.dirty = true; }
-            }
-        }
+        self.apply_selectors(result, false);
         if Some(cu) := result.get("context_used") {
             if Some(cv) := cu.as_i64() {
                 u := cv.max(0).u64();
@@ -2826,6 +2911,15 @@ impl Browser {
                     }
                 }
             }
+            self.dirty = true;
+            return;
+        }
+        if kind == "draft.offers" {
+            res := doc.get("result") ?? return;
+            if !self.active.is_nil() || !self.draft_model || text(res, "draft_model") != self.model.bytes() { return; }
+            if self.provider.len() > 0 && text(res, "provider") != self.provider.bytes() { return; }
+            self.apply_selectors(res, false);
+            if (self.fast && !self.fast_offered) || (self.ultrafast && !self.ultrafast_offered) { self.set_speed(0); }
             self.dirty = true;
             return;
         }
@@ -2968,6 +3062,10 @@ impl Browser {
             }
             if self.calls[i].reply.len() == total {
                 done := self.calls.remove(i);
+                if done.kind == "draft.apply" {
+                    if self.creating && done.id == self.applying && !self.confirm_draft(&done.reply) { _ := self.draft_failed(); }
+                    return true;
+                }
                 if done.kind == "pending.recall" && done.id != self.recall.request { return true; }
                 self.read_ctrl(&done.kind, &done.reply);
             }
@@ -3318,9 +3416,26 @@ impl Browser {
         true
     }
 
-    pub fn draft_in(&mut self, cwd: string) {
+    pub fn draft_in(&mut self, cwd: string, changing_project: bool) {
+        if changing_project && self.active.is_nil() && self.viewing {
+            self.cwd = cwd;
+            self.dirty = true;
+            return;
+        }
         self.unfocus();
         self.switch_view(borg_types::Uuid::nil(), 0, 0, "".to_string(), cwd);
+        self.provider = "".to_string();
+        self.efforts.clear();
+        self.fast = false;
+        self.ultrafast = false;
+        self.fast_offered = false;
+        self.ultrafast_offered = false;
+        self.draft_model = false;
+        self.draft_effort = false;
+        self.draft_access = -1;
+        self.draft_speed = -1;
+        self.applying.clear();
+        self.refresh_catalog();
     }
 
     fn switch_view(&mut self, id: borg_types::Uuid, row_upd: u64, row_st: u16, row_model: string, row_cwd: string) {
@@ -3841,6 +3956,8 @@ impl Browser {
                         if self.echo.is_some() { self.echo_until = net_tunnel::now_ms() + 2000; self.reset_status(); }
                     }
                     self.dirty = true;
+                } else if e.type == ffi_client::BorgEventType::CommandAck.u32() && self.creating && self.applying == e.cmd_id[..] {
+                    if e.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() { _ := self.draft_failed(); }
                 } else if e.type == ffi_client::BorgEventType::CommandAck.u32() && self.account_waiting && e.cmd_id == self.account_id {
                     if e.ack_status != borg_proto::ACK_STATUS_ACCEPTED.u32() {
                         msg := rejection(&e);

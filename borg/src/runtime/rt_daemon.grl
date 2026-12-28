@@ -28655,6 +28655,19 @@ impl Daemon {
             return self.with_context(si, &prov, &s.model, fields);
         }
         if method == b"settings.get" {
+            // Preview the selected model's controls without writing preferences or creating a session.
+            draft := jget_str(params, b"draft_model");
+            if si.is_none() && draft.len() > 0 {
+                mut provider := jget_str(params, b"provider");
+                if provider.len() == 0 { provider = self.infer_provider_for_model(draft.bytes()); }
+                (efforts, _, fast, ultra) := self.effective_model_offers(provider.bytes(), draft.bytes());
+                effort := self.clamp_model_effort(provider.bytes(), draft.bytes(), jget_str(params, b"effort").bytes());
+                return jobj([]json::Member[
+                    jm("draft_model", jstr(draft.bytes())), jm("provider", jstr(provider.bytes())),
+                    jm("effort", jstr(effort.bytes())), jm("efforts", strings_json(&efforts)),
+                    jm("fast_offered", jbool(fast)), jm("ultrafast_offered", jbool(ultra))
+                ]);
+            }
             if jget_bool(params, b"compact") {
                 if Some(si_idx) := self.param_session(params) {
                     return self.session_settings_json(si_idx);

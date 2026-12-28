@@ -33,7 +33,9 @@ For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 Press Ctrl+N or click **New** to draft a chat in the selected computer’s home
 folder. Use **Computer** to switch hosts and **Project** to choose Home, a recent
 folder, or an absolute path on that host. If an older host doesn’t report its
-home, choose a folder explicitly. The session is created on the first send.
+home, choose a folder explicitly. The controls below the composer set the
+model, effort, supported speed and access for this draft. The session is
+created on the first send, without changing the computer’s defaults.
 Press Ctrl+K in the picker or chat to filter sessions by
 title or directory (ASCII case-insensitive). The desktop sidebar has separate
 scroll areas for recent and archived chats. Click **Archived** to fold or expand

@@ -525,6 +525,7 @@ fn main() {
     test_markdown_link_parsing_and_file_url_decode();
     test_alert_policy_and_suppression();
     test_ui_alert_state_and_global_prefs();
+    test_first_prompt_requires_draft_access();
     test_status_strip_spacing_layout();
     test_image_viewer_zoom_pan_and_1to1();
     test_file_viewer_url_jump_search_edit_and_save();
@@ -623,6 +624,25 @@ fn test_ui_alert_state_and_global_prefs() {
     assert_true(!cfg.animations && cfg.keep_awake == 2 && cfg.auto_copy, "other global prefs updated cleanly");
     assert_true(!cfg.capture_sounds && !cfg.capture_notifications, "capture prefs updated cleanly");
     println("  ok test_ui_alert_state_and_global_prefs");
+}
+
+fn test_first_prompt_requires_draft_access() {
+    mut app := make_stub_browser();
+    app.draft_in("/home/user".to_string(), false);
+    app.set_access(2, "manual");
+    app.draft_in("/home/user/project".to_string(), true);
+    assert_true(app.access == 2, "changing project keeps the draft's manual access");
+    // The creation ACK arrived, but the client cannot deliver the access request.
+    app.active = borg_types::Uuid { bytes: [1; 16] };
+    app.online = true;
+    app.live = true;
+    app.creating = true;
+    app.pending = true;
+    app.link.conn.failed = true;
+    assert_true(!app.first_prompt_ready() && !app.pending && !app.delivered && app.error.len() > 0,
+        "do not send the first prompt under unconfirmed permissions");
+    app.close();
+    println("  ok test_first_prompt_requires_draft_access");
 }
 
 fn test_status_strip_spacing_layout() {
