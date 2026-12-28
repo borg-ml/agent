@@ -1201,6 +1201,10 @@ pub fn default_efforts_for(model: &[u8]) -> [][]u8 {
     for e in ["low", "medium", "high", "xhigh", "max"] {
         v.push(bytes_of(e));
     }
+    if m == "gpt-6.3-astra" {
+        v.push(bytes_of("ultra"));
+        v.push(bytes_of("persistent"));
+    }
     v
 }
 
@@ -1221,7 +1225,11 @@ pub fn clamp_effort_to(efforts: &[[]u8], current: &[u8], optional: bool) -> []u8
         }
     }
     Some(want) := effort_rank(&req) else {
-        return current.to_vec();
+        // Unranked modes such as persistent require an exact offer. Match borgd's default.
+        for fallback in ["high", "medium"] {
+            for e in efforts { if e == fallback { return e.clone(); } }
+        }
+        return efforts[0].clone();
     };
     mut best := efforts[0].clone();
     mut best_gap: u64 = 8;

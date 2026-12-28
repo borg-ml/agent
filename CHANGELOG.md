@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.32.3)
 
+- Switching models now keeps supported reasoning levels and replaces unsupported ones. For example, switching from Astra’s persistent mode to Gemini 4 Neon selects high.
+
 ## 0.32.3 (2026-12-28)
 
 - Settings fills the window without showing chat text underneath. Descriptions and controls wrap to fit narrow windows.

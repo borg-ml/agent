@@ -957,6 +957,12 @@ impl Browser {
         if changed { self.models_rev += 1; self.dirty = true; }
     }
 
+    fn update_efforts(&mut self, levels: &[[]u8], optional: bool) {
+        self.efforts.clear();
+        for level in levels { if level.len() > 0 { self.efforts.push(level.to_text_lossy()); } }
+        self.effort = tui_chrome::clamp_effort_to(levels, self.effort.bytes(), optional).to_text_lossy();
+    }
+
     pub fn set_model(&mut self, provider: &str, model: &str) {
         if model.len() == 0 || self.creating { return; }
         em := Browser::json_escape_str(model);
@@ -965,11 +971,12 @@ impl Browser {
             self.model = model.to_string();
             self.provider = provider.to_string();
             self.draft_model = true;
-            self.efforts.clear();
-            for e in &tui_chrome::default_efforts_for(model.bytes()) { self.efforts.push(e.to_text_lossy()); }
+            ee := Browser::json_escape_str(&self.effort);
+            // Show a valid choice before the preview returns, even if the user sends immediately.
+            self.update_efforts(&tui_chrome::default_efforts_for(model.bytes()), false);
+            self.draft_effort = false;
             self.fast_offered = false;
             self.ultrafast_offered = false;
-            ee := Browser::json_escape_str(&self.effort);
             payload := f"{{\"draft_model\":\"{em}\",\"provider\":\"{ep}\",\"effort\":\"{ee}\"}}";
             _ := self.invoke_control("settings.get", &payload, "draft.offers");
             self.dirty = true;
@@ -982,6 +989,7 @@ impl Browser {
         };
         if self.invoke_control("settings.set", &payload, "settings.set") {
             self.model = model.to_string();
+            self.update_efforts(&tui_chrome::default_efforts_for(model.bytes()), false);
             if provider.len() > 0 { self.provider = provider.to_string(); }
             self.status_due = net_tunnel::now_ms() + 300;
             self.toast(&f"Model: {model}");
@@ -2734,17 +2742,14 @@ impl Browser {
             if Some(m) := result.get("model") {
                 if Some(s) := m.as_str() { if s.len() > 0 && s != self.model { self.model = s.to_string(); self.dirty = true; } }
             }
-            if Some(levels) := texts(result, "efforts") {
-                self.efforts.clear();
-                for level in &levels { if level.len() > 0 { self.efforts.push(level.to_text_lossy()); } }
-                if self.active.is_nil() && self.draft_effort {
-                    self.effort = tui_chrome::clamp_effort_to(&levels, self.effort.bytes(), false).to_text_lossy();
-                }
-            }
             if !self.active.is_nil() || !self.draft_effort {
                 if Some(ef) := result.get("effort") {
                     if Some(s) := ef.as_str() { if s != self.effort { self.effort = s.to_string(); self.dirty = true; } }
                 }
+            }
+            if Some(levels) := texts(result, "efforts") {
+                optional := match result.get("effort_optional") { Some(v) => v.as_bool() ?? false, None => false };
+                self.update_efforts(&levels, optional);
             }
             if Some(fo) := result.get("fast_offered") { self.fast_offered = fo.as_bool() ?? false; }
             if Some(uo) := result.get("ultrafast_offered") { self.ultrafast_offered = uo.as_bool() ?? false; }
