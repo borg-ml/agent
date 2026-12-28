@@ -1674,6 +1674,7 @@ impl Browser {
     }
 
     pub fn unfocus(&mut self) {
+        self.html_previews.stop();
         if !self.active.is_nil() && self.viewing {
             self.note_read_local(self.active, 0);
         }
@@ -2170,6 +2171,7 @@ impl Browser {
     }
 
     pub fn close(&mut self) {
+        self.html_previews.close();
         self.images.reset();
         self.cancel_review();
         self.link.destroy();
@@ -3652,9 +3654,8 @@ impl Browser {
             cap = 12;
         } else if self.accounts.open && (self.account_due != 0 || self.login_due != 0 || self.accounts.signin_active()) {
             cap = 16;
-        } else if self.html_previews.has_pending() {
-            cap = 50;
         }
+        cap = cap.min(self.html_previews.delay());
         link_d := self.link.deadline_in(now);
         if link_d >= 0 && link_d < cap { cap = link_d; }
         if self.alert_due_ms != 0 {

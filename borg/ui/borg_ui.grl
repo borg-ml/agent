@@ -1329,6 +1329,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             want_typing := sheet_view.typing_active();
             if w.is_typing() != want_typing { w.typing(want_typing); }
         }
+        visible := reading && !search.open && !settings.open && !new_chat.open && !app.accounts.open &&
+            !app.project.open && !file_view.open && !sheet_view.open && !terminal.visible && app.images.preview == 0 &&
+            consent.serial == 0 && !app.reviewing() && !conn_sheet && !viewer.is_open();
+        if !visible { app.html_previews.stop(); }
         if app.dirty && new_chat.open && ui_window::phone() {
             w.begin("Borg new chat");
             new_chat.paint(w);
@@ -1393,7 +1397,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 w.set_layer(0);
                 if chat > 0 {
                     bottom := if editing { cell.prepare(w, app, chat) } else { drafts[draft].prepare(w, app, chat) };
+                    app.html_previews.begin(w, visible, reduced || !app.cfg.animations);
                     reader.paint(w, app, bottom, chat);
+                    app.html_previews.finish();
                     destination_rect = rect(0, 0, 0, 0);
                     if app.active.is_nil() && !app.creating && !editing {
                         destination_rect = ui_new::destination(w, app, sb_w, chat, bottom);
@@ -1403,6 +1409,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     }
                     w.glow(rect(sb_w, 0, chat, height), glow_state, 0.50);
                 } else {
+                    app.html_previews.stop();
                     if drafts[draft].composing() { drafts[draft].cancel(); }
                 }
 

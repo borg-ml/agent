@@ -1,30 +1,42 @@
 #!/bin/sh -p
-# No network, profile, host bus, devices or working tree in either mode.
+# No network, profile, host bus, devices or working tree in any mode.
 set -eu
 PATH=/usr/bin:/bin
 export PATH
 ulimit -c 0
 [ "$#" = 1 ] || exit 2
+if [ "$1" = --live ]; then
+    exec 2>/dev/null
+    ulimit -t 120
+fi
 bin_dir=$(dirname "$(readlink -f -- "$0")")
 helper=$bin_dir/borg-html-gtk
 disp_dir=""
 disp_pid=""
+sandbox_pid=""
 cleanup() {
-    [ -n "$disp_pid" ] && kill "$disp_pid" 2>/dev/null || true
-    [ -n "$disp_dir" ] && rm -rf "$disp_dir" 2>/dev/null || true
+    for pid in "$sandbox_pid" "$disp_pid"; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    rm -rf "$disp_dir"
 }
 case $1 in
-    --preview)
+    --preview|--live)
+        size=1024x768
+        if [ "$1" = --live ]; then size=640x480; fi
         if [ -x /usr/bin/xvfb-run ]; then
             set -- --dir /tmp/.X11-unix --dir /var/lib/xkb --setenv GDK_BACKEND x11 \
-                /usr/bin/xvfb-run -a -w 0 -s '-screen 0 1024x768x24 -extension GLX' /renderer --preview
+                /usr/bin/xvfb-run -a -w 0 -s "-screen 0 ${size}x24 -extension GLX" /renderer "$1"
         else
             bd=$bin_dir/borg-display
             [ -x "$bd" ] || bd=/usr/bin/borg-display
             [ -x "$bd" ] || exit 1
             disp_dir=$(mktemp -d "${TMPDIR:-/tmp}/borg-html-disp.XXXXXX")
-            trap cleanup EXIT INT TERM
-            SDL_AUDIODRIVER=dummy BORG_NO_AUDIO=1 "$bd" --socket "$disp_dir/display" --control "$disp_dir/ctrl" --size 1024x768 >/dev/null 2>&1 &
+            trap cleanup EXIT
+            trap 'exit 1' HUP INT TERM
+            SDL_AUDIODRIVER=dummy BORG_NO_AUDIO=1 "$bd" --socket "$disp_dir/display" --control "$disp_dir/ctrl" --size "$size" >/dev/null 2>&1 &
             disp_pid=$!
             i=0
             while [ "$i" -lt 60 ]; do
@@ -34,7 +46,7 @@ case $1 in
             done
             [ -S "$disp_dir/display" ] || exit 1
             set -- --ro-bind "$disp_dir/display" /tmp/runtime/display --setenv WAYLAND_DISPLAY display \
-                --setenv GDK_BACKEND wayland /renderer --preview
+                --setenv GDK_BACKEND wayland /renderer "$1"
         fi ;;
     --view)
         if [ -n "${WAYLAND_DISPLAY:-}" ]; then
@@ -55,26 +67,22 @@ case $1 in
         fi ;;
     *) exit 2 ;;
 esac
-if [ -n "$disp_pid" ]; then
-    /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
-        --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
-        --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
-        --ro-bind "$helper" /renderer --dev /dev --proc /proc --tmpfs /tmp --chdir /tmp \
-        --dir /sys/block --dir /sys/dev --dir /sys/bus --dir /sys/devices --dir /sys/class \
-        --perms 0700 --dir /tmp/home --perms 0700 --dir /tmp/runtime \
-        --setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime \
-        --setenv LANG C.UTF-8 --setenv NO_AT_BRIDGE 1 --setenv GSETTINGS_BACKEND memory \
-        --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv WEBKIT_DISABLE_DMABUF_RENDERER 1 \
-        --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/50_mesa.json "$@"
-else
-    exec /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
-        --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
-        --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
-        --ro-bind "$helper" /renderer --dev /dev --proc /proc --tmpfs /tmp --chdir /tmp \
-        --dir /sys/block --dir /sys/dev --dir /sys/bus --dir /sys/devices --dir /sys/class \
-        --perms 0700 --dir /tmp/home --perms 0700 --dir /tmp/runtime \
-        --setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime \
-        --setenv LANG C.UTF-8 --setenv NO_AT_BRIDGE 1 --setenv GSETTINGS_BACKEND memory \
-        --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv WEBKIT_DISABLE_DMABUF_RENDERER 1 \
-        --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/50_mesa.json "$@"
-fi
+set -- /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+    --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+    --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+    --ro-bind "$helper" /renderer --dev /dev --proc /proc --tmpfs /tmp --chdir /tmp \
+    --dir /sys/block --dir /sys/dev --dir /sys/bus --dir /sys/devices --dir /sys/class \
+    --perms 0700 --dir /tmp/home --perms 0700 --dir /tmp/runtime \
+    --setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime \
+    --setenv LANG C.UTF-8 --setenv NO_AT_BRIDGE 1 --setenv GSETTINGS_BACKEND memory \
+    --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv WEBKIT_DISABLE_DMABUF_RENDERER 1 \
+    --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/50_mesa.json "$@"
+if [ -z "$disp_pid" ]; then exec "$@"; fi
+# Use an interruptible wait so a signal can stop both private processes.
+exec 3<&0
+"$@" <&3 3<&- &
+sandbox_pid=$!
+status=0
+wait "$sandbox_pid" || status=$?
+sandbox_pid=""
+exit "$status"

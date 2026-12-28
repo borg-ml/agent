@@ -3161,7 +3161,7 @@ impl Reader {
         for i in self.rows.len() {
             row := &self.rows[i];
             if cur >= TOP_Y && cur + row.h <= self.bottom() {
-                if row.heading && (row.code || row.inspect || row.toggle) && row.block == self.target { return true; }
+                if row.heading && (row.code || row.html || row.inspect || row.toggle) && row.block == self.target { return true; }
             }
             cur += row.h;
         }
@@ -3340,7 +3340,7 @@ impl Reader {
         if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
         if self.rows[i].picture || self.rows[i].html_preview { return self.rows[i].block; }
-        if self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
+        if self.rows[i].heading && (self.rows[i].code || self.rows[i].html || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
 
@@ -3511,7 +3511,7 @@ impl Reader {
         row := &self.rows[i];
         if row.group_row { return Self::hover_tag(2, row.block); }
         if row.picture || row.html_preview { return Self::hover_tag(3, row.block); }
-        if row.heading && (row.tool_row || row.borg_badge || row.user || row.code || row.inspect || row.toggle) {
+        if row.heading && (row.tool_row || row.borg_badge || row.user || row.code || row.html || row.inspect || row.toggle) {
             return Self::hover_tag(3, row.block);
         }
         for gb in &self.group_boxes {
@@ -4571,10 +4571,7 @@ impl Reader {
                     top := row_top - (row.start.i64() - 1) * 24;
                     box_h: i64 = 16 * 24;
                     key := ui_images::html_key(m.text.bytes());
-                    img_opt := match app.html_previews.find(key) {
-                        Some(im) => Some(im),
-                        None => app.html_previews.request(w, m.text.bytes())
-                    };
+                    img_opt := app.html_previews.request(key, m.text.bytes());
                     if Some(img) := img_opt {
                         s := (width.f64() / img.width.f64().max(1.0)).min(box_h.f64() / img.height.f64().max(1.0)).min(1.0);
                         dw := (img.width.f64() * s).round().i64().max(40);

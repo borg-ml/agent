@@ -524,7 +524,7 @@ pub fn run_feed_stdin(argv: &[[]u8], env_entries: (&[[]u8])?, stdin_data: &[u8])
 }
 
 // Launch with a non-blocking parent writer and no inherited terminal output.
-pub fn spawn_feed(argv: &[[]u8], env_entries: (&[[]u8])?, flags: u32) -> BorgProc? {
+pub fn spawn_feed(argv: &[[]u8], env_entries: (&[[]u8])?, flags: u32, pipe_stdout: bool = false) -> BorgProc? {
     if argv.len() == 0 {
         return None;
     }
@@ -561,7 +561,7 @@ pub fn spawn_feed(argv: &[[]u8], env_entries: (&[[]u8])?, flags: u32) -> BorgPro
             cwd: CPtr::null(),
             flags,
             stdin_mode: BORG_STDIO_PIPE,
-            stdout_mode: BORG_STDIO_NULL,
+            stdout_mode: if pipe_stdout { BORG_STDIO_PIPE } else { BORG_STDIO_NULL },
             stderr_mode: BORG_STDIO_NULL,
             rlimit_as_bytes: 0,
             rlimit_nofile: 0

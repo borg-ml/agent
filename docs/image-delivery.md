@@ -52,6 +52,12 @@ not permission to open HTML in a normal browser. Preview has a timeout but no
 separate memory quota. No GTK or WebKit dependency is linked into the CLI,
 terminal or daemon.
 
+The Linux desktop UI runs one visible inline HTML card at a time in this
+private sandbox. The helper sends changed 640 × 480 frames at up to 8 fps;
+backgrounding the app, leaving the chat or opening the isolated window stops
+the stream. Reduced motion keeps a single frame. Inline pixels receive no
+input, clipboard access, or sound. The expanded document starts fresh.
+
 For interactive viewing install the same pair beside `borg` or `borg-ui` on
 the **client**. `/html` opens the latest published HTML in the terminal
 session; in the graphical client click the document heading. Neither replay

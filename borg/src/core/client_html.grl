@@ -15,6 +15,8 @@ pub struct Viewer {
 pub fn new() -> Viewer { Viewer { child: None, data: [], .. } }
 
 impl Viewer {
+    pub fn is_open(&self) -> bool { self.child.is_some() }
+
     pub fn delay(&self) -> u64 {
         if self.data.len() > 0 { return 10; }
         if self.child.is_some() { return 500; }

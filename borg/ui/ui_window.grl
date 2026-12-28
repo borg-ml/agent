@@ -1742,6 +1742,22 @@ impl Window {
         true
     }
 
+    pub fn foreground(&self) -> bool { unsafe { gui_wl_focused(self.wl) != 0 } }
+
+    // Dynamic cards update their existing texture instead of churning Vulkan allocations.
+    pub fn rgba(&self, image: &mut Image, width: u32, height: u32, pixels: &[u8]) -> bool {
+        if width == 0 || height == 0 || width > 4096 || height > 4096 || pixels.len() != width.u64() * height.u64() * 4 { return false; }
+        if image.vk == self.vk && image.texture != 0 {
+            if image.width == width && image.height == height {
+                return unsafe { gui_vk_update_texture(self.vk, image.texture, 0, 0, width, height, pixels.cptr()) == 0 };
+            }
+            image.release();
+        }
+        texture := unsafe { gui_vk_create_texture(self.vk, width, height, pixels.cptr()) };
+        image.* = Image { vk: self.vk, texture, width, height };
+        texture != 0
+    }
+
     pub fn decode(&self, bytes: &[u8], large: bool) -> Image {
         mut src := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
         mut fit := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };

@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.2)
 
+- Live HTML on Linux animates in the visible conversation, not just in the expanded view. A single isolated, muted renderer pauses when hidden and honors reduced motion.
 - Compact agent messages show the message and a short sender instead of a participant UUID. Delivery checks show the status instead of a message ID.
 - New session opens straight into a draft when the project is known. Tap **Run on** to change computer or folder without losing the draft.
 - Android Back dismisses the current panel or returns from a chat to Sessions. Navigating away no longer stops an active turn.

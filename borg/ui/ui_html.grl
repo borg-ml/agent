@@ -1,0 +1,126 @@
+module ui_html;
+use borg_artifact;
+use borg_paths;
+use ffi_sys;
+use fs;
+use mem;
+use time;
+
+@if target.env == .host && target.os == .linux {
+extern "C" lib "c" fn read(fd: i32, buf: &mut [u8]) -> i64;
+extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+const FRAME: u64 = 640 * 480 * 4;
+
+pub struct Stream {
+    pub pixels: []u8 = [],
+    child: ffi_sys::BorgProc? = None,
+    source: []u8 = [],
+    sent: u64 = 0,
+    frame: []u8 = [],
+    used: u64 = 0,
+    last: u64 = 0
+}
+
+impl Stream {
+    pub fn start(&mut self, html: &[u8]) -> bool {
+        self.stop();
+        if !borg_artifact::valid(html) { return false; }
+        path := borg_paths::sibling(b"borg-html");
+        if !fs::path(&path).is_absolute() { return false; }
+        argv := [][]u8[path, b"--live".to_vec()];
+        self.child = ffi_sys::spawn_feed(&argv, None, ffi_sys::pdeathsig_flag(), pipe_stdout: true);
+        if self.child.is_none() { return false; }
+        self.source = html.to_vec();
+        self.last = unsafe { ffi_sys::borg_mono_ms() };
+        true
+    }
+
+    pub fn delay(&self) -> i32 {
+        if self.child.is_none() { return 2000; }
+        if self.source.len() > 0 { return 4; }
+        if self.used > 0 { return 0; }
+        if self.pixels.len() != 0 && unsafe { ffi_sys::borg_mono_ms() } - self.last > 400 { return 200; }
+        24
+    }
+
+    pub fn poll(&mut self) -> i32 {
+        result := self.pump();
+        if result < 0 { self.stop(); }
+        result
+    }
+
+    fn pump(&mut self) -> i32 {
+        Some(p) := self.child.as_mut() else { return 0; };
+        now := unsafe { ffi_sys::borg_mono_ms() };
+        if self.pixels.len() == 0 && now - self.last > 12000 { return -1; }
+        if p.stdin_fd >= 0 {
+            n := ffi_sys::feed(p.stdin_fd, self.source[self.sent..]);
+            if n < 0 { return -1; }
+            self.sent += n.u64();
+            if self.sent < self.source.len() { return 0; }
+            unsafe { ffi_sys::borg_fd_close(p.stdin_fd); }
+            p.stdin_fd = -1;
+            self.source = [];
+        }
+        // Drain small pipe chunks within one UI tick, never publish a partial frame.
+        fd := p.stdout_fd.wrap_i32();
+        if self.frame.len() == 0 { self.frame = []u8[0; FRAME]; }
+        mut pfd: [8]u8 = [0; 8];
+        for i in 4 { pfd[i] = (fd.u64() >> (8 * i)).wrap_u8(); }
+        pfd[4] = 1; // POLLIN
+        for _ in FRAME / 4096 {
+            if unsafe { ffi_sys::borg_mono_ms() } - now >= 2 { return 0; }
+            if self.used > 0 && unsafe { c_poll((&mut pfd[..]).cptr_mut(), 1, 1) } == 0 { return 0; }
+            n := unsafe { read(fd, &mut self.frame[self.used..]) };
+            if n < 0 {
+                e := ffi_sys::errno();
+                if e == ffi_sys::EAGAIN || e == ffi_sys::EINTR { return 0; }
+                return -1;
+            }
+            if n == 0 { return -1; }
+            self.used += n.u64();
+            if self.used == FRAME {
+                mem::swap(&mut self.pixels, &mut self.frame);
+                self.used = 0;
+                self.last = now;
+                return 1;
+            }
+        }
+        0
+    }
+
+    pub fn stop(&mut self) {
+        p := self.child.take() ?? return;
+        self.source = [];
+        self.sent = 0;
+        self.frame = [];
+        self.pixels = [];
+        self.used = 0;
+        unsafe {
+            if p.stdin_fd >= 0 { ffi_sys::borg_fd_close(p.stdin_fd); }
+            ffi_sys::borg_fd_close(p.stdout_fd);
+            // Let the launcher clean up its private display before escalating.
+            ffi_sys::borg_proc_signal_group(p.id, p.pgid, 15);
+            mut status: ffi_sys::BorgExitStatus;
+            for i in 64 {
+                rc := ffi_sys::borg_proc_try_wait(p.id, &mut status);
+                if rc != 0 || status.state != ffi_sys::BORG_PROC_RUNNING { return; }
+                if i == 40 { ffi_sys::borg_proc_signal_group(p.id, p.pgid, 9); }
+                time::sleep_ms(1);
+            }
+        }
+    }
+}
+}
+
+@if target.env != .host || target.os != .linux {
+pub struct Stream { pub pixels: []u8 = [] }
+impl Stream {
+    pub fn start(&mut self, _html: &[u8]) -> bool { false }
+    pub fn delay(&self) -> i32 { 2000 }
+    pub fn poll(&mut self) -> i32 { 0 }
+    pub fn stop(&mut self) {}
+}
+}
+
+pub fn new() -> Stream { Stream { .. } }
