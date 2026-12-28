@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.32.3)
+## Unreleased (since 0.32.4)
+
+## 0.32.4 (2026-12-28)
 
 - Phones can now learn an existing computer’s Tailscale route when reconnecting over Wi-Fi, without pairing again. Connection shows which route is active and when mobile data needs Tailscale.
 - The Project picker suggests matching folders as you type. Use Tab or the chevron to browse inside, Shift+Tab to go up, and Enter to open. Local projects include folders you haven’t used in Borg yet.
