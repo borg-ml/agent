@@ -7,7 +7,7 @@ Git comparison.
 
 - Phones can now learn an existing computer’s Tailscale route when reconnecting over Wi-Fi, without pairing again. Connection shows which route is active and when mobile data needs Tailscale.
 - The Project picker suggests matching folders as you type. Use Tab or the chevron to browse inside, Shift+Tab to go up, and Enter to open. Local projects include folders you haven’t used in Borg yet.
-- Sending a new message in an archived chat now restores it in the app even when the computer is still running a pre-0.32.1 daemon. Opening a chat or replaying a send leaves it archived.
+- Sending a new message in an archived chat now restores it in the app even when the computer is still running a pre-0.32.1 daemon. The chat stays archived if you just open it, an upload fails, or a send is replayed.
 - Switching models now keeps supported reasoning levels and replaces unsupported ones. For example, switching from Astra’s persistent mode to Gemini 4 Neon selects high.
 - Remote shell results include the number of bytes omitted from stdout and stderr, just like local results.
 - Remote shell requests over the 16 KiB peer limit now report the encoded size and how to split the command instead of saying the peer went offline.

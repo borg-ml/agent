@@ -907,10 +907,14 @@ impl Browser {
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
             cmd.cptr(), &data, net_tunnel::now_ms()) };
         if rc != 0 { return false; }
+        self.track_control(&cmd, kind);
+        true
+    }
+
+    fn track_control(&mut self, cmd: &[u8], kind: &str) {
         // A reply lost with its link would wait here for good.
         if self.calls.len() >= 32 { self.calls.remove(0); }
         self.calls.push(ControlCall { id: cmd.to_vec(), kind: kind.to_string(), reply: []u8() });
-        true
     }
 
     // The full `settings.get` carries global prefs + model menu sources; the status poll reads a compact one.
@@ -2397,7 +2401,7 @@ impl Browser {
             data := encode_extension(&cmd, upload.session, b"borg.control", "session.prompt", params.bytes()) ?? return self.fail("Cannot encode long prompt");
             rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
                 cmd.cptr(), &data, now) };
-            return self.queued(rc, &cmd, false, true);
+            return self.queued_prompt(rc, &cmd, true);
         }
         upload.uploaded_hashes.push(upload.hash);
         if upload.queue.len() > 0 {
@@ -2427,7 +2431,7 @@ impl Browser {
             data := encode_extension(&cmd, upload.session, b"borg.control", "session.prompt", params.bytes()) ?? return self.fail("Cannot encode prompt with images");
             rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
                 cmd.cptr(), &data, now) };
-            return self.queued(rc, &cmd, false, true);
+            return self.queued_prompt(rc, &cmd, true);
         }
         mut flat := []u8();
         for h in &upload.uploaded_hashes {
@@ -2437,7 +2441,7 @@ impl Browser {
         mut cmd := []u8[0; 16];
         rc := unsafe { ffi_client::borg_client_send_prompt(self.client, upload.session.as_slice().cptr(),
             body.cstr(), flat.cptr(), upload.uploaded_hashes.len(), now, cmd.cptr_mut()) };
-        self.queued(rc, &cmd, false, true)
+        self.queued_prompt(rc, &cmd, false)
     }
 
     pub fn stop(&mut self, target: borg_types::Uuid) -> bool {
@@ -2468,10 +2472,25 @@ impl Browser {
                 ffi_client::borg_client_send_prompt(self.client, sid, body.cstr(), CPtr::null(), 0, now, cmd.cptr_mut())
             }
         };
-        self.queued(rc, &cmd, false, !stop)
+        if stop { return self.queued(rc, &cmd, false); }
+        self.queued_prompt(rc, &cmd, false)
     }
 
-    fn queued(&mut self, rc: i32, cmd: &[u8], cell: bool, prompt: bool = false) -> bool {
+    fn queued_prompt(&mut self, rc: i32, cmd: &[u8], control: bool) -> bool {
+        if !self.queued(rc, cmd, false) { return false; }
+        if !self.legacy_archive { return true; }
+        for i in self.archived_rows.len() {
+            if !self.archived_rows[i].id.eq(&self.active) { continue; }
+            // InvokeExtension acknowledges the envelope even on error or replay.
+            // The session.prompt reply carries the actual outcome of a large send.
+            if control { self.track_control(cmd, "session.prompt"); }
+            else { self.restore_on_accept = self.active; }
+            break;
+        }
+        true
+    }
+
+    fn queued(&mut self, rc: i32, cmd: &[u8], cell: bool) -> bool {
         if rc != 0 {
             // The engine may have inserted the command before a lane refill failed.
             mut count := ffi_client::U32Out { val: 0 };
@@ -2484,11 +2503,6 @@ impl Browser {
         }
         self.cancel_review();
         self.restore_on_accept = borg_types::Uuid::nil();
-        if prompt && self.legacy_archive {
-            for row in &self.archived_rows {
-                if row.id.eq(&self.active) { self.restore_on_accept = row.id; break; }
-            }
-        }
         self.cell = cell;
         self.accepted = false;
         for i in 16 { self.command[i] = cmd[i]; }
@@ -2939,6 +2953,13 @@ impl Browser {
                 }
             }
             self.dirty = true;
+            return;
+        }
+        if kind == "session.prompt" {
+            result := doc.get("result") ?? return;
+            if !self.legacy_archive || ((result.get("duplicate") ?? return).as_bool() ?? true) { return; }
+            id := borg_types::Uuid::parse((result.get("session_id") ?? return).as_str() ?? return) ?? return;
+            _ := self.set_archived(id, false);
             return;
         }
         if kind == "draft.offers" {
