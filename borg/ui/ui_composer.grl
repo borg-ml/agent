@@ -507,7 +507,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
 // One quiet clickable item in the row under the composer; returns its hit box.
 fn config_item(w: &mut ui_window::Window, x: i64, y: i64, tw: i64, text: &str, desc: &str, col: u32) -> ui_geometry::Rect {
     (px, py) := w.pointer_pos();
-    r := rect(x - 6, y - 15, tw + 12, 22);
+    r := strip_pill_rect(x, y, tw);
     hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
     if hov { w.pill(r, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22); }
     w.label(x, y, tw + 2, text, if hov { 0xfaf4f1 } else { col }, 13.0, 480.0);
@@ -518,7 +518,7 @@ fn config_item(w: &mut ui_window::Window, x: i64, y: i64, tw: i64, text: &str, d
 // How the session is set up, under the composer. Whole items drop out as the window
 // narrows (path, speed, access, effort) so none is ever cut mid-word.
 fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, y: i64, hits: &mut StripHits) {
-    gap: i64 = 18;
+    gap := STRIP_ITEM_GAP;
     speed := if app.ultrafast { "ultrafast" } else if app.fast { "fast" } else { "standard" };
     access := if app.access == 0 { "full access" } else if app.access == 1 { "auto" } else { "manual" };
     cwd := short_cwd(&app.cwd);
@@ -553,22 +553,40 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if used > room { mw = (mw - (used - room)).max(0); }
 
     mut cx := x0;
+    mut left_has_prev := false;
     if mw > 0 {
         hits.model = config_item(w, cx, y, mw, &model_lbl, &app.model, 0xd6cad0);
-        cx += mw + gap;
+        cx += mw;
+        left_has_prev = true;
     }
     if ew > 0 {
+        if left_has_prev {
+            draw_strip_divider(w, cx, y);
+            cx += gap;
+        }
         hits.effort = config_item(w, cx, y, ew, &app.effort, &app.effort, 0xa3989d);
-        cx += ew + gap;
+        cx += ew;
+        left_has_prev = true;
     }
     if sw > 0 {
+        if left_has_prev {
+            draw_strip_divider(w, cx, y);
+            cx += gap;
+        }
         hits.speed = config_item(w, cx, y, sw, speed, speed, if app.fast || app.ultrafast { 0xf29a4b } else { 0x9c9095 });
-        cx += sw + gap;
+        cx += sw;
+        left_has_prev = true;
     }
     if aw > 0 {
+        if left_has_prev {
+            draw_strip_divider(w, cx, y);
+            cx += gap;
+        }
         hits.access = config_item(w, cx, y, aw, access, access, 0xa5999e);
-        cx += aw + gap;
+        cx += aw;
+        left_has_prev = true;
     }
+    if left_has_prev { cx += gap; }
 
     mut rx := x1 - 24;
     sr := rect(rx, y - 17, 24, 24);
@@ -579,23 +597,33 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     w.cog_icon(sr.x.f64() + 12.0, sr.y.f64() + 12.0, 7.0, if hov { 0xfaf4f1 } else { 0xb5aab0 }, if hov { 0.98 } else { 0.84 });
     w.describe(.Button, "Settings (Ctrl+,)", "", false, sr.x, sr.y, sr.w, sr.h);
     rx -= 14;
+    mut right_has_prev := false;
     if xw > 0 {
         ccol: u32 = if left_pct <= 10 { 0xff7b88 } else if left_pct <= 20 { 0xf0ad32 } else { 0x9b9095 };
         hits.context = config_item(w, rx - xw, y, xw, &ctx, "Session context window remaining", ccol);
-        rx -= xw + gap;
+        rx -= xw;
+        right_has_prev = true;
     }
     if qw > 0 {
-        if xw > 0 {
-            w.fill_alpha(rect(rx + gap / 2, y - 11, 1, 13), 0xffffff, 0.14);
+        if right_has_prev {
+            rx -= gap;
+            draw_strip_divider(w, rx, y);
         }
         qcol: u32 = if ql.min_left <= 10 { 0xff7b88 } else if ql.min_left <= 20 { 0xf0ad32 } else { 0x9b9095 };
         hits.quota = config_item(w, rx - qw, y, qw, &q_lbl, "Subscription quota remaining (click for Accounts)", qcol);
-        rx -= qw + gap;
+        rx -= qw;
+        right_has_prev = true;
     }
     if pw > 0 {
+        if right_has_prev {
+            rx -= gap;
+            draw_strip_divider(w, rx, y);
+        }
         hits.cwd_path = config_item(w, rx - pw, y, pw, &path, &cwd, 0x8f858a);
-        rx -= pw + gap;
+        rx -= pw;
+        right_has_prev = true;
     }
+    if right_has_prev { rx -= gap; }
 
     // Shortcuts only when the row has room to spare.
     mut keys := []string();

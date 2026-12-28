@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.12)
 
+- Added matching vertical divider bars between all bottom composer-bar items (left `model | effort | speed | access` and right `path | quota | context`) so the bottom strip matches the top status strip.
 - Replaced the blocky sidebar Archive and Unarchive icons with crisp anti-aliased GPU SDF icons (`grail-ui` `a3054d6`) centered inside rounded-square hover buttons.
 - Fixed clicking archived sessions in the desktop sidebar so `select_row` and `resume` open and display archived chats cleanly.
 

@@ -658,6 +658,23 @@ fn test_status_strip_spacing_layout() {
     assert_true(d2 > r2.x + r2.w && d2 + 1 < r3.x, "divider 2 sits cleanly inside the gap between team and shells hover pills");
     assert_true(d3 > r3.x + r3.w && d3 + 1 < r4.x, "divider 3 sits cleanly inside the gap between shells and goal hover pills");
 
+    // Bottom config strip dividers on both left (model | effort | access) and right (cwd | quota | context) sit cleanly between hover pills.
+    lm_r := ui_composer::strip_pill_rect(14, 960, 88);
+    le_x := 14 + 88 + ui_composer::STRIP_ITEM_GAP;
+    le_r := ui_composer::strip_pill_rect(le_x, 960, 34);
+    ld1 := ui_composer::strip_divider_x(14 + 88);
+    assert_true(ld1 > lm_r.x + lm_r.w && ld1 + 1 < le_r.x, "config strip left divider sits cleanly between model and effort pills");
+    rc_x: i64 = 1200;
+    rc_r := ui_composer::strip_pill_rect(rc_x - 102, 960, 102);
+    rq_end := rc_x - 102 - ui_composer::STRIP_ITEM_GAP;
+    rq_r := ui_composer::strip_pill_rect(rq_end - 134, 960, 134);
+    rd1 := ui_composer::strip_divider_x(rq_end);
+    assert_true(rd1 > rq_r.x + rq_r.w && rd1 + 1 < rc_r.x, "config strip right divider sits cleanly between quota and context pills");
+    rp_end := rq_end - 134 - ui_composer::STRIP_ITEM_GAP;
+    rp_r := ui_composer::strip_pill_rect(rp_end - 12, 960, 12);
+    rd2 := ui_composer::strip_divider_x(rp_end);
+    assert_true(rd2 > rp_r.x + rp_r.w && rd2 + 1 < rq_r.x, "config strip right divider sits cleanly between cwd and quota pills");
+
     // All icon slots reserve icon width + uniform ~5px optical gap.
     assert_true(ui_composer::ICON_SLOT_DOT == 11, "6px dot + 5px gap = 11");
     assert_true(ui_composer::ICON_SLOT_PAUSE == 11, "6px pause bars + 5px gap = 11");
