@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.31.2)
+## Unreleased (since 0.32.0)
+
+## 0.32.0 (2026-12-28)
 
 - Inspect 3D models in the conversation. Drag to orbit, zoom, switch to wireframe, or reset. No WebGL or game engine is needed.
 - Preview animated images and SVGs, page through PDFs, read documents and filter spreadsheets on desktop and phone. Shared documents stay read-only.
