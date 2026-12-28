@@ -1599,8 +1599,8 @@ impl Composer {
         if in_n > 0.0 && !has_app_bar && notice_bottom >= 40 && !app.question.active() {
             label := ui_window::ellipsis(w, &self.notice, width - 32, 12.0, 560.0);
             nw := (w.label_width(&label, 12.0, 560.0) ?? 110) + 32;
-            nr := rect(self.origin_x + (span - nw) / 2, notice_bottom - 32, nw, 32);
-            w.pill(nr, 0x30262a, in_n, 0x201a1e, in_n, 0xffb570, 0.26 * in_n);
+            nr := rect(self.origin_x + (span - nw) / 2, notice_bottom - 32 + ((1.0 - in_n) * 6.0).round().i64(), nw, 32);
+            w.glass_pill(nr, 0xf29a4b, in_n);
             w.set_text_alpha(in_n);
             w.label(nr.x + 16, nr.y + 20, nw - 28, &label, 0xf6ede8, 12.0, 560.0);
             w.set_text_alpha(1.0);
