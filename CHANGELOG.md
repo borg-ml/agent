@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.31.0)
 
+- Terminal recall restores pending image chips even without local image data. Explicit `/queue` and `/steer` keep attachments, and partially generated calls no longer offer background actions.
+
 ## 0.31.0 (2026-12-28)
 
 - Sessions gains glass New and Find controls, a Settings shortcut and a named connection indicator that opens route details. Initial subagent briefs open in full below a calmer header. Active goals and working agents have motion-aware sweeps.

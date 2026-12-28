@@ -1694,9 +1694,9 @@ const NO_SHAPE: u64 = 255;
 
 // A prompt waiting for its uploaded image blobs (and optional CreateSession) before dispatching.
 struct PendingUploadPrompt {
+    pending_id: []u8,
     pub session_id: []u8,
     pub text: []u8,
-    pub queue: bool,
     pub steer: bool,
     pub blob_ids: [][]u8,
     finish_cmds: [][]u8,
@@ -2453,6 +2453,10 @@ impl AppController {
             }
             lbl := tui_select::image_chip_label(img.number.u64());
             labels.push(lbl.clone());
+            if img.kind == .ImageBlob {
+                blobs.push(img.data.clone());
+                continue;
+            }
             sha := sha256_bytes(&img.data);
             tid := new_cmd_id(self.wall_ms().max(1));
             mime := detect_image_mime(&img.data);
@@ -2482,6 +2486,7 @@ impl AppController {
             return;
         }
         defer_pending := self.will_defer_prompt(queue);
+        pending_id := if defer_pending && (finishes.len() > 0) { finishes[0].clone() } else { []u8() };
         if defer_pending {
             mut hex_blobs := [][]u8();
             for bid in &blobs {
@@ -2489,7 +2494,7 @@ impl AppController {
             }
             deliv := (if queue { "queue" } else { "steer" }).bytes().to_vec();
             self.model.pending_prompts.push(tui_widgets::PendingPromptRow {
-                id: []u8(),
+                id: pending_id.clone(),
                 text: body.clone(),
                 delivery: deliv,
                 image_count: blobs.len(),
@@ -2519,14 +2524,15 @@ impl AppController {
         }
         steer_now := self.turn_active() && !queue;
         self.pending_uploads.push(PendingUploadPrompt {
+            pending_id,
             session_id: self.session_id.clone(),
             text: body,
-            queue,
             steer: steer_now,
             blob_ids: blobs,
             finish_cmds: finishes,
             waiting_session
         });
+        self.flush_pending_uploads();
         if !self.turn_active() {
             self.set_turn(0, tui_widgets::TURN_QUEUED);
         }
@@ -3803,7 +3809,11 @@ impl AppController {
     fn snapshot_composer_draft(&self) -> tui_select::DraftBundle {
         mut atts := []tui_select::DraftAttachment();
         for a in &self.state.composer.attachments {
-            k := if a.kind == .PastedText { tui_select::DRAFT_ATT_PASTED_TEXT } else { tui_select::DRAFT_ATT_IMAGE };
+            k := match a.kind {
+                .PastedText => tui_select::DRAFT_ATT_PASTED_TEXT,
+                .Image => tui_select::DRAFT_ATT_IMAGE,
+                .ImageBlob => tui_select::DRAFT_ATT_IMAGE_BLOB
+            };
             atts.push(tui_select::DraftAttachment { kind: k, number: a.number, data: a.data.clone() });
         }
         mut markers := []tui_select::DraftMarker();
@@ -3824,7 +3834,9 @@ impl AppController {
         self.state.composer.cursor = self.state.composer.text.len();
         self.state.composer.attachments.clear();
         for a in b.attachments {
-            k := if a.kind == tui_select::DRAFT_ATT_PASTED_TEXT { tui_state::AttachmentKind::PastedText } else { tui_state::AttachmentKind::Image };
+            k := if a.kind == tui_select::DRAFT_ATT_PASTED_TEXT { tui_state::AttachmentKind::PastedText }
+                else if (a.kind == tui_select::DRAFT_ATT_IMAGE_BLOB) && (a.data.len() == 32) { tui_state::AttachmentKind::ImageBlob }
+                else { tui_state::AttachmentKind::Image };
             self.state.composer.attachments.push(tui_state::Attachment { kind: k, number: a.number, data: a.data });
         }
         self.state.composer.markers.clear();
@@ -5110,6 +5122,10 @@ impl AppController {
         self.rpc("shells.background", params);
     }
 
+    fn can_background_tool(it: &tui_widgets::Item) -> bool {
+        (it.status == tui_render::TOOL_RUNNING) && AppController::is_foreground_running_tool(it)
+    }
+
     fn foreground_tool_in_run(&self, start_entry: u64) -> u64? {
         for r in &self.model.rendered.runs {
             if r.start_entry == start_entry {
@@ -5117,7 +5133,7 @@ impl AppController {
                 while e > r.start_entry {
                     e -= 1;
                     if Some(i) := self.model.item_of(e) {
-                        if AppController::is_foreground_running_tool(&self.model.items[i]) {
+                        if AppController::can_background_tool(&self.model.items[i]) {
                             return Some(e);
                         }
                     }
@@ -5135,7 +5151,7 @@ impl AppController {
         };
         kind := self.model.items[i].kind;
         mut opts := []tui_chrome::PickerOption();
-        if AppController::is_foreground_running_tool(&self.model.items[i]) {
+        if AppController::can_background_tool(&self.model.items[i]) {
             opts.push(tui_chrome::PickerOption::new("background", "Send to background", "keep running while Borg continues"));
         }
         copy_label := if kind == .Goal { "Copy goal" } else if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) { "Copy details" } else { "Copy message" };
@@ -6437,7 +6453,10 @@ impl AppController {
         // Do not consume the draft, attachments or history on a failed submit.
         line := self.state.composer.text[..];
         cmd := line[0..line.find(" ") ?? line.len()];
-        if !line.starts_with("/") || (cmd == "/queue") || (cmd == "/steer") || (cmd == "/director") || (cmd == "/goal") {
+        delivery_cmd := (cmd == "/queue") || (cmd == "/steer");
+        cmd_len := cmd.len();
+        queue := if delivery_cmd { cmd == "/queue" } else { !self.model.settings.values.steer_active };
+        if !line.starts_with("/") || delivery_cmd || (cmd == "/director") || (cmd == "/goal") {
             if !self.connected() {
                 self.notice("Not sent — draft kept. Press Enter once connected.", true);
                 return;
@@ -6468,7 +6487,7 @@ impl AppController {
             expanded := self.state.composer.expanded();
             if expanded.trim().starts_with("/cell") {
                 for i in self.state.composer.attachments.len() {
-                    if self.state.composer.attachments[i].kind == .Image { self.notice("Cells take text only", true); return; }
+                    if self.state.composer.attachments[i].kind != .PastedText { self.notice("Cells take text only", true); return; }
                 }
                 if expanded.trim() == "/cell" || expanded.trim() == "/cell stop" || expanded.trim() == "/cell copy" {
                     self.state.composer.clear();
@@ -6479,7 +6498,7 @@ impl AppController {
                 return;
             }
         }
-        if self.state.composer.text.starts_with("/") {
+        if self.state.composer.text.starts_with("/") && (!delivery_cmd || (self.state.composer.attachments.len() == 0)) {
             line := self.state.composer.text.clone();
             self.state.composer.submit();
             self.composer_changed();
@@ -6492,13 +6511,14 @@ impl AppController {
         atts := self.state.composer.take_attachments();
         mut images := []tui_state::Attachment();
         for a in atts {
-            if a.kind == .Image {
+            if a.kind != .PastedText {
                 images.push(a);
             }
         }
         self.composer_changed();
         self.submitted_draft();
-        self.send_prompt_with_images(&text, !self.model.settings.values.steer_active, images);
+        body := if delivery_cmd { text[cmd_len..text.len()].trim() } else { text[..] };
+        self.send_prompt_with_images(body, queue, images);
     }
 
     // ---- dictation (borgd records and transcribes) ----
@@ -7140,7 +7160,7 @@ impl AppController {
             for k in next.len() {
                 a := &next[k];
                 b := &self.model.pending_prompts[k];
-                if (a.id != b.id) || (a.text != b.text) || (a.delivery != b.delivery) || (a.image_count != b.image_count) {
+                if (a.id != b.id) || (a.text != b.text) || (a.delivery != b.delivery) || (a.image_count != b.image_count) || (a.blobs != b.blobs) {
                     changed = true;
                     break;
                 }
@@ -7168,25 +7188,32 @@ impl AppController {
         } else {
             self.state.composer.cursor = self.state.composer.text.len();
         }
-        mut attach_datas := [][]u8();
+        mut at: u64 = 0;
         for hex_id in blobs {
-            if Some(raw_id) := net_tunnel::unhex(hex_id) {
-                for bi in self.blob_cache.len() {
-                    if self.blob_cache[bi].blob_id == raw_id[..] {
-                        attach_datas.push(self.blob_cache[bi].data.clone());
-                        break;
-                    }
+            raw_id := net_tunnel::unhex(hex_id) ?? []u8();
+            if raw_id.len() != 32 {
+                self.notice("Could not restore a pending image: invalid blob id", true);
+                continue;
+            }
+            // Replace an inline label in place; other clients can send images without labels.
+            if Some((start, end)) := tui_select::next_image_chip(text[at..text.len()]) {
+                self.state.composer.insert(text[at..at + start]);
+                at += end;
+            } else {
+                self.state.composer.insert(text[at..text.len()]);
+                at = text.len();
+                if !self.state.composer.is_empty() && !self.state.composer.text.ends_with(" ") && !self.state.composer.text.ends_with("\n") {
+                    self.state.composer.insert(" ");
                 }
             }
-        }
-        if text.len() != 0 {
-            self.state.composer.insert(text);
-        }
-        for data in attach_datas {
-            if (self.state.composer.text.len() != 0) && !self.state.composer.text.ends_with(" ") && !self.state.composer.text.ends_with("\n") {
-                self.state.composer.insert(" ");
+            if Some(bi) := self.find_blob_cache_touch(&raw_id) {
+                self.state.composer.image_chip(self.blob_cache[bi].data.clone());
+            } else {
+                self.state.composer.insert_image(.ImageBlob, raw_id);
             }
-            self.state.composer.image_chip(data);
+        }
+        if at < text.len() {
+            self.state.composer.insert(text[at..text.len()]);
         }
         self.clear_composer_selection();
         self.edited(.Discrete);
@@ -7196,10 +7223,26 @@ impl AppController {
         if self.model.pending_prompts.len() == 0 {
             return false;
         }
-        if (self.client != 0) && (self.session_id.len() == 16) {
+        last := &self.model.pending_prompts[self.model.pending_prompts.len() - 1];
+        if last.image_count > last.blobs.len() {
+            self.notice("Cannot recall this prompt: missing image references", true);
+            return false;
+        }
+        // Before the upload finishes, borgd would pop the previous prompt instead.
+        mut local := false;
+        if last.id.len() != 0 {
+            for i in self.pending_uploads.len() {
+                if self.pending_uploads[i].pending_id == last.id {
+                    self.pending_uploads.remove(i);
+                    local = true;
+                    break;
+                }
+            }
+        }
+        if !local && (self.client != 0) && (self.session_id.len() == 16) {
+            if self.rpc_pending("pending.recall") { return false; }
             params := self.session_params();
-            self.call_rpc("pending.recall", &params);
-            return true;
+            return self.call_rpc("pending.recall", &params).len() != 0;
         }
         Some(p) := self.model.pending_prompts.pop() else {
             return false;

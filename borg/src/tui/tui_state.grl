@@ -48,7 +48,9 @@ impl DirtyRegions {
 
 pub enum AttachmentKind: u8 {
     Image = 0,
-    PastedText = 1
+    PastedText = 1,
+    // The daemon already holds this image; data is its 32-byte blob id.
+    ImageBlob = 2
 }
 
 // An attachment behind a `[Image N]` / `[Pasted Text N]` token in the composer text.
@@ -454,9 +456,13 @@ impl ComposerState {
     }
 
     pub fn image_chip(&mut self, data: []u8) {
+        self.insert_image(.Image, data);
+    }
+
+    pub fn insert_image(&mut self, kind: AttachmentKind, data: []u8) {
         number := self.next_number(.Image);
         label := tui_select::image_chip_label(number.u64());
-        self.push_token(.Image, number, &label, data);
+        self.push_token(kind, number, &label, data);
     }
 
     // Removes `[lo, hi)` (widened to any token it touches); false when the range is empty.

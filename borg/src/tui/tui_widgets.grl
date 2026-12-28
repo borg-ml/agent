@@ -2594,15 +2594,20 @@ fn composer_content_lines_cached(m: &mut Model, text: &[u8], cursor: u64, w: u64
     m.composer_cache.lines.len().max(m.composer_cache.cursor_row + 1).max(1).min(max_lines)
 }
 
+const PENDING_INDENT: u64 = 13; // “ ↳ Steering  ”
+
 fn pending_row_display(p: &PendingPromptRow) -> []u8 {
-    mut out := p.text.trim().to_vec();
-    if (p.image_count > 0) && out.find("[Image").is_none() {
-        if out.len() != 0 {
-            out.push(b' ');
-        }
-        out.push(b'[');
-        tui_term::push_dec(&mut out, p.image_count);
-        out.append(if p.image_count == 1 { " image]" } else { " images]" });
+    text := p.text.trim();
+    count := p.image_count.max(p.blobs.len());
+    if (count == 0) || tui_select::next_image_chip(text).is_some() {
+        return text.to_vec();
+    }
+    mut out := "[".bytes().to_vec();
+    tui_term::push_dec(&mut out, count);
+    out.append(if count == 1 { " image]" } else { " images]" });
+    if text.len() != 0 {
+        out.push(b' ');
+        out.append(text);
     }
     out
 }
@@ -2614,7 +2619,7 @@ fn pending_input_height(prompts: &[PendingPromptRow], panel_w: u64, expanded: bo
     if !expanded {
         return 1;
     }
-    qw := sub(panel_w, 11).max(1);
+    qw := sub(panel_w, PENDING_INDENT).max(1);
     vis := prompts.len().min(6);
     mut lines: u64 = 0;
     for k in vis {
@@ -3413,7 +3418,7 @@ fn draw_pending_input(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
     mut y := lay.pending_y + 1;
     // Keep the last row blank above the status bar when room permits.
     body_limit := if lay.pending_h >= 3 { max_y - 1 } else { max_y };
-    qw := sub(lay.w.u64(), 11).max(1);
+    qw := sub(lay.w.u64(), PENDING_INDENT).max(1);
     vis := m.pending_prompts.len().min(6);
     for k in vis {
         if y >= body_limit {
@@ -3438,9 +3443,10 @@ fn draw_pending_input(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
             lim := lay.x0 + lay.w;
             if li == 0 {
                 cx = put(grid, cx, y, lim, " ↳ ".bytes(), tui_term::fg(tui_term::DARK_GRAY));
-                cx = put(grid, cx, y, lim, "Next  ".bytes(), tui_term::Style { fg: lbl_fg, bg: tui_term::RESET, attrs: tui_term::ATTR_BOLD });
+                label := if p.delivery == "queue" { "Queued    " } else { "Steering  " };
+                cx = put(grid, cx, y, lim, label.bytes(), tui_term::Style { fg: lbl_fg, bg: tui_term::RESET, attrs: tui_term::ATTR_BOLD });
             } else {
-                cx = (lay.x0.u64() + 9).min(lim.u64()).u16();
+                cx = (lay.x0.u64() + PENDING_INDENT).min(lim.u64()).u16();
             }
             if li < wlines.len() {
                 put(grid, cx, y, lim, &wlines[li], tui_term::fg(tui_term::GRAY));
