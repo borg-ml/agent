@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.32.0)
 
+- Route `jq` filters using `map_values` to the system jq instead of failing in the fast shim.
+
 - **New** and **Find session** in the desktop sidebar now use the same glass and hover highlights as the other Sessions controls.
 - Call OpenAI Sound directly from Python or Bun with `borg.generate_audio(prompt, seconds, out)`. The tool returns the file receipt, not audio bytes. Discover the method and parameters with `borg.tools("sound")`.
 - Generate effects and ambience with `borg sound --subscription` using the signed-in OpenAI Sound plugin. Preserve each WAV, signed `.dat` and receipt. No speaker playback, agent loop or API-key fallback.
