@@ -11,6 +11,7 @@ Git comparison.
 - Paste confirmations keep the standard glass style and sit above the attachment chips. Previews and remove buttons follow wrapped rows.
 - Long image captions wrap beside Inspect instead of running into the action or losing the end of the sentence.
 - A faint line separates exchanges in the chat transcript without adding space or changing message styles.
+- Recentered the Borg app icon on Android, iOS, macOS, Windows and Linux while keeping its original lettering and shadow.
 
 ## 0.32.2 (2026-12-28)
 
