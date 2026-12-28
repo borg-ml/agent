@@ -1176,6 +1176,7 @@ fn is_user_turn(m: &ContextMessage) -> bool {
     }
     for p in &m.parts {
         match p {
+            .Text(t) => { if m.parts.len() == 1 && h_is_synthetic_user_text(t) { return false; } },
             .ToolOutput(_) => { return false; },
             _ => {}
         }

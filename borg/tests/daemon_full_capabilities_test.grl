@@ -934,7 +934,7 @@ fn test_extensions(t: &mut Tally, mock: &str) {
         after = after || (n == "ext__demo__shout");
     }
     check(t, after, "ext: reloaded tool is offered to the model");
-    check(t, contains(d.turn_request(si).system.bytes(), b"Updated live skill"), "ext: existing session sees the updated skill");
+    check(t, contains(catalog_text(&d.turn_request(si)).bytes(), b"Updated live skill"), "ext: existing session sees the updated skill");
     (cok, cout) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.ext__demo__shout(text='from cell')\\nexts = borg.list_extensions()\\n[r['echo'], len(exts['extensions'])]\"}");
     check(t, cok && contains(cout.bytes(), b"from cell") && contains(cout.bytes(), b"3]"), f"ext: Code Mode calls extension tools and list_extensions ({cout})");
     // Verify transforms, shell workflows, run_workflow, hook deny/rewrite/append, commands RPC, set_enabled, and customize.inspect.
@@ -2788,6 +2788,19 @@ fn test_antigravity_compaction_shown(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn catalog_text(req: &prov_types::TurnRequest) -> string {
+    mut seen := "".to_string();
+    for m in &req.messages {
+        for part in &m.content {
+            match part {
+                .Text(s) => { if s.starts_with("<system-reminder>Skill catalog:") { seen = s.to_string(); } },
+                _ => {}
+            }
+        }
+    }
+    seen
+}
+
 fn test_live_skills_and_acp_refresh(t: &mut Tally, mock: &str) {
     root := tmp_root("live_skills_acp");
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
@@ -2816,7 +2829,8 @@ fn test_live_skills_and_acp_refresh(t: &mut Tally, mock: &str) {
     // 1. Native session in repo/sub discovers BOTH the post-boot ~/.borg/skills entry and the git-root .borg/skills entry.
     sid_nat := new_cmd();
     si_nat := d.create_session(&sid_nat, f"{root}/repo/sub".bytes(), b"nat skills", b"", b"").expect("create native session");
-    nat_sys := d.turn_request(si_nat).system;
+    nat_req := d.turn_request(si_nat);
+    nat_sys := catalog_text(&nat_req);
     check(
         t,
         contains(nat_sys.bytes(), b"blind-dialectic: Independent proposals then debate.")
@@ -2848,6 +2862,9 @@ fn test_live_skills_and_acp_refresh(t: &mut Tally, mock: &str) {
         &f"{root}/home/.borg/skills/late-skill/SKILL.md",
         "---\nname: late-skill\ndescription: Added mid-session\n---\nBody.\n"
     );
+    after_skill := d.turn_request(si_nat);
+    check(t, nat_req.system == after_skill.system && catalog_text(&after_skill).contains("late-skill: Added mid-session"),
+        "live skills: catalog updates do not replace the cacheable native instructions");
     d.submit_prompt(si_acp, b"turn 2", false);
     check(t, spin_until_idle(&mut c, &mut d, si_acp, 5000), "live skills: acp turn 2 finished");
     log2 := fs::read(log_path.bytes()) ?? []u8();

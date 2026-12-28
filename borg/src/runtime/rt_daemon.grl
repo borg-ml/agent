@@ -1627,6 +1627,7 @@ struct CacheState {
     frozen_system: string,
     frozen_tools: []prov_types::ToolSpec,
     last_volatile_note: string,
+    last_skills: string = "".to_string(),
     last_http_req: []prov_types::HttpRequest,
     last_http_family: prov_router::Family,
     last_http_billing: prov_auth::Billing?,
@@ -1911,6 +1912,7 @@ struct Turn {
     // Provider and model that launched the current step, so a mid-turn switch isn't blamed for the old route's error.
     step_provider: string,
     step_model: string,
+    step_response_effort: string = "".to_string(),
     // Non-blocking ACP cancel drain for a preemptive human steer (deadline in mono_ms).
     acp_cancelling: bool,
     acp_cancel_deadline_ms: u64,
@@ -2102,6 +2104,8 @@ struct Session {
     access: tool_registry::PermissionMode,
     // The effort the conversation's earlier Responses requests ran at (subscription caching).
     baseline_effort: string,
+    // Only transitions, indexed by the assistant message that answered the request.
+    effort_changes: [](u64, string),
     // `model@effort` last selected on the session's ACP agent.
     acp_model: string,
     // The effort the session's live Muse ACP process was spawned with (host-level `-c` config).
@@ -4342,6 +4346,8 @@ impl Daemon {
         mut restart_bg_notice := "".to_string();
         mut context_used: u64 = 0;
         mut context_used_seq: u64 = 0;
+        mut baseline_effort := "".to_string();
+        mut effort_changes := [](u64, string)();
         mut last_compact_duration_ms: u64 = 0;
         mut acp_resume_id := "".to_string();
         mut acp_resume_vendor := "".to_string();
@@ -4401,6 +4407,16 @@ impl Daemon {
                 if jget_str(&v, b"context_provider") == info.provider && jget_str(&v, b"context_model") == info.model {
                     context_used = jget_u64(&v, b"context_used", 0);
                     context_used_seq = jget_u64(&v, b"context_used_seq", 0);
+                    baseline_effort = jget_str(&v, b"baseline_effort");
+                    if Some(changes) := v.get("effort_changes") {
+                        if Some(items) := changes.as_array() {
+                            for item in items {
+                                seq := jget_u64(item, b"seq", 0);
+                                value := jget_str(item, b"effort");
+                                if seq > 0 && value.len() > 0 { effort_changes.push((seq, value)); }
+                            }
+                        }
+                    }
                 }
                 last_compact_duration_ms = jget_u64(&v, b"last_compact_duration_ms", 0);
                 acp_resume_id = jget_str(&v, b"acp_resume_id");
@@ -4472,7 +4488,8 @@ impl Daemon {
             fast,
             ultrafast,
             access,
-            baseline_effort: "".to_string(),
+            baseline_effort,
+            effort_changes,
             acp_model: "".to_string(),
             acp_effort: "".to_string(),
             acp_full: false,
@@ -4583,6 +4600,10 @@ impl Daemon {
         // after /compact). Never turn the transcript mirror into measured usage.
         ctx_used := self.projected_usage(si);
         ctx_used_seq := if !self.is_acp(si) && s.history_loaded { s.projector.last_seq } else { s.context_used_seq };
+        mut changes := []json::Value();
+        for change in &s.effort_changes {
+            changes.push(jobj([]json::Member[jm("seq", jint(change.0)), jm("effort", jstr(change.1.bytes()))]));
+        }
         mut active_jobs := []json::Value();
         for sh in &s.bg_shells {
             if !sh.done {
@@ -4623,6 +4644,8 @@ impl Daemon {
             jm("usage_limit_resume_model", jstr(s.usage_limit_resume_model.bytes())),
             jm("pending_bg_notes", strings_json(&s.pending_bg_notes)),
             jm("active_bg_jobs", json::Value::Array(active_jobs)),
+            jm("baseline_effort", jstr(s.baseline_effort.bytes())),
+            jm("effort_changes", json::Value::Array(changes)),
             jm("context_provider", jstr(s.provider.bytes())),
             jm("context_model", jstr(s.model.bytes())),
             jm("context_used", jint(ctx_used)),
@@ -7859,7 +7882,6 @@ impl Daemon {
         }
         if m.has_effort() {
             self.sessions[si].effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), m.effort_bytes());
-            self.sessions[si].baseline_effort = "".to_string();
             self.save_session_prefs(si);
         } else if m.has_provider() || m.has_model() {
             clamped := self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
@@ -8910,6 +8932,7 @@ impl Daemon {
         };
         self.sessions[si].projector = projector;
         self.sessions[si].history_loaded = true;
+        self.recover_cache_state(si);
         if (self.sessions[si].context_used > 0) && (self.sessions[si].context_used_seq == 0) {
             self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
         }
@@ -8936,6 +8959,8 @@ impl Daemon {
         mut out := []prov_types::Message();
         hist := &self.sessions[si].projector.history;
         end := if limit < hist.len() { limit } else { hist.len() };
+        changes := &self.sessions[si].effort_changes;
+        mut ei: u64 = 0;
         for idx in end {
             m := &hist[idx];
             mut has_server_compact := false;
@@ -9034,7 +9059,12 @@ impl Daemon {
                     out[n - 1].content.push(part);
                 }
             } else {
-                out.push(prov_types::Message { role, content: parts });
+                mut response_effort := "".to_string();
+                if m.role == .Assistant {
+                    while ei < changes.len() && changes[ei].0 < m.seq { ei += 1; }
+                    if ei < changes.len() && changes[ei].0 == m.seq { response_effort = changes[ei].1.to_string(); }
+                }
+                out.push(prov_types::Message { role, content: parts, response_effort });
             }
         }
         out
@@ -9112,13 +9142,11 @@ impl Daemon {
     fn prefix_key(&self, si: u64) -> string {
         scout_tag := if self.sessions[si].is_scout { "1" } else { "0" };
         fb_tag := if self.use_direct_tools(si) { "1" } else { "0" };
-        sig := skills_digest(&format_skills_notes(&self.skills_for_cwd(self.sessions[si].cwd.bytes())));
-        f"{self.provider_id(si)}|{scout_tag}|{fb_tag}|{self.sessions[si].agent}|{self.ext_gen}|{sig}"
+        f"{self.provider_id(si)}|{scout_tag}|{fb_tag}|{self.sessions[si].agent}|{self.ext_gen}"
     }
 
     fn compute_prefix_pair(&self, si: u64) -> (string, []prov_types::ToolSpec) {
-        skills_notes := format_skills_notes(&self.skills_for_cwd(self.sessions[si].cwd.bytes()));
-        prefix := static_prefix(&self.prefix_tools, &skills_notes);
+        prefix := static_prefix(&self.prefix_tools, "");
         scout := self.sessions[si].is_scout;
         flat := self.flat_capabilities(scout);
         direct := self.use_direct_tools(si);
@@ -9140,7 +9168,7 @@ impl Daemon {
             });
         }
         for t in &prefix.tools {
-            if (t.name == SEND_USER_MESSAGE_TOOL) || (t.name == ASK_USER_TOOL) {
+            if (t.name == SEND_USER_MESSAGE_TOOL) || (!direct && t.name == ASK_USER_TOOL) {
                 tools.push(prov_types::ToolSpec {
                     name: t.name.bytes().to_text_lossy(),
                     description: t.description.bytes().to_text_lossy(),
@@ -9160,7 +9188,7 @@ impl Daemon {
         if ident.len() > 0 {
             sys.append(&ident);
         }
-        sys.append(&self.session_instructions_with_skills(self.sessions[si].cwd.bytes(), &skills_notes));
+        sys.append(&self.session_instructions_with_skills(self.sessions[si].cwd.bytes(), ""));
         (sys, tools)
     }
 
@@ -9337,9 +9365,53 @@ impl Daemon {
         out
     }
 
+    // On restore or checkpoint, fold retired effort markers into the baseline
+    // and recover the last skill catalog that still appears in the model input.
+    fn recover_cache_state(&mut self, si: u64) {
+        through := self.sessions[si].projector.compacted_through_seq;
+        if through > 0 && self.sessions[si].effort_changes.len() > 0 {
+            old := mem::replace(&mut self.sessions[si].effort_changes, [](u64, string)());
+            for change in old {
+                if change.0 <= through { self.sessions[si].baseline_effort = change.1; }
+                else { self.sessions[si].effort_changes.push(change); }
+            }
+        }
+        mut found := "".to_string();
+        for entry in &self.sessions[si].projector.history {
+            if entry.role == .User && entry.parts.len() == 1 {
+                match &entry.parts[0] {
+                    .Text(text) => {
+                        if text.starts_with("<system-reminder>Skill catalog:") { found = text.to_string(); }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        self.sessions[si].cache.last_skills = found;
+    }
+
+    fn skill_update(&self, si: u64) -> string {
+        if self.is_acp(si) { return "".to_string(); }
+        notes := format_skills_notes(&self.skills_for_cwd(self.sessions[si].cwd.bytes()));
+        previous := &self.sessions[si].cache.last_skills;
+        if notes.len() == 0 && previous.len() == 0 { return "".to_string(); }
+        current := if notes.len() == 0 {
+            "<system-reminder>Skill catalog: no skills are currently available.</system-reminder>".to_string()
+        } else {
+            f"<system-reminder>Skill catalog: use this list instead of any earlier one.\n{notes}</system-reminder>"
+        };
+        if current == previous { "".to_string() } else { current }
+    }
+
     pub fn turn_request(&mut self, si: u64) -> prov_types::TurnRequest {
         self.ensure_history(si);
-        self.turn_request_with_messages(si, self.history(si), uuid_text(&new_uuid()))
+        mut messages := self.history(si);
+        // Previews also reflect pending changes but never append to the journal.
+        changed := self.skill_update(si);
+        if changed.len() > 0 {
+            messages.push(prov_types::Message { role: .User, content: [prov_types::ContentPart::Text(changed)] });
+        }
+        self.turn_request_with_messages(si, messages, uuid_text(&new_uuid()))
     }
 
     fn turn_request_with_messages(&self, si: u64, msgs: []prov_types::Message, req_id: string) -> prov_types::TurnRequest {
@@ -9521,12 +9593,22 @@ impl Daemon {
     fn build_http(&mut self, si: u64) -> DaemonError!(prov_router::Family, prov_types::HttpRequest) {
         self.ensure_frozen_prefix(si);
         self.prepare_model_images(si);
-        req := self.turn_request(si);
+        self.ensure_history(si);
+        changed := self.skill_update(si);
+        if changed.len() > 0 {
+            self.sessions[si].cache.last_skills = changed.to_string();
+            self.record(si, rt_context::ContextMessage::text(.User, &changed));
+        }
+        req := self.turn_request_with_messages(si, self.history(si), uuid_text(&new_uuid()));
         (family, http, billing, is_budget) := self.build_http_for_req(si, req)?;
         self.sessions[si].cache.last_http_req.clear();
         self.sessions[si].cache.last_http_req.push(clone_http_request(&http));
         self.sessions[si].cache.last_http_family = family;
         self.sessions[si].cache.last_http_billing = Some(billing);
+        if family == .Responses && billing == .Subscription {
+            first := prov_router::thinking_for(&self.provider_id(si), &self.sessions[si].model, &self.turn_effort(si));
+            self.sessions[si].turn.step_response_effort = first.effort;
+        }
         self.sessions[si].cache.last_http_thinking_budget = is_budget;
         (family, http)
     }
@@ -10158,6 +10240,7 @@ impl Daemon {
                 self.sessions[si].context_used = done.after_tokens;
                 self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.recover_cache_state(si);
                 self.sessions[si].turn.persistent_briefed = false;
                 self.clear_acp_resume(si);
                 turn := self.sessions[si].turn.id;
@@ -10189,6 +10272,7 @@ impl Daemon {
                 self.sessions[si].context_used = done.after_tokens;
                 self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.recover_cache_state(si);
                 self.sessions[si].turn.persistent_briefed = false;
                 turn := self.sessions[si].turn.id;
                 msg := Daemon::compact_notice(done, bg);
@@ -11088,6 +11172,7 @@ impl Daemon {
                 self.sessions[si].acp_peak_context = after_tok;
                 self.sessions[si].acp_media_bytes = 0;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.recover_cache_state(si);
                 self.sessions[si].turn.persistent_briefed = false;
                 now := mono_ms();
                 elapsed_s := if (started_ms > 0) && (now >= started_ms) { (now - started_ms) / 1000 } else { 0 };
@@ -11355,13 +11440,10 @@ impl Daemon {
         self.sessions[si].turn.step_provider = self.provider_id(si);
         self.sessions[si].turn.step_model = self.sessions[si].model.bytes().to_text_lossy();
         self.sync_active_turn_meta(si, false);
+        self.sessions[si].turn.step_response_effort = "".to_string();
         match self.build_http(si) {
             Ok(pair) => {
                 (family, http) := pair;
-                if self.sessions[si].baseline_effort.len() == 0 {
-                    first := prov_router::thinking_for(&self.provider_id(si), &self.sessions[si].model, &self.turn_effort(si));
-                    self.sessions[si].baseline_effort = first.effort;
-                }
                 mut limits := prov_router::default_limits();
                 limits.connect_timeout_ms = 10000;
                 limits.read_timeout_ms = 120000;
@@ -11823,6 +11905,16 @@ impl Daemon {
         }
         if parts.len() > 0 {
             self.record(si, rt_context::ContextMessage { role: .Assistant, parts, seq: 0 });
+            if !self.step_on_other_route(si) && self.sessions[si].turn.step_response_effort.len() > 0 {
+                s := &mut self.sessions[si];
+                value := s.turn.step_response_effort.to_string();
+                last := if s.effort_changes.len() == 0 { s.baseline_effort.to_string() } else { s.effort_changes[s.effort_changes.len() - 1].1.to_string() };
+                if s.baseline_effort.len() == 0 {
+                    s.baseline_effort = value;
+                } else if last != value {
+                    s.effort_changes.push((s.projector.last_seq, value));
+                }
+            }
             if (self.sessions[si].context_used > 0) && (self.sessions[si].turn.step_usage.input_tokens > 0) {
                 self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
             }
@@ -19688,7 +19780,6 @@ impl Daemon {
         (_, _, _, ultra_offered) := self.effective_model_offers(&cur_prov, &cur_mdl);
         if eff.len() > 0 {
             self.sessions[ti].effort = self.clamp_model_effort(&cur_prov, &cur_mdl, &eff);
-            self.sessions[ti].baseline_effort = "".to_string();
         } else if changed_route {
             self.sessions[ti].effort = self.clamp_model_effort(&cur_prov, &cur_mdl, self.sessions[ti].effort.bytes());
         }
@@ -22677,6 +22768,7 @@ impl Daemon {
             Ok(_) => {
                 self.cancel_warm(si);
                 self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.recover_cache_state(si);
                 self.sessions[si].turn.persistent_briefed = false;
             },
             Err(e) => {
@@ -26401,6 +26493,7 @@ impl Daemon {
         model := self.sessions[x].model.bytes().to_text_lossy();
         self.store.set_session_model(&sid, &prov, &model) ?? 0;
         self.sessions[x].baseline_effort = "".to_string();
+        self.sessions[x].effort_changes.clear();
         self.sessions[x].cache.frozen_prefix_key = "".to_string();
         // The previous route's reported context (another provider's tokenizer/window) must not
         // budget the new model: keep only the history estimate until the new route reports usage.

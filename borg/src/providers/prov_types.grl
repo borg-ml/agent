@@ -171,7 +171,9 @@ pub enum ContentPart {
 
 pub struct Message {
     pub role: Role,
-    pub content: []ContentPart
+    pub content: []ContentPart,
+    // Subscription effort transition immediately before this assistant step.
+    pub response_effort: string = "".to_string()
 }
 
 pub struct ToolSpec {

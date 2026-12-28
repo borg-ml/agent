@@ -160,11 +160,28 @@ fn user_item(content: []json::Value) -> json::Value {
     o.value()
 }
 
-fn input_items(messages: &[prov_types::Message]) -> []json::Value {
+fn effort_update(effort: &str) -> json::Value {
+    mut r := prov_types::JsonObject::new();
+    r.str("effort", effort);
+    mut update := prov_types::JsonObject::new();
+    update.str("type", "configuration_update");
+    update.set("reasoning", r.value());
+    update.value()
+}
+
+fn input_items(messages: &[prov_types::Message], baseline: &str, requested: &str) -> []json::Value {
+    mut current := baseline.to_string();
     answered := answered_ids(messages);
     mut items := []json::Value();
     for m in messages {
         user := m.role.u8() == prov_types::Role::User.u8();
+        if !user && baseline.len() > 0 && m.response_effort.len() > 0 {
+            next := wire_level(m.response_effort.bytes());
+            if next != current {
+                items.push(effort_update(&next));
+                current = next;
+            }
+        }
         mut pending := []json::Value();
         for part in &m.content {
             match part {
@@ -252,6 +269,9 @@ fn input_items(messages: &[prov_types::Message]) -> []json::Value {
             items.push(user_item(pending));
         }
     }
+    if current.len() > 0 && requested.len() > 0 && current != requested {
+        items.push(effort_update(requested));
+    }
     items
 }
 
@@ -263,20 +283,11 @@ pub fn build_responses_body(req: &prov_types::TurnRequest, route: &ResponsesRout
     if api_persistent {
         effort = "".to_string();
     }
-    mut input := input_items(&req.messages);
-    mut top := effort.to_text_lossy();
-    if effort.len() > 0 {
-        baseline := wire_level(&route.baseline_effort);
-        if (route.account_id.len() > 0) && (baseline.len() > 0) && (baseline != effort) {
-            top = baseline.to_text_lossy();
-            mut r := prov_types::JsonObject::new();
-            r.str("effort", &effort);
-            mut update := prov_types::JsonObject::new();
-            update.str("type", "configuration_update");
-            update.set("reasoning", r.value());
-            input.push(update.value());
-        }
-    }
+    // Replay each transition at its original boundary: a later request must
+    // extend the previous input, not slide its final configuration item forward.
+    baseline := if route.account_id.len() > 0 && effort.len() > 0 { wire_level(&route.baseline_effort) } else { "".to_string() };
+    top := if baseline.len() > 0 { baseline.to_string() } else { effort.to_string() };
+    input := input_items(&req.messages, &baseline, &effort);
     mut body := prov_types::JsonObject::new();
     body.str("model", &req.model);
     body.str("instructions", &req.system);
@@ -348,7 +359,7 @@ pub fn build_responses_compact_request(
     if req.system.len() > 0 {
         body.str("instructions", &req.system);
     }
-    body.set("input", .Array(input_items(&req.messages)));
+    body.set("input", .Array(input_items(&req.messages, "", "")));
     prov_types::HttpRequest {
         method: "POST".to_string(),
         url: "https://api.openai.com/v1/responses/compact".to_string(),

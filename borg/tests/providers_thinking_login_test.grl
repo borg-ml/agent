@@ -270,7 +270,7 @@ fn responses_suite(t: &mut Suite) {
         "responses: default effort"
     );
     route.baseline_effort = "high".to_string();
-    high := request("gpt-6.1", prov_router::thinking_for("codex", "gpt-6.1", "low"));
+    mut high := request("gpt-6.1", prov_router::thinking_for("codex", "gpt-6.1", "low"));
     moved := prov_openai::build_responses_body(&high, &route);
     t.eq(&member(&moved, "reasoning.effort"), "high", "responses: baseline effort kept on top");
     t.check(
@@ -279,6 +279,13 @@ fn responses_suite(t: &mut Suite) {
         ),
         "responses: configuration_update item"
     );
+    high.messages.push(prov_types::Message { role: .Assistant, content: [prov_types::ContentPart::Text("answer".to_string())], response_effort: "low".to_string() });
+    high.messages.push(prov_types::Message { role: .User, content: [prov_types::ContentPart::Text("next".to_string())] });
+    replay := prov_openai::build_responses_body(&high, &route);
+    previous := json::to_text(moved.get("input").expect("first input"));
+    extended := json::to_text(replay.get("input").expect("next input"));
+    t.check(extended.bytes().starts_with(previous.bytes()[..previous.len() - 1]) && !extended.ends_with("\"low\"}}]"),
+        "responses: an effort change stays at the same prefix position on the following request");
     persistent := request("gpt-6.3-astra", prov_router::thinking_for("codex", "gpt-6.3-astra", "persistent"));
     route.baseline_effort = "persistent".to_string();
     t.eq(
