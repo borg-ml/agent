@@ -115,6 +115,8 @@ borg sound --subscription --seconds 1.2 --out latch.wav -- 'A single spring latc
 
 This invokes the official **OpenAI Sound** plugin through the locally installed Codex CLI (sign in with ChatGPT and enable Sound). Python 3 is required. No API key, agent turn, workspace upload or playback. Only the prompt, length and optional `--seed` go to the Sound tool. Subscription limits apply; Sound may keep clips and prompts in your private history. Choose 0.1–180 seconds in tenths.
 
+In a Borg `runtime_exec` cell the same operation is `borg.generate_audio("A spring latch clicks shut.", 1.2, "latch.wav", seed=3)` (Python), or `await borg.generate_audio("A spring latch clicks shut.", 1.2, "latch.wav", {seed: 3})` (Bun). Both return the receipt. Pass `resume=True` or `{resume: true}` for an interrupted download.
+
 Keep `latch.wav` and the matching signed `latch.dat` together. `latch.json` and stdout contain the same `borg.sound.v1` receipt with both hashes, PCM format, actual task ID and input digest. `audiogen` identifies the plugin, not an inferred model checkpoint. Output is never overwritten. If a download was interrupted and a task ID was recorded in `latch.pending`, repeat the command with `--resume` to retrieve **that task only**. An empty marker means the original submission was not confirmed; check private Sound history rather than resubmitting automatically.
 
 ### Listen to one recording or compare two

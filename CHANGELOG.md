@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.0)
 
+- Call OpenAI Sound directly from Python or Bun with `borg.generate_audio(prompt, seconds, out)`. The tool returns the file receipt, not audio bytes.
 - Generate effects and ambience with `borg sound --subscription` using the signed-in OpenAI Sound plugin. Preserve each WAV, signed `.dat` and receipt. No speaker playback, agent loop or API-key fallback.
 
 - Analyze one WAV or compare two with `borg listen --subscription --model gpt-6.3-astra`. Returns ordered input hashes, response ID and token use. No playback or fallback to API billing.

@@ -236,6 +236,17 @@ class BorgSDK(_Calls):
                     raise BorgError(payload)
         return results
 
+    def generate_audio(self, prompt, seconds, out, *, seed=None, resume=False):
+        """Use OpenAI Sound on the local Codex subscription. Save WAV, .dat and JSON without playback."""
+        import borg_sound
+        try:
+            return borg_sound.generate(prompt, seconds, out, seed=seed, resume=resume)
+        except borg_sound.SoundError as exc:
+            raise BorgError(str(exc)) from None
+        except Exception:
+            # Never include temporary download URLs in a failed cell.
+            raise BorgError("OpenAI Sound request or file verification failed; no automatic retry") from None
+
     def history(self, text=None, **kwargs):
         return self.call("history", {**({} if text is None else {"text": text}), **kwargs})
 

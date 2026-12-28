@@ -171,6 +171,18 @@ const borg = {
     return hostCall("inspect_image", {...options, paths: flatPaths(args)});
   },
   show_code: (code, runtime = "javascript") => borg.tool("show_code", {code, runtime}),
+  generate_audio: async (prompt, seconds, out, {seed, resume = false} = {}) => {
+    const script = require("node:path").join(__dirname, "borg_sound.py");
+    const args = ["-IB", script, "--subscription", "--seconds", String(seconds), "--out", out];
+    if (seed != null) args.push("--seed", String(seed));
+    if (resume) args.push("--resume");
+    const proc = Bun.spawn(["python3", ...args, "--", prompt], {stdin: "ignore", stdout: "pipe", stderr: "pipe"});
+    const [code, output, error] = await Promise.all([
+      proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+    ]);
+    if (code !== 0) throw new BorgError(error.trim() || "OpenAI Sound failed");
+    return JSON.parse(output);
+  },
   preview_html: (html) => hostCall("preview_html", {html}),
   show_html: (html, {snapshot = false} = {}) => snapshot === true ? hostCall("snapshot_html", {html}) : borg.tool("show_html", {html}),
   show_preview: (path, {caption} = {}) => hostCall("show_preview", {path, caption}),
