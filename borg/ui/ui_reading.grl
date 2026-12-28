@@ -842,8 +842,18 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
         if !msg.expanded && !pi_live_stream && !notice { return; }
     }
     if msg.image_rows > 0 {
-        caption := if msg.text.len() == 0 { "Image".to_string() } else { msg.text.to_string() };
-        rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, inspect: msg.image_rows > 1, preview_header: msg.preview_bytes > 0, tint: 0x9b9095, .. });
+        caption := if msg.text.len() == 0 { "Image" } else { msg.text[..] };
+        inspect := msg.image_rows > 1;
+        preview := msg.preview_bytes > 0;
+        cap_w := if preview { width.min(640) } else if inspect { width - (w.label_width("Inspect", 12.5, 550.0) ?? 44) - 16 } else { width };
+        style := ui_type::Style { px: 12.5 * w.scale, weight: 600.0, tabular: false };
+        lines := w.layout(false, caption.bytes(), style, cap_w.max(1).f64() * w.scale);
+        for i, line in &lines {
+            rows.push(Row { code: false, block: msg.block_id, start: line.start,
+                text: caption.bytes()[line.start..line.end].to_text_lossy(),
+                heading: true, user: false, inspect, preview_header: preview, tint: 0x9b9095,
+                h: if i + 1 == lines.len() { 25 } else { 18 }, .. });
+        }
         if msg.image_rows == 1 { return; }
         for i in msg.image_rows {
             rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".to_string(), heading: false, user: false, picture: true, .. });
@@ -4619,9 +4629,10 @@ impl Reader {
             fade: f64 = 1.0;
             if fade <= 0.004 { continue; }
             w.set_text_alpha(fade);
+            show_action := row.source || (row.inspect && row.start == 0);
             action := if row.preview_header { "Preview" } else if row.inspect { "Inspect" } else if row.html { "Open isolated view" } else { "Edit cell" };
             if w.accessible && row.text.len() > 0 {
-                title := if row.source || row.inspect { f"{row.text} · {action}" } else { row.text.to_string() };
+                title := if show_action { f"{row.text} · {action}" } else { row.text.to_string() };
                 w.describe(if row.heading { .Heading } else { .Label }, &title, "",
                     row.heading && self.target != 0 && row.block == self.target, left, row_top, width, row.h);
             }
@@ -4768,7 +4779,8 @@ impl Reader {
                     tint: u32 = if row.tint != 0 { row.tint }
                         else if row.source { 0xe0d6d4 } else { 0xf27d24 };
                     head_width := if row.preview_header { width.min(640) } else if row.html { width.min(512) } else { width };
-                    label: i64 = if row.preview_header { 0 } else if row.html { 120 } else if row.source || row.inspect { 56 } else { 0 };
+                    label: i64 = if !row.preview_header && (row.html || show_action) { w.label_width(action, 12.5, 550.0) ?? 48 } else { 0 };
+                    text_w := if label > 0 { head_width - label - 16 } else { head_width };
                     mut active_goal := false;
                     if row.toggle && tint == ui_palette::GOAL_AMBER && app.goal.is_active() {
                         idx := app.transcript.locate(row.block);
@@ -4778,7 +4790,7 @@ impl Reader {
                         }
                     }
                     if active_goal { w.set_sweep_status(left, (w.label_width(&row.text, 12.5, 600.0) ?? width).min(width), false); }
-                    w.label(left, y, head_width - label, &row.text, tint, 12.5, 600.0);
+                    w.label(left, y, text_w, &row.text, tint, 12.5, 600.0);
                     if active_goal { w.clear_sweep(); }
                     if label > 0 {
                         act_col: u32 = if row.inspect { if row_hov { 0xc8bfc3 } else { 0x8f8489 } } else { 0xf27d24 };

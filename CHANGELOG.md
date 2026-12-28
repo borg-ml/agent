@@ -9,6 +9,7 @@ Git comparison.
 - Connection now fits the available space, keeps the log separate from the buttons, and uses an opaque panel.
 - The native app and TUI label background compactions separately, including when reopening chats with a recorded background marker.
 - Pasted images and files use opaque chips. The paste confirmation sits above them, and previews and remove buttons follow wrapped rows.
+- Long image captions wrap beside Inspect instead of running into the action or losing the end of the sentence.
 
 ## 0.32.2 (2026-12-28)
 
