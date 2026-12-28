@@ -10,6 +10,7 @@ Git comparison.
 - The native app and TUI label background compactions separately, including when reopening chats with a recorded background marker.
 - Paste confirmations keep the standard glass style and sit above the attachment chips. Previews and remove buttons follow wrapped rows.
 - Long image captions wrap beside Inspect instead of running into the action or losing the end of the sentence.
+- A faint line separates exchanges in the chat transcript without adding space or changing message styles.
 
 ## 0.32.2 (2026-12-28)
 

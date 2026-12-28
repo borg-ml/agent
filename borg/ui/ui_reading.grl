@@ -39,6 +39,7 @@ struct Row {
     block: u64, start: u64, part: u64 = 0, part_row: u64 = 0, text: string, heading: bool, user: bool, code: bool,
     h: i64 = 24,
     spacer: bool = false,
+    turn_divider: bool = false,
     md_heading: bool = false,
     md_quote: bool = false,
     md_hr: bool = false,
@@ -874,7 +875,8 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             }
         } else {
             if prev_exists {
-                rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 26, spacer: true, .. });
+                rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false,
+                    h: 26, spacer: true, turn_divider: msg.user, .. });
             }
             is_borg := !msg.user && msg.language.len() == 0;
             pending := idx >= t.journal_len();
@@ -3768,6 +3770,12 @@ impl Reader {
         if do_sweep { w.clear_sweep(); }
     }
 
+    fn draw_spacer(w: &ui_window::Window, left: i64, top: i64, width: i64, row: &Row) {
+        if row.turn_divider {
+            w.fill_alpha(ui_geometry::Rect { x: left, y: top + row.h / 2, w: width, h: 1 }, 0xffffff, 0.024);
+        }
+    }
+
     fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
         uw := w.label_width(&row.text, 12.5, 620.0) ?? 30;
         if row.pending_prompt {
@@ -4491,7 +4499,7 @@ impl Reader {
                 ar := &self.above[ai];
                 ay_top -= ar.h;
                 if ay_top + ar.h <= 0 { break; }
-                if ar.spacer { continue; }
+                if ar.spacer { Reader::draw_spacer(w, left, ay_top, width, ar); continue; }
                 if ar.picture {
                     if ar.block != drawn_pic_blk && count < 12 {
                         drawn_pic_blk = ar.block;
@@ -4575,7 +4583,7 @@ impl Reader {
             row := &self.rows[i];
             row_top := cur_y;
             cur_y += row.h;
-            if row.spacer { continue; }
+            if row.spacer { Reader::draw_spacer(w, left, row_top, width, row); continue; }
             if row.html_preview {
                 if (i == 0 || row.start == 1) && count < 12 {
                     count += 1;
