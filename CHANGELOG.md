@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.0)
 
+- On Android, press and hold an empty composer or an existing draft to show Paste. Tap Paste to insert clipboard text without sending the message.
 - Release builds use a separate iOS runner pool, overlap native and end-to-end checks, transfer packages in parallel and verify every uploaded digest. Retries skip matching files.
 - Release recovery can resume a tagged build after new work lands on main. It checks the remote tag and packages only its source in a temporary checkout.
 - Pending prompts now show image previews, animated Sending, Queued or Steering badges and a Not sent yet label. ↑ restores the actual attachment to the desktop composer, even with an empty image cache. Background controls only appear on actions the daemon can detach.

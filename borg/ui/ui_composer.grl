@@ -102,6 +102,7 @@ pub struct StripHits {
     pub attention_clear: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub cwd_path: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub settings: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub editor: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub attach: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub send: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub dictation: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -1326,6 +1327,18 @@ impl Composer {
         self.submit(app);
     }
 
+    pub fn paste(&mut self, app: &mut ui_sessions::Browser) {
+        if self.runtime.len() == 0 {
+            img_bytes := ui_window::copied_image();
+            if img_bytes.len() > 0 {
+                self.attach_bytes(app, &img_bytes);
+                return;
+            }
+        }
+        clip := ui_window::copied();
+        if clip.len() > 0 { self.paste_bytes(&clip); }
+    }
+
     pub fn paste_bytes(&mut self, bytes: &[u8]) -> bool {
         if bytes.len() > 0 { self.reset_history_nav(); }
         self.widen_selection_for_tokens();
@@ -1789,14 +1802,11 @@ impl Composer {
                 w.describe(.Button, "Start dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
             }
         }
-        if focused {
-            // Cover the full composer text area (including multi-line dictated text) while excluding
-            // the left attach button and right mic/send buttons so tapping anywhere on text reopens
-            // the mobile soft keyboard cleanly.
-            text_x0 := tx - 6;
-            text_x1 := if !code && !slow { btn_r.x - 8 - btn_h - 4 } else { btn_r.x - 4 };
-            w.set_editor_rect(rect(text_x0, dock_r.y, (text_x1 - text_x0).max(40), dock_r.h));
-        }
+        // Include padding and empty drafts, but never the attach, mic or send buttons.
+        text_x0 := tx - 6;
+        text_x1 := if !code && !slow { btn_r.x - 8 - btn_h - 4 } else { btn_r.x - 4 };
+        self.hits.editor = rect(text_x0, dock_r.y, (text_x1 - text_x0).max(40), dock_r.h);
+        if focused { w.set_editor_rect(self.hits.editor); }
 
         if app.error.len() > 0 {
             err_msg := f"{app.error}   ·   dismiss";
@@ -2192,29 +2202,11 @@ impl Composer {
                     self.sync_images_with_text();
                 }
             }
-            if code == 25 {
-                if self.runtime.len() == 0 {
-                    img_bytes := ui_window::copied_image();
-                    if img_bytes.len() > 0 {
-                        self.attach_bytes(app, &img_bytes);
-                        return;
-                    }
-                }
-                clip := ui_window::copied();
-                if clip.len() > 0 { self.paste_bytes(&clip); }
-            }
+            if code == 25 { self.paste(app); }
             return;
         }
         if !alt && shift && code == 73 {
-            if self.runtime.len() == 0 {
-                img_bytes := ui_window::copied_image();
-                if img_bytes.len() > 0 {
-                    self.attach_bytes(app, &img_bytes);
-                    return;
-                }
-            }
-            clip := ui_window::copied();
-            if clip.len() > 0 { self.paste_bytes(&clip); }
+            self.paste(app);
             return;
         }
         if alt { return; }
@@ -2436,6 +2428,21 @@ impl Composer {
         }
         self.editor.click(&self.lines[i], lx, false);
         true
+    }
+
+    pub fn place_for_paste(&mut self, x: i64, y: i64, scale: f64) {
+        if self.lines.len() == 0 || self.count == 0 { return; }
+        row := ((y - self.top).max(0) / 22).u64().min(self.count - 1);
+        i := self.editor.first + row;
+        a := self.editor.anchor();
+        b := self.editor.caret();
+        lx := (x - self.text_origin_x()).f64() * scale;
+        self.editor.click(&self.lines[i], lx, false);
+        // Preserve an explicit selection under the finger, but not a hold in the trailing space.
+        if a != b && lx >= 0.0 && lx < self.lines[i].advance && self.editor.caret() >= a.min(b) && self.editor.caret() <= a.max(b) {
+            self.editor.set_caret(a);
+            self.editor.move_to(b, true);
+        }
     }
 
     pub fn drag(&mut self, x: i64, y: i64, scale: f64) {

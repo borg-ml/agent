@@ -933,6 +933,17 @@ impl Window {
         }
     }
 
+    // grail_phone holds a two-click down for long-press dragging. A real
+    // double tap already has its matching two-click up queued alongside it.
+    pub fn android_long_press(&self, e: &Event) -> bool {
+        @if target.env == .android {
+            if e.kind != 0x401 || (e.code & 255) != 1 || (e.code >> 16) != 2 { return false; }
+            mut next: WlEvent;
+            if unsafe { gui_wl_peek_event(self.wl, &mut next) } != 1 { return true; }
+            return next.kind != 8 || next.code != e.code || (next.flags & 1) != 0;
+        } else { return false; }
+    }
+
     pub fn tapped(&mut self, e: &Event) {
         @if target.env != .host {
             if e.kind != 0x401 { return; }
