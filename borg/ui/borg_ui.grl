@@ -2437,6 +2437,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if e.code == 63 && e.repeat == 0 && (mods & 0xfc3) == 0 { action = Action::Team; }
                 if e.code == 41 && e.repeat == 0 && (mods & 0xfc3) == 0 {
                     if team_pop.open() { action = Action::Team; }
+                    // System Back navigates; it never answers a question or stops a remote turn.
+                    else if ui_window::phone() { action = Action::Back; }
                     else if app.question.active() {
                         _ := app.answer_question(false, true);
                         app.dirty = true;
@@ -2560,6 +2562,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             }
             if action == Action::Create { new_chat.show(w, app); }
             if action == Action::Back {
+                app.dirty = true;
                 if reader.close_tool() {}
                 else if reader.target != 0 { reader.target = 0; }
                 else if app.focused_subagent {
