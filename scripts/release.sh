@@ -276,6 +276,7 @@ done
 if [[ "$mode" == "release" ]]; then
   [[ $(uname -sm) == 'Linux x86_64' ]] || die "publish from Linux x86-64; CI supplies the desktop packages"
   command -v gh >/dev/null 2>&1 || die "required command 'gh' was not found"
+  command -v timeout >/dev/null 2>&1 || die "required command 'timeout' was not found"
   gh auth status >/dev/null 2>&1 || die "'gh' is not authenticated; run 'gh auth login' before releasing"
 fi
 
@@ -411,7 +412,9 @@ publish_github_release() {
     ((${#pending[@]} > 0)) || break
     ((attempt <= 5)) || die "could not verify ${#pending[@]} uploaded assets for $tag"
     echo "Uploading ${#pending[@]} release assets (attempt $attempt/5)..."
-    gh release upload "$tag" "${pending[@]}" --clobber || sleep $((attempt * 5))
+    # A connection can stay open after the last byte without a response.
+    # Recheck the draft after two minutes; give slower links longer on retry.
+    timeout --kill-after=10s "$((attempt * 120))s" gh release upload "$tag" "${pending[@]}" --clobber || sleep $((attempt * 5))
   done
   for attempt in 1 2 3; do
     if gh release edit "$tag" --notes-file "$notes" --draft=false --latest; then

@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.31.1)
 
+- Release uploads automatically recover from a stalled connection by checking the draft and retrying only unmatched files.
+
 ## 0.31.1 (2026-12-28)
 
 - On Android, press and hold an empty composer or an existing draft to show Paste. Tap Paste to insert clipboard text without sending the message.
