@@ -2718,7 +2718,7 @@ fn test_antigravity_compaction_shown(t: &mut Tally, mock: &str) {
     root := tmp_root("agy_acp_compact");
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
     mock_py := f"{root}/mock_agy.py";
-    script := "import sys, json\nsid = 'agy-1'\nstate = {'n': 0, 'compacts': 0}\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid = m.get('id')\n    meth = m.get('method', '')\n    def send(o):\n        sys.stdout.write(json.dumps(o) + '\\n')\n        sys.stdout.flush()\n    def upd(u):\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':u}})\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'Antigravity ACP Server','version':'1.5.29'},'agentCapabilities':{'promptCapabilities':{'image':True},'_meta':{'antigravity':{'systemPrompt':{'append':True}}}}}})\n    elif meth == 'session/new':\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid}})\n        upd({'sessionUpdate':'available_commands_update','availableCommands':[{'name':'compact','description':'Compact now'}]})\n        upd({'sessionUpdate':'usage_update','used':0,'size':1048576})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        txt = ' '.join(p.get('text', '') for p in m.get('params', {}).get('prompt', []) if isinstance(p, dict))\n        if txt.strip() == '/compact':\n            state['compacts'] += 1\n            upd({'sessionUpdate':'usage_update','used':520000,'size':1048576})\n        else:\n            state['n'] += 1\n            n = state['n']\n            used = {1: 500000, 2: 30000, 3: 300000, 4: 60000}.get(n, 60000)\n            upd({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'reply-{n}-after-{state[\"compacts\"]}'}})\n            upd({'sessionUpdate':'usage_update','used':used,'size':1048576})\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    script := "import sys, json\nsid = 'agy-1'\nstate = {'n': 0, 'compacts': 0}\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid = m.get('id')\n    meth = m.get('method', '')\n    def send(o):\n        sys.stdout.write(json.dumps(o) + '\\n')\n        sys.stdout.flush()\n    def upd(u):\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':u}})\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'Antigravity ACP Server','version':'1.5.29'},'agentCapabilities':{'promptCapabilities':{'image':True},'_meta':{'antigravity':{'systemPrompt':{'append':True}}}}}})\n    elif meth == 'session/new':\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid}})\n        upd({'sessionUpdate':'available_commands_update','availableCommands':[{'name':'compact','description':'Compact now'}]})\n        upd({'sessionUpdate':'usage_update','used':0,'size':1048576})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        txt = ' '.join(p.get('text', '') for p in m.get('params', {}).get('prompt', []) if isinstance(p, dict))\n        if txt.strip() == '/compact':\n            state['compacts'] += 1\n            upd({'sessionUpdate':'usage_update','used':520000,'size':1048576})\n        else:\n            state['n'] += 1\n            n = state['n']\n            if n==3:\n                for i in range(72):\n                    upd({'sessionUpdate':'tool_call','toolCallId':str(i),'title':'Read','status':'pending','kind':'read'})\n                    upd({'sessionUpdate':'tool_call_update','toolCallId':str(i),'status':'completed','content':[{'type':'content','content':{'type':'text','text':f'OLD-{i}:'+'x'*4000}}]})\n            used = {1: 500000, 2: 30000, 3: 300000, 4: 60000}.get(n, 60000)\n            upd({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'reply-{n}-after-{state[\"compacts\"]}'}})\n            upd({'sessionUpdate':'usage_update','used':used,'size':1048576})\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
     fs::write(mock_py.bytes(), script.bytes()) ?? panic("write mock_agy.py");
     mut cfg := daemon_cfg(&root, mock);
     cfg.acp_cmd = f"python3 {mock_py}";
@@ -2729,7 +2729,7 @@ fn test_antigravity_compaction_shown(t: &mut Tally, mock: &str) {
     spin(&mut c, &mut d, 100);
     sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
     // Turn 1 leaves 500k of 1M; turn 2 is held behind Borg's `/compact` and answers afterwards.
-    d.submit_prompt(si, b"first", false);
+    d.submit_prompt(si, b"EARLY_GOAL", false);
     spin_until_idle(&mut c, &mut d, si, 5000);
     d.submit_prompt(si, b"second", false);
     spin_until_idle(&mut c, &mut d, si, 5000);
@@ -2738,6 +2738,22 @@ fn test_antigravity_compaction_shown(t: &mut Tally, mock: &str) {
     spin_until_idle(&mut c, &mut d, si, 5000);
     d.submit_prompt(si, b"fourth", false);
     spin_until_idle(&mut c, &mut d, si, 5000);
+    mut dropped_oldest := true;
+    mut checkpoint := false;
+    mut latest: u64 = 0;
+    for m in &d.turn_request(si).messages {
+        for p in &m.content {
+            match p {
+                .Text(s) => {
+                    if s == "<conversation-summary>" { checkpoint = true; }
+                    if s == "fourth" { latest += 1; }
+                },
+                .ToolResult(o) => { if o.content.contains("OLD-0:") { dropped_oldest = false; } },
+                _ => {}
+            }
+        }
+    }
+    check(t, checkpoint && dropped_oldest && latest == 1, "A silent ACP drop gives the next route a checkpoint and one copy of the latest user request");
     mut starts: u64 = 0;
     mut ends: u64 = 0;
     mut drop_seen := false;

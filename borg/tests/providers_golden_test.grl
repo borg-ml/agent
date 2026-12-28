@@ -1007,7 +1007,7 @@ fn acp_summary(events: &[prov_acp::AcpEvent]) -> string {
                 out.append(&f"{m};");
             },
             .Compaction(c) => {
-                out.append(&f"compaction {c.id} {c.status};");
+                out.append(&f"compaction {c.id} {c.status}:{c.summary_chunk};");
             }
         }
     }
@@ -1142,6 +1142,26 @@ fn acp_suite(t: &mut Suite) {
         }
     }
     t.check(rich_read_ok && rich_diff_ok, "acp parses tool_call locations/line, rawInput range, and diff content blocks");
+
+    rich_evs.clear();
+    for update in []string[
+        "{\"sessionUpdate\":\"compaction_summary_chunk\",\"compactionId\":\"c1\",\"content\":{\"type\":\"text\",\"text\":\"keep \"}}".to_string(),
+        "{\"sessionUpdate\":\"compaction_summary_chunk\",\"compactionId\":\"c1\",\"content\":\"this\"}".to_string(),
+        "{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"c1\",\"status\":\"completed\",\"summary\":\"done\"}".to_string(),
+        "{\"sessionUpdate\":\"compaction_summary_chunk\",\"compactionId\":\"c2\",\"text\":\"partial\"}".to_string(),
+        "{\"sessionUpdate\":\"compaction_summary_chunk\",\"compactionId\":\"c2\",\"content\":{\"type\":\"image\",\"text\":\"ignore\"}}".to_string(),
+        "{\"sessionUpdate\":\"usage_update\",\"size\":1024}".to_string(),
+        "{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"c2\",\"status\":\"failed\"}".to_string(),
+        "{\"sessionUpdate\":\"usage_update\",\"used\":0}".to_string()
+    ] {
+        rich_client.handle(&f"{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"s1\",\"update\":{update}}}}}", &mut rich_evs);
+    }
+    t.eq(
+        &acp_summary(&rich_evs),
+        "compaction c1 running:keep ;compaction c1 running:this;compaction c1 completed:done;"
+            + "compaction c2 running:partial;compaction c2 running:;compaction c2 failed:;usage 0 0 0 0 0;",
+        "acp keeps compaction text, distinguishes failure and reports only explicit usage"
+    );
 
     // 8a95b25d: the CANCELED step is omitted from projected history and its already-shown text
     // travels with the steer, which the agent then answers without repeating it.

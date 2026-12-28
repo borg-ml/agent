@@ -240,7 +240,18 @@ pub enum AcpEvent {
 pub struct CompactionUpdate {
     pub id: string,
     pub status: string,
-    pub error: string
+    pub error: string,
+    pub summary_chunk: string = "".to_string()
+}
+
+fn compaction_text(content: &json::Value) -> string {
+    if Some(text) := content.as_str() {
+        return text.to_text_lossy();
+    }
+    if content.get("type").is_some() && (prov_types::text_of(content, "type") != "text") {
+        return "".to_string();
+    }
+    prov_types::text_of(content, "text")
 }
 
 struct Pending {
@@ -912,7 +923,9 @@ impl AcpClient {
     fn update(&mut self, update: &json::Value, out: &mut []AcpEvent) {
         kind := prov_types::text_of(update, "sessionUpdate");
         mut delta := "".to_string();
-        if Some(content) := update.get("content") {
+        if kind == "compaction_summary_chunk" {
+            delta = compaction_text(update.get("content") ?? update);
+        } else if Some(content) := update.get("content") {
             delta = prov_types::text_of(content, "text");
         }
         match kind.bytes() {
@@ -1086,8 +1099,7 @@ impl AcpClient {
                 if size > 0 {
                     self.context_size = size;
                 }
-                used := prov_types::uint_of(update, "used") ?? 0;
-                if used > 0 {
+                if Some(used) := prov_types::uint_of(update, "used") {
                     out.push(
                         .Provider(
                             .UsageUpdate(
@@ -1106,10 +1118,25 @@ impl AcpClient {
             "compaction_update" => {
                 st := prov_types::text_of(update, "status");
                 status := if st == "completed" { "completed" } else if (st == "failed") || (st == "cancelled") { "failed" } else { "running" };
-                out.push(.Compaction(CompactionUpdate { id: prov_types::text_of(update, "compactionId"), status: status.to_text_lossy(), error: prov_types::text_of(update, "error") }));
+                mut c := CompactionUpdate {
+                    id: prov_types::text_of(update, "compactionId"),
+                    status: status.to_text_lossy(),
+                    error: prov_types::text_of(update, "error")
+                };
+                if st == "completed" {
+                    if Some(summary) := update.get("summary") {
+                        c.summary_chunk = compaction_text(summary);
+                    }
+                }
+                out.push(.Compaction(c));
             },
             "compaction_summary_chunk" => {
-                out.push(.Compaction(CompactionUpdate { id: prov_types::text_of(update, "compactionId"), status: "running".to_string(), error: "".to_string() }));
+                out.push(.Compaction(CompactionUpdate {
+                    id: prov_types::text_of(update, "compactionId"),
+                    status: "running".to_string(),
+                    error: "".to_string(),
+                    summary_chunk: delta
+                }));
             },
             _ => {}
         }

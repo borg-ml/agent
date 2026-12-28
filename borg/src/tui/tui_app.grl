@@ -647,7 +647,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
             it = goal_item(block_id, n.text_bytes());
         } else if (n.code_bytes() == "compaction_started") || (n.code_bytes() == "compaction_summary") || (n.code_bytes() == "context_microcompaction") || (n.code_bytes() == "compaction_failed") {
             it = tui_widgets::Item::new(.Compaction, block_id);
-            it.text = n.text_bytes().to_vec();
+            it.text = borg_types::compact_text(n.code_bytes(), n.text_bytes()).bytes().to_vec();
             it.level = level;
             if n.code_bytes() == "compaction_started" {
                 it.status = tui_render::COMPACT_RUNNING;
@@ -658,7 +658,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
                 it.label = "Compaction".bytes().to_vec();
             } else if n.code_bytes() == "context_microcompaction" {
                 it.status = tui_render::COMPACT_DONE;
-                it.label = "Micro-compacted".bytes().to_vec();
+                it.label = "Trimmed tool results".bytes().to_vec();
             } else {
                 it.status = tui_render::COMPACT_DONE;
                 it.label = "Compacted context".bytes().to_vec();

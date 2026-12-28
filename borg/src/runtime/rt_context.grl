@@ -611,8 +611,7 @@ impl PromptProjector {
         ()
     }
 
-    // Commits a compaction: journals it durably, rewrites the history and saves a snapshot at the
-    // compaction event's seq so a restart resumes with the same history and boundary.
+    // The durable event commits the compaction. A failed snapshot must not trigger a retry.
     pub fn commit_compaction(&mut self, store: u64, session_id: &str, summary_text: &str, dropped_count: u64, compacted_through_seq: u64) -> borg_types::BorgError!CompactionCommit {
         before := self.total_tokens();
         if dropped_count == 0 || dropped_count > self.history.len() || !split_is_pair_safe(&self.history, dropped_count) {
@@ -624,7 +623,7 @@ impl PromptProjector {
         e.bytes(summary_text.bytes());
         seq := append_event(store, session_id, EV_CONTEXT_COMPACTION, &e.buf, true)?;
         self.apply_compaction(summary_text, dropped_count, compacted_through_seq, seq)?;
-        self.save_snapshot(store, session_id)?;
+        self.save_snapshot(store, session_id).ignore();
         CompactionCommit { event_seq: seq, dropped_count, before_tokens: before, after_tokens: self.total_tokens() }
     }
 
@@ -666,7 +665,7 @@ impl PromptProjector {
         e.bytes(part.encrypted_content.bytes());
         seq := append_event(store, session_id, EV_CONTEXT_SERVER_COMPACTION, &e.buf, true)?;
         self.apply_server_compaction(part, dropped_count, compacted_through_seq, seq)?;
-        self.save_snapshot(store, session_id)?;
+        self.save_snapshot(store, session_id).ignore();
         CompactionCommit { event_seq: seq, dropped_count, before_tokens: before, after_tokens: self.total_tokens() }
     }
 
@@ -767,7 +766,7 @@ impl PromptProjector {
         }
         seq := append_event(store, session_id, EV_CONTEXT_MICROCOMPACT, &e.buf, true)?;
         self.apply_microcompact(&call_ids, seq);
-        self.save_snapshot(store, session_id)?;
+        self.save_snapshot(store, session_id).ignore();
         Some(MicrocompactResult { cleared: call_ids.len(), saved_tokens: saved })
     }
 
@@ -788,6 +787,12 @@ impl PromptProjector {
     // Rebuilds history from the snapshot under the current prefix. A changed prefix can miss
     // the provider cache, but must not discard the conversation.
     pub fn decode_snapshot(prefix: StaticPrefix, max_tool_output_bytes: u64, data: &[u8]) -> borg_types::BorgError!PromptProjector {
+        mut p := PromptProjector::new(prefix, max_tool_output_bytes);
+        p.load_snapshot(data)?;
+        p
+    }
+
+    fn load_snapshot(&mut self, data: &[u8]) -> borg_types::BorgError!() {
         mut d := Dec::new(data);
         magic := d.u32() ?? return corrupt("context snapshot");
         version := d.u32() ?? return corrupt("context snapshot");
@@ -801,12 +806,19 @@ impl PromptProjector {
         n := d.u32() ?? return corrupt("context snapshot");
         mut history := []ContextMessage();
         for _ in n.u64() {
-            history.push(ContextMessage::decode(&mut d) ?? return corrupt("context snapshot"));
+            m := ContextMessage::decode(&mut d) ?? return corrupt("context snapshot");
+            if m.seq > last {
+                return corrupt("context snapshot");
+            }
+            history.push(m);
         }
-        if !d.done() {
+        if !d.done() || (last > 0 && (compacted >= last || n == 0)) {
             return corrupt("context snapshot");
         }
-        PromptProjector { prefix, history, compacted_through_seq: compacted, last_seq: last, max_tool_output_bytes }
+        self.history = history;
+        self.compacted_through_seq = compacted;
+        self.last_seq = last;
+        ()
     }
 
     pub fn save_snapshot(&self, store: u64, session_id: &str) -> borg_types::BorgError!() {
@@ -834,14 +846,22 @@ impl PromptProjector {
             }
         }
         mut p := PromptProjector::new(prefix, max_tool_output_bytes);
-        mut after: u64 = 0;
-        if rc == ffi_store::BORG_OK {
-            p = PromptProjector::decode_snapshot(p.prefix, max_tool_output_bytes, &buf[0..len.val])?;
-            after = snap_seq.val;
-        } else if rc != ffi_store::BORG_ERR_NOT_FOUND {
-            return store_error(rc, "get_snapshot");
+        mut events := []StoredEvent();
+        if rc == ffi_store::BORG_OK && snap_seq.val > 0 && snap_seq.val <= i64::MAX.u64() {
+            p.load_snapshot(&buf[0..len.val]).ignore();
+            if p.last_seq == snap_seq.val {
+                // Include the checkpoint to verify it exists in this journal, but never apply it twice.
+                events = read_events(store, session_id, p.last_seq - 1)?;
+            }
         }
-        for ev in read_events(store, session_id, after)? {
+        if events.len() == 0 || events[0].seq != p.last_seq {
+            p = PromptProjector::new(p.prefix, max_tool_output_bytes);
+            events = read_events(store, session_id, 0)?;
+        }
+        for ev in events {
+            if ev.seq == p.last_seq {
+                continue;
+            }
             if ev.kind == EV_CONTEXT_MESSAGE {
                 mut d := Dec::new(&ev.payload);
                 mut m := ContextMessage::decode(&mut d) ?? return corrupt("context event");

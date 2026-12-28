@@ -1,6 +1,18 @@
 module borg_types;
 use borg_proto;
 
+// Older journals embedded transport diagnostics in their compaction notices.
+// Only sanitize these typed notices; never rewrite user messages or history.
+pub fn compact_text(code: &[u8], raw: &[u8]) -> string {
+    if (code == "compaction_summary" || code == "compaction_completed") && (raw.starts_with("Server-compacted ") || raw.starts_with("Background-compacted ")) {
+        return "Earlier messages were summarized. Your chat history is unchanged.".to_string();
+    }
+    if code == "context_microcompaction" && raw.starts_with("Micro-compacted ") {
+        return "Earlier tool results are still in your chat history.".to_string();
+    }
+    raw.to_text_lossy()
+}
+
 // Borg core domain types: nominal identifiers, typed enums, the rich `BorgError`, and the
 // owned RenderBlock projection that bridges to the `borg_proto` wire codec.
 //

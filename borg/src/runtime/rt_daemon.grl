@@ -2120,6 +2120,8 @@ struct Session {
     // The ACP agent's own compaction in progress and the last one shown, by `compactionId`.
     acp_compaction: string,
     acp_compaction_done: string,
+    acp_summary: string = "".to_string(),
+    acp_compact_failed: bool = false,
     // Whether the ACP agent has reported a compaction of its own (`compaction_update`), and the
     // context peak a silent compactor's drop is measured from (`acp_silent_compactor`).
     acp_reports_compaction: bool,
@@ -4395,8 +4397,11 @@ impl Daemon {
                         }
                     }
                 }
-                context_used = jget_u64(&v, b"context_used", 0);
-                context_used_seq = jget_u64(&v, b"context_used_seq", 0);
+                // Ignore pre-migration counts and a stale prefs file from a different route.
+                if jget_str(&v, b"context_provider") == info.provider && jget_str(&v, b"context_model") == info.model {
+                    context_used = jget_u64(&v, b"context_used", 0);
+                    context_used_seq = jget_u64(&v, b"context_used_seq", 0);
+                }
                 last_compact_duration_ms = jget_u64(&v, b"last_compact_duration_ms", 0);
                 acp_resume_id = jget_str(&v, b"acp_resume_id");
                 acp_resume_vendor = jget_str(&v, b"acp_resume_vendor");
@@ -4574,20 +4579,10 @@ impl Daemon {
             jm("output", jint(s.usage_output)),
             jm("reasoning", jint(s.usage_reasoning))
         ]);
-        ctx_used := if s.context_used > 0 {
-            s.context_used
-        } else if s.history_loaded {
-            s.projector.total_tokens()
-        } else {
-            0
-        };
-        ctx_used_seq := if s.context_used > 0 {
-            s.context_used_seq
-        } else if s.history_loaded {
-            s.projector.last_seq
-        } else {
-            0
-        };
+        // A provider-owned ACP window may be unknown (including immediately
+        // after /compact). Never turn the transcript mirror into measured usage.
+        ctx_used := self.projected_usage(si);
+        ctx_used_seq := if !self.is_acp(si) && s.history_loaded { s.projector.last_seq } else { s.context_used_seq };
         mut active_jobs := []json::Value();
         for sh in &s.bg_shells {
             if !sh.done {
@@ -4628,6 +4623,8 @@ impl Daemon {
             jm("usage_limit_resume_model", jstr(s.usage_limit_resume_model.bytes())),
             jm("pending_bg_notes", strings_json(&s.pending_bg_notes)),
             jm("active_bg_jobs", json::Value::Array(active_jobs)),
+            jm("context_provider", jstr(s.provider.bytes())),
+            jm("context_model", jstr(s.model.bytes())),
             jm("context_used", jint(ctx_used)),
             jm("context_used_seq", jint(ctx_used_seq)),
             jm("last_compact_duration_ms", jint(s.last_compact_duration_ms)),
@@ -10085,72 +10082,65 @@ impl Daemon {
         out
     }
 
+    // Silent ACP agents do not expose their summary. Keep enough public state
+    // for recovery without pretending that this is the provider's hidden state.
     fn rich_offline_summary(&self, si: u64, limit: u64) -> string {
         hist := &self.sessions[si].projector.history;
-        end := if limit < hist.len() { limit } else { hist.len() };
-        mut goals := []string();
-        mut tools := []string();
-        mut errors := []string();
-        mut last_asst := "".to_string();
-        for idx in end {
-            m := &hist[idx];
-            for part in &m.parts {
-                match part {
+        mut previous := "".to_string();
+        mut requests := []string();
+        mut recent := []string();
+        mut bytes: u64 = 0;
+        mut index := limit;
+        while index > 0 {
+            index -= 1;
+            m := &hist[index];
+            mut line := "".to_string();
+            for p in &m.parts {
+                match p {
                     .Text(t) => {
-                        if (m.role == .User) && (goals.len() < 8) {
-                            goals.push(trunc_text(t.bytes(), 400).to_text_lossy());
-                        } else if m.role == .Assistant {
-                            last_asst = trunc_text(t.bytes(), 800).to_text_lossy();
-                        } else if (m.role == .CompactionSummary) && (goals.len() == 0) {
-                            goals.push(trunc_text(t.bytes(), 800).to_text_lossy());
+                        if m.role == .CompactionSummary {
+                            previous = rt_context::truncate_tool_output(t, 12288).content;
+                        } else if m.role == .User {
+                            if requests.len() < 6 && t.len() > 0 && !t.starts_with("<system-reminder>") && !t.starts_with("Live subagent counts") {
+                                requests.push(rt_context::truncate_tool_output(t, 2048).content);
+                            }
+                        } else if m.role == .Assistant && bytes < 12288 {
+                            line.append(&trunc_text(t.bytes(), 1600).to_text_lossy());
                         }
+                    },
+                    .ServerCompaction(c) => {
+                        if c.content.len() > 0 { previous = rt_context::truncate_tool_output(&c.content, 12288).content; }
                     },
                     .ToolUse(u) => {
-                        if tools.len() < 16 {
-                            tools.push(f"{u.tool_name}({trunc_text(u.args_json.bytes(), 120).to_text_lossy()})");
-                        }
+                        if bytes < 12288 { line.append(&f"[{u.tool_name}: {trunc_text(u.args_json.bytes(), 160).to_text_lossy()}]"); }
                     },
                     .ToolOutput(o) => {
-                        if o.is_error && (errors.len() < 6) {
-                            errors.push(trunc_text(o.content.bytes(), 240).to_text_lossy());
-                        }
+                        if bytes < 12288 && o.is_error { line.append(&f"[error: {trunc_text(o.content.bytes(), 320).to_text_lossy()}]"); }
                     },
                     _ => {}
                 }
             }
-        }
-        mut out := "## Goal & User Requests\n".to_string();
-        for g in &goals {
-            out.append("- ");
-            out.append(g);
-            out.append("\n");
-        }
-        if tools.len() > 0 {
-            out.append("\n## Recent Tool Activity\n");
-            for tl in &tools {
-                out.append("- ");
-                out.append(tl);
-                out.append("\n");
+            if line.len() > 0 {
+                bytes += line.len() + 1;
+                recent.push(line);
             }
         }
-        if errors.len() > 0 {
-            out.append("\n## Errors Observed\n");
-            for er in &errors {
-                out.append("- ");
-                out.append(er);
-                out.append("\n");
-            }
-        }
-        if last_asst.len() > 0 {
-            out.append("\n## Last Assistant State\n");
-            out.append(&last_asst);
-            out.append("\n");
-        }
-        out.append("\nFull original transcript remains queryable in the durable journal.");
+        mut out := "Borg local handoff. Full original messages and tool results are available via query_history.\n".to_string();
+        if previous.len() > 0 { out.append(&previous); }
+        out.append("\nRecent requests:\n");
+        while requests.len() > 0 { out.append(&requests.remove(requests.len() - 1)); out.append("\n"); }
+        out.append("\nRecent work:\n");
+        while recent.len() > 0 { out.append(&recent.remove(recent.len() - 1)); out.append("\n"); }
         out
     }
 
-    fn commit_text_compaction(&mut self, si: u64, split_index: u64, through_seq: u64, summary: &str, label: &[u8]) -> bool {
+    fn compact_notice(done: rt_context::CompactionCommit, bg: bool) -> string {
+        unit := if done.dropped_count == 1 { "message" } else { "messages" };
+        when := if bg { " in the background" } else { "" };
+        f"Summarized {done.dropped_count} earlier {unit}{when}. Your chat history is unchanged."
+    }
+
+    fn commit_text_compaction(&mut self, si: u64, split_index: u64, through_seq: u64, summary: &str, bg: bool) -> bool {
         key := self.sessions[si].key.bytes().to_text_lossy();
         st := self.ctx_store;
         res := self.sessions[si].projector.commit_compaction(st, &key, summary, split_index, through_seq);
@@ -10159,7 +10149,7 @@ impl Daemon {
                 self.cancel_warm(si);
                 now := mono_ms();
                 started := self.sessions[si].turn.compact.started_ms;
-                if (label != b"Background-compacted") && (started > 0) && (now >= started) {
+                if !bg && (started > 0) && (now >= started) {
                     self.sessions[si].last_compact_duration_ms = now - started;
                 }
                 self.sessions[si].last_compact_done_ms = now;
@@ -10171,7 +10161,7 @@ impl Daemon {
                 self.sessions[si].turn.persistent_briefed = false;
                 self.clear_acp_resume(si);
                 turn := self.sessions[si].turn.id;
-                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"{label.to_text_lossy()} {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, Daemon::compact_notice(done, bg).bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                 return true;
             },
             Err(e) => {
@@ -10201,11 +10191,7 @@ impl Daemon {
                 self.sessions[si].cache.last_volatile_note = "".to_string();
                 self.sessions[si].turn.persistent_briefed = false;
                 turn := self.sessions[si].turn.id;
-                msg := if bg {
-                    f"Server-compacted {done.dropped_count} earlier messages in background ({done.before_tokens} -> {done.after_tokens} tokens; encrypted reasoning continuity preserved)."
-                } else {
-                    f"Server-compacted {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens; encrypted reasoning continuity preserved)."
-                };
+                msg := Daemon::compact_notice(done, bg);
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, msg.bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                 return true;
             },
@@ -10837,7 +10823,7 @@ impl Daemon {
             } else {
                 txt := self.sessions[si].bg_compact.text.bytes().to_text_lossy();
                 self.cancel_bg_compaction(si);
-                committed = self.commit_text_compaction(si, split_idx, through, &txt, b"Background-compacted");
+                committed = self.commit_text_compaction(si, split_idx, through, &txt, true);
             }
             if committed && !was_active {
                 self.save_session_prefs(si);
@@ -10900,7 +10886,7 @@ impl Daemon {
             return false;
         }
         (budget, keep_recent) := self.sync_compaction_budget(si);
-        used := self.effective_context_tokens(si);
+        mut used := self.effective_context_tokens(si);
         is_acp := self.is_acp(si);
         media_pressure := self.acp_media_over_soft_limit(si);
         // An ACP agent owns its context: Borg sends `/compact` only when the user asks, except to
@@ -10933,10 +10919,11 @@ impl Daemon {
                     if Some(trim) := mc {
                         self.cancel_warm(si);
                         after := if used > trim.saved_tokens { used - trim.saved_tokens } else { self.sessions[si].projector.total_tokens() };
+                        used = after;
                         self.sessions[si].context_used = after;
                         self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                         turn := self.sessions[si].turn.id;
-                        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Micro-compacted {trim.cleared} older tool output(s), freeing ~{trim.saved_tokens} tokens (full transcript kept in journal).".bytes(), b"context_microcompaction");
+                        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Freed about {trim.saved_tokens} tokens. Earlier tool results are still in your chat history.".bytes(), b"context_microcompaction");
                         if after < soft_limit {
                             return false;
                         }
@@ -10945,21 +10932,7 @@ impl Daemon {
                 Err(e) => { _ := e; }
             }
         }
-        mut planned := rt_context::plan_compaction_split(&self.sessions[si].projector.history, keep_recent);
-        if planned.is_none() && (manual || force_overflow) {
-            planned = rt_context::plan_compaction_split(&self.sessions[si].projector.history, 1);
-        }
         if is_acp {
-            mut split_idx: u64 = 0;
-            mut through: u64 = 0;
-            if Some(split) := planned {
-                split_idx = split.index;
-                for k, m in &self.sessions[si].projector.history {
-                    if (k < split.index) && (m.seq > through) {
-                        through = m.seq;
-                    }
-                }
-            }
             self.refresh_acp_auth(false);
             if self.acp_can_native_compact(si) && ((used > 0) || (self.sessions[si].projector.history.len() > 0)) {
                 was_active := self.sessions[si].turn.active;
@@ -10971,8 +10944,6 @@ impl Daemon {
                 }
                 self.cancel_warm(si);
                 self.cancel_bg_compaction(si);
-                self.sessions[si].turn.compact.split_index = split_idx;
-                self.sessions[si].turn.compact.through_seq = through;
                 self.sessions[si].turn.compact.resume_stream = resume_stream;
                 self.sessions[si].turn.compact.force_overflow = force_overflow;
                 self.sessions[si].turn.compact.start_emitted = false;
@@ -10997,6 +10968,8 @@ impl Daemon {
                     },
                     Ok(()) => {
                         self.sessions[si].acp.push(proc);
+                        self.sessions[si].acp_summary.clear();
+                        self.sessions[si].acp_compact_failed = false;
                         self.sessions[si].turn.compact.mode = CompactMode::AcpNative;
                         self.sessions[si].turn.phase = Phase::Compact;
                         self.sessions[si].turn.saw_done = false;
@@ -11007,6 +10980,10 @@ impl Daemon {
             return false;
         }
 
+        mut planned := rt_context::plan_compaction_split(&self.sessions[si].projector.history, keep_recent);
+        if planned.is_none() && (manual || force_overflow) {
+            planned = rt_context::plan_compaction_split(&self.sessions[si].projector.history, 1);
+        }
         Some(split) := planned else {
             return false;
         };
@@ -11078,7 +11055,7 @@ impl Daemon {
             self.sessions[si].turn.phase = Phase::Idle;
         }
         summary := self.rich_offline_summary(si, split.index);
-        ok := self.commit_text_compaction(si, split.index, through, &summary, b"Compacted");
+        ok := self.commit_text_compaction(si, split.index, through, &summary, false);
         self.sessions[si].turn.compact.start_emitted = false;
         if !was_active {
             self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
@@ -11099,18 +11076,13 @@ impl Daemon {
         if mode == CompactMode::AcpNative {
             turn := self.sessions[si].turn.id;
             if ok {
-                if split_idx > 0 {
-                    summary := self.rich_offline_summary(si, split_idx);
-                    key := self.sessions[si].key.bytes().to_text_lossy();
-                    st := self.ctx_store;
-                    // The agent has compacted its own context; a failed local commit keeps Borg's full history.
-                    self.sessions[si].projector.commit_compaction(st, &key, &summary, split_idx, through).ignore();
-                }
+                summary := mem::replace(&mut self.sessions[si].acp_summary, "".to_string());
                 // Agents like Antigravity report the `/compact` request's own usage (the full
                 // history plus the summary), not the compacted size. Trust only a real drop; the
                 // next prompt's usage report sets the size otherwise.
                 reported := self.sessions[si].context_used;
                 after_tok := if (reported > 0) && (reported < before_tok) { reported } else { 0 };
+                self.checkpoint_acp(si, &summary, after_tok);
                 self.sessions[si].context_used = after_tok;
                 self.sessions[si].context_used_seq = 0;
                 self.sessions[si].acp_peak_context = after_tok;
@@ -11154,7 +11126,7 @@ impl Daemon {
                 } else if (mode != CompactMode::AnthropicServer) && (mode != CompactMode::OpenAiApiServer) {
                     txt := self.sessions[si].turn.compact.text.bytes().trim().to_text_lossy();
                     if txt.len() > 0 {
-                        committed = self.commit_text_compaction(si, split_idx, through, &txt, b"Compacted");
+                        committed = self.commit_text_compaction(si, split_idx, through, &txt, false);
                     }
                 }
             }
@@ -11170,7 +11142,7 @@ impl Daemon {
                 }
                 if force_overflow {
                     summary := self.rich_offline_summary(si, split_idx);
-                    committed = self.commit_text_compaction(si, split_idx, through, &summary, b"Compacted");
+                    committed = self.commit_text_compaction(si, split_idx, through, &summary, false);
                 } else {
                     turn := self.sessions[si].turn.id;
                     why := if err_msg.len() > 0 { err_msg } else { b"provider compaction returned no checkpoint; full history preserved" };
@@ -11266,6 +11238,7 @@ impl Daemon {
                             return;
                         }
                         match ev {
+                            .Compaction(c) => { self.on_acp_compaction(si, c); },
                             .Provider(p) => {
                                 match p {
                                     .UsageUpdate(u) => {
@@ -11273,7 +11246,7 @@ impl Daemon {
                                     },
                                     .TurnDone(_) => {
                                         self.sessions[si].turn.saw_done = true;
-                                        self.finish_compaction_phase(si, true, b"");
+                                        self.finish_compaction_phase(si, !self.sessions[si].acp_compact_failed, b"");
                                         return;
                                     },
                                     .ProviderError(f) => {
@@ -11453,7 +11426,8 @@ impl Daemon {
             }
             mut stream := self.sessions[si].turn.stream.remove(0);
             events := stream.poll_step(&mut self.http_pool);
-            if stream.turn_state.len() > 0 {
+            // The first token pins this turn to a backend, including retries.
+            if self.sessions[si].turn.codex_turn_state.len() == 0 && stream.turn_state.len() > 0 {
                 self.sessions[si].turn.codex_turn_state = stream.turn_state.bytes().to_text_lossy();
             }
             self.sessions[si].turn.stream.push(stream);
@@ -11740,7 +11714,7 @@ impl Daemon {
         };
         used := uncached + u.cache_read_tokens + u.cache_write_tokens;
         is_acp_compact := (self.sessions[si].turn.phase == Phase::Compact) && (self.sessions[si].turn.compact.mode == CompactMode::AcpNative);
-        if (used > 0) && ((self.sessions[si].turn.phase != Phase::Compact) || is_acp_compact) {
+        if self.sessions[si].turn.phase == Phase::Acp || is_acp_compact || (used > 0 && self.sessions[si].turn.phase != Phase::Compact) {
             self.sessions[si].context_used = used;
             if self.sessions[si].history_loaded {
                 self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
@@ -11748,7 +11722,8 @@ impl Daemon {
             // An agent that compacts without saying so shows it as a sharp drop in its context.
             if (self.sessions[si].turn.phase == Phase::Acp) && self.acp_silent_compactor(si) {
                 prev := self.sessions[si].acp_peak_context;
-                if (prev >= 80000) && (used * 2 <= prev) && (prev - used >= 40000) {
+                if (prev >= 80000) && (used <= prev / 2) && (prev - used >= 40000) {
+                    self.checkpoint_acp(si, "", used);
                     turn := self.sessions[si].turn.id;
                     self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"The agent compacted its context ({prev} -> {used} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                     self.sessions[si].acp_peak_context = used;
@@ -18421,13 +18396,7 @@ impl Daemon {
                 fast = self.sessions[ai].fast;
                 ultrafast = self.sessions[ai].ultrafast;
                 updated_ms = self.sessions[ai].updated_ms.max(self.sessions[ai].turn_at_ms);
-                ctx_used = if self.sessions[ai].context_used > 0 {
-                    self.sessions[ai].context_used
-                } else if self.sessions[ai].history_loaded {
-                    self.sessions[ai].projector.total_tokens()
-                } else {
-                    0
-                };
+                ctx_used = self.projected_usage(ai);
                 (st2, ph2, act2, wait2) := self.session_team_status(ai, &a.phase);
                 st = st2;
                 ph = ph2;
@@ -21901,6 +21870,10 @@ impl Daemon {
         self.sessions[si].acp_auth_gen = 0;
         self.sessions[si].acp_ext_gen = 0;
         self.sessions[si].acp_skills_sig = "".to_string();
+        self.sessions[si].acp_summary.clear();
+        self.sessions[si].acp_compaction = "".to_string();
+        self.sessions[si].acp_compaction_done = "".to_string();
+        self.sessions[si].acp_reports_compaction = false;
         self.sessions[si].acp_peak_context = 0;
         self.sessions[si].acp_media_bytes = 0;
     }
@@ -22676,32 +22649,80 @@ impl Daemon {
         self.sessions[si].turn.acp_tools.clear();
     }
 
-    // The agent compacted its own context: show it as Borg's compaction cards. Repeated updates for
-    // one `compactionId` (summary chunks, re-sent completions) show once.
+    // ACP owns its live window. Keep a portable, pair-safe checkpoint for another
+    // route without replacing the ACP session or guessing its new token count.
+    fn checkpoint_acp(&mut self, si: u64, supplied: &str, observed: u64) {
+        self.ensure_history(si);
+        (_, keep) := self.sync_compaction_budget(si);
+        hist := &self.sessions[si].projector.history;
+        // This is a tail target, not a cut by sequence: tool pairs stay atomic.
+        tail := if observed > 0 { keep.min(observed) } else { keep };
+        mut split := rt_context::plan_compaction_split(hist, tail);
+        if split.is_none() && supplied.len() > 0 {
+            split = rt_context::plan_compaction_split(hist, 1);
+        }
+        Some(cut) := split else { return; };
+        mut through: u64 = 0;
+        for k in cut.index { through = through.max(hist[k].seq); }
+        summary := if supplied.trim().len() > 0 {
+            supplied.to_string()
+        } else {
+            // Some agents send no summary. Preserve the previous checkpoint and
+            // recent public conversation, not private reasoning or raw tool dumps.
+            self.rich_offline_summary(si, cut.index)
+        };
+        if summary.len() == 0 || (supplied.len() == 0 && summary.len() >= 4 * cut.dropped_tokens) { return; }
+        key := self.sessions[si].key.to_string();
+        match self.sessions[si].projector.commit_compaction(self.ctx_store, &key, &summary, cut.index, through) {
+            Ok(_) => {
+                self.cancel_warm(si);
+                self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.sessions[si].turn.persistent_briefed = false;
+            },
+            Err(e) => {
+                turn := self.sessions[si].turn.id;
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Provider compacted but Borg could not save the handoff: {e.message}".bytes(), b"compaction_failed");
+            }
+        }
+    }
+
     fn on_acp_compaction(&mut self, si: u64, c: prov_acp::CompactionUpdate) {
         self.sessions[si].acp_reports_compaction = true;
         turn := self.sessions[si].turn.id;
-        if c.status == "running" {
-            if (c.id.len() > 0) && ((self.sessions[si].acp_compaction == c.id) || (self.sessions[si].acp_compaction_done == c.id)) {
-                return;
-            }
-            self.sessions[si].acp_compaction = c.id;
-            self.sessions[si].turn.compact.start_emitted = false;
-            before := self.sessions[si].context_used;
-            self.emit_compaction_started(si, before);
-            return;
+        if c.id.len() > 0 && self.sessions[si].acp_compaction_done == c.id { return; }
+        if self.sessions[si].acp_compaction != c.id {
+            self.sessions[si].acp_compaction = c.id.to_string();
+            self.sessions[si].acp_summary.clear();
         }
-        if (c.id.len() > 0) && (self.sessions[si].acp_compaction_done == c.id) {
+        if c.summary_chunk.len() > 0 {
+            if c.status == "completed" { self.sessions[si].acp_summary.clear(); }
+            room := 65536 - self.sessions[si].acp_summary.len().min(65536);
+            if room > 0 { self.sessions[si].acp_summary.append(&trunc_text(c.summary_chunk.bytes(), room).to_text_lossy()); }
+        }
+        if c.status == "running" {
+            if !self.sessions[si].turn.compact.start_emitted {
+                before := self.sessions[si].context_used;
+                self.emit_compaction_started(si, before);
+            }
             return;
         }
         self.sessions[si].acp_compaction = "".to_string();
         self.sessions[si].acp_compaction_done = c.id;
+        // A Borg-requested /compact also receives TurnDone. Do not checkpoint
+        // twice or mistake a failed compaction followed by TurnDone for success.
+        if self.sessions[si].turn.compact.mode == CompactMode::AcpNative {
+            self.sessions[si].acp_compact_failed = c.status != "completed";
+            return;
+        }
+        summary := mem::replace(&mut self.sessions[si].acp_summary, "".to_string());
         before := self.sessions[si].turn.compact.before_tokens;
         started := self.sessions[si].turn.compact.started_ms;
         self.sessions[si].turn.compact.start_emitted = false;
         self.sessions[si].turn.compact.before_tokens = 0;
         self.sessions[si].turn.compact.started_ms = 0;
         if c.status == "completed" {
+            self.checkpoint_acp(si, &summary, 0);
+            self.sessions[si].acp_peak_context = 0;
             // The size after compaction is unknown until the agent's next usage report.
             self.sessions[si].context_used = 0;
             self.sessions[si].context_used_seq = 0;
@@ -26385,6 +26406,7 @@ impl Daemon {
         // budget the new model: keep only the history estimate until the new route reports usage.
         self.sessions[x].context_used = 0;
         self.sessions[x].context_used_seq = 0;
+        self.sessions[x].acp_peak_context = 0;
         self.sessions[x].last_compact_duration_ms = 0;
         self.sessions[x].last_compact_done_ms = 0;
         self.sessions[x].last_compact_after_tokens = 0;

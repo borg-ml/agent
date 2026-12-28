@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.13)
 
+- Fixed model switches after silent Gemini/Antigravity compaction. Borg now saves a portable summary and recent messages, retains the full journal, restores from damaged snapshots, and no longer reports a pre-trim count or transport details as chat status.
 - Sessions now show live running and waiting subagent counts in the sidebar, full-screen picker and TUI. Agents can name and retitle a conversation when its focus changes; user-set titles stay locked.
 - Added `/project` in desktop and terminal chats plus agent board tools. Pin a project from a home thread, inspect and page through its work, and hand claims to teammates without starting a turn.
 - Added `borg project` for durable local project boards shared by linked Git worktrees. Track prerequisites, exclusive claims, revision-checked handoffs, review evidence and task history independently of session plans.
