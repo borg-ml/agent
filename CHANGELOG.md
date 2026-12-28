@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.0)
 
+- Sending a new message in an archived chat brings it back to Sessions. Opening the chat or replaying an old send leaves it archived.
 - Route `jq` filters using `map_values` to the system jq instead of failing in the fast shim.
 
 - **New** and **Find session** in the desktop sidebar now use the same glass and hover highlights as the other Sessions controls.

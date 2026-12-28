@@ -630,7 +630,12 @@ fn test_local(t: &mut Tally, mock: &str) {
     reopened.free();
     whole.free();
 
-    // The same clientCmdId from another engine is a replay: Duplicate, applied once.
+    // A replay from another client must not undo an archive made after that send.
+    mut archive := []u8[0; 16];
+    unsafe {
+        ffi_client::borg_client_configure_session(c.c, sid.cptr(), CPtr::null(), CPtr::null(), CPtr::null(), CPtr::null(), 1, now(), archive.cptr_mut());
+    }
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &archive, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "local: archived session");
     mut c2 := client_local(&f"{root}/cfg", &f"{root}/client2.db", &f"{root}/run/borgd.sock");
     c2.start();
     check(t, spin_until_ready(&mut c2, &mut d, 10000), "local: second client online");
@@ -646,6 +651,18 @@ fn test_local(t: &mut Tally, mock: &str) {
     }
     spin(&mut c2, &mut d, 200);
     check(t, !d.session_busy(si) && (d.turns_completed == 6), "local: duplicate started no second turn");
+    session := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid).expect("session id") };
+    check(t, d.store.get_session(&session).expect("archived chat").phase == "closed", "local: replay leaves chat archived");
+    fresh := send_prompt(&mut c2, &sid, b"continue here");
+    check(t, ack_status(spin_until_ack(&mut c2, &mut d, &fresh, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "local: new message accepted in archived chat");
+    check(t, spin_until_idle(&mut c2, &mut d, si, 15000) && d.store.get_session(&session).expect("restored chat").phase == "idle", "local: new message restores chat durably");
+    c.pump();
+    mut cache := CPtr::null();
+    mut count := ffi_client::SizeOut { val: 0 };
+    unsafe {
+        rc = ffi_client::borg_client_cached_sessions(c.c, &mut cache, &mut count);
+        check(t, rc == 0 && count.val == 1 && cache.to_vec<ffi_client::BorgCachedSession>(count.val)[0].archived == 0, "local: other client sees restored chat");
+    }
     st := d.status_json();
     check(t, rt_daemon::jget_u64(&st, b"clients", 0) == 2, "local: daemon.status counts both clients");
     c2.free();
