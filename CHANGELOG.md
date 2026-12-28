@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.0)
 
+- Release builds use a separate iOS runner pool, overlap native and end-to-end checks, transfer packages in parallel and verify every uploaded digest. Retries skip matching files.
 - Release recovery can resume a tagged build after new work lands on main. It checks the remote tag and packages only its source in a temporary checkout.
 - Pending prompts now show image previews, animated Sending, Queued or Steering badges and a Not sent yet label. ↑ restores the actual attachment to the desktop composer, even with an empty image cache. Background controls only appear on actions the daemon can detach.
 - An unfinished tool that stops generating no longer holds a human steer indefinitely. Healthy calls still finish normally. Pending recall can check the exact prompt before taking it, and the live session response identifies which actions can move to the background.

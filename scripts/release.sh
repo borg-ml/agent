@@ -222,8 +222,15 @@ run_release_checks() (
   if [[ "$(uname -s)" == "Linux" ]]; then
     BORG_DISPLAY_BIN="$PWD/borg/build/borg-display" run_build ./native/borg_display_ffi/build.sh test
   fi
-  TMPDIR="$test_tmp" run_build just test-release
-  TMPDIR="$test_tmp" run_build just e2e
+  # Once the release binaries exist, live tests only read them. Grail
+  # suites build separate executables. Wait for both, even if one fails.
+  TMPDIR="$test_tmp" run_build bash -eu -c '
+    just e2e & live=$!
+    rc=0
+    just test-release || rc=$?
+    wait "$live" || rc=$?
+    exit "$rc"
+  '
   git diff --check -- "${RELEASE_FILES[@]}"
 )
 
@@ -275,7 +282,7 @@ fi
 # Only the tagged push is trusted: a manual test build or another branch
 # must never supply binaries for a public release.
 desktop_packages() {
-  local tag=$1 destination=$2 commit run='' name dir
+  local tag=$1 destination=$2 commit run='' name attempt
   commit=$(git rev-parse "refs/tags/$tag^{commit}")
   for _ in {1..24}; do
     run=$(gh run list --workflow desktop.yml --event push --branch "$tag" --commit "$commit" \
@@ -294,26 +301,36 @@ desktop_packages() {
     gh run rerun "$run" --failed
     sleep 10
   done
-  local dl_dir="$destination/ci-download"
+  # Fetch the five independent archives together. Retry just the failed
+  # transfer, and verify every archive before creating the release draft.
+  local -a transfers=()
+  local failed=0 pid
+  for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip borg-ios-unsigned.ipa; do
+    download_package "$run" "$name" "$destination" &
+    transfers+=("$!")
+  done
+  for pid in "${transfers[@]}"; do wait "$pid" || failed=1; done
+  ((failed == 0)) || die "could not verify all desktop artifacts from run $run"
+}
+
+download_package() {
+  local run=$1 name=$2 destination=$3 artifact dir attempt
+  artifact=${name%.tar.gz}
+  artifact=${artifact%.zip}
+  artifact=${artifact%.ipa}
+  dir="$destination/ci-$artifact"
   for attempt in 1 2 3; do
-    rm -rf -- "$dl_dir"
-    mkdir -p -- "$dl_dir"
-    if gh run download "$run" --pattern 'borg-*' --dir "$dl_dir"; then
-      break
-    fi
-    ((attempt < 3)) || die "failed to download desktop artifacts from run $run"
-    echo "release: artifact download failed (attempt $attempt/3); retrying..." >&2
+    rm -rf -- "$dir"
+    if gh run download "$run" --name "$artifact" --dir "$dir"; then break; fi
+    ((attempt < 3)) || die "failed to download $artifact from run $run"
+    echo "release: retrying $artifact (attempt $attempt/3)" >&2
     sleep $((attempt * 5))
   done
-  for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip borg-ios-unsigned.ipa; do
-    dir="$dl_dir/${name%.tar.gz}"
-    dir=${dir%.zip}
-    dir=${dir%.ipa}
-    [[ -s $dir/$name && -s $dir/$name.sha256 ]] || die "missing $name or checksum from run $run"
-    (cd "$dir" && [[ $(sha256sum "$name") == "$(cat "$name.sha256")" ]]) || die "invalid checksum for $name"
-    mv "$dir/$name" "$dir/$name.sha256" "$destination/"
-  done
-  rm -rf -- "$dl_dir"
+  [[ -s $dir/$name && -s $dir/$name.sha256 ]] || die "missing $name or checksum from run $run"
+  (cd "$dir" && [[ $(sha256sum "$name") == "$(cat "$name.sha256")" ]]) || die "invalid checksum for $name"
+  mv "$dir/$name" "$dir/$name.sha256" "$destination/"
+  rm -rf -- "$dir"
+  echo "Verified $name"
 }
 
 publish_github_release() {
@@ -375,20 +392,26 @@ publish_github_release() {
     "$work/borg-ios-unsigned.ipa"
     "$work/borg-ios-unsigned.ipa.sha256"
   )
-  for asset in "${assets[@]}"; do
-    [[ -s "$asset" ]] || die "missing staged release asset: $asset"
-    for attempt in 1 2 3 4 5; do
-      if gh release upload "$tag" "$asset" --clobber; then
-        break
+  # gh uploads a batch concurrently. A retry or a resumed draft only
+  # uploads files whose remote digest does not match the verified copy.
+  local -a pending=()
+  local digest
+  for attempt in {1..6}; do
+    uploaded=$(gh release view "$tag" --json isDraft,assets --jq '
+      if .isDraft then .assets[] | select(.state == "uploaded") | [.digest, .name] | @tsv
+      else error("release is already public") end')
+    pending=()
+    for asset in "${assets[@]}"; do
+      [[ -s "$asset" ]] || die "missing staged release asset: $asset"
+      digest=$(sha256sum "$asset")
+      if ! grep -Fxq "sha256:${digest%% *}"$'\t'"${asset##*/}" <<<"$uploaded"; then
+        pending+=("$asset")
       fi
-      ((attempt < 5)) || die "failed to upload $(basename "$asset") to $tag after 5 attempts"
-      echo "release: upload of $(basename "$asset") failed (attempt $attempt/5); retrying..." >&2
-      sleep $((attempt * 5))
     done
-  done
-  uploaded="$(gh release view "$tag" --json assets --jq '.assets[].name')"
-  for asset in "${assets[@]}"; do
-    grep -Fxq "$(basename "$asset")" <<<"$uploaded" || die "release $tag is missing uploaded asset $(basename "$asset")"
+    ((${#pending[@]} > 0)) || break
+    ((attempt <= 5)) || die "could not verify ${#pending[@]} uploaded assets for $tag"
+    echo "Uploading ${#pending[@]} release assets (attempt $attempt/5)..."
+    gh release upload "$tag" "${pending[@]}" --clobber || sleep $((attempt * 5))
   done
   for attempt in 1 2 3; do
     if gh release edit "$tag" --notes-file "$notes" --draft=false --latest; then
