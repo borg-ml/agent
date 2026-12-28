@@ -8137,12 +8137,13 @@ impl Daemon {
     }
 
     // Pops the most recently queued/steered human prompt (LIFO) back into the composer.
-    fn recall_pending_prompt(&mut self, si: u64) -> json::Value {
+    fn recall_pending_prompt(&mut self, si: u64, expected: &str) -> json::Value {
         mut popped: QueuedPrompt? = None;
         mut qi := self.sessions[si].queue.len();
         while qi > 0 {
             qi -= 1;
             if !self.sessions[si].queue[qi].is_team {
+                if expected.len() > 0 && self.sessions[si].queue[qi].id != expected { return self.recall_miss(si); }
                 popped = Some(self.sessions[si].queue.remove(qi));
                 break;
             }
@@ -8152,6 +8153,7 @@ impl Daemon {
             while pi > 0 {
                 pi -= 1;
                 if !self.sessions[si].turn.pending_steers[pi].is_team {
+                    if expected.len() > 0 && self.sessions[si].turn.pending_steers[pi].id != expected { return self.recall_miss(si); }
                     popped = Some(self.sessions[si].turn.pending_steers.remove(pi));
                     break;
                 }
@@ -8171,6 +8173,10 @@ impl Daemon {
                 jm("pending_prompts", self.pending_prompts_json(si))
             ]);
         }
+        self.recall_miss(si)
+    }
+
+    fn recall_miss(&self, si: u64) -> json::Value {
         jobj([]json::Member[
             jm("recalled", jbool(false)),
             jm("pending_prompts", self.pending_prompts_json(si))
@@ -11485,7 +11491,12 @@ impl Daemon {
         idle := now - t.last_stream_output_ms;
         since := t.stream_wait_since_ms;
         turn := t.id;
-        if (idle >= limit) && (t.effort != "persistent") {
+        // Long, silent reasoning is allowed in persistent mode. An unfinished
+        // call is different: never strand an explicit human steer behind it.
+        if self.release_stalled_steer(si, now) { return; }
+        // Persistent reasoning may legitimately be silent. Once the model has
+        // started a call, the normal idle-retry policy applies to stalled output.
+        if (idle >= limit) && (self.sessions[si].turn.effort != "persistent" || self.writing_call(si)) {
             self.recover_turn(si, b"provider_idle", f"No model output for {idle / 1000}s on an open provider stream".bytes(), true, 0);
         } else if (since != 0) && (now - since >= (limit / 2).min(60000)) {
             self.sessions[si].turn.stream_wait_since_ms = 0;
@@ -13659,6 +13670,19 @@ impl Daemon {
     // The model is part way through a tool call.
     fn writing_call(&self, si: u64) -> bool {
         (self.sessions[si].turn.phase == Phase::Stream) && (self.sessions[si].turn.streaming_tools.len() > 0)
+    }
+
+    // Wait for a healthy argument stream to finish. Provider keepalives,
+    // usage updates and subagent reports are not progress on the call.
+    fn release_stalled_steer(&mut self, si: u64, now: u64) -> bool {
+        if !self.sessions[si].turn.steer_after_call || !self.writing_call(si) || !self.has_pending_human_steers(si) { return false; }
+        for tool in &self.sessions[si].turn.streaming_tools {
+            if now < tool.last_push_ms + self.cfg.provider_idle_timeout_ms.min(15000) { return false; }
+        }
+        self.sessions[si].turn.steer_after_call = false;
+        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED);
+        self.apply_pending_steers(si);
+        true
     }
 
     // Delivers a steer that waited for the call being written, once that call runs or asks. One
@@ -18536,6 +18560,26 @@ impl Daemon {
         jobj([]json::Member[jm("watchers", json::Value::Array(items))])
     }
 
+    // Only the daemon knows which live actions it can actually detach.
+    fn backgroundable_blocks(&self, si: u64) -> json::Value {
+        mut ids := []json::Value();
+        t := &self.sessions[si].turn;
+        if t.active {
+            if t.phase == Phase::Exec && t.running_shell.len() > 0 {
+                ids.push(jint(t.running_shell[0].block_id));
+            } else if t.phase == Phase::Python && t.running_cell.len() > 0 {
+                ids.push(jint(t.running_cell[0].block_id));
+            } else if t.phase == Phase::Acp {
+                for mc in &self.mcp_cells {
+                    if !mc.run.done && mc.session_raw == self.sessions[si].raw && mc.turn_id == t.id && mc.acp_block_id != 0 {
+                        ids.push(jint(mc.acp_block_id));
+                    }
+                }
+            }
+        }
+        json::Value::Array(ids)
+    }
+
     fn shells_json(&self, si: u64) -> json::Value {
         s := &self.sessions[si];
         mut items := []json::Value();
@@ -20003,7 +20047,7 @@ impl Daemon {
             return jobj([]json::Member[jm("pending_prompts", self.pending_prompts_json(si))]);
         }
         if method == b"pending.recall" {
-            return self.recall_pending_prompt(si);
+            return self.recall_pending_prompt(si, &jget_str(params, b"expected_id"));
         }
         derr(b"unknown method")
     }
@@ -27188,6 +27232,7 @@ impl Daemon {
             jm("parent_session_id", if has_si && (self.sessions[si_idx].parent.len() > 0) { jstr(uuid_text(&self.sessions[si_idx].parent).bytes()) } else { jstr(b"") }),
             jm("billing_label", jstr(billing_label.bytes())),
             jm("team", team),
+            jm("backgroundable_blocks", if has_si { self.backgroundable_blocks(si_idx) } else { json::Value::Array([]json::Value()) }),
             jm("pending_prompts", if has_si { self.pending_prompts_json(si_idx) } else { json::Value::Array([]json::Value()) }),
             jm("pending_question", if has_si { self.pending_question_json(si_idx) } else { json::Value::Null })
         ])
@@ -27236,6 +27281,8 @@ impl Daemon {
             jm("session_id", jstr(self.sessions[si_idx].key.bytes())),
             jm("parent_session_id", if self.sessions[si_idx].parent.len() > 0 { jstr(uuid_text(&self.sessions[si_idx].parent).bytes()) } else { jstr(b"") }),
             jm("team", team),
+            jm("steer_active", jbool(self.settings.prefs.steer_active)),
+            jm("backgroundable_blocks", self.backgroundable_blocks(si_idx)),
             jm("pending_prompts", self.pending_prompts_json(si_idx)),
             jm("pending_question", self.pending_question_json(si_idx))
         ])

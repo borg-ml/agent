@@ -2443,6 +2443,23 @@ fn test_images_and_background_steer(t: &mut Tally) {
     req_w := fs::read(f"{root}/requests.jsonl".bytes()) ?? []u8();
     check(t, contains(&req_w, b"one more thing"), "img_bg: the model got the steer after its call");
 
+    // A provider can park indefinitely after opening the call. A steer must
+    // reach the next request without running the partially written command.
+    rm_rf(started_file.bytes());
+    send_prompt(&mut c, &sid, b"run slow job, slowly written");
+    spin(&mut c, &mut d, 220);
+    steer_cmd := new_cmd();
+    steer_buf := tui_app::encode_steer_turn(&steer_cmd, &sid, 0, b"skip the stalled call").expect("encode stalled steer");
+    enqueue_raw(&mut c, .SteerTurn, &steer_cmd, &steer_buf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &steer_cmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: steer accepted mid-call");
+    old_limit := d.cfg.provider_idle_timeout_ms;
+    d.cfg.provider_idle_timeout_ms = 250;
+    settled := spin_until_idle(&mut c, &mut d, si, 5000);
+    d.cfg.provider_idle_timeout_ms = old_limit;
+    delivered := fs::read(f"{root}/requests.jsonl".bytes()) ?? []u8();
+    check(t, settled && !fs::exists(started_file.bytes()) && contains(&delivered, b"skip the stalled call"),
+        "img_bg: stalled input is cancelled, never run, and the next request contains the steer");
+
     // 2c. A steer that cuts off thinking hands the unfinished, unsigned thought on as text.
     send_prompt(&mut c, &sid, b"think it over");
     spin(&mut c, &mut d, 300);

@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.31.0)
 
+- An unfinished tool that stops generating no longer holds a human steer indefinitely. Healthy calls still finish normally. Pending recall can check the exact prompt before taking it, and the live session response identifies which actions can move to the background.
 - Terminal recall restores pending image chips even without local image data. Explicit `/queue` and `/steer` keep attachments, and partially generated calls no longer offer background actions.
 
 ## 0.31.0 (2026-12-28)
