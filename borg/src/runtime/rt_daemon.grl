@@ -10236,8 +10236,8 @@ impl Daemon {
 
     fn compact_notice(done: rt_context::CompactionCommit, bg: bool) -> string {
         unit := if done.dropped_count == 1 { "message" } else { "messages" };
-        when := if bg { " in the background" } else { "" };
-        f"Summarized {done.dropped_count} earlier {unit}{when}. Your chat history is unchanged."
+        prefix := if bg { borg_types::BACKGROUND_COMPACTION_PREFIX } else { "" };
+        f"{prefix}Summarized {done.dropped_count} earlier {unit}. Your chat history is unchanged."
     }
 
     fn commit_text_compaction(&mut self, si: u64, split_index: u64, through_seq: u64, summary: &str, bg: bool) -> bool {

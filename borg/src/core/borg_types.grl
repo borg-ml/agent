@@ -1,11 +1,39 @@
 module borg_types;
 use borg_proto;
 
-// Older journals embedded transport diagnostics in their compaction notices.
-// Only sanitize these typed notices; never rewrite user messages or history.
+// Reserved on typed completion notices; old clients still render the same divider and readable body.
+pub const BACKGROUND_COMPACTION_PREFIX: string = "Background compaction: ";
+
+// Older journals put the origin after a message count or in a transport diagnostic.
+fn legacy_background_compaction(raw: &[u8]) -> bool {
+    space := raw.find(" ") ?? return false;
+    mut end := space + 1;
+    while end < raw.len() && raw[end] >= b'0' && raw[end] <= b'9' { end += 1; }
+    if end == space + 1 { return false; }
+    kind := raw[..space];
+    tail := raw[end..];
+    if kind == "Background-compacted" { return tail.starts_with(" earlier messages ("); }
+    if kind == "Server-compacted" { return tail.starts_with(" earlier messages in background ("); }
+    kind == "Summarized" && (tail == " earlier message in the background. Your chat history is unchanged."
+        || tail == " earlier messages in the background. Your chat history is unchanged.")
+}
+
+pub fn compact_label(code: &[u8], raw: &[u8]) -> &static str {
+    if (code == "compaction_summary" || code == "compaction_completed")
+        && (raw.starts_with(BACKGROUND_COMPACTION_PREFIX.bytes()) || legacy_background_compaction(raw)) {
+        return "Background compaction";
+    }
+    "Compacted context"
+}
+
 pub fn compact_text(code: &[u8], raw: &[u8]) -> string {
-    if (code == "compaction_summary" || code == "compaction_completed") && (raw.starts_with("Server-compacted ") || raw.starts_with("Background-compacted ")) {
-        return "Earlier messages were summarized. Your chat history is unchanged.".to_string();
+    if code == "compaction_summary" || code == "compaction_completed" {
+        if raw.starts_with(BACKGROUND_COMPACTION_PREFIX.bytes()) {
+            return raw[BACKGROUND_COMPACTION_PREFIX.len()..].to_text_lossy();
+        }
+        if raw.starts_with("Server-compacted ") || raw.starts_with("Background-compacted ") {
+            return "Earlier messages were summarized. Your chat history is unchanged.".to_string();
+        }
     }
     if code == "context_microcompaction" && raw.starts_with("Micro-compacted ") {
         return "Earlier tool results are still in your chat history.".to_string();

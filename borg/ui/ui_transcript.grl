@@ -260,10 +260,6 @@ fn notice_label(code: &[u8]) -> string {
     if c == "team_message" { return "Team".to_string(); }
     if c == "peer_message" { return "Peer".to_string(); }
     if c == "background_done" { return "Background".to_string(); }
-    if c == "compaction_started" { return "Compacting".to_string(); }
-    if (c == "compaction_summary") || (c == "compaction_completed") { return "Compacted context".to_string(); }
-    if c == "context_microcompaction" { return "Trimmed tool results".to_string(); }
-    if c == "compaction_failed" { return "Compaction".to_string(); }
     if c == "goal_error" { return "Goal error".to_string(); }
     if c == "turn_failed" { return "Turn failed".to_string(); }
     if c == "turn_cancelled" { return "Turn cancelled".to_string(); }
@@ -1180,7 +1176,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             lbl := if code == "compaction_started" { "Compacting context".to_string() }
                 else if code == "compaction_failed" { "Compaction failed".to_string() }
                 else if code == "context_microcompaction" { "Trimmed tool results".to_string() }
-                else { "Compacted context".to_string() };
+                else { borg_types::compact_label(code, notice.text_bytes()).to_string() };
             return Some(Message {
                 block_id: id, user: false, language: "compaction",
                 text: borg_types::compact_text(code, notice.text_bytes()), detail: lbl,

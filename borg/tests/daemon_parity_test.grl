@@ -2404,7 +2404,7 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     for _ in 30 { d.step(5); }
     check(t, bg_seen, "bg_compact: background compaction starts once usage crosses 80%");
     j_before := journal(&d, &raw);
-    check(t, !j_before.text.contains("in the background. Your chat history") && !j_before.text.contains("Compacting context"), "bg_compact: prepared copy stays silent until needed");
+    check(t, !j_before.text.contains("Background compaction: Summarized ") && !j_before.text.contains("Compacting context"), "bg_compact: prepared copy stays silent until needed");
 
     // 3. Turn 4 adds post-cut work and crosses soft_limit (17k >= 16k).
     d.submit_prompt(si, b"BG_COMPACT_PROBE turn-over post-cut-marker", false);
@@ -2425,7 +2425,7 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     }
     check(t, t5_body.contains("BG_CHECKPOINT_SUMMARY") && t5_body.contains("post-cut-marker") && !t5_body.contains("alpha-early-fact"), "bg_compact: instant swap replaces prefix with checkpoint while preserving post-cut messages");
     j_after := journal(&d, &raw);
-    check(t, j_after.text.contains("in the background. Your chat history") && !j_after.text.contains("Compacting context"), "bg_compact: instant swap emits completed card without blocking start card");
+    check(t, j_after.text.contains("Background compaction: Summarized ") && !j_after.text.contains("Compacting context"), "bg_compact: instant swap emits completed card without blocking start card");
 
     // 5. Manual /compact adopts a ready background compaction synchronously with zero extra requests.
     d.submit_prompt(si, b"BG_COMPACT_PROBE turn-6 more-history", false);
@@ -2501,7 +2501,7 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     check(t, rt_daemon::jget_bool(&cm3, b"compacted") && !d.session_busy(si_oai), "bg_compact: openai /compact applies ready server compaction instantaneously");
     check(t, count_compaction_reqs(&seen(mock), b_oai_man) == 0, "bg_compact: openai instant /compact sends zero extra requests");
     j_oai := journal(&d, &raw_oai);
-    check(t, j_oai.text.contains("in the background. Your chat history") && !j_oai.text.contains("encrypted reasoning"), "bg_compact: openai instant server compaction emits background notice");
+    check(t, j_oai.text.contains("Background compaction: Summarized ") && !j_oai.text.contains("encrypted reasoning"), "bg_compact: openai instant server compaction emits background notice");
 
     rpc_close(&r);
     d.shutdown();
