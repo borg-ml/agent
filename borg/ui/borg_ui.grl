@@ -2876,13 +2876,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 }
                 continue;
             }
-            if e.kind == 0x403 && e.finger != 0 && !team_pop.contains(w.pointer_pos().0.i64(), w.pointer_pos().1.i64()) {
-                rows_d := if drafts[draft].wheel(w.pointer_pos().0.i64(), w.pointer_pos().1.i64(), 0.0) { w.scrolled(&e, 22.0, true) } else { 0.0 };
-                if rows_d != 0.0 { _ := drafts[draft].wheel(w.pointer_pos().0.i64(), w.pointer_pos().1.i64(), rows_d); }
-                else if !drafts[draft].wheel(w.pointer_pos().0.i64(), w.pointer_pos().1.i64(), 0.0) { reader.finger(w, &e, &app.transcript); }
-                app.dirty = true;
-                continue;
-            }
             if e.kind == 0x403 {
                 // Wheel vertical delta overlays button.x; direction overlays button.y.
                 (mpx, mpy) := w.pointer_pos();
@@ -2891,10 +2884,20 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     if team_pop.wheel(td) { app.dirty = true; }
                     continue;
                 }
-                delta := w.scrolled(&e, 40.0, true);
                 if sb_w > 0 && mpx.i64() < sb_w {
-                    if sidebar.wheel(delta) { app.dirty = true; }
-                } else if drafts[draft].wheel(mpx.i64(), mpy.i64(), delta) {
+                    if sidebar.wheel(mpy.i64(), w.scrolled(&e, ui_sidebar::THREAD_H.f64(), true)) { app.dirty = true; }
+                    continue;
+                }
+                if e.finger != 0 {
+                    if drafts[draft].wheel(mpx.i64(), mpy.i64(), 0.0) {
+                        rows_d := w.scrolled(&e, 22.0, true);
+                        if rows_d != 0.0 { _ := drafts[draft].wheel(mpx.i64(), mpy.i64(), rows_d); }
+                    } else { reader.finger(w, &e, &app.transcript); }
+                    app.dirty = true;
+                    continue;
+                }
+                delta := w.scrolled(&e, 40.0, true);
+                if drafts[draft].wheel(mpx.i64(), mpy.i64(), delta) {
                     app.dirty = true;
                 } else if reader.wheel_at(mpx.i64(), mpy.i64(), delta, reduced, &app.transcript) {
                     app.dirty = true;

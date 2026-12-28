@@ -1044,7 +1044,7 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(ui_sidebar::row_meta("~", "now") == "now", "home directory row omits lone tilde subtitle");
     assert_true(ui_sidebar::row_meta("", "2m") == "2m", "empty folder falls back cleanly to age");
 
-    // 2. Flat recency-first list with subtle folder tags, hover-paused ordering, and collapsible Archived section
+    // 2. Recency, hover-paused ordering and opening a chat from either list.
     r0 := ui_sessions::Row {
         id: borg_types::Uuid { bytes: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
         title: "Fix   sidebar\nlayout".to_string(),
@@ -1079,34 +1079,13 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
         needs_attention: false,
         ..
     };
-    r_arch := ui_sessions::Row {
-        id: borg_types::Uuid { bytes: [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4] },
-        title: "Old finished work".to_string(),
-        cwd: "/home/shulgin/mothership".to_string(),
-        model: "gemini-4-neon".to_string(),
-        updated_ms: 1000,
-        archived: true,
-        ..
-    };
     mut rows := []ui_sessions::Row[r0, r1, r2];
     ui_sessions::sort_rows_by_recency(&mut rows);
     assert_true(rows[0].id.bytes[0] == 2 && rows[1].id.bytes[0] == 3 && rows[2].id.bytes[0] == 1,
         "sort_rows_by_recency orders newest action first across directories");
 
-    archived := []ui_sessions::Row[r_arch];
-    mut sb := ui_sidebar::new();
-    entries := ui_sidebar::build_entries(&rows, &archived, sb.show_archived);
-    assert_true(entries.len() == 4, "3 active threads + 1 collapsed Archived header = 4 entries");
-    assert_true(entries[0].kind == ui_sidebar::ENTRY_THREAD && entries[0].folder == "grail" && entries[0].has_attention, "most recent active thread is first with folder tag");
-    assert_true(entries[1].kind == ui_sidebar::ENTRY_THREAD && entries[1].folder == "abundance" && entries[1].has_unread, "second active thread carries folder tag");
-    assert_true(entries[2].kind == ui_sidebar::ENTRY_THREAD && entries[2].folder == "agent" && entries[2].label == "Fix sidebar layout", "third active thread normalizes title whitespace");
-    assert_true(entries[3].kind == ui_sidebar::ENTRY_ARCHIVED_HEADER && entries[3].collapsed && entries[3].row_idx == 1, "Archived section starts collapsed with count");
-
-    // Expanding Archived reveals archived rows underneath
-    sb.show_archived = true;
-    expanded := ui_sidebar::build_entries(&rows, &archived, sb.show_archived);
-    assert_true(expanded.len() == 5, "expanding Archived reveals its 1 row");
-    assert_true(expanded[4].kind == ui_sidebar::ENTRY_ARCHIVED_THREAD && expanded[4].folder == "mothership" && expanded[4].label == "Old finished work", "archived row renders with folder tag");
+    assert_true(ui_sidebar::folder_tag(&rows[0].cwd) == "grail" && rows[0].needs_attention, "most recent thread keeps folder and attention");
+    assert_true(ui_sidebar::folder_tag(&rows[1].cwd) == "abundance" && rows[1].unread == 1, "unread count stays with its thread");
 
     // Hover-freeze preserves current order while hovering, then settles to recency when hover ends
     mut b := make_stub_browser();

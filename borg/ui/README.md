@@ -33,9 +33,11 @@ For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 Press Ctrl+N or click **New** to choose a recent project, the launch directory,
 or a different folder on the host. This opens a draft: the session is created
 on the first send. Press Ctrl+K in the picker or chat to filter sessions by
-title or directory (ASCII case-insensitive). The sidebar footer shows the Borg
-host connection, not provider availability. Click it for route details or use
-the adjacent cog for Settings.
+title or directory (ASCII case-insensitive). The desktop sidebar has separate
+scroll areas for recent and archived chats. Click **Archived** to fold or expand
+it. Opening an archived chat keeps it archived until you send a new message.
+Click the status dot for host connection details (not model availability) or
+the cog for Settings.
 
 On wide layouts the chat header names the selected billing login reported by
 the daemon when you open a session and while the turn runs, including Claude,

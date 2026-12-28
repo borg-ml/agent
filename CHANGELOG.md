@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.0)
 
+- Sessions and Archived scroll independently in the desktop sidebar. Both lists show counts, and the connection indicator shows how many paired machines are online.
 - Sending a new message in an archived chat brings it back to Sessions. Opening the chat or replaying an old send leaves it archived.
 - Route `jq` filters using `map_values` to the system jq instead of failing in the fast shim.
 
