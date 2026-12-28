@@ -1,0 +1,132 @@
+module project_root;
+
+use borg_paths;
+use fs;
+use host;
+use project_db;
+
+type Error = project_db::Error;
+
+// fs::Path.canonicalize is lexical: folding `..` before following a symlink can select another project.
+extern "C" lib "c" as "realpath" fn c_realpath(path: CStr, resolved: CMutPtr) -> u64;
+
+fn canonical(path: &[u8]) -> Error![]u8 {
+    z := path.to_cstring() ?? return Error { message: "invalid project path" };
+    mut out := []u8[0; 4097];
+    if unsafe { c_realpath(z.cstr(), out.cptr_mut()) } == 0 {
+        return Error { message: f"cannot resolve {path.to_text_lossy()}" };
+    }
+    n := out.find_byte(0, 0) ?? return Error { message: "project path too long" };
+    out[..n].to_vec()
+}
+
+@if target.os == .windows {
+    fn read_file(path: &[u8], md: fs::Metadata) -> ([]u8)? {
+        file := fs::open(path) ?? return None;
+        data := host::read_fd(file.fd(), md.size() + 1);
+        file.close() ?? return None;
+        Some(data)
+    }
+} else {
+    extern "C" lib "c" as "open" fn c_open(path: CStr, flags: i32) -> i32;
+
+    // O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW: a swap to a FIFO must not hang discovery.
+    @if target.os == .macos {
+        const READ_FLAGS: i32 = 0x1000000 | 4 | 0x100;
+    } else {
+        @if target.arch == .aarch64 {
+            const READ_FLAGS: i32 = 0x80000 | 0x800 | 0x10000;
+        } else {
+            const READ_FLAGS: i32 = 0x80000 | 0x800 | 0x20000;
+        }
+    }
+
+    fn read_file(path: &[u8], md: fs::Metadata) -> ([]u8)? {
+        z := path.to_cstring() ?? return None;
+        fd := unsafe { c_open(z.cstr(), READ_FLAGS) };
+        if fd < 0 { return None; }
+        defer { host::close(fd.u64()); }
+        stat := fs::fstat_fd(fd.u64()) ?? return None;
+        if stat.kind != .File || stat.ino != md.inode() || stat.dev != md.device() { return None; }
+        Some(host::read_fd(fd.u64(), md.size() + 1))
+    }
+}
+
+// Only Windows treats a trailing backslash as a separator. Keep `..` for realpath.
+fn join(dir: &[u8], name: &[u8]) -> []u8 {
+    if name.len() == 0 { return dir.to_vec(); }
+    if fs::path(name).is_absolute() || (borg_paths::windows() && name.starts_with(b"\\")) {
+        return name.to_vec();
+    }
+    if dir.len() == 0 { return []u8(); }
+    mut path := dir.to_vec();
+    if !dir.ends_with(b"/") { path.push(b'/'); }
+    path.append(name);
+    path
+}
+
+fn pointer(dir: &[u8], name: &[u8], prefix: &[u8]) -> Error![]u8 {
+    path := join(dir, name);
+    bad := Error { message: f"invalid Git pointer: {path.to_text_lossy()}" };
+    md := fs::symlink_metadata(&path) ?? return bad;
+    if !md.is_file() || md.size() == 0 || md.size() > 8192 { return bad; }
+    data := read_file(&path, md) ?? return bad;
+    if data.len() != md.size() || !data.starts_with(prefix) { return bad; }
+    mut end := data.len();
+    if data.ends_with(b"\n") { end -= 1; }
+    if end > 0 && data[end - 1] == b'\r' { end -= 1; }
+    if end <= prefix.len() { return bad; }
+    target := data[prefix.len()..end];
+    if target.find(b"\n").is_some() || target.find(b"\r").is_some() { return bad; }
+    canonical(&join(dir, target))
+}
+
+fn entry(dir: &[u8], name: &[u8], kind: fs::Kind) -> bool {
+    md := fs::symlink_metadata(&join(dir, name)) ?? return false;
+    md.kind() == kind
+}
+
+fn git_root(dir: &[u8], git: &[u8], marker: fs::Metadata) -> Error![]u8 {
+    bad := Error { message: f"invalid Git repository: {dir.to_text_lossy()}" };
+    mut common := git.to_vec();
+    if marker.is_file() {
+        // A checkout can claim any gitdir. Only the matching worktree registration can confirm it.
+        admin := pointer(dir, b".git", b"gitdir: ")?;
+        worktrees := borg_paths::dir_of(&admin);
+        common = borg_paths::dir_of(&worktrees);
+        if !worktrees.ends_with(b"/.git/worktrees") || !entry(&admin, b"HEAD", .File)
+            || pointer(&admin, b"commondir", b"")? != common || pointer(&admin, b"gitdir", b"")? != git {
+            return Error { message: f"unverified Git worktree: {dir.to_text_lossy()}" };
+        }
+    } else if !marker.is_dir() || (borg_paths::windows() && canonical(git)? != git) {
+        return bad;
+    }
+    if !entry(&common, b"HEAD", .File) || !entry(&common, b"objects", .Dir) || !entry(&common, b"refs", .Dir) {
+        return bad;
+    }
+    borg_paths::dir_of(&common)
+}
+
+pub fn resolve(cwd: &[u8], project: &[u8]) -> project_db::Error!string {
+    mut root := canonical(&join(cwd, project))?;
+    md := fs::metadata(&root) ?? return Error { message: "cannot inspect project directory" };
+    if !md.is_dir() { return Error { message: "project path is not a directory" }; }
+    mut dir := root.clone();
+    loop {
+        git := join(&dir, b".git");
+        match fs::symlink_metadata(&git) {
+            Ok(marker) => {
+                root = git_root(&dir, &git, marker)?;
+                break;
+            },
+            Err(e) => {
+                if !e.is_not_found() { return Error { message: e.show() }; }
+            }
+        }
+        parent := borg_paths::dir_of(&dir);
+        if parent == dir { break; }
+        if parent.starts_with(b"//") && parent[2..].find(b"/").is_none() { break; }
+        dir = parent;
+    }
+    root.decode_utf8() ?? return Error { message: "project path is not UTF-8" }
+}

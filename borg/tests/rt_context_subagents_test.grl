@@ -13,6 +13,8 @@ use borg_types;
 use borg_config;
 use rt_context;
 use rt_subagents;
+use rt_projects;
+use json;
 
 struct Tally {
     passed: u64,
@@ -954,6 +956,32 @@ fn export_history_message_unit(t: &mut Tally, dir: &str) {
     unsafe { ffi_store::borg_store_close(store); }
 }
 
+
+// Each call reopens the durable board, the same boundary two independent sessions see.
+fn project_claims(t: &mut Tally, dir: &str) {
+    root := f"{dir}/first";
+    other := f"{dir}/second";
+    fs::create_dir_all(root.bytes()).expect("first project");
+    fs::create_dir_all(other.bytes()).expect("second project");
+    first := rt_projects::Caller { actor: "one", label: "/root", binding: "one", privileged: false, target: "two", target_label: "/root/build" };
+    second := rt_projects::Caller { actor: "two", label: "/root/build", binding: "one", privileged: false, target: "", target_label: "" };
+    add := json::parse(b"{\"action\":\"add\",\"id\":\"P1\",\"title\":\"Restore factory\"}").expect("add");
+    claim := json::parse(b"{\"action\":\"claim\",\"id\":\"P1\",\"expected_revision\":1}").expect("claim");
+    handoff := json::parse(b"{\"action\":\"handoff\",\"id\":\"P1\",\"expected_revision\":2}").expect("handoff");
+    submit := json::parse(b"{\"action\":\"submit\",\"id\":\"P1\",\"expected_revision\":3,\"evidence\":\"run-7\"}").expect("submit");
+    verify := json::parse(b"{\"action\":\"verify\",\"id\":\"P1\",\"expected_revision\":4,\"evidence\":\"restore-8\"}").expect("verify");
+    _ := rt_projects::execute(dir.bytes(), root.bytes(), &first, &add).expect("add task");
+    _ := rt_projects::execute(dir.bytes(), root.bytes(), &first, &claim).expect("claim task");
+    check(t, match rt_projects::execute(dir.bytes(), root.bytes(), &second, &claim) { Ok(_) => false, Err(_) => true }, "project: stale claim refused");
+    _ := rt_projects::execute(dir.bytes(), root.bytes(), &first, &handoff).expect("handoff");
+    check(t, match rt_projects::execute(dir.bytes(), root.bytes(), &first, &submit) { Ok(_) => false, Err(_) => true }, "project: previous owner fenced even with latest revision");
+    _ := rt_projects::execute(dir.bytes(), root.bytes(), &second, &submit).expect("submit");
+    check(t, match rt_projects::execute(dir.bytes(), root.bytes(), &second, &verify) { Ok(_) => false, Err(_) => true }, "project: no self verification");
+    done := rt_projects::execute(dir.bytes(), root.bytes(), &first, &verify).expect("independent review");
+    check(t, done.get("verified").expect("verified").as_i64() == Some(1), "project: verified only on review");
+    check(t, match rt_projects::execute(dir.bytes(), other.bytes(), &first, &add) { Ok(_) => true, Err(_) => false }, "project: same key in unrelated project");
+}
+
 fn main() -> u64 {
     mut t := Tally { passed: 0, failed: 0 };
     mut me: ffi_sys::BorgProcId;
@@ -971,6 +999,7 @@ fn main() -> u64 {
     supervisor(&mut t, &f"{dir}/sup");
     goals_plans(&mut t, &f"{dir}/goal");
     team_bus(&mut t, &f"{dir}/bus");
+    project_claims(&mut t, &f"{dir}/projects");
     fs::remove_dir_all(dir.bytes()) ?? ();
     check(&mut t, !fs::exists(dir.bytes()), "temp dir removed");
     println(f"rt_context_subagents_test: {t.passed} passed, {t.failed} failed");

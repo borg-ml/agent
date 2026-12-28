@@ -25,6 +25,8 @@ use prov_acp;
 use prov_types;
 use borg_update;
 use cli_accounts;
+use project_command;
+use rt_projects;
 use tui_settings;
 use borg_config;
 use tool_extensions;
@@ -52,6 +54,7 @@ Usage:
   borg --db <path>                client cache database
   borg login [PROVIDER] [--api-key] [--account NAME] [--auth-file PATH]  sign in or enter a provider key
   borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
+  borg project [ACTION] [--json]  list and manage local project work without starting borgd
   borg extensions [list|info|doctor|enable|disable|config|new|install|remove|reload]  manage Blu extensions
   borg config [path|init|validate|show|set|edit]  inspect, validate, and edit agent.toml
   borg customize [inspect|export|import]  inspect or transfer effective customization profiles
@@ -3112,6 +3115,33 @@ fn dictation_installer_script() -> string {
     "".to_string()
 }
 
+// ---- borg project ----
+
+fn project_cmd(rest: &[[]u8]) -> u64 {
+    cmd := match project_command::parse_args(rest, false) {
+        Ok(c) => c,
+        Err(e) => { println(f"borg project: {e} (see borg project --help)"); return 2; }
+    };
+    if cmd.action == "help" {
+        println(f"{project_command::usage(false)}");
+        return 0;
+    }
+    cwd := match fs::current_dir() {
+        Ok(p) => p,
+        Err(e) => { println(f"borg project: cannot read working directory: {e.show()}"); return 1; }
+    };
+    mut data_dir := cmd.data_dir;
+    if data_dir.len() == 0 { data_dir = fs::join(&borg_paths::data_dir(), b"borgd").bytes; }
+    else if !fs::path(&data_dir).is_absolute() { data_dir = fs::join(&cwd.bytes, &data_dir).bytes; }
+    result := match rt_projects::run(&data_dir, &cwd.bytes, "user", "user", &cmd.params, true) {
+        Ok(v) => v,
+        Err(e) => { println(f"borg project: {e.message}"); return 1; }
+    };
+    if cmd.json { println(f"{json::to_text(&result)}"); }
+    else { println(f"{project_command::format_result(&result, &cmd.action)}"); }
+    0
+}
+
 // ---- borg accounts ----
 
 fn accounts_empty() -> json::Value {
@@ -4382,6 +4412,9 @@ fn main() -> u64 {
             }
             return run_sibling("borg-ui", &[]);
         }
+    }
+    if !invoked_tui && (args.len() > 0) && (args[0] == "project") {
+        return project_cmd(args[1..]);
     }
     if (args.len() > 0) && (args[0] == "accounts") {
         mut arest := [][]u8();

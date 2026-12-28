@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.30.13)
 
+- Added `borg project` for durable local project boards shared by linked Git worktrees. Track prerequisites, exclusive claims, revision-checked handoffs, review evidence and task history independently of session plans.
+
 ## 0.30.13 (2026-12-28)
 
 - Coordinated `borg-ui` semantic colors with `borg` TUI across transcript actions, statusline, composer footer, sidebar, and popovers via a shared `ui_palette` module: distinct domain colors for running, waiting, subagents/delegation, watchers, peers, background shells, goals/to-dos, effort/speed/access modes, completed tool category micro-markers, failed/cancelled action-group badges, and subtle left containment rails on expanded action groups.

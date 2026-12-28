@@ -1,0 +1,283 @@
+module project_command;
+use json;
+use time;
+
+pub struct Command {
+    pub action: string,
+    pub params: json::Value,
+    pub data_dir: []u8,
+    pub json: bool
+}
+
+pub fn usage(slash: bool) -> string {
+    name := if slash { "/project" } else { "borg project" };
+    extra := if slash {
+        "  /project bind PATH | unbind"
+    } else {
+        "  --data-dir DIR   use a different local borgd data directory\n  --json           print the full response as JSON"
+    };
+    f"Usage:
+  {name} [list] [--area AREA] [--status STATUS] [--ready [true|false]] [--limit N] [--offset N]
+  {name} show|history ID
+  {name} add TITLE [--id ID] [--acceptance TEXT]
+  {name} edit ID --rev N [--title TITLE] [--acceptance TEXT]
+  {name} claim|release ID --rev N
+  {name} note|block|recover|reopen|retire ID --rev N --note TEXT
+  {name} submit ID --rev N (--note TEXT or --evidence TEXT)
+  {name} verify ID --rev N --evidence TEXT
+{extra}
+
+Use --project PATH to select an existing directory. Quote multiword values.
+Add/edit: --area AREA, --priority 0..3 (0 highest, default 2), --depends-on ID,ID (\"\" clears).
+Changes can include --note TEXT. Use the current revision shown by list or show.
+Status: open, active, blocked, review, verified, retired. Limit: 1..100 (default 50)."
+}
+
+// Split slash arguments only. No shell expansion or execution.
+pub fn parse_slash(raw: &[u8]) -> string!Command {
+    mut args := [][]u8();
+    mut i: u64 = 0;
+    while i < raw.len() {
+        if raw[i] <= b' ' { i += 1; continue; }
+        mut word := []u8();
+        mut quote: u8 = 0;
+        while i < raw.len() {
+            c := raw[i];
+            i += 1;
+            if quote == 0 && c <= b' ' { break; }
+            if c == quote { quote = 0; continue; }
+            if quote == 0 && (c == b'\'' || c == b'"') { quote = c; continue; }
+            if c == b'\\' && quote != b'\'' {
+                if i == raw.len() { return "unfinished escape".to_string(); }
+                if raw[i] == b'"' || raw[i] == b'\\' || (quote == 0 && (raw[i] == b'\'' || raw[i] <= b' ')) {
+                    word.push(raw[i]);
+                    i += 1;
+                    continue;
+                }
+            }
+            word.push(c);
+        }
+        if quote != 0 { return "unterminated quote".to_string(); }
+        args.push(word);
+    }
+    parse_args(&args, true)
+}
+
+fn value_for(key: &str, raw: &str) -> string!json::Value {
+    s := raw.trim();
+    match key {
+        "priority" | "rev" | "offset" | "limit" => {
+            n := s.bytes().parse_i64() ?? return f"--{key} needs an integer";
+            if key == "priority" && (n < 0 || n > 3) { return "--priority must be 0..3".to_string(); }
+            if key == "limit" && (n < 1 || n > 100) { return "--limit must be 1..100".to_string(); }
+            if key == "rev" && n < 1 { return "--rev must be positive".to_string(); }
+            if n < 0 { return "--offset must not be negative".to_string(); }
+            return json::Value::Int(n);
+        },
+        "ready" => {
+            if s != "true" && s != "false" { return "--ready expects true or false".to_string(); }
+            return json::Value::Bool(s == "true");
+        },
+        "depends-on" => {
+            mut ids := []json::Value();
+            if s.len() > 0 {
+                for id in s.split(",") {
+                    if id.trim().len() == 0 { return "empty dependency ID".to_string(); }
+                    ids.push(json::Value::Str(id.trim().to_string()));
+                }
+            }
+            return json::Value::Array(ids);
+        },
+        _ => {}
+    }
+    if s.len() == 0 && key != "area" && key != "acceptance" { return f"{key} must not be empty"; }
+    json::Value::Str(s.to_string())
+}
+
+pub fn parse_args(args: &[[]u8], slash: bool) -> string!Command {
+    mut words := []string();
+    mut keys := []string();
+    mut values := []string();
+    mut data_dir := []u8();
+    mut json_out := false;
+    mut literal := false;
+    mut i: u64 = 0;
+    while i < args.len() {
+        a := args[i].to_text_lossy();
+        i += 1;
+        if literal || !a.starts_with("-") { words.push(a); continue; }
+        if a == "--" { literal = true; continue; }
+        if a == "--help" || a == "-h" { words = ["help".to_string()]; break; }
+        if !slash && a == "--json" { json_out = true; continue; }
+        if !a.starts_with("--") { return f"unknown option {a}"; }
+        end := a.find("=") ?? a.len();
+        key := a[2..end].to_string();
+        mut value := "".to_string();
+        if end < a.len() {
+            value = a[end + 1..].to_string();
+        } else if key == "ready" && (i == args.len() || (args[i] != "false" && args[i] != "true")) {
+            value = "true".to_string();
+        } else {
+            if i == args.len() || args[i] == "-h" || args[i].starts_with("--") { return f"--{key} needs a value"; }
+            value = args[i].to_text_lossy();
+            i += 1;
+        }
+        if !slash && key == "data-dir" {
+            if data_dir.len() > 0 || value.trim().len() == 0 { return "specify one nonempty --data-dir".to_string(); }
+            data_dir = value.bytes().to_vec();
+            continue;
+        }
+        keys.push(key);
+        values.push(value);
+    }
+    action := if words.len() == 0 { "list".to_string() } else { words[0].to_string() };
+    match &action {
+        "help" => { return Command { action, params: json::Value::Null, data_dir, json: json_out }; },
+        "list" | "show" | "history" | "add" | "edit" | "claim" | "release" | "note" | "block" |
+        "submit" | "verify" | "reopen" | "retire" | "recover" => {},
+        "bind" | "unbind" => {
+            if !slash { return f"{action} is only available in /project"; }
+            if action == "bind" && words.len() != 2 { return "bind needs a project directory".to_string(); }
+        },
+        _ => { return f"unknown project action: {action}"; }
+    }
+    if words.len() > 2 || (words.len() == 2 && (action == "list" || action == "unbind")) {
+        return f"unexpected argument for {action}; quote multiword values";
+    }
+    if words.len() == 2 {
+        key := if action == "add" { "title" } else if action == "bind" { "project" } else { "id" };
+        keys.push(key.to_string());
+        values.push(words[1].to_string());
+    }
+    existing := action != "list" && action != "add" && action != "bind" && action != "unbind";
+    change := existing && action != "show" && action != "history";
+    fields := action == "add" || action == "edit";
+    mut params := []json::Member[json::Member { key: "action".to_string(), value: json::Value::Str(action.to_string()) }];
+    for index, key in &keys {
+        allowed := match key {
+            "project" => action != "unbind",
+            "id" => existing || action == "add",
+            "rev" => change,
+            "status" | "ready" | "limit" | "offset" => action == "list",
+            "area" => fields || action == "list",
+            "title" | "priority" | "acceptance" | "depends-on" => fields,
+            "note" => change || action == "add",
+            "evidence" => action == "submit" || action == "verify",
+            _ => false
+        };
+        if !allowed { return f"unexpected option --{key} for {action}"; }
+        if keys[..index].contains(key) { return f"duplicate --{key}"; }
+        wire := match key {
+            "rev" => "expected_revision".to_string(),
+            "depends-on" => "depends_on".to_string(),
+            _ => key.to_string()
+        };
+        val := value_for(key, &values[index])?;
+        params.push(json::Member { key: wire, value: val });
+    }
+    if existing && !keys.contains("id") { return f"{action} needs an ID"; }
+    if change && !keys.contains("rev") { return f"{action} needs --rev N (current revision)"; }
+    if action == "add" && !keys.contains("title") { return "add needs a title".to_string(); }
+    if action == "edit" && !keys.contains("title") && !keys.contains("area") && !keys.contains("priority")
+        && !keys.contains("acceptance") && !keys.contains("depends-on") {
+        return "edit needs --title, --area, --priority, --acceptance or --depends-on".to_string();
+    }
+    if action == "verify" && !keys.contains("evidence") { return "verify needs --evidence TEXT".to_string(); }
+    if !keys.contains("note") {
+        match &action {
+            "note" | "block" | "recover" | "reopen" | "retire" => { return f"{action} needs --note TEXT"; },
+            "submit" => {
+                if !keys.contains("evidence") { return "submit needs --note or --evidence".to_string(); }
+            },
+            _ => {}
+        }
+    }
+    Command { action, params: json::Value::Object(params), data_dir, json: json_out }
+}
+
+fn text(v: &json::Value, key: &str) -> string {
+    f := v.get(key) ?? return "".to_string();
+    s := f.as_str() ?? return "".to_string();
+    mut bytes := s.bytes().to_vec();
+    for i in bytes.len() {
+        if bytes[i] < b' ' || bytes[i] == 127 { bytes[i] = b' '; }
+    }
+    bytes.trim().to_text_lossy()
+}
+
+fn number(v: &json::Value, key: &str) -> i64 {
+    f := v.get(key) ?? return 0;
+    f.as_i64() ?? 0
+}
+
+fn flag(v: &json::Value, key: &str) -> bool {
+    f := v.get(key) ?? return false;
+    f.as_bool() ?? false
+}
+
+fn heading(item: &json::Value) -> string {
+    id := text(item, "id");
+    status := text(item, "status");
+    rev := number(item, "revision");
+    priority := number(item, "priority");
+    mut out := f"{id}  rev {rev}  P{priority}  {status}";
+    if flag(item, "ready") { out.append(" ready"); }
+    area := text(item, "area");
+    if area.len() > 0 { out.append(&f"  [{area}]"); }
+    label := text(item, "owner_label");
+    if label.len() > 0 { out.append(&f"  @{label}"); }
+    title := text(item, "title");
+    out.append(&f"  {title}");
+    out
+}
+
+pub fn format_item(item: &json::Value) -> string {
+    mut out := heading(item);
+    owner := text(item, "owner");
+    if owner.len() > 0 && owner != text(item, "owner_label") { out.append(&f"\n  Owner: {owner}"); }
+    if Some(deps) := item.get("depends_on") {
+        if Some(ids) := deps.as_array() {
+            mut parts := []string();
+            for id in ids {
+                if Some(s) := id.as_str() { parts.push(s.to_string()); }
+            }
+            if parts.len() > 0 { out.append("\n  Depends on: "); out.append(&parts.join(", ")); }
+        }
+    }
+    for key in ["acceptance", "note", "evidence"] {
+        s := text(item, key);
+        if s.len() > 0 { out.append(&f"\n  {key}: {s}"); }
+    }
+    action := text(item, "action");
+    actor := text(item, "actor");
+    updated := time::timestamp(number(item, "updated_ms") / 1000, 0).format_utc();
+    out.append(&f"\n  {action} by {actor} · {updated}");
+    out
+}
+
+pub fn format_result(result: &json::Value, action: &str) -> string {
+    project := text(result, "project");
+    root := text(result, "root");
+    mut out := f"{project} · {root}";
+    if action == "bind" { out = f"Bound to {out}"; }
+    if action == "unbind" { out = f"Unbound · {out}"; }
+    raw := result.get("items") ?? return out;
+    items := raw.as_array() ?? return out;
+    list := action == "list" || action == "bind" || action == "unbind";
+    if list {
+        total := number(result, "total");
+        verified := number(result, "verified");
+        retired := number(result, "retired");
+        out.append(&f"\n{total} matching · {verified} verified · {retired} retired");
+    }
+    for item in items {
+        out.append("\n");
+        if list { out.append(&heading(item)); }
+        else { out.append(&format_item(item)); }
+    }
+    if flag(result, "has_more") {
+        next := number(result, "offset") + items.len().i64();
+        out.append(&f"\nMore: --offset {next}");
+    }
+    out
+}
