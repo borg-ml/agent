@@ -5,6 +5,7 @@ use ui_edit;
 use ui_geometry;
 use ui_glass;
 use ui_type;
+use ui_palette;
 use ui_window;
 
 pub const CMD_NONE: u8 = 0;
@@ -193,12 +194,12 @@ impl State {
     }
 
     pub fn status_color(&self) -> u32 {
-        if !self.has_goal { 0x9b9095 }
-        else if self.status == "active" { 0xf29a4b }
-        else if self.status == "paused" { 0xdcb056 }
-        else if self.status == "blocked" { 0xff7b88 }
-        else if self.status == "complete" { 0x9fcb67 }
-        else { 0x9b9095 }
+        if !self.has_goal { ui_palette::TEXT_MUTED }
+        else if self.status == "active" { ui_palette::GOAL_AMBER }
+        else if self.status == "paused" { ui_palette::WARN_AMBER }
+        else if self.status == "blocked" { ui_palette::ERR_CORAL }
+        else if self.status == "complete" { ui_palette::OK_GREEN }
+        else { ui_palette::TEXT_MUTED }
     }
 
     pub fn pill_label(&self, now_mono_ms: u64) -> string {

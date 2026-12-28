@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.30.12)
 
+- Coordinated `borg-ui` semantic colors with `borg` TUI across transcript actions, statusline, composer footer, sidebar, and popovers via a shared `ui_palette` module: distinct domain colors for running, waiting, subagents/delegation, watchers, peers, background shells, goals/to-dos, effort/speed/access modes, completed tool category micro-markers, failed/cancelled action-group badges, and subtle left containment rails on expanded action groups.
+- Fixed collapsed action groups in `borg-ui` rendering a phantom inner scrollbar and hijacking wheel scrolling; inner action scrollbars and scroll capture now activate only when an action group is expanded and overflowing.
+- Added a collapsible `Archived` section (collapsed by default, matching the sidebar) to the full-screen `Sessions` view with keyboard/mouse toggle, live right-pane preview, click/Enter to open archived chats, and hover Unarchive buttons.
+- Added floating hover thumbnail previews and click-to-open image viewer support on both composer attachment chips (`Image #N`) and inline `[Image #N]` tokens inside the composer input.
+- Merged the top-left Back (`‹`) and Expand Sidebar buttons into a single unified floating Liquid Glass segmented pill and removed the top transcript clip band so scrolled images and text flow cleanly behind the floating pill.
 - Polished the desktop Sessions sidebar into a flush integrated rail (removing the floating double-bordered box), quieter compact header, aligned vertical icon/text rails, `folder · age` subtitles without lone `~` lines or hover title reflow, generous `Archived` divider spacing, and a deduplicated connection footer aligned to the composer bottom bar.
 - Added matching vertical divider bars between all bottom composer-bar items (left `model | effort | speed | access` and right `path | quota | context`) so the bottom strip matches the top status strip.
 - Replaced the blocky sidebar Archive and Unarchive icons with crisp anti-aliased GPU SDF icons (`grail-ui` `a3054d6`) centered inside rounded-square hover buttons.

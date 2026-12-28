@@ -4,6 +4,7 @@ use net_tunnel;
 use ui_geometry;
 use ui_glass;
 use ui_transcript;
+use ui_palette;
 use ui_window;
 
 pub const MODE_NONE: u8 = 0;
@@ -262,7 +263,7 @@ impl Popover {
 
         // Header
         is_sh := self.mode == MODE_SHELLS;
-        accent: u32 = if is_sh { 0x6ec3f8 } else { 0xc4b5fd };
+        accent: u32 = if is_sh { ui_palette::SHELL_BLUE } else { ui_palette::WATCH_ROSE };
         if is_sh {
             w.label(x + 16, y + 27, 16, "↗", accent, 14.0, 620.0);
         } else {
@@ -339,24 +340,24 @@ impl Popover {
                 self.row_rects.push(if vis { rr } else { rect(0, 0, 0, 0) });
                 if vis {
                     if hov {
-                        w.card(rr, 8.0, 2.0, 1.0, 0xc4b5fd, 0.14, 0xc4b5fd, 0.08, 0xc4b5fd, 0.30);
+                        w.card(rr, 8.0, 2.0, 1.0, ui_palette::WATCH_ROSE, 0.15, ui_palette::WATCH_ROSE, 0.08, ui_palette::WATCH_ROSE, 0.32);
                     }
                     if wt.running && animate && !w.prefs.reduced {
-                        w.spinner(rr.x + 10, rr.y + 11, 0xc4b5fd, 0.94);
+                        w.spinner(rr.x + 10, rr.y + 11, ui_palette::WATCH_ROSE, 0.94);
                     } else {
-                        w.pill(rect(rr.x + 11, rr.y + 13, 6, 6), if wt.running { 0xc4b5fd } else { 0x7d7378 }, 0.9,
-                            if wt.running { 0xc4b5fd } else { 0x7d7378 }, 0.9, 0, 0.0);
+                        w.pill(rect(rr.x + 11, rr.y + 13, 6, 6), if wt.running { ui_palette::WATCH_ROSE } else { ui_palette::TEXT_DIM }, 0.9,
+                            if wt.running { ui_palette::WATCH_ROSE } else { ui_palette::TEXT_DIM }, 0.9, 0, 0.0);
                     }
                     mut right_w: i64 = 12;
                     if hov {
                         act := "Stop";
                         aw := w.label_width(act, 12.0, 600.0) ?? 32;
-                        w.label(rr.x + rr.w - aw - 10, rr.y + 21, aw + 4, act, 0xff8a96, 12.0, 600.0);
+                        w.label(rr.x + rr.w - aw - 10, rr.y + 21, aw + 4, act, ui_palette::ERR_CORAL, 12.0, 600.0);
                         right_w += aw + 14;
                     } else {
                         st := if wt.pending > 0 { f"{wt.pending} queued" } else if wt.running { "running".to_string() } else { "exited".to_string() };
                         sw := w.label_width(&st, 12.0, 480.0) ?? 52;
-                        scol: u32 = if wt.pending > 0 { 0xf0ad32 } else if wt.running { 0xb59ef5 } else { 0x7d7378 };
+                        scol: u32 = if wt.pending > 0 { ui_palette::WARN_AMBER } else if wt.running { ui_palette::WATCH_ROSE } else { ui_palette::TEXT_DIM };
                         w.label(rr.x + rr.w - sw - 10, rr.y + 21, sw + 4, &st, scol, 12.0, 480.0);
                         right_w += sw + 14;
                     }

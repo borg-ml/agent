@@ -6,6 +6,7 @@ use borg_types;
 use ui_composer;
 use ui_geometry;
 use ui_sessions;
+use ui_palette;
 use ui_window;
 
 pub const SIDEBAR_WIDTH: i64 = 256;
@@ -37,8 +38,8 @@ const DIM: u32 = 0x8a7f84;
 const GOLD: u32 = 0xf0ad32;
 const UNREAD_RED: u32 = 0xff4d6d;
 const ATTN_CORAL: u32 = 0xff6b35;
-const CYAN: u32 = 0x7dd3fc;
-const ERR_RED: u32 = 0xff7b88;
+const WAITING_TEAL: u32 = ui_palette::WAITING_TEAL;
+const ERR_RED: u32 = ui_palette::ERR_CORAL;
 
 fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
@@ -413,9 +414,9 @@ impl Sidebar {
                             } else if !is_arch_row && row.needs_attention {
                                 attention(w, icon_x + 4, sy1);
                             } else if is_running {
-                                w.spinner(icon_x, sy1 - 5, if is_active { 0xf5a65b } else { 0xf29a4b }, 0.96);
+                                w.spinner(icon_x, sy1 - 5, if is_active { ui_palette::RUNNING_WARM } else { ui_palette::RUNNING_PEACH }, 0.96);
                             } else if is_queued {
-                                w.hourglass_icon(icon_x, sy1 - 5, CYAN, 0.90);
+                                w.hourglass_icon(icon_x, sy1 - 5, WAITING_TEAL, 0.92);
                             } else if is_failed {
                                 w.pill(rect(icon_x + 1, sy1 - 3, 6, 6), ERR_RED, 0.95, ERR_RED, 0.95, 0, 0.0);
                             } else if !is_arch_row && !is_active && row.unread > 0 {

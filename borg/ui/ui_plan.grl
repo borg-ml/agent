@@ -4,6 +4,7 @@ use ui_geometry;
 use ui_glass;
 use ui_transcript;
 use ui_type;
+use ui_palette;
 use ui_window;
 
 pub const CMD_NONE: u8 = 0;
@@ -327,7 +328,7 @@ impl Popover {
         if total > 0 {
             fw := ((track.w.f64() * done.f64() / total.f64()).round().i64()).max(if done > 0 { 6 } else { 0 }).min(track.w);
             if fw > 0 {
-                fcol: u32 = if all_done { 0x86c873 } else { 0xf28c28 };
+                fcol: u32 = if all_done { ui_palette::OK_GREEN } else { ui_palette::GOAL_AMBER };
                 w.card(rect(track.x, track.y, fw, 4), 2.0, 2.0, 0.0, fcol, 0.88 * ease, fcol, 0.88 * ease, 0, 0.0);
             }
         }
@@ -370,17 +371,17 @@ impl Popover {
                         ix := b.x + 25;
                         iy := py + 12;
                         if ln.status == ui_transcript::PLAN_COMPLETED {
-                            w.label(b.x + 19, ty, 18, "✓", 0x76bc6a, 13.0, 650.0);
+                            w.label(b.x + 19, ty, 18, "✓", ui_palette::OK_GREEN, 13.0, 650.0);
                         } else if ln.status == ui_transcript::PLAN_IN_PROGRESS {
                             if running && animate && !w.prefs.reduced {
-                                w.spinner(b.x + 19, ty - 9, 0xf29a4b, 0.96 * ease);
+                                w.spinner(b.x + 19, ty - 9, ui_palette::GOAL_AMBER, 0.96 * ease);
                             } else {
-                                w.card(rect(ix - 3, iy - 3, 6, 6), 3.0, 2.0, 0.0, 0xf28c28, 0.96 * ease, 0xf28c28, 0.96 * ease, 0, 0.0);
+                                w.card(rect(ix - 3, iy - 3, 6, 6), 3.0, 2.0, 0.0, ui_palette::GOAL_AMBER, 0.96 * ease, ui_palette::GOAL_AMBER, 0.96 * ease, 0, 0.0);
                             }
                         } else if ln.status == ui_transcript::PLAN_BLOCKED {
-                            w.label(b.x + 19, ty, 18, "⊘", 0xf0ad32, 13.0, 600.0);
+                            w.label(b.x + 19, ty, 18, "!", ui_palette::WARN_AMBER, 13.0, 650.0);
                         } else if ln.status == ui_transcript::PLAN_AWAITING_REVIEW {
-                            w.label(b.x + 19, ty, 18, "◇", 0xb59aff, 13.0, 600.0);
+                            w.label(b.x + 19, ty, 18, "◇", ui_palette::SUBAGENT_PURPLE, 13.0, 600.0);
                         } else {
                             w.label(b.x + 19, ty, 18, "○", 0x6d6368, 12.5, 500.0);
                         }

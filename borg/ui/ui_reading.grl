@@ -5,11 +5,11 @@ use borg_proto;
 use ui_motion;
 use ui_edit;
 use ui_geometry;
+use ui_palette;
 use ui_window;
 use ui_transcript;
 use ui_sessions;
 use net_tunnel;
-use sha256;
 use ui_images;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
@@ -73,6 +73,7 @@ struct Row {
     group_total: u64 = 0,
     group_offset: u64 = 0,
     group_visible: u64 = 0,
+    group_status: u16 = 0,
     created_ms: u64 = 0,
     turn_end_ms: u64 = 0,
     turn_meta: string = "".to_string(),
@@ -92,6 +93,8 @@ struct Row {
     is_agent_msg: bool = false,
     is_peer_msg: bool = false,
     tool_status: u16 = 0,
+    tool_kind: u8 = 0,
+    tool_cat: u8 = 0,
     tool_expanded: bool = false,
     tool_name: string = "".to_string(),
     tool_summary: string = "".to_string(),
@@ -142,11 +145,6 @@ fn bezier_ease_out(t_in: f64) -> f64 {
     (((ay * u + by) * u + cy) * u).clamp(0.0, 1.0)
 }
 fn before(a: Point, b: Point) -> bool { a.block < b.block || (a.block == b.block && a.byte < b.byte) }
-
-fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
-    t := ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
 
 fn edge(line: &ui_type::Line, at: u64, scale: f64) -> i64 {
     for c in &line.clusters {
@@ -671,6 +669,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
     mut grp_tag_tot: u64 = 0;
     mut grp_tag_off: u64 = 0;
     mut grp_tag_vis: u64 = 0;
+    mut grp_tag_st: u16 = 0;
     mut pi_live_stream := false;
     if msg.detail.len() > 0 {
         if !goal && !notice {
@@ -713,17 +712,17 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                     } else if prev_exists {
                         rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 10, spacer: true, .. });
                     }
-                    // Only emit a collapsible group header when 2+ actions are grouped (no noisy "1 action" wrapper!)
+                    // Compute group status once so both header and expanded child rail share the exact state.
+                    mut n_fail: u64 = 0;
+                    mut n_canc: u64 = 0;
+                    mut n_run: u64 = 0;
+                    mut n_pend: u64 = 0;
+                    mut n_bg: u64 = 0;
+                    mut n_wait: u64 = 0;
+                    mut n_queue: u64 = 0;
+                    mut n_inact: u64 = 0;
+                    mut tot_ms: u64 = 0;
                     if n_act >= 2 {
-                        mut n_fail: u64 = 0;
-                        mut n_canc: u64 = 0;
-                        mut n_run: u64 = 0;
-                        mut n_pend: u64 = 0;
-                        mut n_bg: u64 = 0;
-                        mut n_wait: u64 = 0;
-                        mut n_queue: u64 = 0;
-                        mut n_inact: u64 = 0;
-                        mut tot_ms: u64 = 0;
                         for gj in grp_start..grp_end {
                             gm := t.view(gj);
                             if gm.status == borg_proto::TOOL_STATUS_FAILED { n_fail += 1; }
@@ -745,6 +744,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                             else if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
                             else if n_canc > 0 { borg_proto::TOOL_STATUS_CANCELLED }
                             else { borg_proto::TOOL_STATUS_SUCCEEDED };
+                        grp_tag_st = gst;
                         glbl := f"{n_act} actions";
                         gmeta := ui_transcript::format_duration(tot_ms);
                         mut gscroll_hint := "".to_string();
@@ -754,6 +754,10 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                             gscroll_hint = f"{n_bg} in background";
                         } else if n_inact > 0 && n_run == 0 && n_fail == 0 {
                             gscroll_hint = f"{n_inact} inactive";
+                        } else if n_fail > 0 && n_run == 0 {
+                            gscroll_hint = if n_fail == 1 { "1 failed".to_string() } else { f"{n_fail} failed" };
+                        } else if n_canc > 0 && n_run == 0 {
+                            gscroll_hint = "cancelled".to_string();
                         }
                         if !grp_collapsed && n_act > win_vis {
                             if gscroll_hint.len() > 0 { gscroll_hint.append("  ·  "); }
@@ -762,7 +766,8 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                         rows.push(Row {
                             code: false, block: msg.block_id, start: 0, text: glbl.to_string(),
                             h: 22, heading: false, user: false, group_row: true,
-                            group_head: head_blk, group_total: n_act, group_offset: off, group_visible: win_vis,
+                            group_head: head_blk, group_total: n_act, group_offset: off,
+                            group_visible: if grp_collapsed { 0 } else { win_vis }, group_status: gst,
                             created_ms: if turn_start || (prev_exists && (msg.created_ms / 60000) == (t.view(idx - 1).created_ms / 60000)) { 0 } else { msg.created_ms },
                             tool_status: gst, tool_expanded: !grp_collapsed,
                             tool_name: glbl, tool_summary: gscroll_hint, tool_meta: gmeta, ..
@@ -770,17 +775,38 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                     }
                 }
                 if n_act >= 2 && (grp_collapsed || pos < off || pos >= off + win_vis) { return; }
-                        tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
+                if n_act >= 2 && grp_tag_st == 0 {
+                    // Populate group_status for child rows when group header wasn't built in this call (e.g. scrolled above).
+                    mut nf: u64 = 0; mut nc: u64 = 0; mut nr: u64 = 0; mut nw: u64 = 0; mut nb: u64 = 0;
+                    for gj in grp_start..grp_end {
+                        st_g := t.view(gj).status;
+                        if st_g == borg_proto::TOOL_STATUS_FAILED { nf += 1; }
+                        else if st_g == borg_proto::TOOL_STATUS_CANCELLED { nc += 1; }
+                        else if st_g == borg_proto::TOOL_STATUS_RUNNING || st_g == borg_proto::TOOL_STATUS_PENDING || st_g == ui_transcript::TOOL_STATUS_QUEUED { nr += 1; }
+                        else if st_g == ui_transcript::TOOL_STATUS_WAITING { nw += 1; }
+                        else if st_g == ui_transcript::TOOL_STATUS_BACKGROUND { nb += 1; }
+                    }
+                    grp_tag_st = if nr > 0 { borg_proto::TOOL_STATUS_RUNNING }
+                        else if nw > 0 { ui_transcript::TOOL_STATUS_WAITING }
+                        else if nb > 0 { ui_transcript::TOOL_STATUS_BACKGROUND }
+                        else if nf > 0 { borg_proto::TOOL_STATUS_FAILED }
+                        else if nc > 0 { borg_proto::TOOL_STATUS_CANCELLED }
+                        else { borg_proto::TOOL_STATUS_SUCCEEDED };
+                }
+                tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
                 tsum := msg.tool_summary.to_string();
                 tmeta := msg.tool_meta.to_string();
                 is_th := msg.language == "thinking";
                 is_am := msg.language == "agent_msg";
                 is_pm := msg.language == "peer_msg";
+                tkind := if is_th || is_am || is_pm { ui_palette::TOOL_KIND_PLAIN } else { ui_palette::classify_tool_kind(&msg.raw_tool) };
+                tcat := if is_th || is_am || is_pm || tkind != ui_palette::TOOL_KIND_PLAIN { ui_palette::TOOL_CAT_OTHER } else { ui_palette::classify_tool_category(&msg.raw_tool, &tname) };
                 rows.push(Row {
                     code: true, block: msg.block_id, start: 0, text: msg.detail.to_string(),
                     h: 21, heading: true, user: false, tool_row: true,
-                    group_head: head_blk, group_total: n_act, group_offset: off, group_visible: win_vis,
+                    group_head: head_blk, group_total: n_act, group_offset: off, group_visible: win_vis, group_status: grp_tag_st,
                     is_thinking: is_th, is_agent_msg: is_am, is_peer_msg: is_pm, tool_status: msg.status,
+                    tool_kind: tkind, tool_cat: tcat,
                     tool_expanded: msg.expanded, tool_name: tname, tool_summary: tsum, tool_meta: tmeta, tint: 0x7d7378, ..
                 });
             } else if n_act >= 2 && (grp_collapsed || pos < off || pos >= off + win_vis) {
@@ -790,13 +816,15 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             prefix := if goal { if msg.expanded { "−" } else { "›" } } else { "•" };
             mut tint: u32 = 0xa39a9e;
             if goal {
-                if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xf0ad32; }
-                else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x95878b; }
-                else { tint = 0x9b9196; }
+                if msg.detail.find("blocked").is_some() { tint = ui_palette::ERR_CORAL; }
+                else if msg.detail.find("paused").is_some() { tint = ui_palette::WARN_AMBER; }
+                else if msg.detail.find("complete").is_some() { tint = ui_palette::OK_GREEN; }
+                else if msg.detail.find("cleared").is_some() { tint = ui_palette::TEXT_MUTED; }
+                else { tint = ui_palette::GOAL_AMBER; }
             } else if notice {
-                if msg.level >= 2 { tint = 0xff7b88; }
-                else if msg.level == 1 { tint = 0xf0ad32; }
-                else { tint = 0xd86ca8; }
+                if msg.level >= 2 { tint = ui_palette::ERR_CORAL; }
+                else if msg.level == 1 { tint = ui_palette::WARN_AMBER; }
+                else { tint = ui_palette::WATCH_ROSE; }
             }
             mut head := f"{prefix}  {msg.detail}";
             if goal && !msg.expanded {
@@ -967,6 +995,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             rows[k].group_total = grp_tag_tot;
             rows[k].group_offset = grp_tag_off;
             rows[k].group_visible = grp_tag_vis;
+            rows[k].group_status = grp_tag_st;
         }
     }
 }
@@ -3504,46 +3533,56 @@ impl Reader {
         }
         mut cx := left;
         mut end_x := left + width;
-        chev_col: u32 = if hovered { 0xf5b169 } else { 0x8c8288 };
+        generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
+        is_bg := row.tool_status == ui_transcript::TOOL_STATUS_BACKGROUND;
+        is_wait := row.tool_status == ui_transcript::TOOL_STATUS_WAITING;
+        is_inact := row.tool_status == ui_transcript::TOOL_STATUS_INACTIVE;
+        is_fail := row.tool_status == borg_proto::TOOL_STATUS_FAILED;
+        is_canc := row.tool_status == borg_proto::TOOL_STATUS_CANCELLED;
+        running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING || generating;
+        succeeded := row.tool_status == borg_proto::TOOL_STATUS_SUCCEEDED;
+        chev_col: u32 = if hovered { 0xf5b169 }
+            else if running { ui_palette::RUNNING_PEACH }
+            else if is_wait { ui_palette::WAITING_TEAL }
+            else if is_bg { ui_palette::SHELL_BLUE }
+            else if is_fail { ui_palette::ERR_CORAL }
+            else if is_canc { ui_palette::WARN_AMBER }
+            else { ui_palette::TEXT_DIM };
         w.chevron(cx, y - 9, chev_col, fade, chev_rad);
         cx += 14;
         ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
         if ts.len() > 0 && cx + 52 < end_x {
             ts_lbl := f"{ts} · ";
             tw := w.label_width(&ts_lbl, 11.5, 450.0) ?? 42;
-            w.label(cx, y, tw + 2, &ts_lbl, 0x8c8288, 11.5, 450.0);
+            w.label(cx, y, tw + 2, &ts_lbl, ui_palette::TEXT_DIM, 11.5, 450.0);
             cx += tw + 2;
         }
         if row.tool_meta.len() > 0 {
             mw := w.label_width(&row.tool_meta, 12.0, 450.0) ?? 32;
-            w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x8c8288, 12.0, 450.0);
+            w.label(end_x - mw, y, mw + 2, &row.tool_meta, ui_palette::TEXT_DIM, 12.0, 450.0);
             end_x -= mw + 16;
         }
-        generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
-        is_bg := row.tool_status == ui_transcript::TOOL_STATUS_BACKGROUND;
-        is_wait := row.tool_status == ui_transcript::TOOL_STATUS_WAITING;
-        is_inact := row.tool_status == ui_transcript::TOOL_STATUS_INACTIVE;
-        running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING || generating;
-        succeeded := row.tool_status == borg_proto::TOOL_STATUS_SUCCEEDED;
         start_x := cx;
         mut nw: i64 = 0;
         has_name := row.tool_name.len() > 0 && cx < end_x;
         if has_name {
-            nw = (w.label_width(&row.tool_name, 12.5, 500.0) ?? 60).min(end_x - cx);
+            nw = (w.label_width(&row.tool_name, 12.5, 540.0) ?? 60).min(end_x - cx);
         }
         after_name := if has_name { cx + nw + 7 } else { cx };
         show_spin := running && after_name + 14 < end_x;
         show_bg := is_bg && after_name + 14 < end_x;
         show_inact := is_inact && after_name + 14 < end_x;
         show_wait := is_wait && after_name + 14 < end_x;
-        show_tick := !running && !is_bg && !is_wait && !is_inact && succeeded && after_name + 14 < end_x;
-        sum_x := after_name + (if show_spin { 16.i64() } else if show_wait { 14.i64() } else if show_bg || show_tick || show_inact { 15.i64() } else { 0.i64() });
+        show_fail := is_fail && after_name + 14 < end_x;
+        show_canc := is_canc && after_name + 14 < end_x;
+        show_tick := !running && !is_bg && !is_wait && !is_inact && !is_fail && !is_canc && succeeded && after_name + 14 < end_x;
+        sum_x := after_name + (if show_spin { 16.i64() } else if show_wait { 14.i64() } else if show_bg || show_tick || show_inact || show_fail || show_canc { 15.i64() } else { 0.i64() });
         mut sum := "".to_string();
         mut sw: i64 = 0;
         if row.tool_summary.len() > 0 && sum_x + 36 < end_x {
             avail := end_x - sum_x;
-            sum = clip_ellipsis(w, &row.tool_summary, avail, 11.5, 450.0);
-            sw = (w.label_width(&sum, 11.5, 450.0) ?? avail).min(avail);
+            sum = clip_ellipsis(w, &row.tool_summary, avail, 11.5, 480.0);
+            sw = (w.label_width(&sum, 11.5, 480.0) ?? avail).min(avail);
         }
         text_end := if sw > 0 { sum_x + sw } else if has_name { start_x + nw } else { start_x };
         do_sweep := (running || is_bg) && animate && text_end > start_x;
@@ -3551,31 +3590,47 @@ impl Reader {
             w.set_sweep_tool(start_x, sweep_row_span(start_x, text_end));
         }
         if has_name {
-            g_col: u32 = if hovered { 0xd8ced1 } else if is_bg { 0x82ccfc } else if is_wait { 0x6ebed2 } else { 0xa89ea3 };
-            w.label(cx, y, nw + 2, &row.tool_name, g_col, 12.5, 500.0);
+            g_col: u32 = if hovered { ui_palette::TEXT_BRIGHT }
+                else if running { ui_palette::RUNNING_WARM }
+                else if is_bg { ui_palette::SHELL_TEXT }
+                else if is_wait { ui_palette::WAITING_TEAL }
+                else if is_fail { ui_palette::ERR_VERB }
+                else if is_canc { ui_palette::WARN_AMBER }
+                else if is_inact { ui_palette::TEXT_MUTED }
+                else { ui_palette::TEXT_PRIMARY };
+            w.label(cx, y, nw + 2, &row.tool_name, g_col, 12.5, 540.0);
             cx += nw + 7;
         }
         if show_spin {
-            w.spinner(cx, y - 9, 0xf29a4b, fade);
+            w.spinner(cx, y - 9, ui_palette::RUNNING_PEACH, fade);
             cx += 16;
         } else if show_wait {
-            w.hourglass_icon(cx, y - 9, 0x6ebed2, 0.96 * fade);
+            w.hourglass_icon(cx, y - 9, ui_palette::WAITING_TEAL, 0.96 * fade);
             cx += 14;
         } else if show_bg {
-            w.label(cx, y - 1, 14, "↗", 0x6ec3f8, 12.5, 650.0);
+            w.label(cx, y - 1, 14, "↗", ui_palette::SHELL_BLUE, 12.5, 650.0);
+            cx += 15;
+        } else if show_fail {
+            w.label(cx + 2, y, 12, "!", ui_palette::ERR_CORAL, 12.5, 700.0);
+            cx += 15;
+        } else if show_canc {
+            w.label(cx, y, 13, "■", ui_palette::WARN_AMBER, 10.5, 560.0);
             cx += 15;
         } else if show_inact {
-            w.label(cx, y, 14, "○", 0x7d7378, 12.0, 500.0);
+            w.label(cx, y, 14, "○", ui_palette::TEXT_DIM, 12.0, 500.0);
             cx += 15;
         } else if show_tick {
-            w.label(cx, y, 14, "✓", 0x7ea852, 12.5, 650.0);
+            w.label(cx, y, 14, "✓", ui_palette::OK_GREEN, 12.5, 650.0);
             cx += 15;
         }
         if sum.len() > 0 {
-            sum_col: u32 = if is_bg || sum.find("in background").is_some() { 0x6ec3f8 }
-                else if is_wait { 0x6ebed2 }
-                else { 0x8c8288 };
-            w.label(cx, y, end_x - cx, &sum, sum_col, 11.5, 450.0);
+            sum_col: u32 = if is_bg || sum.find("in background").is_some() { ui_palette::SHELL_TEXT }
+                else if is_wait { ui_palette::WAITING_TEAL }
+                else if is_fail { ui_palette::ERR_CORAL }
+                else if is_canc { ui_palette::WARN_AMBER }
+                else if running { ui_palette::RUNNING_PEACH }
+                else { ui_palette::TEXT_MUTED };
+            w.label(cx, y, end_x - cx, &sum, sum_col, 11.5, 480.0);
         }
         if do_sweep { w.clear_sweep(); }
     }
@@ -3592,10 +3647,18 @@ impl Reader {
         done := row.plan_total > 0 && row.plan_done == row.plan_total;
         title := if row.plan_total == 0 { "Plan cleared".to_string() } else if done { "Plan done".to_string() }
             else { f"Plan · {row.plan_done} of {row.plan_total}" };
-        tw := w.label_width(&title, 12.5, 500.0) ?? 80;
-        w.label(x, y, tw + 2, &title, if hovered { 0xd2c9cd } else { 0x9b9196 }, 12.5, 500.0);
+        if done {
+            w.label(x, y, 14, "✓", ui_palette::OK_GREEN, 12.5, 650.0);
+            x += 14;
+        } else if row.plan_total > 0 {
+            w.pill(ui_geometry::Rect { x, y: y - 7, w: 6, h: 6 }, ui_palette::GOAL_AMBER, 0.94 * fade, ui_palette::GOAL_AMBER, 0.94 * fade, 0, 0.0);
+            x += 11;
+        }
+        tcol: u32 = if hovered { ui_palette::TEXT_BRIGHT } else if done { ui_palette::OK_GREEN } else if row.plan_total > 0 { ui_palette::GOAL_TEXT } else { ui_palette::TEXT_MUTED };
+        tw := w.label_width(&title, 12.5, 540.0) ?? 80;
+        w.label(x, y, tw + 2, &title, tcol, 12.5, 540.0);
         if row.plan_blocked > 0 {
-            w.label(x + tw + 8, y, (width - tw - 22).max(20), &f"{row.plan_blocked} blocked", 0xf0ad32, 12.5, 500.0);
+            w.label(x + tw + 8, y, (width - tw - 34).max(20), &f"{row.plan_blocked} blocked", ui_palette::WARN_AMBER, 12.5, 540.0);
         }
     }
 
@@ -3605,12 +3668,12 @@ impl Reader {
         active := st == ui_transcript::PLAN_IN_PROGRESS;
         if row.plan_first_line {
             x := left + 14;
-            if active && running && animate && !w.prefs.reduced { w.spinner(x, y - 9, 0xf29a4b, fade); }
+            if active && running && animate && !w.prefs.reduced { w.spinner(x, y - 9, ui_palette::GOAL_AMBER, fade); }
             else {
-                (mark, tint) := if active { ("•", 0xf29a4b.u32()) } else if st == ui_transcript::PLAN_COMPLETED { ("✓", 0x76bc6a.u32()) }
-                    else if st == ui_transcript::PLAN_BLOCKED { ("!", 0xf0ad32.u32()) } else if st == ui_transcript::PLAN_AWAITING_REVIEW { ("◇", 0xb59aff.u32()) }
-                    else { ("○", 0x6d6368.u32()) };
-                w.label(x, y, 14, mark, tint, 12.5, 500.0);
+                (mark, tint) := if active { ("•", ui_palette::GOAL_AMBER) } else if st == ui_transcript::PLAN_COMPLETED { ("✓", ui_palette::OK_GREEN) }
+                    else if st == ui_transcript::PLAN_BLOCKED { ("!", ui_palette::WARN_AMBER) } else if st == ui_transcript::PLAN_AWAITING_REVIEW { ("◇", ui_palette::SUBAGENT_PURPLE) }
+                    else { ("○", ui_palette::TEXT_DIM) };
+                w.label(x, y, 14, mark, tint, 12.5, 540.0);
             }
         }
         col: u32 = if active { 0xe8e0df } else if st == ui_transcript::PLAN_COMPLETED { 0x7c7278 } else { 0xa9a0a4 };
@@ -3649,8 +3712,8 @@ impl Reader {
         content_w := (icon_w + lw + tick_w + tw).min(width - 40);
         cx0 := left + ((width - content_w) / 2).max(16);
         line_y := y - 4;
-        line_col: u32 = if is_run { 0xf29a4b } else if is_fail { 0xff7b88 } else { 0xffffff };
-        line_a: f64 = (if is_run { 0.22 } else if is_fail { 0.24 } else { 0.08 }) * fade;
+        line_col: u32 = if is_run { ui_palette::RUNNING_PEACH } else if is_fail { ui_palette::ERR_CORAL } else { 0xffffff };
+        line_a: f64 = (if is_run { 0.24 } else if is_fail { 0.24 } else { 0.08 }) * fade;
         left_w := (cx0 - left - 12).max(0);
         if left_w > 8 {
             w.fill_alpha(ui_geometry::Rect { x: left, y: line_y, w: left_w, h: 1 }, line_col, line_a);
@@ -3662,25 +3725,25 @@ impl Reader {
         }
         mut cx := cx0;
         if is_run {
-            w.spinner(cx, y - 9, 0xf29a4b, fade);
+            w.spinner(cx, y - 9, ui_palette::RUNNING_PEACH, fade);
             cx += 16;
         } else if is_fail {
-            w.label(cx, y, 12, "!", 0xff7b88, 12.5, 650.0);
+            w.label(cx, y, 12, "!", ui_palette::ERR_CORAL, 12.5, 650.0);
             cx += 12;
         }
         do_sweep := is_run && animate;
         if do_sweep {
             w.set_sweep_tool(cx, (lw + tw).max(96));
         }
-        lbl_col: u32 = if is_run { 0xf5b878 } else if is_fail { 0xff9aa5 } else { 0xc8bfc3 };
+        lbl_col: u32 = if is_run { ui_palette::RUNNING_WARM } else if is_fail { ui_palette::ERR_VERB } else { ui_palette::TEXT_SECONDARY };
         w.label(cx, y, lw + 4, &label, lbl_col, 12.5, 550.0);
         cx += lw;
         if is_done {
-            w.label(cx + 6, y, 14, "✓", 0x7ea852, 12.5, 650.0);
+            w.label(cx + 6, y, 14, "✓", ui_palette::OK_GREEN, 12.5, 650.0);
             cx += 16;
         }
         if tail.len() > 0 {
-            w.label_tabular(cx, y, tw + 6, &tail, 0x8c8288, 12.0, 450.0);
+            w.label_tabular(cx, y, tw + 6, &tail, ui_palette::TEXT_MUTED, 12.0, 450.0);
         }
         if do_sweep { w.clear_sweep(); }
     }
@@ -3754,15 +3817,16 @@ impl Reader {
         if row.is_thinking {
             th_run := row.tool_status == borg_proto::TOOL_STATUS_RUNNING;
             if th_run {
-                w.spinner(cx + 1, y - 9, 0xf29a4b, fade);
+                w.spinner(cx + 1, y - 9, ui_palette::RUNNING_PEACH, fade);
             } else {
-                g := if row.tool_expanded { "−" } else { "•" };
-                w.label(cx, y, 12, g, 0x8c8288, 12.5, 500.0);
+                g := if row.tool_expanded { "−" } else { "◦" };
+                w.label(cx, y, 12, g, ui_palette::TEXT_DIM, 12.5, 500.0);
             }
             cx += 13;
             start_x := cx;
             lbl := if th_run { "Reasoning" } else { "Reasoned" };
-            rw := w.label_width(lbl, 12.5, 450.0) ?? 56;
+            lbl_wt: f64 = if th_run { 540.0 } else { 520.0 };
+            rw := w.label_width(lbl, 12.5, lbl_wt) ?? 56;
             sum_x := cx + rw + 10;
             mut sum := "".to_string();
             mut sw: i64 = 0;
@@ -3776,30 +3840,30 @@ impl Reader {
             if do_th_sweep {
                 w.set_sweep_tool(start_x, sweep_row_span(start_x, text_end));
             }
-            w.label(cx, y, rw + 2, lbl, if th_run { 0xd99a5b } else { 0x9b9196 }, 12.5, 450.0);
+            w.label(cx, y, rw + 2, lbl, if th_run { ui_palette::RUNNING_WARM } else { ui_palette::TEXT_SECONDARY }, 12.5, lbl_wt);
             if sum.len() > 0 {
-                w.label(sum_x, y, end_x - sum_x, &sum, 0x8c8288, 12.5, 400.0);
+                w.label(sum_x, y, end_x - sum_x, &sum, ui_palette::TEXT_DIM, 12.5, 400.0);
             }
             if do_th_sweep { w.clear_sweep(); }
             return;
         }
         if row.is_agent_msg || row.is_peer_msg {
-            mcol: u32 = if row.is_peer_msg { 0xc084fc } else { 0xa78bfa };
+            mcol: u32 = if row.is_peer_msg { ui_palette::PEER_ORCHID } else { ui_palette::SUBAGENT_PURPLE };
             w.label(cx, y, 14, "←", mcol, 12.5, 620.0);
             cx += 15;
             mut am_name := "".to_string();
             mut nw: i64 = 0;
             if row.tool_name.len() > 0 && cx < end_x {
-                am_name = clip_ellipsis(w, &row.tool_name, (end_x - cx - 2).max(20), 12.5, 550.0);
-                nw = (w.label_width(&am_name, 12.5, 550.0) ?? 64).min(end_x - cx);
+                am_name = clip_ellipsis(w, &row.tool_name, (end_x - cx - 2).max(20), 12.5, 560.0);
+                nw = (w.label_width(&am_name, 12.5, 560.0) ?? 64).min(end_x - cx);
             }
             if nw > 0 {
-                w.label(cx, y, nw + 2, &am_name, mcol, 12.5, 550.0);
+                w.label(cx, y, nw + 2, &am_name, mcol, 12.5, 560.0);
                 cx += nw + 10;
             }
             if row.tool_summary.len() > 0 && cx + 24 < end_x {
-                sum := clip_ellipsis(w, &row.tool_summary, (end_x - cx - 4).max(20), 12.5, 400.0);
-                w.label(cx, y, end_x - cx, &sum, 0x9b9196, 12.5, 400.0);
+                sum := clip_ellipsis(w, &row.tool_summary, (end_x - cx - 4).max(20), 12.5, 420.0);
+                w.label(cx, y, end_x - cx, &sum, ui_palette::AGENT_MSG_TEXT, 12.5, 420.0);
             }
             return;
         }
@@ -3811,23 +3875,35 @@ impl Reader {
         is_inact := row.tool_status == ui_transcript::TOOL_STATUS_INACTIVE;
         is_queued := row.tool_status == ui_transcript::TOOL_STATUS_QUEUED;
         cancelled := row.tool_status == borg_proto::TOOL_STATUS_CANCELLED;
+        kind_col := ui_palette::tool_kind_color(row.tool_kind);
         if generating || running {
-            w.spinner(cx, y - 9, 0xf29a4b, fade);
-            cx += 14;
+            spin_col: u32 = if kind_col != 0 { kind_col } else { ui_palette::RUNNING_PEACH };
+            w.spinner(cx, y - 9, spin_col, fade);
+            cx += 15;
         } else if is_bg {
-            w.label(cx, y - 1, 14, "↗", 0x6ec3f8, 12.5, 650.0);
-            cx += 14;
+            w.label(cx + 1, y - 1, 14, "↗", ui_palette::SHELL_BLUE, 12.5, 650.0);
+            cx += 15;
         } else if is_wait {
-            w.hourglass_icon(cx, y - 9, 0x6ebed2, 0.96 * fade);
-            cx += 14;
+            w.hourglass_icon(cx, y - 9, ui_palette::WAITING_TEAL, 0.96 * fade);
+            cx += 15;
         } else if is_inact || is_queued {
-            w.label(cx, y, 13, "○", 0x7d7378, 12.0, 500.0);
-            cx += 13;
+            w.label(cx + 1, y, 14, "○", ui_palette::TEXT_DIM, 12.0, 500.0);
+            cx += 15;
+        } else if failed {
+            w.label(cx + 3, y, 12, "!", ui_palette::ERR_CORAL, 12.5, 700.0);
+            cx += 15;
+        } else if cancelled {
+            w.label(cx + 1, y - 1, 14, "■", ui_palette::WARN_AMBER, 9.5, 560.0);
+            cx += 15;
+        } else if kind_col != 0 {
+            kg := if row.tool_expanded { "−" } else if row.tool_kind == ui_palette::TOOL_KIND_WATCH { "◇" } else { "◆" };
+            w.label(cx + 1, y - (if row.tool_expanded { 0.i64() } else { 1.i64() }), 14, kg, kind_col, if row.tool_expanded { 12.5 } else { 10.0 }, 560.0);
+            cx += 15;
         } else {
-            glyph := if failed { "!" } else if row.tool_expanded { "−" } else { "›" };
-            gcol: u32 = if failed { 0xe67c87 } else if cancelled { 0xcfa03e } else { 0x8c8288 };
-            w.label(cx, y, 13, glyph, gcol, 12.5, 550.0);
-            cx += 13;
+            glyph := if row.tool_expanded { "−" } else { "›" };
+            gcol: u32 = ui_palette::tool_category_color(row.tool_cat);
+            w.label(cx + 2, y, 13, glyph, gcol, 12.5, 600.0);
+            cx += 15;
         }
         start_x := cx;
         st_lbl := if failed { "·  Failed" }
@@ -3840,6 +3916,7 @@ impl Reader {
             else { "" };
         st_w: i64 = if st_lbl.len() > 0 { w.label_width(st_lbl, 12.0, 500.0) ?? 56 } else { 0 };
         st_reserve: i64 = if st_w > 0 { st_w + 12 } else { 0 };
+        name_wt: f64 = if is_inact { 450.0 } else { 540.0 };
         has_name := row.tool_name.len() > 0 && cx < end_x;
         mut name_disp := "".to_string();
         mut nw: i64 = 0;
@@ -3849,16 +3926,16 @@ impl Reader {
             } else {
                 (end_x - cx - 2).max(24)
             };
-            name_disp = clip_ellipsis(w, &row.tool_name, name_avail, 12.5, 450.0);
-            nw = (w.label_width(&name_disp, 12.5, 450.0) ?? name_avail).min(end_x - cx);
+            name_disp = clip_ellipsis(w, &row.tool_name, name_avail, 12.5, name_wt);
+            nw = (w.label_width(&name_disp, 12.5, name_wt) ?? name_avail).min(end_x - cx);
         }
         after_name := if has_name { cx + nw + 10 } else { cx };
         mut sum := "".to_string();
         mut sw: i64 = 0;
         if row.tool_summary.len() > 0 && after_name + 24 < end_x - st_reserve {
             avail := (end_x - st_reserve - after_name - 4).max(20);
-            sum = clip_ellipsis(w, &row.tool_summary, avail, 12.5, 400.0);
-            sw = (w.label_width(&sum, 12.5, 400.0) ?? avail).min(avail);
+            sum = clip_ellipsis(w, &row.tool_summary, avail, 12.5, 410.0);
+            sw = (w.label_width(&sum, 12.5, 410.0) ?? avail).min(avail);
         }
         after_sum := if sw > 0 { after_name + sw + 10 } else { after_name };
         show_st := st_lbl.len() > 0 && after_sum + 16 < end_x;
@@ -3870,28 +3947,30 @@ impl Reader {
         if do_tool_sweep {
             w.set_sweep_tool(start_x, sweep_row_span(start_x, text_end));
         }
-        name_col: u32 = if failed { 0xe6848e }
-            else if generating || running { 0xd99a5b }
-            else if is_bg { 0x82ccfc }
-            else if is_wait { 0x6ebed2 }
-            else if is_inact { 0x7d7378 }
-            else { 0xa89ea3 };
+        name_col: u32 = if failed { ui_palette::ERR_VERB }
+            else if cancelled { 0xe8bd66 }
+            else if is_bg { ui_palette::SHELL_TEXT }
+            else if is_wait { ui_palette::WAITING_TEAL }
+            else if is_inact { ui_palette::TEXT_DIM }
+            else if kind_col != 0 { kind_col }
+            else if generating || running { ui_palette::RUNNING_WARM }
+            else { ui_palette::TEXT_PRIMARY };
         if has_name {
-            w.label(cx, y, nw + 2, &name_disp, name_col, 12.5, 450.0);
+            w.label(cx, y, nw + 2, &name_disp, name_col, 12.5, name_wt);
             cx = after_name;
         }
         if sum.len() > 0 {
-            w.label(cx, y, sw + 2, &sum, if is_inact { 0x70676c } else { 0x8c8288 }, 12.5, 400.0);
+            w.label(cx, y, sw + 2, &sum, if is_inact { 0x70676c } else { ui_palette::TEXT_MUTED }, 12.5, 410.0);
             cx = after_sum;
         }
         if show_st {
-            st_col: u32 = if failed { 0xe67c87 }
-                else if generating || running { 0xd99048 }
-                else if is_bg { 0x6ec3f8 }
-                else if is_wait { 0x6ebed2 }
-                else if is_inact || is_queued { 0x8c8288 }
-                else { 0xcfa03e };
-            w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 500.0);
+            st_col: u32 = if failed { ui_palette::ERR_CORAL }
+                else if generating || running { ui_palette::RUNNING_PEACH }
+                else if is_bg { ui_palette::SHELL_TEXT }
+                else if is_wait { ui_palette::WAITING_TEAL }
+                else if is_inact || is_queued { ui_palette::TEXT_DIM }
+                else { ui_palette::WARN_AMBER };
+            w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 520.0);
         }
         if do_tool_sweep { w.clear_sweep(); }
     }
@@ -4224,9 +4303,9 @@ impl Reader {
             if self.follow && self.residual > 0.0 { self.residual = 0.0; }
             w.nudge(self.rubber.over - self.residual);
         }
-        w.clip_rows(TOP_Y, (bottom - TOP_Y).max(1));
+        w.clip_rows(0, bottom.max(1));
 
-        // Pass 1: Track bounded scrollable action boxes (spanning expanded & Pi-stream rows too) & draw subtle Code/Output surfaces
+        // Pass 1: Track bounded scrollable action boxes (ONLY when expanded!), draw subtle TUI-style left containment rails, & Code/Output surfaces
         mut bi: u64 = 0;
         while bi < shown_n {
             r0 := &self.rows[bi];
@@ -4241,14 +4320,24 @@ impl Reader {
                     if self.rows[gj].group_row { break; }
                     gj += 1;
                 }
-                if gtot > gvis && gvis > 0 {
+                has_body := (r0.group_row && r0.tool_expanded && gj > bi + 1) || (!r0.group_row && gtot >= 2);
+                if has_body {
+                    rail_i := if r0.group_row { bi + 1 } else { bi };
+                    rail_y0 := self.row_y(rail_i) + 3;
+                    rail_y1 := self.row_y(gj - 1) + self.rows[gj - 1].h - 3;
+                    if rail_y1 > rail_y0 + 4 {
+                        (rcol, ra) := ui_palette::group_rail_style(r0.group_status);
+                        w.fill_alpha(ui_geometry::Rect { x: left + 4, y: rail_y0, w: 1, h: rail_y1 - rail_y0 }, rcol, ra);
+                    }
+                }
+                if ui_palette::should_show_group_scrollbar(r0.group_row, r0.tool_expanded, gtot, gvis) {
                     mut body_i := bi;
                     if self.rows[body_i].group_row && body_i + 1 < gj { body_i += 1; }
                     mut box_y0 := self.row_y(bi);
                     if bi == 0 && self.above.len() > 0 && self.above[self.above.len() - 1].group_head == ghead { box_y0 = 0; }
                     body_y0 := self.row_y(body_i);
                     box_y1 := self.row_y(gj - 1) + self.rows[gj - 1].h;
-                    // Full-row horizontal hit box (matching TUI) so aiming anywhere on the action box captures scroll cleanly.
+                    // Full-row horizontal hit box (matching TUI) so aiming anywhere on the expanded action box captures scroll cleanly.
                     box_r := ui_geometry::Rect { x: 0, y: box_y0, w: left + width + 48, h: (box_y1 - box_y0).max(24) };
                     self.group_boxes.push(GroupBox { head: ghead, rect: box_r, total: gtot, offset: goff, visible: gvis });
                     ghov := has_ptr && ui_geometry::contains(box_r, ptr_x.i64(), ptr_y.i64());
@@ -4262,8 +4351,8 @@ impl Reader {
                     max_o := (gtot - gvis).max(1);
                     ty := track_y + ((track_h - th).f64() * goff.f64() / max_o.f64()).round().i64();
                     w.card(ui_geometry::Rect { x: track_x, y: ty, w: 3, h: th }, 1.5, 2.0, 0.0,
-                        if ghov { 0xf29a4b } else { 0xffffff }, if ghov { 0.55 } else { 0.14 },
-                        if ghov { 0xdc6418 } else { 0xffffff }, if ghov { 0.55 } else { 0.14 }, 0, 0.0);
+                        if ghov { ui_palette::RUNNING_PEACH } else { 0xffffff }, if ghov { 0.55 } else { 0.14 },
+                        if ghov { ui_palette::RUNNING_PEACH } else { 0xffffff }, if ghov { 0.55 } else { 0.14 }, 0, 0.0);
                 }
                 // Also draw subtle code surfaces for any expanded tool or Pi-streaming code rows inside this group.
                 mut ci := bi;
@@ -4357,19 +4446,49 @@ impl Reader {
             } else { ti += 1; }
         }
 
-        // Pass 2a: Kept clipped below TOP_Y so scrolled rows never overlap the top < back button or Restart UI button.
-        if false && !ui_window::phone() && self.above.len() > 0 {
+        // Pass 2a: Render scrolled-above rows in 0..TOP_Y so images and text glide smoothly behind floating Liquid Glass top pills.
+        if self.above.len() > 0 {
             mut ay_top := TOP_Y - self.shift;
             mut ai := self.above.len();
+            mut drawn_pic_blk: u64 = if shown_n > 0 && (self.rows[0].picture || self.rows[0].html_preview) { self.rows[0].block } else { 0 };
             while ai > 0 {
                 ai -= 1;
                 ar := &self.above[ai];
                 ay_top -= ar.h;
-                if ar.spacer || ar.picture || ay_top + ar.h <= 8 { continue; }
+                if ay_top + ar.h <= 0 { break; }
+                if ar.spacer { continue; }
+                if ar.picture {
+                    if ar.block != drawn_pic_blk && count < 12 {
+                        drawn_pic_blk = ar.block;
+                        count += 1;
+                        if Some(m) := app.transcript.get(app.transcript.locate(ar.block)) {
+                            top := ay_top - (ar.start.i64() - 1) * 24;
+                            img_h := m.image_rows.i64() * 24;
+                            if Some(img) := app.fetch_or_decode_image(w, m.blob) {
+                                w.picture(img, left, top, width, img_h, 0, self.bottom());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ar.html_preview {
+                    if ar.block != drawn_pic_blk && count < 12 {
+                        drawn_pic_blk = ar.block;
+                        count += 1;
+                        if Some(m) := app.transcript.get(app.transcript.locate(ar.block)) {
+                            top := ay_top - (ar.start.i64() - 1) * 24;
+                            box_h: i64 = 16 * 24;
+                            key := ui_images::html_key(m.text.bytes());
+                            if Some(img) := app.html_previews.find(key) {
+                                w.picture(img, left, top, width, box_h, 0, self.bottom());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 a_off: i64 = if ar.tool_row || ar.group_row { 15 } else if ar.compact_hdr { 18 } else if ar.borg_badge || (ar.heading && ar.user) { 17 } else { 17 };
                 ay := ay_top + a_off;
-                fade := smoothstep(10.0, 26.0, ay.f64());
-                if fade <= 0.004 { continue; }
+                fade: f64 = 1.0;
                 w.set_text_alpha(fade);
                 if ar.group_row {
                     crad := self.group_chevron_rad(ar.group_head, ar.tool_expanded, w.prefs.reduced || !app.cfg.animations);
@@ -4414,8 +4533,8 @@ impl Reader {
             w.set_text_alpha(1.0);
         }
 
-        // Pass 2b: Visible transcript rows (clipped cleanly below TOP_Y on desktop and phone)
-        w.clip_rows(TOP_Y, (bottom - TOP_Y).max(1));
+        // Pass 2b: Visible transcript rows (clipped to 0..bottom so images and text flow behind floating Liquid Glass pills)
+        w.clip_rows(0, bottom.max(1));
         mut cur_y := TOP_Y - self.shift;
         for i in shown_n {
             row := &self.rows[i];
@@ -4439,9 +4558,9 @@ impl Reader {
                         dh := (img.height.f64() * s).round().i64().max(40);
                         w.card(ui_geometry::Rect { x: left - 1, y: top - 1, w: dw + 2, h: dh + 2 }, 8.0, 3.0, 1.0,
                             0x1b1519, 0.50, 0x151014, 0.50, 0xffffff, 0.12);
-                        w.picture(img, left, top, width, box_h, TOP_Y, self.bottom());
+                        w.picture(img, left, top, width, box_h, 0, self.bottom());
                     } else {
-                        ph_y := top.max(TOP_Y);
+                        ph_y := top.max(0);
                         ph_h := ((top + 72).min(self.bottom()) - ph_y).max(0);
                         if ph_h > 20 {
                             w.card(ui_geometry::Rect { x: left, y: ph_y, w: width.min(480), h: ph_h }, 10.0, 4.0, 1.0,
@@ -4460,9 +4579,9 @@ impl Reader {
                     top := row_top - (row.start.i64() - 1) * 24;
                     img_h := m.image_rows.i64() * 24;
                     if Some(img) := app.fetch_or_decode_image(w, m.blob) {
-                        w.picture(img, left, top, width, img_h, TOP_Y, self.bottom());
+                        w.picture(img, left, top, width, img_h, 0, self.bottom());
                     } else {
-                        ph_y := top.max(TOP_Y);
+                        ph_y := top.max(0);
                         ph_h := ((top + img_h.min(96)).min(self.bottom()) - ph_y).max(0);
                         if ph_h > 20 {
                             w.card(ui_geometry::Rect { x: left, y: ph_y, w: width.min(420), h: ph_h }, 10.0, 4.0, 1.0,
@@ -4475,7 +4594,7 @@ impl Reader {
             }
             r_off: i64 = if row.tool_row || row.group_row { 15 } else if row.compact_hdr { 18 } else if row.borg_badge || (row.heading && row.user) { 17 } else { 17 };
             y := row_top + r_off;
-            fade := if y < 28 { smoothstep(10.0, 26.0, y.f64()) } else { 1.0 };
+            fade: f64 = 1.0;
             if fade <= 0.004 { continue; }
             w.set_text_alpha(fade);
             action := if row.inspect { "Inspect" } else if row.html { "Open isolated view" } else { "Edit cell" };

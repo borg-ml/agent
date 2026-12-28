@@ -1,0 +1,179 @@
+// Unified semantic color palette & tool classification for Borg GUI,
+// synchronized with TUI (`tui_term`, `tui_chrome`, `tui_render`) and tuned for Liquid Glass.
+module ui_palette;
+use borg_proto;
+use ui_transcript;
+
+// ---- Neutral typography hierarchy ----
+pub const TEXT_BRIGHT: u32    = 0xf6ede8; // Primary bright text / hover lift
+pub const TEXT_PRIMARY: u32   = 0xe6dedf; // Crisp prose & semibold tool verbs
+pub const TEXT_SECONDARY: u32 = 0xbeb4ba; // Secondary labels, reasoned verbs, model metadata
+pub const TEXT_MUTED: u32     = 0x958b91; // Tool detail/args, timestamps, resting labels
+pub const TEXT_DIM: u32       = 0x82787e; // Dividers, inactive markers, quiet hints
+
+// ---- Core domain accents (1:1 with TUI) ----
+pub const BORG_ORANGE: u32     = 0xf5a356; // Assistant identity (`borg` header)
+pub const RUNNING_PEACH: u32   = 0xff8470; // Running status, spinners, running suffix (`RUNNING_STATUS_PEACH`)
+pub const RUNNING_WARM: u32    = 0xff9e7d; // Running tool verb & running action group title
+pub const WAITING_TEAL: u32    = 0x6ebed2; // Waiting/blocked status, hourglass, wait calls (`SUBAGENT_WAITING`)
+pub const SUBAGENT_PURPLE: u32 = 0xa78bfa; // Active subagents, delegation tools, `to <name>` (`SUBAGENT_PURPLE`)
+pub const SUBAGENT_MUTED: u32  = 0x9b86dc; // Quiet inactive subagents pill (`4 inactive`)
+pub const WATCH_ROSE: u32      = 0xd57eb1; // Watchers statusline, eye icon, watch tools & popover (`WATCH_PURPLE`)
+pub const PEER_ORCHID: u32     = 0xc084fc; // Cross-host peer tools & peer messages (`PEER_PURPLE`)
+pub const SHELL_BLUE: u32      = 0x4aa3ff; // Background shell icon & user header (`USER_LABEL_BLUE`)
+pub const SHELL_TEXT: u32      = 0x8ec7ff; // Background shell label & `· Running in background`
+pub const AGENT_MSG_TEXT: u32  = 0xc8e2ff; // Incoming subagent/peer message text (`USER_TEXT`)
+pub const GOAL_AMBER: u32      = 0xffb14c; // Open Goal & To-dos / Plan accent (`TODO_ORANGE`)
+pub const GOAL_TEXT: u32       = 0xf5c37a; // Open Goal & To-dos readable label
+
+// ---- Bottom config strip accents (1:1 with TUI `core_segs` / `access_color`) ----
+pub const MODEL_TEXT: u32      = 0xeae1e5; // Active model anchor
+pub const EFFORT_LAVENDER: u32 = 0xd69be8; // Reasoning effort (`xhigh`, `high`, `persistent` — TUI `LIGHT_MAGENTA`)
+pub const SPEED_GOLD: u32      = 0xf5ce5b; // Fast / Ultrafast speed (`TUI LIGHT_YELLOW`)
+pub const ACCESS_MANUAL: u32   = 0x7fd48b; // `manual` approvals — safe green (`LIGHT_GREEN`)
+pub const ACCESS_AUTO: u32     = 0xf0be52; // `auto` approvals — balanced amber (`YELLOW`)
+pub const ACCESS_FULL: u32     = 0xf28791; // `full access` — soft coral-red (`LIGHT_RED`)
+pub const QUOTA_HEALTHY: u32   = 0xc8b4cf; // Healthy subscription quota (subtle magenta-tinted neutral)
+
+// ---- Outcome states ----
+pub const OK_GREEN: u32        = 0x82c970; // Completed `✓`, completed plan steps/compaction
+pub const WARN_AMBER: u32      = 0xf0ad32; // Approval required, paused goal, cancelled tools, <=20% warning
+pub const ERR_CORAL: u32       = 0xff7b88; // Failed tools, errors, offline, blocked goal, <=10% critical
+pub const ERR_VERB: u32        = 0xff9aa5; // Failed tool verb / failed compaction title
+
+// ---- Subtle completed-tool category micro-markers ----
+pub const TOOL_READ: u32       = 0x7db3e8; // Read / Inspect / List / View / Fetch
+pub const TOOL_SEARCH: u32     = 0x6bc9b8; // Search / Find / Grep
+pub const TOOL_WRITE: u32      = 0xf0b254; // Edit / Write / Create / Update / Delete / Apply / Move
+pub const TOOL_EXEC: u32       = 0x82c970; // Run / Exec / Build / Test / Shell
+
+pub const TOOL_KIND_PLAIN: u8      = 0;
+pub const TOOL_KIND_DELEGATION: u8 = 1;
+pub const TOOL_KIND_WATCH: u8      = 2;
+pub const TOOL_KIND_PEER: u8       = 3;
+
+pub const TOOL_CAT_OTHER: u8  = 0;
+pub const TOOL_CAT_READ: u8   = 1;
+pub const TOOL_CAT_SEARCH: u8 = 2;
+pub const TOOL_CAT_WRITE: u8  = 3;
+pub const TOOL_CAT_EXEC: u8   = 4;
+
+fn lower_ascii(s: &str) -> string {
+    mut out := []u8();
+    for b in s.bytes() {
+        out.push(if b >= b'A' && b <= b'Z' { b + 32 } else { b });
+    }
+    out.to_text_lossy()
+}
+
+fn strip_mcp_prefix(raw: &str) -> &str {
+    b := raw.bytes();
+    if b.len() >= 11 && b[0..11] == b"borg_agent_" {
+        mut i: u64 = 11;
+        while i < b.len() && b[i] == b'_' { i += 1; }
+        return raw[i..];
+    }
+    if b.len() >= 11 && b[0..11] == b"borg_agent:" {
+        return raw[11..];
+    }
+    if b.len() >= 5 && b[0..5] == b"borg." {
+        return raw[5..];
+    }
+    raw
+}
+
+fn first_word_lower(s: &str) -> string {
+    b := s.bytes();
+    mut i: u64 = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; }
+    mut j := i;
+    while j < b.len() && b[j] != b' ' && b[j] != b'\t' && b[j] != b':' && b[j] != b'(' { j += 1; }
+    lower_ascii(s[i..j])
+}
+
+pub fn classify_tool_kind(raw_tool: &str) -> u8 {
+    low := lower_ascii(strip_mcp_prefix(raw_tool));
+    match low.bytes() {
+        b"spawn_agent" | b"invoke_subagent" | b"scout" | b"inspect_agent" | b"configure_agent"
+        | b"list_agents" | b"list_models" | b"interrupt_agent" | b"send_message" | b"followup_task"
+        | b"wait_agent" | b"broadcast_team" | b"list_unread_team_messages" | b"acknowledge_team_message" => TOOL_KIND_DELEGATION,
+        b"watch" | b"background" | b"list_watchers" | b"stop_watcher" | b"await_watchers" => TOOL_KIND_WATCH,
+        b"list_instances" | b"get_message_status" => TOOL_KIND_PEER,
+        _ => TOOL_KIND_PLAIN,
+    }
+}
+
+pub fn classify_tool_category(raw_tool: &str, display_name: &str) -> u8 {
+    // Check leading verb of display_name first so Code Mode (`runtime_exec` with `action: "Edit ..."`) gets semantic coloring too.
+    verb := first_word_lower(display_name);
+    match verb.bytes() {
+        b"read" | b"reading" | b"list" | b"listed" | b"listing" | b"view" | b"viewed" | b"viewing"
+        | b"open" | b"opened" | b"opening" | b"inspect" | b"inspected" | b"inspecting" | b"fetch"
+        | b"fetched" | b"fetching" | b"check" | b"checked" | b"checking" | b"audit" | b"audited" | b"auditing" => { return TOOL_CAT_READ; },
+        b"search" | b"searched" | b"searching" | b"find" | b"found" | b"finding" | b"grep" | b"locate" | b"located" => { return TOOL_CAT_SEARCH; },
+        b"write" | b"wrote" | b"writing" | b"edit" | b"edited" | b"editing" | b"update" | b"updated"
+        | b"updating" | b"create" | b"created" | b"creating" | b"delete" | b"deleted" | b"deleting"
+        | b"remove" | b"removed" | b"removing" | b"apply" | b"applied" | b"applying" | b"rename"
+        | b"renamed" | b"renaming" | b"move" | b"moved" | b"moving" | b"fix" | b"fixed" | b"add" | b"added"
+        | b"polish" | b"polished" | b"commit" | b"committed" | b"land" | b"landed" => { return TOOL_CAT_WRITE; },
+        b"run" | b"ran" | b"running" | b"execute" | b"executed" | b"executing" | b"build" | b"built"
+        | b"building" | b"test" | b"tested" | b"testing" | b"verify" | b"verified" | b"verifying"
+        | b"render" | b"rendered" | b"capture" | b"captured" | b"compile" | b"compiled" | b"install"
+        | b"installed" | b"start" | b"started" | b"stop" | b"stopped" | b"cancel" | b"cancelled" => { return TOOL_CAT_EXEC; },
+        _ => {}
+    }
+    low := lower_ascii(strip_mcp_prefix(raw_tool));
+    match low.bytes() {
+        b"read_file" | b"list_files" | b"view_file" | b"lsp_definition" | b"lsp_references"
+        | b"lsp_hover" | b"lsp_document_symbols" | b"lsp_workspace_symbols" | b"lsp_diagnostics"
+        | b"lsp_workspace_diagnostics" | b"query_history" | b"history_index" | b"get_goal" | b"get_plan" => TOOL_CAT_READ,
+        b"search_files" | b"web_search" | b"grep_search" | b"find_by_name" => TOOL_CAT_SEARCH,
+        b"write_file" | b"edit_file" | b"create_goal" | b"update_goal" | b"update_plan" => TOOL_CAT_WRITE,
+        b"exec" | b"shell" | b"bash" | b"run_command" | b"runtime_exec" | b"computer_use" => TOOL_CAT_EXEC,
+        _ => TOOL_CAT_OTHER,
+    }
+}
+
+pub fn access_color(access: i64) -> u32 {
+    if access == 0 { ACCESS_FULL }
+    else if access == 1 { ACCESS_AUTO }
+    else if access == 2 { ACCESS_MANUAL }
+    else { TEXT_MUTED }
+}
+
+pub fn tool_kind_color(kind: u8) -> u32 {
+    if kind == TOOL_KIND_DELEGATION { SUBAGENT_PURPLE }
+    else if kind == TOOL_KIND_WATCH { WATCH_ROSE }
+    else if kind == TOOL_KIND_PEER { PEER_ORCHID }
+    else { 0 }
+}
+
+pub fn tool_category_color(cat: u8) -> u32 {
+    if cat == TOOL_CAT_READ { TOOL_READ }
+    else if cat == TOOL_CAT_SEARCH { TOOL_SEARCH }
+    else if cat == TOOL_CAT_WRITE { TOOL_WRITE }
+    else if cat == TOOL_CAT_EXEC { TOOL_EXEC }
+    else { TEXT_DIM }
+}
+
+pub fn group_rail_style(status: u16) -> (u32, f64) {
+    if status == borg_proto::TOOL_STATUS_RUNNING || status == borg_proto::TOOL_STATUS_PENDING {
+        (RUNNING_PEACH, 0.30)
+    } else if status == ui_transcript::TOOL_STATUS_WAITING {
+        (WAITING_TEAL, 0.28)
+    } else if status == ui_transcript::TOOL_STATUS_BACKGROUND {
+        (SHELL_BLUE, 0.28)
+    } else if status == borg_proto::TOOL_STATUS_FAILED {
+        (ERR_CORAL, 0.30)
+    } else if status == borg_proto::TOOL_STATUS_CANCELLED {
+        (WARN_AMBER, 0.26)
+    } else {
+        (0xffffff, 0.095)
+    }
+}
+
+// Only expanded action groups with overflow (> visible viewport) should show a scrollbar or capture scroll wheel.
+pub fn should_show_group_scrollbar(is_group_row: bool, expanded: bool, total: u64, visible: u64) -> bool {
+    if is_group_row && !expanded { return false; }
+    visible > 0 && total > visible
+}

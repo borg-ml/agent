@@ -1,6 +1,7 @@
 module ui_regressions_test;
 use ui_type;
 use ui_window;
+use ui_palette;
 use ui_reading;
 use ui_sessions;
 use ui_transcript;
@@ -535,6 +536,7 @@ fn main() {
     test_mid_turn_model_switch_headers();
     test_composer_inline_image_tokens();
     test_question_card_state_and_transcript_filtering();
+    test_palette_and_collapsed_group_scrollbar();
     println("ui_regressions_test: all passed");
 }
 
@@ -1663,4 +1665,48 @@ fn test_question_card_state_and_transcript_filtering() {
     assert_true(!tr.view(1).is_inspectable(), "question control block is not inspectable");
     assert_true(ui_reading::needs_borg_header(&tr, 2), "silent question block does not suppress assistant header");
     println("  ok test_question_card_state_and_transcript_filtering");
+}
+
+fn test_palette_and_collapsed_group_scrollbar() {
+    // 1. TUI-coordinated semantic tool kinds & categories
+    assert_true(ui_palette::classify_tool_kind("spawn_agent") == ui_palette::TOOL_KIND_DELEGATION, "spawn_agent -> delegation");
+    assert_true(ui_palette::classify_tool_kind("scout") == ui_palette::TOOL_KIND_DELEGATION, "scout -> delegation");
+    assert_true(ui_palette::classify_tool_kind("await_watchers") == ui_palette::TOOL_KIND_WATCH, "await_watchers -> watch");
+    assert_true(ui_palette::classify_tool_kind("send_message") == ui_palette::TOOL_KIND_DELEGATION, "send_message -> delegation");
+    assert_true(ui_palette::classify_tool_kind("list_instances") == ui_palette::TOOL_KIND_PEER, "list_instances -> peer");
+    assert_true(ui_palette::classify_tool_kind("exec") == ui_palette::TOOL_KIND_PLAIN, "exec -> plain");
+
+    assert_true(ui_palette::classify_tool_category("read_file", "Read foo") == ui_palette::TOOL_CAT_READ, "read_file -> read");
+    assert_true(ui_palette::classify_tool_category("search_files", "Search foo") == ui_palette::TOOL_CAT_SEARCH, "search_files -> search");
+    assert_true(ui_palette::classify_tool_category("edit_file", "Edit foo") == ui_palette::TOOL_CAT_WRITE, "edit_file -> write");
+    assert_true(ui_palette::classify_tool_category("exec", "Run tests") == ui_palette::TOOL_CAT_EXEC, "exec -> exec");
+    assert_true(ui_palette::classify_tool_category("runtime_exec", "Read file") == ui_palette::TOOL_CAT_READ, "runtime_exec Read summary -> read");
+    assert_true(ui_palette::classify_tool_category("runtime_exec", "Run cargo test") == ui_palette::TOOL_CAT_EXEC, "runtime_exec Run summary -> exec");
+
+    assert_true(ui_palette::access_color(0) == ui_palette::ACCESS_FULL, "full access coral");
+    assert_true(ui_palette::access_color(1) == ui_palette::ACCESS_AUTO, "auto access amber");
+    assert_true(ui_palette::access_color(2) == ui_palette::ACCESS_MANUAL, "manual access green");
+
+    // 2. Collapsed action groups must NEVER show a scrollbar or capture scroll, even with 10+ actions
+    assert_true(!ui_palette::should_show_group_scrollbar(true, false, 10, 8), "collapsed 10-action group has no scrollbar");
+    assert_true(!ui_palette::should_show_group_scrollbar(true, false, 10, 0), "collapsed 10-action group with 0 visible has no scrollbar");
+    assert_true(!ui_palette::should_show_group_scrollbar(true, true, 5, 5), "expanded 5-action group fitting in view has no scrollbar");
+    assert_true(ui_palette::should_show_group_scrollbar(true, true, 10, 8), "expanded overflowing 10-action group shows scrollbar");
+    assert_true(ui_palette::should_show_group_scrollbar(false, true, 10, 8), "unwrapped overflowing group shows scrollbar");
+
+    // 3. Composer image preview vs remove hit separation
+    mut comp := ui_composer::new(borg_types::Uuid::nil());
+    comp.hits.image_removes.push(ui_geometry::Rect { x: 180, y: 100, w: 24, h: 26 });
+    comp.hits.image_previews.push(ui_geometry::Rect { x: 20, y: 100, w: 160, h: 26 });
+    comp.hits.image_preview_indices.push(0);
+    comp.hits.token_rects.push(ui_geometry::Rect { x: 40, y: 150, w: 72, h: 18 });
+    comp.hits.token_indices.push(0);
+
+    assert_true(comp.hit_image_remove(190, 112) == Some(0), "clicking × hits remove");
+    assert_true(comp.hit_image_preview(190, 112).is_none(), "clicking × does not trigger preview");
+    assert_true(comp.hit_image_preview(80, 112) == Some(0), "clicking chip body hits preview");
+    assert_true(comp.hit_image_preview(65, 158) == Some(0), "clicking inline [Image #1] token hits preview");
+    assert_true(comp.over_strip(80, 112) && comp.over_strip(65, 158), "over_strip includes chip body and inline token");
+
+    println("  ok test_palette_and_collapsed_group_scrollbar");
 }

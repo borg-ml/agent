@@ -446,6 +446,22 @@ impl Cache {
         if self.id.len() == 0 { self.large = Some(ui_window::Image::missing()); }
     }
 
+    // Opens in-memory image bytes (e.g. pending composer attachment) directly into the zoomable lightbox.
+    pub fn open_bytes(&mut self, w: &ui_window::Window, data: &[u8], caption: &str) -> bool {
+        if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return false; }
+        self.sync_renderer(w);
+        img := w.decode(data, true);
+        if !w.drawable(img) { return false; }
+        self.reset();
+        self.preview = LOCAL_PREVIEW_ID;
+        self.large = Some(img);
+        self.img_px = (img.width, img.height);
+        self.size = w.fitted(img);
+        self.local_path = "".to_string();
+        self.local_caption = if caption.len() > 0 { caption.to_string() } else { "Attached image".to_string() };
+        true
+    }
+
     // Opens a local image file directly into the zoomable lightbox (desktop only).
     pub fn open_local(&mut self, w: &ui_window::Window, path: &str) -> bool {
         mut opened := false;

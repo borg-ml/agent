@@ -5,6 +5,7 @@ use json;
 use net_tunnel;
 use ui_geometry;
 use ui_transcript;
+use ui_palette;
 use ui_window;
 use ui_glass;
 
@@ -698,11 +699,11 @@ impl Popover {
                 hov := has_ptr && ui_geometry::contains(self.list_rect, px.i64(), py.i64()) && ui_geometry::contains(rr, px.i64(), py.i64());
                 sel := self.pinned && idx == self.selected;
                 if sel {
-                    w.card(rr, 10.0, 4.0, 1.0, 0xf27d24, 0.18 * ease, 0xdc6418, 0.12 * ease, 0xffb570, 0.34 * ease);
+                    w.card(rr, 10.0, 4.0, 1.0, ui_palette::SUBAGENT_PURPLE, 0.20 * ease, ui_palette::SUBAGENT_PURPLE, 0.12 * ease, ui_palette::SUBAGENT_PURPLE, 0.38 * ease);
                 } else if hov {
                     w.card(rr, 10.0, 4.0, 0.0, 0xffffff, 0.055 * ease, 0xffffff, 0.035 * ease, 0, 0.0);
                 } else if r.is_focused {
-                    w.card(rr, 10.0, 4.0, 1.0, 0xffffff, 0.045 * ease, 0xffffff, 0.03 * ease, 0xffffff, 0.08 * ease);
+                    w.card(rr, 10.0, 4.0, 1.0, ui_palette::SUBAGENT_PURPLE, 0.08 * ease, ui_palette::SUBAGENT_PURPLE, 0.04 * ease, ui_palette::SUBAGENT_PURPLE, 0.20 * ease);
                 }
 
                 if r.target_kind == TARGET_INACTIVE {
@@ -715,17 +716,17 @@ impl Popover {
                 // Left status glyph (matches ui_picker ✓ and ui_plan spinner/dot)
                 ix := rr.x + 12;
                 if r.is_working && !r.is_approval {
-                    w.spinner(ix, rr.y + 11, 0xf29a4b, 0.96 * ease);
+                    w.spinner(ix, rr.y + 11, ui_palette::SUBAGENT_PURPLE, 0.96 * ease);
                 } else if r.is_focused {
-                    w.label(ix, rr.y + 20, 14, "✓", 0x9fcb67, 13.0, 680.0);
+                    w.label(ix, rr.y + 20, 14, "✓", ui_palette::OK_GREEN, 13.0, 680.0);
                 } else {
                     if r.is_waiting {
-                        w.hourglass_icon(ix, rr.y + 11, 0x6ebed2, 0.96 * ease);
+                        w.hourglass_icon(ix, rr.y + 11, ui_palette::WAITING_TEAL, 0.96 * ease);
                     } else {
-                        dcol: u32 = if r.is_approval { 0xf0ad32 }
-                            else if r.is_failed { 0xff7b88 }
-                            else { 0x6d6368 };
-                        w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.90 * ease, dcol, 0.90 * ease, 0, 0.0);
+                        dcol: u32 = if r.is_approval { ui_palette::WARN_AMBER }
+                            else if r.is_failed { ui_palette::ERR_CORAL }
+                            else { ui_palette::SUBAGENT_MUTED };
+                        w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.86 * ease, dcol, 0.86 * ease, 0, 0.0);
                     }
                 }
 
@@ -736,9 +737,10 @@ impl Popover {
                     right_lbl.append(&r.usage);
                 }
                 rw := if right_lbl.len() > 0 { w.label_width_tabular(&right_lbl, 12.0, 500.0) ?? 56 } else { 0 };
-                st_col: u32 = if r.is_approval { 0xf0ad32 }
-                    else if r.is_failed { 0xff7b88 }
-                    else if r.is_working { 0xf29a4b }
+                st_col: u32 = if r.is_approval { ui_palette::WARN_AMBER }
+                    else if r.is_failed { ui_palette::ERR_CORAL }
+                    else if r.is_working { ui_palette::SUBAGENT_PURPLE }
+                    else if r.is_waiting { ui_palette::WAITING_TEAL }
                     else if sel || hov { 0xd2c7cb }
                     else { 0x8c8288 };
                 if rw > 0 {
