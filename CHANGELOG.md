@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.32.1)
+## Unreleased (since 0.32.2)
+
+## 0.32.2 (2026-12-28)
 
 - **New** starts in the selected computer’s home folder, not the open chat’s folder. Compact **Computer** and **Project** pickers let you change either before sending.
 - Choose a model, effort, speed and access level below the composer before the first send. Draft choices apply to that chat without changing the computer’s defaults.
