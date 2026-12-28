@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.32.1)
 
+- **New** starts in the selected computer’s home folder, not the open chat’s folder. Compact **Computer** and **Project** pickers let you change either before sending.
+
 ## 0.32.1 (2026-12-28)
 
 - Sessions and Archived scroll independently in the desktop sidebar. Both lists show counts, and the connection indicator shows how many paired machines are online.

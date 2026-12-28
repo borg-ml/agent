@@ -27211,6 +27211,7 @@ impl Daemon {
             0
         };
         self.with_context(si, &provider, &model, []json::Member[
+            jm("home", jstr(&borg_paths::home())),
             jm("provider", jstr(provider.bytes())),
             jm("model", jstr(model.bytes())),
             jm("models", strings_json(&catalog)),

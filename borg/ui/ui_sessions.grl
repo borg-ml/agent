@@ -103,13 +103,13 @@ pub fn parse_file_url(url: &str) -> (string, u64, u64) {
     (path, l1, l2)
 }
 
-fn path_basename(path: &str) -> string {
+pub fn path_basename(path: &str) -> string {
     b := path.bytes();
     mut end := b.len();
     while end > 1 && (b[end - 1] == 47 || b[end - 1] == 92) { end -= 1; }
     mut i := end;
     while i > 0 && b[i - 1] != 47 && b[i - 1] != 92 { i -= 1; }
-    b[i..end].to_text_lossy()
+    if i == end { path.to_string() } else { b[i..end].to_text_lossy() }
 }
 
 @if target.env != .host {
@@ -275,6 +275,7 @@ pub struct Browser {
     // A pairing under way, and the paired computer's name (empty on the computer itself).
     pub pending_pair: client_host::Pending?,
     pub host: string,
+    pub home: string = "".to_string(),
     pub opened_link: []u8 = [],
     pub rows: []Row,
     pub archived_rows: []Row = [],
@@ -650,8 +651,9 @@ impl Browser {
     pub fn connect(host: client_host::Attached) -> Browser {
         c := host.client;
         page_phone(c);
+        home := if !ui_window::phone() && host.id == "local" { borg_paths::home().to_text_lossy() } else { "".to_string() };
         mut b := Browser { images: ui_images::Cache::new(), client: c, link: client_link::Link::new(c, host.targets, b""),
-            pending_pair: host.pending, host: host.label, machine_id: host.id,
+            pending_pair: host.pending, host: host.label, machine_id: host.id, home,
             review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: []u8(),
             review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
             rows: []Row(), billing: "".to_string(), transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(),
@@ -2645,6 +2647,9 @@ impl Browser {
         result := doc.get("result") ?? return;
         // Global preferences apply even before opening a session (e.g. on the Sessions list).
         Browser::apply_global_prefs(&mut self.cfg, result);
+        if Some(home) := result.get("home") {
+            if Some(path) := home.as_str() { self.home = path.to_string(); }
+        }
         self.transcript.auto_expand_tools = self.cfg.auto_expand_tools;
         self.transcript.auto_expand_thinking = self.cfg.auto_expand_thinking;
         if Some(v) := result.get("utc_offset_s") { if Some(o) := v.as_i64() { if o != self.utc_offset_s { self.utc_offset_s = o; self.dirty = true; } } }

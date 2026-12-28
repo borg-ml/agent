@@ -1033,7 +1033,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     mut swipe := SessionSwipe { .. };
     mut opening := borg_types::Uuid::nil();
     mut opening_owner := "".to_string();
-    mut destination_rect := rect(0, 0, 0, 0);
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
     mut new_chat := ui_new::new();
@@ -1227,7 +1226,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             for i in drafts.len() {
                 if drafts[i].machine_id == owner && drafts[i].draft_cwd == cwd { saved = i; break; }
             }
-            moving := reading && app.active.is_nil() && draft < drafts.len() &&
+            moving := new_chat.changing && reading && app.active.is_nil() && draft < drafts.len() &&
                 (drafts[draft].text().len() > 0 || drafts[draft].has_image());
             if moving && saved < drafts.len() && saved != draft &&
                 (drafts[saved].text().len() > 0 || drafts[saved].has_image()) {
@@ -1421,14 +1420,14 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     reader.paint(w, app, bottom, chat);
                     app.html_previews.finish();
                     app.previews.finish(visible && (ui_window::phone() || w.foreground()));
-                    destination_rect = rect(0, 0, 0, 0);
-                    if app.active.is_nil() && !app.creating && !editing {
-                        destination_rect = ui_new::destination(w, app, sb_w, chat, bottom);
-                    } else if app.live && app.transcript.len() == 0 {
+                    if app.live && app.transcript.len() == 0 {
                         empty_w := (chat - 64).max(240);
                         w.label(sb_w + (chat - empty_w) / 2, 102, empty_w, "No messages yet — ask Borg anything below.", MUTED, 15.0, 400.0);
                     }
                     w.glow(rect(sb_w, 0, chat, height), glow_state, 0.50);
+                    if app.active.is_nil() && !app.creating && !editing {
+                        new_chat.destination(w, app, sb_w, chat, bottom);
+                    }
                 } else {
                     app.html_previews.stop();
                     if drafts[draft].composing() { drafts[draft].cancel(); }
@@ -1788,7 +1787,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             if new_chat.target.len() > 0 {
                 target := new_chat.target.to_string();
                 new_chat.target = "".to_string();
-                if !network.folders(w, app, &mut new_chat, &target) {
+                if !network.choose_computer(w, app, &mut new_chat, &target) {
                     new_chat.show(w, app);
                     app.toast("Machine unavailable. Choose another machine.");
                 }
@@ -1948,8 +1947,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         if team_pop.close_hit(x, y) { shape = .Hand; hkey = 7002; }
                         else if Some(ri) := team_pop.hit_row(x, y) { shape = .Hand; hkey = 7100 + ri; }
                         else { hkey = 7001; }
-                    } else if app.active.is_nil() && !app.pending && ui_geometry::contains(destination_rect, x, y) {
+                    } else if app.active.is_nil() && !app.pending && ui_geometry::contains(new_chat.computer, x, y) {
                         shape = .Hand; hkey = 8007;
+                    } else if app.active.is_nil() && !app.pending && ui_geometry::contains(new_chat.project, x, y) {
+                        shape = .Hand; hkey = 8008;
                     } else if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, x, y) {
                         shape = .Hand; hkey = 8001;
                     } else if !app.pending && sb_toggle_rect.w > 0 && ui_geometry::contains(sb_toggle_rect, x, y) {
@@ -3018,9 +3019,17 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     app.dirty = true;
                     continue;
                 }
-                if app.active.is_nil() && !app.pending && !app.creating && ui_geometry::contains(destination_rect, cx, cy) {
-                    new_chat.show(w, app);
-                    continue;
+                if app.active.is_nil() && !app.pending && !app.creating {
+                    if ui_geometry::contains(new_chat.computer, cx, cy) {
+                        new_chat.changing = true;
+                        new_chat.show(w, app);
+                        continue;
+                    }
+                    if ui_geometry::contains(new_chat.project, cx, cy) {
+                        new_chat.changing = true;
+                        new_chat.folders_for(w, app);
+                        continue;
+                    }
                 }
                 if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, cx, cy) {
                     picker.close();

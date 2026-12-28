@@ -160,11 +160,12 @@ impl Network {
         app.directory_archived = archived;
     }
 
-    pub fn folders(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, picker: &mut ui_new::Picker, id: &str) -> bool {
+    pub fn choose_computer(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, picker: &mut ui_new::Picker, id: &str) -> bool {
         if !self.launchable(app, id) { return false; }
-        if id == app.machine_id { picker.folders_for(w, app); return true; }
+        if picker.changing && id == app.machine_id && app.viewing && app.active.is_nil() { picker.open = false; return true; }
+        if id == app.machine_id { picker.home(w, app); return true; }
         Some(i) := self.index(id) else { return false; };
-        picker.folders_for(w, &mut self.others[i]);
+        picker.home(w, &mut self.others[i]);
         true
     }
 
