@@ -55,6 +55,7 @@ Usage:
   borg --db <path>                client cache database
   borg login [PROVIDER] [--api-key] [--account NAME] [--auth-file PATH]  sign in or enter a provider key
   borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
+  borg sound --subscription --seconds N --out FILE.wav [--seed N] -- PROMPT  generate with OpenAI Sound
   borg listen --subscription --model gpt-6.3-astra PROMPT WAV [WAV]  analyze audio without playback
   borg project [ACTION] [--json]  list and manage local project work without starting borgd
   borg extensions [list|info|doctor|enable|disable|config|new|install|remove|reload]  manage Blu extensions
@@ -3095,6 +3096,26 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut []u8) -> u64 {
     code.wrap_u64() & 255
 }
 
+// The signed-in Codex Sound connector runs beside the Python worker, never from the project.
+fn sound_cmd(args: &[[]u8]) -> u64 {
+    root := borg_paths::dir_of(&process::executable());
+    for rel in [b"/../share/borg/python/borg_sound.py".to_vec(), b"/../../python/borg_sound.py".to_vec()] {
+        mut script := root.clone();
+        script.append(&rel);
+        if fs::exists(&script) {
+            mut argv := [][]u8[b"python3".to_vec(), b"-IB".to_vec(), script];
+            for arg in args { argv.push(arg.clone()); }
+            Some(child) := spawn(&argv, false) else {
+                println("borg sound: Python 3 is required");
+                return 1;
+            };
+            return wait(&child);
+        }
+    }
+    println("borg sound: missing installed borg_sound.py");
+    1
+}
+
 // ---- borg dictation ----
 //
 // Managed local dictation (parakeet.cpp): status from borgd, install the runtime(s) and GGUF model
@@ -4414,6 +4435,9 @@ fn main() -> u64 {
             }
             return run_sibling("borg-ui", &[]);
         }
+    }
+    if !invoked_tui && (args.len() > 0) && (args[0] == "sound") {
+        return sound_cmd(args[1..]);
     }
     if !invoked_tui && (args.len() > 0) && (args[0] == "listen") {
         return cli_listen::run(args[1..]);

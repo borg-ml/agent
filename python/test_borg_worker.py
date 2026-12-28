@@ -368,6 +368,34 @@ class LifecycleTest(unittest.TestCase):
         ours.close()
 
 
+class SoundTest(unittest.TestCase):
+    def test_only_the_expected_files_and_origin(self):
+        import borg_sound as sound
+
+        with self.assertRaises(sound.SoundError):
+            sound.pair([{"mimeType": "audio/wav", "name": "one.wav"},
+                        {"mimeType": "application/octet-stream", "name": "two.dat"}], 1)
+        for url in ("http://a.oaiusercontent.com/x", "https://a.oaiusercontent.com.evil.example/x",
+                    "https://a.oaiusercontent.com@localhost/x", "file:///etc/hosts"):
+            with self.assertRaises(sound.SoundError):
+                sound.download({"_meta": {"openai/downloadUrl": url}, "size": 1})
+
+    def test_ambiguous_submission_must_not_generate_twice(self):
+        import borg_sound as sound
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sound, "sound") as session:
+            out = os.path.join(tmp, "clip.wav")
+            submit = session.return_value.__enter__.return_value.call
+            submit.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                sound.generate("rain", 1, out)
+            with self.assertRaises(sound.SoundError):
+                sound.generate("rain", 1, out)
+            submit.assert_called_once()
+            self.assertFalse(os.path.exists(out))
+
+
 class ProtocolTest(unittest.TestCase):
     def read_from(self, data):
         r, w = os.pipe()

@@ -507,7 +507,7 @@ def main(target):
     stage = Path('stage').resolve()
     workers = stage / 'share/borg/python'
     workers.mkdir(parents=True)
-    for name in ('borg_worker.py', 'borg_sdk.py', 'borg_preview.py', 'protocol.py', 'borg_worker_bun.js'):
+    for name in ('borg_worker.py', 'borg_sdk.py', 'borg_sound.py', 'borg_preview.py', 'protocol.py', 'borg_worker_bun.js'):
         shutil.copyfile(Path('python') / name, workers / name)
 
     # Bundle platform app icons into share/borg/ and embed Windows PE icons directly in the executables.

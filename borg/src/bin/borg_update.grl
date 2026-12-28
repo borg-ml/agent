@@ -42,7 +42,7 @@ try {
 
     # The root borg.exe is a bootstrapper, not the CLI. Never unpack arbitrary paths.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $files = @('share/borg/python/borg_worker.py','share/borg/python/borg_sdk.py','share/borg/python/protocol.py','share/borg/python/borg_worker_bun.js','share/borg/borg.ico','share/borg/borg-icon.png','bin/borg-relay.exe','bin/borg-ui.exe','bin/borgd.exe','bin/borg-cli.exe')
+    $files = @('share/borg/python/borg_worker.py','share/borg/python/borg_sdk.py','share/borg/python/borg_sound.py','share/borg/python/protocol.py','share/borg/python/borg_worker_bun.js','share/borg/borg.ico','share/borg/borg-icon.png','bin/borg-relay.exe','bin/borg-ui.exe','bin/borgd.exe','bin/borg-cli.exe')
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
         $entries = @{}
@@ -239,6 +239,7 @@ fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     if linux { args.push(b"lib/libborg_client.so".to_vec()); }
     args.push(b"share/borg/python/borg_worker.py".to_vec());
     args.push(b"share/borg/python/borg_sdk.py".to_vec());
+    args.push(b"share/borg/python/borg_sound.py".to_vec());
     args.push(b"share/borg/python/protocol.py".to_vec());
     args.push(b"share/borg/python/borg_worker_bun.js".to_vec());
     args.push(b"bin/borg-relay".to_vec());

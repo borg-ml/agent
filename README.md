@@ -107,6 +107,16 @@ A running Claude or Codex turn keeps its login across tool calls even if you
 change the selection in another session. Its footer shows that login until
 the turn ends or an automatic quota switch moves it.
 
+### Generate an effect or ambience
+
+```sh
+borg sound --subscription --seconds 1.2 --out latch.wav -- 'A single spring latch clicks shut with a soft wood thump, then silence.'
+```
+
+This invokes the official **OpenAI Sound** plugin through the locally installed Codex CLI (sign in with ChatGPT and enable Sound). Python 3 is required. No API key, agent turn, workspace upload or playback. Only the prompt, length and optional `--seed` go to the Sound tool. Subscription limits apply; Sound may keep clips and prompts in your private history. Choose 0.1–180 seconds in tenths.
+
+Keep `latch.wav` and the matching signed `latch.dat` together. `latch.json` and stdout contain the same `borg.sound.v1` receipt with both hashes, PCM format, actual task ID and input digest. `audiogen` identifies the plugin, not an inferred model checkpoint. Output is never overwritten. If a download was interrupted and a task ID was recorded in `latch.pending`, repeat the command with `--resume` to retrieve **that task only**. An empty marker means the original submission was not confirmed; check private Sound history rather than resubmitting automatically.
+
 ### Listen to one recording or compare two
 
 ```sh
