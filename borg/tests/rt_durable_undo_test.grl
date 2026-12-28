@@ -377,6 +377,10 @@ fn devices(t: &mut Tally, st: &DurableStore) -> BorgError!() {
         "get_device keys"
     );
     check(t, st.list_devices(false)?.len() == 2, "list_devices grows past 4 KiB");
+    for role in ["view", "approve", "operate"] {
+        st.upsert_device(&device("dev-phone", role, 1))?;
+        check(t, st.get_device("dev-phone")?.role == role, f"paired role {role} persisted");
+    }
     st.revoke_device("dev-phone")?;
     live := st.list_devices(false)?;
     check(t, live.len() == 1 && live[0].device_id == "dev-tablet", "revoked device hidden");

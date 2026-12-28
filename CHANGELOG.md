@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.31.2)
 
+- Paired-device permissions now survive daemon restarts. View, approve and operate roles are enforced on session controls, and a failed save no longer changes live access.
+
 ## 0.31.2 (2026-12-28)
 
 - On Android and iOS, swipe left on a session to archive it. Expand Archived and tap Unarchive or swipe right to restore the session without opening it.

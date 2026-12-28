@@ -7293,10 +7293,11 @@ impl Daemon {
         if self.conns[i].device_id.len() != 16 { return 0; }
         di := self.find_device(&self.conns[i].device_id) ?? return 0;
         r := self.devices[di].role.bytes();
-        if r == b"view" { return 1; }
+        if r == b"view" || r == b"viewer" { return 1; }
         if r == b"approve" { return 2; }
         if r == b"operate" { return 3; }
-        4 // "owner", "peer", or legacy unset role
+        if r == b"owner" || r == b"peer" { return 4; }
+        0
     }
 
     fn require_role(&mut self, i: u64, min_rank: u64, cmd_id: &[u8]) -> bool {
@@ -23873,6 +23874,20 @@ impl Daemon {
     }
 
     fn rpc_call(&mut self, i: u64, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
+        // Control requests from a paired UI must obey the same roles as native session frames.
+        // Device administration, host configuration and peer delegation are owner operations.
+        rank := self.peer_role_rank(i);
+        if rank < 4 {
+            read := method == b"sessions.list" || method == b"settings.get" || method == b"models.list" ||
+                method == b"session.mark_read" || method == b"session.mark_unread" || method == b"session.clear_attention" ||
+                method == b"goal.get" || method == b"plan.get" || method == b"question.get" || method == b"team.roster" ||
+                method == b"shells.list" || method == b"watchers.list" || method == b"project.work";
+            operate := method == b"session.create" || method == b"session.prompt" || method == b"session.compact" ||
+                method == b"session.configure" || method == b"goal.control" || method == b"plan.add" || method == b"question.answer" ||
+                method == b"team.broadcast" || method == b"team.promote" || method == b"shells.background" ||
+                method == b"watchers.stop" || method == b"pending.recall";
+            if rank < 1 || (!read && (!operate || rank < 3)) { return derr(b"device role does not permit this action"); }
+        }
         if method == b"daemon.status" {
             return self.status_json();
         }
@@ -24122,9 +24137,12 @@ impl Daemon {
                 return derr(b"role must be view, approve, operate, or owner");
             }
             name := jget_str(params, b"name");
-            self.devices[di].role = role.to_string();
-            if name.len() > 0 { self.devices[di].name = name.to_string(); }
-            match self.store.upsert_device(&device_record(&self.devices[di], &self.keys.root_pub)) { Err(e) => { return berr("upsert_device", &e); }, _ => {} }
+            mut record := device_record(&self.devices[di], &self.keys.root_pub);
+            record.role = role.to_string();
+            if name.len() > 0 { record.name = name.to_string(); }
+            if Err(e) := self.store.upsert_device(&record) { return berr("upsert_device", &e); }
+            self.devices[di].role = record.role;
+            self.devices[di].name = record.name;
             return jobj([]json::Member[jm("ok", jbool(true)), jm("device_id", jstr(dev_hex.bytes())), jm("role", jstr(self.devices[di].role.bytes())), jm("name", jstr(self.devices[di].name.bytes()))]);
         }
         if method == b"agent_mcp.tools" {
@@ -24155,12 +24173,6 @@ impl Daemon {
         if method == b"agent_mcp.call" {
             si := self.param_session(params) ?? return derr(b"unknown session");
             name := jget_str(params, b"name");
-            if name == "update_session_title" && self.peer_role_rank(i) < 3 {
-                return derr(b"operate role required to update session titles");
-            }
-            if (name == "project_work" || name == "get_project_work") && self.peer_role_rank(i) < 4 {
-                return derr(b"use project.work for authorized project access");
-            }
             if name == "project_work" && self.sessions[si].access == .Manual {
                 return derr(b"project changes in manual mode require approval via native tools");
             }
@@ -24213,9 +24225,6 @@ impl Daemon {
                 rmem.push(jm("images", json::Value::Array(out_imgs)));
             }
             return jobj(rmem);
-        }
-        if (method == b"question.answer") && (self.peer_role_rank(i) < 3) {
-            return derr(b"operate role required to answer questions");
         }
         if (method == b"session.compact") || (method == b"session.configure") || method.starts_with(b"goal.") || method.starts_with(b"plan.") || method.starts_with(b"team.") || method.starts_with(b"watchers.") || method.starts_with(b"shells.") || method.starts_with(b"pending.") || method.starts_with(b"question.") {
             si := self.param_session(params) ?? return derr(b"unknown session");
@@ -26385,12 +26394,14 @@ impl Daemon {
 
     fn on_invoke(&mut self, i: u64, f: &net_tunnel::Inbound) {
         if Some(pf) := rt_peers::unwrap_frame(f) {
+            if self.peer_role_rank(i) < 4 { return; }
             self.on_peer_frame(i, pf);
             return;
         }
         m := borg_proto::InvokeExtension::decode(f.lane.u64(), &f.payload) ?? return;
         cmd := own(m.client_cmd_id());
         if m.extension_id_bytes() == b"borg.user_cell" {
+            if !self.require_role(i, 3, &cmd) { return; }
             error := self.user_cell(i, &cmd, m.session_id(), m.action_bytes(), m.payload());
             if error.len() > 0 {
                 self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_INVALID_TOKEN, error.bytes());
@@ -26414,7 +26425,9 @@ impl Daemon {
             Some(params) => {
                 match self.rpc_call(i, &action, &params) {
                     Ok(v) => {
-                        body = jobj([]json::Member[jm("ok", jbool(true)), jm("result", v)]);
+                        mut fields := []json::Member[jm("ok", jbool(true)), jm("result", v)];
+                        if action == b"sessions.list" { fields.push(jm("can_operate", jbool(self.peer_role_rank(i) >= 3))); }
+                        body = jobj(fields);
                     },
                     Err(e) => {
                         body = jobj([]json::Member[jm("ok", jbool(false)), jm("error", jstr(e.message.bytes()))]);

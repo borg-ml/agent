@@ -351,8 +351,8 @@ BORG_STORE_API int32_t borg_store_release_lease(BorgStore *st, const char *lease
 
 /* ---- Hybrid PQC paired devices (no secrets stored; PSK lives in the OS keychain) ---- */
 /* suite_id 1: Ed25519 (32 B) + ML-DSA-65 (1952 B); suite_id 2: Ed25519 + ML-DSA-87 (2592 B).
- * root_slh_pub is NULL or 32 B. role: owner | viewer. A revoked device cannot be
- * re-upserted (BORG_ERR_STATE). */
+ * root_slh_pub is NULL or 32 B. role: view | approve | operate | owner | viewer (legacy).
+ * A revoked device cannot be re-upserted (BORG_ERR_STATE). */
 BORG_STORE_API int32_t borg_store_upsert_device(BorgStore *st, const char *device_id,
                                                 const char *name, int32_t suite_id,
                                                 const uint8_t *root_slh_pub, size_t root_slh_pub_len,

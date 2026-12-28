@@ -211,7 +211,7 @@ static const char *const PHASES[] = {"idle", "running", "waiting_approval", "com
 static const char *const REPLAY_CLASSES[] = {"pure", "idempotent", "external_effect", NULL};
 static const char *const PLAN_STATUSES[] = {"pending", "in_progress", "blocked",
                                             "awaiting_review", "completed", NULL};
-static const char *const ROLES[] = {"owner", "viewer", NULL};
+static const char *const ROLES[] = {"view", "approve", "operate", "owner", "viewer", NULL};
 
 static bool valid_sha_hex(const char *s) {
     if (!s) return false;
@@ -290,9 +290,10 @@ static const char *const JOURNAL_SCHEMA =
     " device_id TEXT PRIMARY KEY, name TEXT NOT NULL, suite_id INTEGER NOT NULL DEFAULT 1,"
     " root_slh_pub BLOB NULL, root_cert_blob BLOB NULL, ed25519_pub BLOB NOT NULL,"
     " mldsa_pub BLOB NOT NULL, psk_keychain_ref TEXT NOT NULL,"
-    " role TEXT NOT NULL CHECK(role IN ('owner','viewer')), revoked INTEGER NOT NULL DEFAULT 0,"
+    " role TEXT NOT NULL CHECK(role IN ('view','approve','operate','owner','viewer')),"
+    " revoked INTEGER NOT NULL DEFAULT 0,"
     " last_seen_ms INTEGER NOT NULL);"
-    "PRAGMA user_version = 1;";
+    "PRAGMA user_version = 2;";
 
 static const char *const SEARCH_SCHEMA =
     "CREATE VIRTUAL TABLE IF NOT EXISTS fts_messages USING fts5("
@@ -711,6 +712,40 @@ static int32_t exec_sql(BorgStore *st, sqlite3 *db, const char *sql) {
     record_sqlite_last_error("sqlite3_exec", NULL, db, rc);
     if (errno_is_disk_full(sys)) return BORG_ERR_DISK_FULL;
     return map_rc(st, rc);
+}
+
+static int32_t init_journal_schema(BorgStore *st) {
+    sqlite3 *db = st->wdb;
+    int32_t e = exec_sql(st, db, "BEGIN IMMEDIATE");
+    if (e != BORG_OK) return e;
+
+    sqlite3_stmt *q = NULL;
+    const char *sql = "SELECT user_version, EXISTS(SELECT 1 FROM sqlite_master WHERE name='devices') "
+                      "FROM pragma_user_version()";
+    int rc = sqlite3_prepare_v2(db, sql, -1, &q, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_step(q);
+    int version = rc == SQLITE_ROW ? sqlite3_column_int(q, 0) : -1;
+    bool migrate = rc == SQLITE_ROW && version < 2 && sqlite3_column_int(q, 1);
+    if (rc != SQLITE_ROW) {
+        record_sqlite_last_error("read journal version", st->db_path, db, rc);
+        e = rc == SQLITE_DONE ? BORG_ERR_SQLITE : map_rc(st, rc);
+    } else if (version < 0 || version > 2) {
+        set_last_error("unsupported journal version %d", version);
+        e = BORG_ERR_SQLITE;
+    }
+    sqlite3_finalize(q);
+
+    /* SQLite cannot alter a CHECK in place. Older binaries reset user_version to 1
+     * on open, so the copy must also preserve every role already written by v2. */
+    if (e == BORG_OK && migrate)
+        e = exec_sql(st, db, "ALTER TABLE devices RENAME TO devices_v1");
+    if (e == BORG_OK) e = exec_sql(st, db, JOURNAL_SCHEMA);
+    if (e == BORG_OK && migrate)
+        e = exec_sql(st, db, "INSERT INTO devices(" DEVICE_COLS ") SELECT " DEVICE_COLS
+                             " FROM devices_v1; DROP TABLE devices_v1;");
+    if (e == BORG_OK) e = exec_sql(st, db, "COMMIT");
+    if (e != BORG_OK) (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return e;
 }
 
 static int32_t apply_common_pragmas(BorgStore *st, sqlite3 *db) {
@@ -2279,7 +2314,7 @@ static int32_t store_init(BorgStore *st, int readers) {
                   "PRAGMA foreign_keys=ON;";
         e = exec_sql(st, st->wdb, pragmas);
     }
-    if (e == BORG_OK) e = exec_sql(st, st->wdb, JOURNAL_SCHEMA);
+    if (e == BORG_OK) e = init_journal_schema(st);
     for (int i = 0; e == BORG_OK && i < W_COUNT; i++) {
         int rc = sqlite3_prepare_v3(st->wdb, WRITER_SQL[i], -1, SQLITE_PREPARE_PERSISTENT,
                                     &st->wstmt[i], NULL);
