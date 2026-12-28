@@ -279,6 +279,8 @@ pub struct Browser {
     pub opened_link: []u8 = [],
     pub rows: []Row,
     pub archived_rows: []Row = [],
+    legacy_archive: bool = false,
+    restore_on_accept: borg_types::Uuid = borg_types::Uuid::nil(),
     pub selected_archived: bool = false,
     pub archived_cursor: u64 = 0,
     pub freeze_row_order: bool = false,
@@ -468,6 +470,15 @@ fn encode_extension(cmd: &[u8], target: borg_types::Uuid, extension: &[u8], acti
     r.set_payload(&mut b, payload)?;
     b.finish(borg_proto::Kind::InvokeExtension.u8().u64())?;
     b.bytes().to_vec()
+}
+
+// Before 0.32.1 the daemon accepted prompts in closed sessions without restoring them.
+fn needs_archive_restore(wire: &[u8]) -> bool {
+    hello := borg_proto::Welcome::decode(borg_proto::Lane::L0Control.u8().u64(), wire) ?? return false;
+    v := hello.server_version().bytes().split_byte(b'.');
+    if v.len() != 3 || v[0] != b"borgd/0" { return false; }
+    minor := net_tunnel::parse_dec(v[1]) ?? return false;
+    minor < 32 || (minor == 32 && v[2] == b"0")
 }
 
 fn rejection(e: &ffi_client::BorgClientEvent) -> string {
@@ -2386,7 +2397,7 @@ impl Browser {
             data := encode_extension(&cmd, upload.session, b"borg.control", "session.prompt", params.bytes()) ?? return self.fail("Cannot encode long prompt");
             rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
                 cmd.cptr(), &data, now) };
-            return self.queued(rc, &cmd, false);
+            return self.queued(rc, &cmd, false, true);
         }
         upload.uploaded_hashes.push(upload.hash);
         if upload.queue.len() > 0 {
@@ -2416,7 +2427,7 @@ impl Browser {
             data := encode_extension(&cmd, upload.session, b"borg.control", "session.prompt", params.bytes()) ?? return self.fail("Cannot encode prompt with images");
             rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
                 cmd.cptr(), &data, now) };
-            return self.queued(rc, &cmd, false);
+            return self.queued(rc, &cmd, false, true);
         }
         mut flat := []u8();
         for h in &upload.uploaded_hashes {
@@ -2426,7 +2437,7 @@ impl Browser {
         mut cmd := []u8[0; 16];
         rc := unsafe { ffi_client::borg_client_send_prompt(self.client, upload.session.as_slice().cptr(),
             body.cstr(), flat.cptr(), upload.uploaded_hashes.len(), now, cmd.cptr_mut()) };
-        self.queued(rc, &cmd, false)
+        self.queued(rc, &cmd, false, true)
     }
 
     pub fn stop(&mut self, target: borg_types::Uuid) -> bool {
@@ -2457,10 +2468,10 @@ impl Browser {
                 ffi_client::borg_client_send_prompt(self.client, sid, body.cstr(), CPtr::null(), 0, now, cmd.cptr_mut())
             }
         };
-        self.queued(rc, &cmd, false)
+        self.queued(rc, &cmd, false, !stop)
     }
 
-    fn queued(&mut self, rc: i32, cmd: &[u8], cell: bool) -> bool {
+    fn queued(&mut self, rc: i32, cmd: &[u8], cell: bool, prompt: bool = false) -> bool {
         if rc != 0 {
             // The engine may have inserted the command before a lane refill failed.
             mut count := ffi_client::U32Out { val: 0 };
@@ -2472,6 +2483,12 @@ impl Browser {
             return self.fail("Could not queue command");
         }
         self.cancel_review();
+        self.restore_on_accept = borg_types::Uuid::nil();
+        if prompt && self.legacy_archive {
+            for row in &self.archived_rows {
+                if row.id.eq(&self.active) { self.restore_on_accept = row.id; break; }
+            }
+        }
         self.cell = cell;
         self.accepted = false;
         for i in 16 { self.command[i] = cmd[i]; }
@@ -3897,6 +3914,8 @@ impl Browser {
                         return false;
                     }
                 } else if e.type == ffi_client::BorgEventType::Welcome.u32() {
+                    welcome := e.capnp.to_vec<u8>(e.capnp_len);
+                    self.legacy_archive = needs_archive_restore(&welcome);
                     wmsg := f"Welcome ({self.link.active_route_label})";
                     self.link.note(&wmsg);
                     if !client_host::save(c, &self.host, &mut self.pending_pair) { self.error = "Could not save this pairing".to_string(); }
@@ -3957,6 +3976,9 @@ impl Browser {
                     } else {
                         self.pending = false;
                         self.delivered = true;
+                        if self.legacy_archive && !self.restore_on_accept.is_nil() && e.ack_status == borg_proto::ACK_STATUS_ACCEPTED.u32() {
+                            _ := self.set_archived(self.restore_on_accept, false);
+                        }
                         // Ask at once whether it was queued.
                         if self.echo.is_some() { self.echo_until = net_tunnel::now_ms() + 2000; self.reset_status(); }
                     }
