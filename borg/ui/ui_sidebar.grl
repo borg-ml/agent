@@ -1,11 +1,10 @@
-// Desktop session switcher. Flat recency-sorted session list with subtle directory tags,
-// quick archive/unarchive controls, and a collapsible Archived section.
+// Desktop session switcher. Flush integrated rail with recency-sorted threads,
+// calm metadata subtitles, quick archive/unarchive controls, and a collapsible Archived section.
 module ui_sidebar;
 use borg_proto;
 use borg_types;
 use ui_composer;
 use ui_geometry;
-use ui_glass;
 use ui_sessions;
 use ui_window;
 
@@ -22,21 +21,19 @@ pub const ACT_NEW_DEFAULT: u8 = 2;
 pub const ACT_SEARCH: u8 = 4;
 pub const ACT_TOGGLE: u8 = 5;
 pub const ACT_ACCOUNTS: u8 = 6;
-pub const ACT_SETTINGS: u8 = 7;
 pub const ACT_ARCHIVE: u8 = 9;
 pub const ACT_UNARCHIVE: u8 = 10;
 pub const ACT_TOGGLE_ARCHIVED: u8 = 11;
 
-const HEADER_H: i64 = 110;
-const FOOTER_H: i64 = 76;
-const THREAD_H: i64 = 46;
-const SECTION_H: i64 = 34;
-const SECTION_GAP: i64 = 8;
+const HEADER_H: i64 = 88;
+const FOOTER_H: i64 = 34;
+const THREAD_H: i64 = 44;
+const SECTION_H: i64 = 30;
+const SECTION_GAP: i64 = 16;
 
 const TEXT: u32 = 0xf6ede8;
 const MUTED: u32 = 0xa89aa0;
-const DIM: u32 = 0x8d8287;
-const ACCENT: u32 = 0xf27d24;
+const DIM: u32 = 0x8a7f84;
 const GOLD: u32 = 0xf0ad32;
 const UNREAD_RED: u32 = 0xff4d6d;
 const ATTN_CORAL: u32 = 0xff6b35;
@@ -48,13 +45,13 @@ fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
 }
 
 fn attention(w: &mut ui_window::Window, x: i64, y: i64) {
-    w.pill(rect(x - 7, y - 7, 14, 14), ATTN_CORAL, 0.96, 0xff4f24, 0.96, 0xffc8b0, 0.45);
-    w.label(x - 2, y + 4, 8, "!", 0xffffff, 10.5, 720.0);
+    w.pill(rect(x - 6, y - 6, 12, 12), ATTN_CORAL, 0.96, 0xff4f24, 0.96, 0xffc8b0, 0.45);
+    w.label(x - 2, y + 4, 8, "!", 0xffffff, 10.0, 720.0);
 }
 
 fn plus_icon(w: &ui_window::Window, x: i64, y: i64, rgb: u32) {
-    w.card(rect(x - 5, y - 1, 10, 2), 1.0, 2.0, 0.0, rgb, 0.96, rgb, 0.96, 0, 0.0);
-    w.card(rect(x - 1, y - 5, 2, 10), 1.0, 2.0, 0.0, rgb, 0.96, rgb, 0.96, 0, 0.0);
+    w.card(rect(x - 4, y - 1, 8, 2), 1.0, 2.0, 0.0, rgb, 0.94, rgb, 0.94, 0, 0.0);
+    w.card(rect(x - 1, y - 4, 2, 8), 1.0, 2.0, 0.0, rgb, 0.94, rgb, 0.94, 0, 0.0);
 }
 
 pub fn draw_toggle_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, expanded: bool) {
@@ -71,7 +68,15 @@ pub fn draw_toggle_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, expan
 }
 
 pub fn effective_width(enabled: bool, window_w: i64, touch: bool) -> i64 {
-    if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { (window_w / 5).clamp(SIDEBAR_WIDTH, 312) } else { 0 }
+    if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { (window_w / 5).clamp(SIDEBAR_WIDTH, 288) } else { 0 }
+}
+
+pub fn row_meta(folder: &str, age: &str) -> string {
+    if folder.len() > 0 && folder != "~" {
+        if age.len() > 0 { f"{folder} · {age}" } else { folder.to_string() }
+    } else {
+        age.to_string()
+    }
 }
 
 pub struct SidebarEntry {
@@ -255,46 +260,57 @@ impl Sidebar {
         mpx := px.i64();
         mpy := py.i64();
 
-        left: i64 = 22;
-        right := sb_w - 14;
-        panel := rect(12, 12, sb_w - 16, height - 24);
-        inside := has_ptr && ui_geometry::contains(panel, mpx, mpy);
-        w.glass(panel, 22.0, 4.0, ui_glass::sheet(), px, py, if inside { 0.30 } else { 0.0 });
-        w.set_layer(1);
-        w.card(panel, 22.0, 4.0, 1.0, 0xfbe5d4, 0.040, 0x312231, 0.070, 0xfff1e9, 0.075);
+        // Flush integrated rail surface + single crisp right hairline divider (no nested double borders).
+        w.fill_alpha(rect(0, 0, sb_w - 1, height), 0x09070c, 0.44);
+        w.fill_alpha(rect(sb_w - 1, 0, 1, height), 0xffffff, 0.08);
 
-        coll_r := rect(left, 22, 32, 32);
+        left: i64 = 10;
+        right := sb_w - 11;
+        icon_x := left + 8;
+        text_x := left + 24;
+
+        // ---- Quiet compact header ----
+        coll_r := rect(left - 1, 14, 28, 28);
         hov_coll := has_ptr && ui_geometry::contains(coll_r, mpx, mpy);
-        if hov_coll { w.pill(coll_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.15); }
-        draw_toggle_icon(w, coll_r.x + 16, 38, if hov_coll { 0xffffff } else { 0xd4c9cf }, true);
+        if hov_coll { w.card(coll_r, 8.0, 3.0, 1.0, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.16); }
+        draw_toggle_icon(w, coll_r.x + 14, 28, if hov_coll { 0xffffff } else { 0xb5aab0 }, true);
         self.hits.push(HitBox { rect: coll_r, action: ACT_TOGGLE, cwd: "".to_string(), key: 3 });
         w.describe(.Button, "Collapse sidebar (Ctrl+\\)", "", false, coll_r.x, coll_r.y, coll_r.w, coll_r.h);
-        w.label(left + 40, 44, 88, "Sessions", TEXT, 17.0, 640.0);
+        w.label(left + 32, 33, 88, "Sessions", 0xeee5e0, 14.5, 600.0);
 
         can_new := app.online && !app.creating;
-        new_r := rect(right - 76, 22, 72, 32);
+        new_r := rect(right - 64, 14, 66, 28);
         hov_new := can_new && has_ptr && ui_geometry::contains(new_r, mpx, mpy);
-        new_col: u32 = if !can_new { DIM } else if hov_new { 0xfff5e9 } else { 0xffbc87 };
-        w.pill(new_r, ACCENT, if hov_new { 0.38 } else if can_new { 0.21 } else { 0.05 }, 0xc65319, if can_new { 0.13 } else { 0.04 }, 0xffb16e, if can_new { 0.28 } else { 0.09 });
-        plus_icon(w, new_r.x + 17, 38, new_col);
-        w.label(new_r.x + 29, 43, 40, "New", new_col, 13.5, 600.0);
+        new_col: u32 = if !can_new { DIM } else if hov_new { 0xffffff } else { 0xd4c9cf };
+        w.card(
+            new_r, 8.0, 3.0, 1.0,
+            0xffffff, if hov_new { 0.125 } else if can_new { 0.06 } else { 0.028 },
+            0xffffff, if hov_new { 0.075 } else if can_new { 0.035 } else { 0.018 },
+            0xffffff, if hov_new { 0.22 } else if can_new { 0.105 } else { 0.055 }
+        );
+        plus_icon(w, new_r.x + 15, 28, new_col);
+        w.label(new_r.x + 25, 32, 36, "New", new_col, 12.5, 540.0);
         if can_new { self.hits.push(HitBox { rect: new_r, action: ACT_NEW_DEFAULT, cwd: "".to_string(), key: 1 }); }
         w.describe(.Button, "New thread", "", false, new_r.x, new_r.y, new_r.w, new_r.h);
 
-        find_r := rect(left + 2, 64, right - left - 4, 36);
+        find_r := rect(left - 2, 49, (right - left) + 4, 30);
         hov_find := has_ptr && ui_geometry::contains(find_r, mpx, mpy);
-        w.card(find_r, 13.0, 3.0, 1.0, 0xffffff, if hov_find { 0.11 } else { 0.055 }, 0xffffff, if hov_find { 0.07 } else { 0.03 }, 0xffffff, if hov_find { 0.22 } else { 0.095 });
-        find_col: u32 = if hov_find { TEXT } else { 0xbfb4ba };
-        w.card(rect(find_r.x + 12, 75, 12, 12), 6.0, 2.0, 1.5, 0, 0.0, 0, 0.0, find_col, 0.95);
-        for k in 5 {
-            w.pill(rect(find_r.x + 21 + k.i64(), 84 + k.i64(), 2, 2), find_col, 1.0, find_col, 1.0, 0, 0.0);
+        w.card(
+            find_r, 8.0, 3.0, 1.0,
+            0xffffff, if hov_find { 0.085 } else { 0.042 },
+            0xffffff, if hov_find { 0.055 } else { 0.026 },
+            0xffffff, if hov_find { 0.16 } else { 0.075 }
+        );
+        find_col: u32 = if hov_find { TEXT } else { 0x998e94 };
+        w.card(rect(icon_x - 1, find_r.y + 9, 10, 10), 5.0, 2.0, 1.35, 0, 0.0, 0, 0.0, find_col, 0.92);
+        for k in 3 {
+            w.pill(rect(icon_x + 7 + k.i64(), find_r.y + 17 + k.i64(), 2, 2), find_col, 0.88, find_col, 0.88, 0, 0.0);
         }
-        kw := w.label_width(find_key, 11.5, 500.0) ?? 38;
-        cap := rect(find_r.x + find_r.w - kw - 22, 71, kw + 14, 22);
-        w.label(find_r.x + 36, 87, cap.x - find_r.x - 42, "Find session", find_col, 13.0, 460.0);
-        if find_key.len() > 0 {
-            w.card(cap, 7.0, 3.0, 1.0, 0xffffff, 0.055, 0xffffff, 0.028, 0xffffff, 0.10);
-            w.label(cap.x + 7, 86, kw + 2, find_key, MUTED, 11.5, 500.0);
+        kw := if find_key.len() > 0 { w.label_width(find_key, 11.0, 500.0) ?? 34 } else { 0 };
+        find_lbl_w := (find_r.x + find_r.w - text_x - (if kw > 0 { kw + 16 } else { 10 })).max(40);
+        w.label(text_x, find_r.y + 20, find_lbl_w, "Find session", find_col, 12.5, 450.0);
+        if kw > 0 {
+            w.label(find_r.x + find_r.w - kw - 10, find_r.y + 19, kw + 2, find_key, if hov_find { MUTED } else { 0x766c71 }, 11.0, 500.0);
         }
         self.hits.push(HitBox { rect: find_r, action: ACT_SEARCH, cwd: "".to_string(), key: 2 });
         w.describe(.Button, "Find session", find_key, false, find_r.x, find_r.y, find_r.w, find_r.h);
@@ -308,10 +324,10 @@ impl Sidebar {
         // Only a change of focus reveals an offscreen row; live updates never reset manual scroll.
         active := if app.root_session.is_nil() { app.active } else { app.root_session };
         reveal := !active.is_nil() && !active.eq(&self.last_active);
-        mut total_h: i64 = 6;
+        mut total_h: i64 = 4;
         for e in &entries {
             if e.kind == ENTRY_ARCHIVED_HEADER {
-                if total_h > 6 { total_h += SECTION_GAP; }
+                if total_h > 4 { total_h += SECTION_GAP; }
                 total_h += SECTION_H;
             } else {
                 row_id := if e.kind == ENTRY_ARCHIVED_THREAD { app.archived_rows[e.row_idx].id } else { app.rows[e.row_idx].id };
@@ -323,7 +339,7 @@ impl Sidebar {
                 total_h += THREAD_H;
             }
         }
-        total_h += 10;
+        total_h += 8;
         self.max_scroll = (total_h - list_h).max(0);
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
 
@@ -331,29 +347,28 @@ impl Sidebar {
             w.clip_rect(rect(0, list_top, sb_w - 1, list_h));
             if entries.len() == 0 {
                 empty_lbl := if app.online { "No sessions yet" } else { "Connecting…" };
-                w.label(left + 12, list_top + 28, right - left - 24, empty_lbl, DIM, 12.5, 450.0);
+                w.label(text_x, list_top + 26, right - text_x, empty_lbl, DIM, 12.5, 450.0);
             } else {
-                mut cur_y: i64 = list_top + 6 - self.scroll_y;
+                mut cur_y: i64 = list_top + 4 - self.scroll_y;
                 mut drew_any := false;
                 for ei in entries.len() {
                     e := &entries[ei];
                     if e.kind == ENTRY_ARCHIVED_HEADER {
                         if drew_any {
-                            w.fill_alpha(rect(left + 8, cur_y + 3, right - left - 16, 1), 0xffffff, 0.075);
+                            w.fill_alpha(rect(left, cur_y + 7, right - left, 1), 0xffffff, 0.075);
                             cur_y += SECTION_GAP;
                         }
-                        hr := rect(left, cur_y, right - left, SECTION_H);
+                        hr := rect(left - 2, cur_y, (right - left) + 4, SECTION_H);
                         if cur_y + SECTION_H > list_top && cur_y < list_bot {
                             mid := cur_y + SECTION_H / 2;
                             hov_h := has_ptr && mpy >= list_top && mpy < list_bot && ui_geometry::contains(hr, mpx, mpy);
-                            if hov_h { w.card(hr, 10.0, 3.0, 0.0, 0xffffff, 0.055, 0xffffff, 0.03, 0, 0.0); }
+                            if hov_h { w.card(hr, 8.0, 3.0, 0.0, 0xffffff, 0.055, 0xffffff, 0.03, 0, 0.0); }
                             col: u32 = if hov_h { TEXT } else { MUTED };
-                            w.chevron(left + 8, mid - 5, col, 0.90, if e.collapsed { 1.57079632679 } else { 0.0 });
-                            w.archive_icon((left + 29).f64(), mid.f64(), 6.4, if hov_h { TEXT } else { DIM }, 0.88, false);
-                            w.label(left + 44, mid + 4, 80, "Archived", col, 12.5, 560.0);
+                            w.chevron(icon_x, mid - 5, col, 0.85, if e.collapsed { 1.57079632679 } else { 0.0 });
+                            w.label(text_x, mid + 4, 96, "Archived", col, 12.0, 550.0);
                             cnt_s := f"{e.row_idx}";
-                            cnt_w := w.label_width_tabular(&cnt_s, 11.5, 500.0) ?? 16;
-                            w.label_tabular(right - 11 - cnt_w, mid + 4, cnt_w + 3, &cnt_s, DIM, 11.5, 500.0);
+                            cnt_w := w.label_width_tabular(&cnt_s, 11.5, 480.0) ?? 16;
+                            w.label_tabular(right - 4 - cnt_w, mid + 4, cnt_w + 3, &cnt_s, DIM, 11.5, 480.0);
                             w.describe(.Button, "Archived sessions", if e.collapsed { "Collapsed" } else { "Expanded" }, false, hr.x, hr.y, hr.w, hr.h);
                             self.hits.push(HitBox {
                                 rect: rect(hr.x, cur_y.max(list_top), hr.w, (cur_y + SECTION_H).min(list_bot) - cur_y.max(list_top)),
@@ -370,64 +385,55 @@ impl Sidebar {
                     src_ok := if is_arch_row { e.row_idx < app.archived_rows.len() } else { e.row_idx < app.rows.len() };
                     if src_ok {
                         row := if is_arch_row { &app.archived_rows[e.row_idx] } else { &app.rows[e.row_idx] };
-                        rr := rect(left, cur_y + 1, right - left, THREAD_H - 2);
+                        rr := rect(left - 2, cur_y + 1, (right - left) + 4, THREAD_H - 2);
                         if cur_y + THREAD_H > list_top && cur_y < list_bot {
                             is_active := !app.active.is_nil() && (app.active.eq(&row.id) || (!app.root_session.is_nil() && app.root_session.eq(&row.id)));
                             hov_t := has_ptr && mpy >= list_top && mpy < list_bot && ui_geometry::contains(rr, mpx, mpy);
-                            arch_r := rect(rr.x + rr.w - 32, rr.y + (rr.h - 26) / 2, 26, 26);
+                            arch_r := rect(rr.x + rr.w - 28, rr.y + (rr.h - 24) / 2, 24, 24);
                             can_arch := app.online;
                             show_arch_btn := can_arch && hov_t;
                             hov_arch := show_arch_btn && ui_geometry::contains(arch_r, mpx, mpy);
 
                             // Clean understated selection card — no loud accent bar on the left.
                             if is_active {
-                                w.card(rr, 10.0, 3.0, 1.0, 0xffffff, if hov_t { 0.135 } else { 0.105 }, 0xffffff, if hov_t { 0.085 } else { 0.060 }, 0xffffff, 0.14);
+                                w.card(rr, 8.0, 3.0, 1.0, 0xffffff, if hov_t { 0.12 } else { 0.092 }, 0xffffff, if hov_t { 0.075 } else { 0.052 }, 0xffffff, 0.10);
                             } else if hov_t {
-                                w.card(rr, 10.0, 3.0, 0.0, 0xffffff, 0.065, 0xffffff, 0.032, 0, 0.0);
+                                w.card(rr, 8.0, 3.0, 0.0, 0xffffff, 0.058, 0xffffff, 0.032, 0, 0.0);
                             }
 
-                            sx := rr.x + 11;
-                            sy1 := rr.y + 15;
-                            sy2 := rr.y + 34;
+                            sy1 := rr.y + 14;
+                            sy2 := rr.y + 33;
                             has_approval := !is_arch_row && (row.pending_approvals > 0 || row.state == borg_proto::TURN_STATE_AWAITING_APPROVAL || app.first_approval(&row.id).is_some());
                             is_running := !is_arch_row && (row.state == borg_proto::TURN_STATE_RUNNING || row.state == borg_proto::TURN_STATE_CANCELLING);
                             is_queued := !is_arch_row && (row.state == borg_proto::TURN_STATE_QUEUED || row.state == borg_proto::TURN_STATE_AWAITING_INPUT);
                             is_failed := !is_arch_row && row.state == borg_proto::TURN_STATE_FAILED;
 
                             if has_approval {
-                                w.pill(rect(sx + 1, sy1 - 3, 7, 7), GOLD, 0.98, GOLD, 0.98, 0, 0.0);
+                                w.pill(rect(icon_x + 1, sy1 - 3, 7, 7), GOLD, 0.98, GOLD, 0.98, 0, 0.0);
                             } else if !is_arch_row && row.needs_attention {
-                                attention(w, sx + 4, sy1);
+                                attention(w, icon_x + 4, sy1);
                             } else if is_running {
-                                w.spinner(sx, sy1 - 5, 0xf29a4b, 0.95);
+                                w.spinner(icon_x, sy1 - 5, if is_active { 0xf5a65b } else { 0xf29a4b }, 0.96);
                             } else if is_queued {
-                                w.hourglass_icon(sx, sy1 - 5, CYAN, 0.90);
+                                w.hourglass_icon(icon_x, sy1 - 5, CYAN, 0.90);
                             } else if is_failed {
-                                w.pill(rect(sx + 1, sy1 - 3, 6, 6), ERR_RED, 0.95, ERR_RED, 0.95, 0, 0.0);
+                                w.pill(rect(icon_x + 1, sy1 - 3, 6, 6), ERR_RED, 0.95, ERR_RED, 0.95, 0, 0.0);
                             } else if !is_arch_row && !is_active && row.unread > 0 {
-                                w.pill(rect(sx + 1, sy1 - 3, 6, 6), UNREAD_RED, 0.98, UNREAD_RED, 0.98, 0, 0.0);
+                                w.pill(rect(icon_x + 1, sy1 - 3, 6, 6), UNREAD_RED, 0.98, UNREAD_RED, 0.98, 0, 0.0);
                             }
 
-                            // Right side of line 1: Archive/Restore icon on hover, relative age at rest.
-                            mut right_limit := rr.x + rr.w - 10;
+                            // Reserve a fixed right slot for the hover Archive/Unarchive icon so titles never shift on hover.
+                            right_limit := if can_arch { arch_r.x - 6 } else { rr.x + rr.w - 10 };
                             if show_arch_btn {
                                 if hov_arch {
-                                    w.card(arch_r, 7.0, 3.0, 1.0, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.20);
+                                    w.card(arch_r, 6.5, 3.0, 1.0, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.20);
                                 }
-                                w.archive_icon(arch_r.x.f64() + 13.0, arch_r.y.f64() + 13.0, 7.4, if hov_arch { 0xffffff } else { MUTED }, if hov_arch { 0.98 } else { 0.86 }, is_arch_row);
+                                w.archive_icon(arch_r.x.f64() + 12.0, arch_r.y.f64() + 12.0, 6.8, if hov_arch { 0xffffff } else { MUTED }, if hov_arch { 0.98 } else { 0.84 }, is_arch_row);
                                 w.describe(.Button, if is_arch_row { "Unarchive session" } else { "Archive session" }, "", false, arch_r.x, arch_r.y, arch_r.w, arch_r.h);
-                                right_limit = arch_r.x - 4;
-                            } else {
-                                age := short_age(now_ms, row.updated_ms);
-                                age_w := w.label_width_tabular(&age, 11.5, 450.0) ?? 22;
-                                age_x := rr.x + rr.w - 10 - age_w;
-                                w.label_tabular(age_x, sy1 + 4, age_w + 3, &age, if is_active { 0xc8bec3 } else { DIM }, 11.5, 450.0);
-                                right_limit = age_x - 6;
                             }
 
-                            // Line 1: thread title
-                            tx := sx + 18;
-                            tw := (right_limit - tx).max(32);
+                            // Line 1: thread title (full width, steady across hover)
+                            tw := (right_limit - text_x).max(32);
                             t_emph := !is_arch_row && (is_active || row.needs_attention || (!is_active && row.unread > 0) || has_approval);
                             t_wt: f64 = if t_emph { 580.0 } else { 450.0 };
                             t_col: u32 = if is_arch_row {
@@ -441,18 +447,26 @@ impl Sidebar {
                             } else {
                                 0xd8ced2
                             };
-                            t_show := ui_window::ellipsis(w, &e.label, tw, 13.5, t_wt);
-                            w.label(tx, sy1 + 4, tw + 2, &t_show, t_col, 13.5, t_wt);
+                            t_show := ui_window::ellipsis(w, &e.label, tw, 13.0, t_wt);
+                            w.label(text_x, sy1 + 4, tw + 2, &t_show, t_col, 13.0, t_wt);
 
-                            // Line 2: subtle directory tag
-                            if e.folder.len() > 0 {
-                                fw := (rr.x + rr.w - 10 - tx).max(32);
-                                f_show := ui_window::ellipsis(w, &e.folder, fw, 11.5, 450.0);
-                                f_col: u32 = if is_active { 0xa59aa0 } else { 0x7c7277 };
-                                w.label(tx, sy2, fw + 2, &f_show, f_col, 11.5, 450.0);
+                            // Line 2: balanced metadata (`folder · age`, omitting lone `~` for home sessions)
+                            age := short_age(now_ms, row.updated_ms);
+                            meta := row_meta(&e.folder, &age);
+                            if meta.len() > 0 {
+                                mw := (right_limit - text_x).max(32);
+                                m_show := ui_window::ellipsis(w, &meta, mw, 11.5, 450.0);
+                                m_col: u32 = if is_arch_row {
+                                    if is_active { 0x8f858a } else { 0x6c6368 }
+                                } else if is_active {
+                                    0xa59aa0
+                                } else {
+                                    0x7e747a
+                                };
+                                w.label(text_x, sy2, mw + 2, &m_show, m_col, 11.5, 450.0);
                             }
 
-                            w.describe(.Option, &e.label, &e.folder, is_active, rr.x, rr.y, rr.w, rr.h);
+                            w.describe(.Option, &e.label, &meta, is_active, rr.x, rr.y, rr.w, rr.h);
 
                             base_key: u64 = if is_arch_row { 20000 + e.row_idx } else { 10000 + e.row_idx };
                             self.hits.push(HitBox {
@@ -481,37 +495,38 @@ impl Sidebar {
             if self.max_scroll > 0 && list_h > 40 {
                 th := ((list_h * list_h) / total_h.max(1)).clamp(24, list_h / 2);
                 ty := list_top + ((list_h - th) * self.scroll_y) / self.max_scroll.max(1);
-                w.card(rect(sb_w - 10, ty, 3, th), 1.5, 2.0, 0.0, 0xffffff, 0.16, 0xffffff, 0.16, 0, 0.0);
+                w.card(rect(sb_w - 6, ty, 3, th), 1.5, 2.0, 0.0, 0xffffff, 0.16, 0xffffff, 0.16, 0, 0.0);
             }
             w.unclip();
         }
 
+        // ---- Quiet connection footer aligned to the exact composer bottom-bar baseline (height - 13) ----
         fy := height - FOOTER_H;
-        w.fill_alpha(rect(left + 6, fy, right - left - 12, 1), 0xffffff, 0.085);
-        set_r := rect(right - 38, fy + 13, 36, 36);
-        hov_set := has_ptr && ui_geometry::contains(set_r, mpx, mpy);
-        if hov_set { w.pill(set_r, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.18); }
-        w.cog_icon(set_r.x.f64() + 18.0, set_r.y.f64() + 18.0, 8.0, if hov_set { 0xffffff } else { 0xcbbfc5 }, 0.95);
-        self.hits.push(HitBox { rect: set_r, action: ACT_SETTINGS, cwd: "".to_string(), key: 4 });
-        w.describe(.Button, "Settings", "", false, set_r.x, set_r.y, set_r.w, set_r.h);
-
-        acc_r := rect(left, fy + 10, set_r.x - left - 4, 42);
+        w.fill_alpha(rect(left, fy, right - left, 1), 0xffffff, 0.065);
+        acc_r := rect(left - 2, fy + 5, (right - left) + 4, 24);
         hov_acc := app.online && has_ptr && ui_geometry::contains(acc_r, mpx, mpy);
-        if hov_acc { w.card(acc_r, 12.0, 3.0, 0.0, 0xffffff, 0.07, 0xffffff, 0.04, 0, 0.0); }
+        if hov_acc { w.card(acc_r, 7.0, 3.0, 0.0, 0xffffff, 0.07, 0xffffff, 0.04, 0, 0.0); }
         dot_col: u32 = if !app.online { ERR_RED } else if app.live { 0x6ee2ae } else { GOLD };
-        w.pill(rect(left + 5, fy + 23, 16, 16), dot_col, 0.13, dot_col, 0.09, 0, 0.0);
-        w.pill(rect(left + 10, fy + 28, 6, 6), dot_col, 1.0, dot_col, 0.92, 0, 0.0);
-        ql := app.accounts.compact_limits(&app.provider, &app.model);
-        has_ql := ql.text.len() > 0;
-        acc_txt := if !app.online { "Offline".to_string() } else if has_ql { ql.text.to_string() } else { "Accounts & usage".to_string() };
-        acc_col: u32 = if !app.online { DIM } else if hov_acc { 0xffffff } else if has_ql {
-            if ql.min_left <= 10 { ERR_RED } else if ql.min_left <= 20 { GOLD } else { 0xc9bec3 }
-        } else { MUTED };
-        acc_show := ui_window::ellipsis(w, &acc_txt, acc_r.w - 36, 12.5, 520.0);
-        w.label_tabular(acc_r.x + 29, fy + 36, acc_r.w - 32, &acc_show, acc_col, 12.5, 520.0);
+        dot_y := height - 20;
+        if app.live {
+            w.pill(rect(icon_x - 1, dot_y - 3, 12, 12), dot_col, 0.14, dot_col, 0.09, 0, 0.0);
+        }
+        w.pill(rect(icon_x + 2, dot_y, 6, 6), dot_col, 0.96, dot_col, 0.92, 0, 0.0);
+        conn_txt := if !app.online {
+            "Offline".to_string()
+        } else if !app.live {
+            "Connecting…".to_string()
+        } else if app.host.len() > 0 && app.host != "local" {
+            app.host.to_string()
+        } else {
+            "Connected".to_string()
+        };
+        conn_col: u32 = if !app.online { DIM } else if hov_acc { TEXT } else if !app.live { GOLD } else { 0x9b9095 };
+        conn_show := ui_window::ellipsis(w, &conn_txt, (right - text_x - 4).max(40), 12.5, 480.0);
+        w.label(text_x, height - 13, (right - text_x).max(40), &conn_show, conn_col, 12.5, 480.0);
         if app.online {
             self.hits.push(HitBox { rect: acc_r, action: ACT_ACCOUNTS, cwd: "".to_string(), key: 5 });
         }
-        w.describe(.Button, "Accounts and usage", "", false, acc_r.x, acc_r.y, acc_r.w, acc_r.h);
+        w.describe(.Button, "Connection and accounts", &conn_txt, false, acc_r.x, acc_r.y, acc_r.w, acc_r.h);
     }
 }

@@ -1032,6 +1032,10 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(ui_sidebar::effective_width(true, 1440, true) == 0, "touch/phone hides desktop sidebar");
     assert_true(ui_sidebar::effective_width(true, 720, false) == 0, "narrow window hides sidebar below threshold");
     assert_true(ui_sidebar::effective_width(true, 760, false) == ui_sidebar::SIDEBAR_WIDTH, "wide desktop shows 256px sidebar");
+    assert_true(ui_sidebar::effective_width(true, 2000, false) == 288, "wide desktop caps sidebar at 288px");
+    assert_true(ui_sidebar::row_meta("abundance", "now") == "abundance · now", "project row combines folder and age");
+    assert_true(ui_sidebar::row_meta("~", "now") == "now", "home directory row omits lone tilde subtitle");
+    assert_true(ui_sidebar::row_meta("", "2m") == "2m", "empty folder falls back cleanly to age");
 
     // 2. Flat recency-first list with subtle folder tags, hover-paused ordering, and collapsible Archived section
     r0 := ui_sessions::Row {

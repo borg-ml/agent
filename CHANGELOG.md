@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.30.12)
 
+- Polished the desktop Sessions sidebar into a flush integrated rail (removing the floating double-bordered box), quieter compact header, aligned vertical icon/text rails, `folder · age` subtitles without lone `~` lines or hover title reflow, generous `Archived` divider spacing, and a deduplicated connection footer aligned to the composer bottom bar.
 - Added matching vertical divider bars between all bottom composer-bar items (left `model | effort | speed | access` and right `path | quota | context`) so the bottom strip matches the top status strip.
 - Replaced the blocky sidebar Archive and Unarchive icons with crisp anti-aliased GPU SDF icons (`grail-ui` `a3054d6`) centered inside rounded-square hover buttons.
 - Fixed clicking archived sessions in the desktop sidebar so `select_row` and `resume` open and display archived chats cleanly.

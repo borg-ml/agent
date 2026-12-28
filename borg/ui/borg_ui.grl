@@ -2612,14 +2612,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                             app.open_accounts();
                             w.typing(false);
                         }
-                    } else if res.action == ui_sidebar::ACT_SETTINGS {
-                        picker.close();
-                        team_pop.close();
-                        goal_pop.close();
-                        plan_pop.close();
-                        bg_pop.close();
-                        settings.show(app);
-                        last_hover_key = 0;
                     }
                     app.dirty = true;
                     continue;
