@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.32.2)
+## Unreleased (since 0.32.3)
+
+## 0.32.3 (2026-12-28)
 
 - Settings fills the window without showing chat text underneath. Descriptions and controls wrap to fit narrow windows.
 - Connection now fits the available space, keeps the log separate from the buttons, and uses an opaque panel.
