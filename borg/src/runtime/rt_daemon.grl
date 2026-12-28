@@ -1715,6 +1715,8 @@ struct PendingRemoteExec {
     cell_token: u64,
     stdout: []u8,
     stderr: []u8,
+    stdout_dropped: u64,
+    stderr_dropped: u64,
     done: bool,
     ok: bool,
     exit_code: i64,
@@ -15261,6 +15263,8 @@ impl Daemon {
                     jm("exit_code", json::Value::Int(re.exit_code)),
                     jm("timed_out", jbool(re.timed_out)),
                     jm("duration_ms", jint(re.duration_ms)),
+                    jm("stdout_omitted_bytes", jint(re.stdout_dropped)),
+                    jm("stderr_omitted_bytes", jint(re.stderr_dropped)),
                     jm("stdout", jstr(&re.stdout)),
                     jm("stderr", jstr(&re.stderr)),
                     jm("error", jstr(re.error.bytes()))
@@ -15273,6 +15277,8 @@ impl Daemon {
                 jm("exit_code", json::Value::Int(re.exit_code)),
                 jm("timed_out", jbool(re.timed_out)),
                 jm("duration_ms", jint(re.duration_ms)),
+                jm("stdout_omitted_bytes", jint(re.stdout_dropped)),
+                jm("stderr_omitted_bytes", jint(re.stderr_dropped)),
                 jm("stdout", jstr(&re.stdout)),
                 jm("stderr", jstr(&re.stderr))
             ]));
@@ -25236,6 +25242,8 @@ impl Daemon {
                             jm("exit_code", json::Value::Int(re.exit_code)),
                             jm("timed_out", jbool(re.timed_out)),
                             jm("duration_ms", jint(re.duration_ms)),
+                            jm("stdout_omitted_bytes", jint(re.stdout_dropped)),
+                            jm("stderr_omitted_bytes", jint(re.stderr_dropped)),
                             jm("stdout", jstr(&re.stdout)),
                             jm("stderr", jstr(&re.stderr))
                         ]);
@@ -25298,6 +25306,8 @@ impl Daemon {
                 self.remote_execs[k].exit_code = exit_code;
                 self.remote_execs[k].timed_out = timed_out;
                 self.remote_execs[k].duration_ms = dur;
+                self.remote_execs[k].stdout_dropped = jget_u64(&v, b"stdout_dropped", 0);
+                self.remote_execs[k].stderr_dropped = jget_u64(&v, b"stderr_dropped", 0);
                 self.remote_execs[k].error = err;
                 return;
             }
@@ -25363,6 +25373,8 @@ impl Daemon {
             cell_token,
             stdout: []u8(),
             stderr: []u8(),
+            stdout_dropped: 0,
+            stderr_dropped: 0,
             done: false,
             ok: false,
             exit_code: -1,

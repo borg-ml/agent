@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.3)
 
+- Remote shell results include the number of bytes omitted from stdout and stderr, just like local results.
 - Remote shell requests over the 16 KiB peer limit now report the encoded size and how to split the command instead of saying the peer went offline.
 
 ## 0.32.3 (2026-12-28)
