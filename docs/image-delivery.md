@@ -114,3 +114,11 @@ A terminal displays the caption instead of trying to open a player.
 (or `borg.show_image(...)`) posts the images in the human's transcript and
 attaches their pixels for the model, rather than returning pixels only to the
 model.
+
+For animated GIFs within the display limits, `borg.image` and `borg.show_image`
+share the original compressed file with conversation readers. The model still
+receives only a PNG of the first frame. The native viewer uses the GIF's timing
+and loop count and offers **Play** and **Pause** in full screen. Reduced motion
+disables autoplay. Files over 16 MiB, 4096 pixels per side or 8 megapixels of
+canvas fall back to a still. For a short sampled preview instead of sharing the
+original GIF, use `borg.show_preview`.

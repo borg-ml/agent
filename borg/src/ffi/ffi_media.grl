@@ -79,7 +79,7 @@ pub $c struct BorgBuf {
     pub len: u64
 }
 
-// Decoded straight-alpha RGBA8 image (`borg_img`, stride = width * 4); release with borg_img_free.
+// Straight-alpha RGBA8 (`borg_img`, stride = width * 4). Release owned images with borg_img_free.
 pub $c struct BorgImg {
     pub width: u32,
     pub height: u32,
@@ -203,6 +203,17 @@ pub extern "C" lib "borg_media" fn borg_img_fit_cells(
 pub extern "C" lib "borg_media" fn borg_img_decode(data: &[u8], out: &mut BorgImg) -> i32;
 pub extern "C" lib "borg_media" fn borg_img_decode_file(path: CStr, out: &mut BorgImg) -> i32;
 pub extern "C" lib "borg_media" fn borg_img_free(img: &mut BorgImg);
+
+// Probe returns 1 for animation. Open owns a copy of the input, or returns null.
+pub extern "C" lib "borg_media" fn borg_gif_animated(data: &[u8]) -> i32;
+pub extern "C" lib "borg_media" fn borg_gif_open(data: &[u8]) -> CPtr;
+// Same layout as BorgImg; the borrowed pixels go straight to the texture uploader.
+pub $c struct GifFrame { pub width: u32, pub height: u32, pub rgba: CPtr }
+// Starts at frame one. Positive duration (ms), 0 at end, negative on failure.
+// Borrowed RGBA until next/free; never call borg_img_free on this view.
+pub extern "C" lib "borg_media" fn borg_gif_next(gif: CPtr, out: &mut GifFrame) -> i32;
+pub extern "C" lib "borg_media" fn borg_gif_free(gif: CPtr);
+
 pub extern "C" lib "borg_media" fn borg_img_resize(
     src: BorgImg,
     width: u32,

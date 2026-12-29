@@ -1384,7 +1384,6 @@ pub fn read_preview(ctx: &ToolContext, path: &[u8], limit: u64) -> ToolError![]u
 pub struct ImageInfo {
     pub path: string,
     pub abs_path: string,
-    // "png" or "jpeg".
     pub format: string,
     pub width: u64,
     pub height: u64,
@@ -1392,7 +1391,19 @@ pub struct ImageInfo {
     pub out_height: u64,
     pub resized: bool,
     // The (possibly downscaled) image re-encoded as PNG.
-    pub png: []u8
+    pub png: []u8,
+    // Keep motion on the human-facing path. Model attachments still use png.
+    pub animation: []u8 = []
+}
+
+impl ImageInfo {
+    pub fn display_bytes(&self) -> &[u8] {
+        if self.animation.len() > 0 { return &self.animation; }
+        &self.png
+    }
+    pub fn display_mime(&self) -> &str {
+        if self.animation.len() > 0 { "image/gif" } else { "image/png" }
+    }
 }
 
 pub fn image_format(data: &[u8]) -> string? {
@@ -1411,7 +1422,7 @@ pub fn image_format(data: &[u8]) -> string? {
     None
 }
 
-// Validates a PNG/JPEG and returns it as PNG with its long edge at most `max_dim` (0: default) and
+// Validates an image and returns a still PNG with its long edge at most `max_dim` (0: default) and
 // at most `max_bytes` encoded bytes (0: default), downscaling until it fits.
 pub fn inspect_image(
     ctx: &ToolContext,
@@ -1466,7 +1477,7 @@ pub fn inspect_image_bytes(
         out_width: w,
         out_height: h,
         resized: false,
-        png: []u8(),
+        png: []u8(), ..
     };
     mut limit := dim.max(1);
     mut failure := "".to_string();
@@ -1521,6 +1532,9 @@ pub fn inspect_image_bytes(
     }
     if info.png.len() > budget {
         return ToolError::Invalid(f"{info.path} does not fit in {budget} bytes");
+    }
+    if info.format == "gif" && data.len() <= budget && !info.resized && unsafe { ffi_media::borg_gif_animated(data) != 0 } {
+        info.animation = data.to_vec();
     }
     info
 }

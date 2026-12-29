@@ -16690,15 +16690,15 @@ impl Daemon {
     }
 
     fn emit_transcript_image(&mut self, si: u64, turn: u64, info: &tool_builtins::ImageInfo, caption: &string) -> string {
-        hex_id := self.store_put_blob(&info.png, "image/png", Some(si));
+        hex_id := self.store_put_blob(info.display_bytes(), info.display_mime(), Some(si));
         bid := net_tunnel::unhex(hex_id.bytes()) ?? []u8[0; 32];
         alt := if caption.len() > 0 { caption.bytes().to_text_lossy() } else { info.path.bytes().to_text_lossy() };
         blk := Block::ImageRef(borg_types::ImageRefBlock {
             blob_id: bid,
-            mime: "image/png".to_string(),
+            mime: info.display_mime().to_string(),
             width: info.out_width.min(u32::MAX.u64()).u32(),
             height: info.out_height.min(u32::MAX.u64()).u32(),
-            byte_len: info.png.len(),
+            byte_len: info.display_bytes().len(),
             alt: trunc_text(alt.bytes(), 1000).to_text_lossy()
         });
         self.commit_new(si, turn, blk);
@@ -16783,7 +16783,8 @@ impl Daemon {
             ms.push(jm("blob_id", jstr(hex_id.bytes())));
             ms.push(jm("width", jint(disp.out_width)));
             ms.push(jm("height", jint(disp.out_height)));
-            ms.push(jm("bytes", jint(disp.png.len())));
+            ms.push(jm("bytes", jint(disp.display_bytes().len())));
+            ms.push(jm("media_type", jstr(disp.display_mime().bytes())));
             ms.push(jm("attached", jbool(attached)));
             shown.push(jobj(ms));
         }
@@ -16906,7 +16907,7 @@ impl Daemon {
                 ms.push(jm("out_width", jint(out_w)));
                 ms.push(jm("out_height", jint(out_h)));
                 ms.push(jm("resized", jbool((out_w != disp.width) || (out_h != disp.height))));
-                ms.push(jm("media_type", jstr(b"image/png")));
+                ms.push(jm("media_type", jstr(disp.display_mime().bytes())));
                 ms.push(jm("shown", jbool(true)));
                 ms.push(jm("blob_id", jstr(hex_id.bytes())));
                 items.push(jobj(ms));

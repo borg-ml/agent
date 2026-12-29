@@ -371,52 +371,247 @@ static int gif_read(GifFileType *gif, GifByteType *buf, int n)
     return (int)take;
 }
 
-static int decode_gif(const uint8_t *data, size_t len, borg_img *out)
+static int is_gif(const uint8_t *data, size_t len)
 {
-    mem_reader r = {data, len, 0};
-    int err = 0;
-    GifFileType *gif = DGifOpen(&r, gif_read, &err);
-    if (!gif)
-        return BORG_E_FORMAT;
-    int rc = check_dims((uint64_t)gif->SWidth, (uint64_t)gif->SHeight);
-    if (rc)
-        goto done;
-    rc = BORG_E_FORMAT;
-    if (DGifSlurp(gif) != GIF_OK || gif->ImageCount < 1)
-        goto done;
-    SavedImage *frame = &gif->SavedImages[0];
-    ColorMapObject *cmap = frame->ImageDesc.ColorMap ? frame->ImageDesc.ColorMap : gif->SColorMap;
-    if (!cmap || !frame->RasterBits)
-        goto done;
-    GraphicsControlBlock gcb = {.TransparentColor = NO_TRANSPARENT_COLOR};
-    DGifSavedExtensionToGCB(gif, 0, &gcb);
-    if ((rc = img_alloc(out, (uint32_t)gif->SWidth, (uint32_t)gif->SHeight)))
-        goto done;
-    memset(out->rgba, 0, (size_t)out->width * out->height * 4);
-    int fl = frame->ImageDesc.Left, ft = frame->ImageDesc.Top;
-    int fw = frame->ImageDesc.Width, fh = frame->ImageDesc.Height;
-    for (int y = 0; y < fh; y++) {
-        int cy = ft + y;
-        if (cy < 0 || cy >= gif->SHeight)
-            continue;
-        for (int x = 0; x < fw; x++) {
-            int cx = fl + x;
-            if (cx < 0 || cx >= gif->SWidth)
-                continue;
-            int idx = frame->RasterBits[(size_t)y * fw + x];
-            if (idx == gcb.TransparentColor || idx >= cmap->ColorCount)
-                continue;
-            uint8_t *p = out->rgba + ((size_t)cy * out->width + (size_t)cx) * 4;
-            p[0] = cmap->Colors[idx].Red;
-            p[1] = cmap->Colors[idx].Green;
-            p[2] = cmap->Colors[idx].Blue;
-            p[3] = 255;
+    return len >= 6 && (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6));
+}
+
+struct borg_gif {
+    mem_reader input;
+    GifFileType *file;
+    GraphicsControlBlock control;
+    int passes; /* 0 = no loop extension, -1 = forever, otherwise passes left */
+    int status;
+    borg_img canvas;
+    GifPixelType *row;
+    uint8_t *saved;
+    uint8_t bytes[];
+};
+
+/* Stop at the next raster. DGifGetImageHeader, unlike DGifGetImageDesc,
+ * doesn't append to giflib's SavedImages on every frame. */
+static int gif_header(borg_gif *g)
+{
+    GifFileType *f = g->file;
+    GifRecordType type;
+    g->control = (GraphicsControlBlock){.TransparentColor = NO_TRANSPARENT_COLOR};
+    while (DGifGetRecordType(f, &type) == GIF_OK) {
+        if (type == TERMINATE_RECORD_TYPE)
+            return 0;
+        if (type == IMAGE_DESC_RECORD_TYPE) {
+            if (DGifGetImageHeader(f) != GIF_OK)
+                return BORG_E_FORMAT;
+            const GifImageDesc *im = &f->Image;
+            if (!im->Width || !im->Height || im->Left + im->Width > f->SWidth ||
+                im->Top + im->Height > f->SHeight || (!im->ColorMap && !f->SColorMap))
+                return BORG_E_FORMAT;
+            return 1;
+        }
+        int code;
+        GifByteType *block;
+        if (type != EXTENSION_RECORD_TYPE || DGifGetExtension(f, &code, &block) != GIF_OK)
+            return BORG_E_FORMAT;
+        if (code == GRAPHICS_EXT_FUNC_CODE &&
+            (!block || DGifExtensionToGCB(block[0], block + 1, &g->control) != GIF_OK))
+            return BORG_E_FORMAT;
+        int loop = !g->passes && code == APPLICATION_EXT_FUNC_CODE && block && block[0] == 11 &&
+                   (!memcmp(block + 1, "NETSCAPE2.0", 11) || !memcmp(block + 1, "ANIMEXTS1.0", 11));
+        while (block) {
+            if (DGifGetExtensionNext(f, &block) != GIF_OK)
+                return BORG_E_FORMAT;
+            if (loop && block && block[0] == 3 && block[1] == 1) {
+                int repeats = block[2] | block[3] << 8;
+                g->passes = repeats ? repeats + 1 : -1;
+                loop = 0;
+            }
         }
     }
-    rc = BORG_OK;
+    return BORG_E_FORMAT;
+}
+
+int borg_gif_animated(const uint8_t *data, size_t len)
+{
+    if (!data || len > MAX_INPUT_BYTES || !is_gif(data, len))
+        return 0;
+    borg_gif g = {.input = {data, len, 0}};
+    GifFileType *f = DGifOpen(&g.input, gif_read, NULL);
+    g.file = f;
+    if (!f)
+        return 0;
+    int frames = 0;
+    /* At most 32 MiB for the canvas and another 32 MiB for restore-previous. */
+    if (check_dims(f->SWidth, f->SHeight) || (uint64_t)f->SWidth * f->SHeight > 8 * 1024 * 1024)
+        goto done;
+    while (frames < 2 && gif_header(&g) > 0) {
+        GifByteType *block;
+        int bits;
+        if (DGifGetCode(f, &bits, &block) != GIF_OK || !block)
+            break;
+        while (block)
+            if (DGifGetCodeNext(f, &block) != GIF_OK)
+                goto done;
+        frames++;
+    }
 done:
-    DGifCloseFile(gif, &err);
-    return rc;
+    DGifCloseFile(f, NULL);
+    return frames == 2;
+}
+
+static void gif_clear(borg_gif *g, int left, int top, int w, int h)
+{
+    GifFileType *f = g->file;
+    uint8_t bg[4] = {0};
+    if (g->control.TransparentColor == NO_TRANSPARENT_COLOR && f->SColorMap &&
+        f->SBackGroundColor < f->SColorMap->ColorCount) {
+        GifColorType c = f->SColorMap->Colors[f->SBackGroundColor];
+        bg[0] = c.Red;
+        bg[1] = c.Green;
+        bg[2] = c.Blue;
+        bg[3] = 255;
+    }
+    for (int y = top; y < top + h; y++) {
+        uint8_t *p = g->canvas.rgba + ((size_t)y * f->SWidth + left) * 4;
+        for (int x = 0; x < w; x++)
+            memcpy(p + x * 4, bg, 4);
+    }
+}
+
+static int gif_draw(borg_gif *g)
+{
+    static const int start[] = {0, 4, 2, 1}, step[] = {8, 8, 4, 2};
+    GifFileType *f = g->file;
+    const GifImageDesc *im = &f->Image;
+    const ColorMapObject *map = im->ColorMap ? im->ColorMap : f->SColorMap;
+    for (int pass = 0; pass < (im->Interlace ? 4 : 1); pass++) {
+        int dy = im->Interlace ? step[pass] : 1;
+        for (int y = start[pass]; y < im->Height; y += dy) {
+            if (DGifGetLine(f, g->row, im->Width) != GIF_OK)
+                return BORG_E_FORMAT;
+            uint8_t *p = g->canvas.rgba + ((size_t)(im->Top + y) * f->SWidth + im->Left) * 4;
+            for (int x = 0; x < im->Width; x++, p += 4) {
+                int index = g->row[x];
+                if (index == g->control.TransparentColor)
+                    continue;
+                if (index >= map->ColorCount)
+                    return BORG_E_FORMAT;
+                GifColorType c = map->Colors[index];
+                p[0] = c.Red;
+                p[1] = c.Green;
+                p[2] = c.Blue;
+                p[3] = 255;
+            }
+        }
+    }
+    return g->control.DelayTime ? g->control.DelayTime * 10 : 100;
+}
+
+static int gif_frame(borg_gif *g, int animate)
+{
+    if (g->file) {
+        const GifImageDesc *im = &g->file->Image;
+        if (g->control.DisposalMode == DISPOSE_BACKGROUND)
+            gif_clear(g, im->Left, im->Top, im->Width, im->Height);
+        if (g->control.DisposalMode == DISPOSE_PREVIOUS) {
+            uint8_t *tmp = g->canvas.rgba;
+            g->canvas.rgba = g->saved;
+            g->saved = tmp;
+        }
+        int rc = gif_header(g);
+        if (rc < 0)
+            return rc;
+        if (!rc) {
+            if (g->passes == 0 || g->passes == 1)
+                return 0;
+            if (g->passes > 1)
+                g->passes--;
+            DGifCloseFile(g->file, NULL);
+            g->file = NULL;
+        }
+    }
+    if (!g->file) {
+        g->input.pos = 0;
+        g->file = DGifOpen(&g->input, gif_read, NULL);
+        if (!g->file)
+            return BORG_E_FORMAT;
+        int w = g->file->SWidth, h = g->file->SHeight;
+        int rc = check_dims(w, h);
+        if (rc)
+            return rc;
+        if (gif_header(g) <= 0)
+            return BORG_E_FORMAT;
+        if (!g->canvas.rgba) {
+            if ((rc = img_alloc(&g->canvas, w, h)))
+                return rc;
+            g->row = malloc(w);
+            if (!g->row)
+                return BORG_E_NOMEM;
+        }
+        if (g->control.TransparentColor != NO_TRANSPARENT_COLOR ||
+            g->file->Image.Width != w || g->file->Image.Height != h ||
+            (animate && g->control.DisposalMode == DISPOSE_PREVIOUS))
+            gif_clear(g, 0, 0, w, h);
+    }
+    if (animate && g->control.DisposalMode == DISPOSE_PREVIOUS) {
+        size_t bytes = (size_t)g->canvas.width * g->canvas.height * 4;
+        if (!g->saved)
+            g->saved = malloc(bytes);
+        if (!g->saved)
+            return BORG_E_NOMEM;
+        memcpy(g->saved, g->canvas.rgba, bytes);
+    }
+    return gif_draw(g);
+}
+
+borg_gif *borg_gif_open(const uint8_t *data, size_t len)
+{
+    if (!borg_gif_animated(data, len))
+        return NULL;
+    borg_gif *g = malloc(sizeof *g + len);
+    if (!g)
+        return NULL;
+    *g = (borg_gif){.input = {g->bytes, len, 0}, .status = 1};
+    memcpy(g->bytes, data, len);
+    return g;
+}
+
+int borg_gif_next(borg_gif *g, borg_img *out)
+{
+    if (!g || !out)
+        return BORG_E_INVAL;
+    if (g->status > 0)
+        g->status = gif_frame(g, 1);
+    *out = g->status > 0 ? g->canvas : (borg_img){0};
+    return g->status;
+}
+
+static void gif_close(borg_gif *g)
+{
+    if (g->file)
+        DGifCloseFile(g->file, NULL);
+    free(g->row);
+    free(g->saved);
+}
+
+void borg_gif_free(borg_gif *g)
+{
+    if (!g)
+        return;
+    gif_close(g);
+    borg_img_free(&g->canvas);
+    free(g);
+}
+
+static int decode_gif(const uint8_t *data, size_t len, borg_img *out)
+{
+    borg_gif g = {.input = {data, len, 0}};
+    int rc = gif_frame(&g, 0);
+    gif_close(&g);
+    if (rc < 0) {
+        borg_img_free(&g.canvas);
+        return rc;
+    }
+    *out = g.canvas;
+    return BORG_OK;
 }
 
 static int decode_webp(const uint8_t *data, size_t len, borg_img *out)
@@ -446,7 +641,7 @@ int borg_img_decode(const uint8_t *data, size_t len, borg_img *out)
         return decode_png(data, len, out);
     if (len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
         return decode_jpeg(data, len, out);
-    if (len >= 6 && (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6)))
+    if (is_gif(data, len))
         return decode_gif(data, len, out);
     if (len >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4))
         return decode_webp(data, len, out);

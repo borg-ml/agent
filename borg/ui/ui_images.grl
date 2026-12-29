@@ -7,6 +7,7 @@ use borg_proto;
 use ffi_client;
 use ffi_client::cstring;
 use ffi_sys;
+use ffi_media;
 use fs;
 use net_tunnel;
 use sha256;
@@ -16,6 +17,8 @@ use ui_glass;
 use ui_motion;
 use ui_transcript;
 
+// Converted preview cards store up to 32 PNGs at 8 fps.
+pub const FRAME_MS: u64 = 125;
 const RANGE_LEN: u64 = 2097152;
 const STALL_MS: u64 = 12000;
 const RETRY_COOLDOWN_MS: u64 = 2000;
@@ -170,7 +173,61 @@ impl Lens {
     }
 }
 
-struct Entry { blob: [32]u8, image: ui_window::Image }
+// Only keep the compressed GIF and its current compositing canvas. Reuse the
+// texture, and schedule a repaint only for images drawn in this frame.
+struct Playback {
+    frames: [][]u8 = [],
+    page: u64 = 0,
+    decoder: CPtr = CPtr::null(),
+    due: u64 = 0
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) { unsafe { ffi_media::borg_gif_free(self.decoder); } }
+}
+
+impl Playback {
+    fn decode(&mut self, w: &ui_window::Window, data: &[u8], large: bool) -> ui_window::Image {
+        if data.starts_with(b"GIF") {
+            self.decoder = unsafe { ffi_media::borg_gif_open(data) };
+            if !self.decoder.is_null() {
+                mut img := ui_window::Image::missing();
+                self.advance(w, &mut img, net_tunnel::now_ms());
+                if w.drawable(img) { return img; }
+            }
+        }
+        w.decode(data, large)
+    }
+
+    fn advance(&mut self, w: &ui_window::Window, img: &mut ui_window::Image, now: u64) {
+        if self.frames.len() > 0 {
+            self.page = (self.page + 1) % self.frames.len();
+            img.release();
+            img.* = w.decode(&self.frames[self.page], true);
+            self.due = if w.drawable(img.*) { now + FRAME_MS } else { 0 };
+            return;
+        }
+        mut frame: ffi_media::GifFrame;
+        delay := unsafe { ffi_media::borg_gif_next(self.decoder, &mut frame) };
+        if delay > 0 && w.upload_rgba(img, frame.width, frame.height, frame.rgba) {
+            // Absorb small wakeup jitter but never race to catch up after scrolling back.
+            self.due = (if self.due == 0 || now > self.due + 12 { now } else { self.due }) + delay.u64();
+        } else {
+            self.due = 0;
+            unsafe { ffi_media::borg_gif_free(self.decoder); }
+            self.decoder = CPtr::null();
+        }
+    }
+
+    fn paint(&mut self, w: &ui_window::Window, image: &mut ui_window::Image, wake: &mut u64) {
+        if self.due == 0 { return; }
+        now := net_tunnel::now_ms();
+        if now >= self.due { self.advance(w, image, now); }
+        if self.due != 0 { wake.* = wake.*.min(self.due); }
+    }
+}
+
+struct Entry { blob: [32]u8, image: ui_window::Image, gif: Playback }
 struct RetryWait { blob: [32]u8, until_ms: u64 }
 
 // Ranged 256 KiB image fetcher with renderer-generation invalidation, progress-based
@@ -182,6 +239,11 @@ pub struct Cache {
     preview_limit: u64 = 0,
     pub preview: u64 = 0,
     large: ui_window::Image? = None,
+    playback: Playback = Playback { .. },
+    wake_ms: u64 = u64::MAX,
+    motion: bool = false,
+    play: bool? = None,
+    pub play_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub lens: Lens = Lens { .. },
     size: (f64, f64) = (0.0, 0.0),
     img_px: (u32, u32) = (0, 0),
@@ -225,6 +287,7 @@ impl Cache {
         if self.vk_gen != 0 && self.vk_gen != gen {
             self.entries.clear();
             self.large = None;
+            self.playback = Playback { .. };
             self.retries.clear();
         }
         self.vk_gen = gen;
@@ -238,6 +301,10 @@ impl Cache {
         self.lens = Lens { .. };
         if Some(image) := self.large { image.release(); }
         self.large = None;
+        self.playback = Playback { .. };
+        self.play = None;
+        self.play_rect.w = 0;
+        self.wake_ms = u64::MAX;
         self.preview = 0;
         self.size = (0.0, 0.0);
         self.img_px = (0, 0);
@@ -338,14 +405,16 @@ impl Cache {
     // Fast path: returns cached/disk-cached image on the same frame with zero extra round-trip.
     pub fn fetch_or_decode(&mut self, w: &ui_window::Window, client: u64, blob: [32]u8) -> ui_window::Image? {
         self.sync_renderer(w);
-        if Some(img) := self.find(blob) { return Some(img); }
+        if Some(img) := self.find(w, blob) { return Some(img); }
         now := net_tunnel::now_ms();
         if self.in_cooldown(blob, now) { return None; }
         if Some(cached) := load_disk(blob) {
-            img := w.decode(&cached, false);
+            mut gif := Playback { .. };
+            mut img := gif.decode(w, &cached, false);
             if w.drawable(img) {
                 if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
-                self.entries.push(Entry { blob, image: img });
+                if self.motion { gif.paint(w, &mut img, &mut self.wake_ms); }
+                self.entries.push(Entry { blob, image: img, gif });
                 return Some(img);
             }
             self.mark_retry(blob, now);
@@ -445,15 +514,17 @@ impl Cache {
         self.sync_renderer(w);
         if self.id.len() == 0 || self.deadline != 0 || self.preview_limit != 0 { return; }
         mut image := ui_window::Image::missing();
+        mut gif := Playback { .. };
         mut valid := false;
         if self.total > 0 && self.total == self.data.len() && self.data.sha256_digest() == self.blob[..] {
             if self.id != b"disk" { save_disk(self.blob, &self.data); }
-            image = w.decode(&self.data, self.preview != 0);
+            image = gif.decode(w, &self.data, self.preview != 0);
             valid = true;
         }
         if self.preview != 0 {
             if valid || self.permanent_miss || self.timed_out {
                 self.large = Some(image);
+                self.playback = gif;
             }
             self.clear_request();
             return;
@@ -466,7 +537,7 @@ impl Cache {
             return;
         }
         if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
-        self.entries.push(Entry { blob: self.blob, image });
+        self.entries.push(Entry { blob: self.blob, image, gif });
         self.clear_request();
     }
 
@@ -483,11 +554,13 @@ impl Cache {
     pub fn open_bytes(&mut self, w: &ui_window::Window, data: &[u8], caption: &str) -> bool {
         if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return false; }
         self.sync_renderer(w);
-        img := w.decode(data, true);
+        mut gif := Playback { .. };
+        img := gif.decode(w, data, true);
         if !w.drawable(img) { return false; }
         self.reset();
         self.preview = LOCAL_PREVIEW_ID;
         self.large = Some(img);
+        self.playback = gif;
         self.img_px = (img.width, img.height);
         self.size = w.fitted(img);
         self.local_path = "".to_string();
@@ -501,19 +574,8 @@ impl Cache {
         @if target.env == .host {
             if Ok(data) := fs::read(path.bytes()) {
                 if data.len() > 0 && data.len() <= ui_transcript::IMAGE_LIMIT {
-                    self.sync_renderer(w);
-                    img := w.decode(&data, true);
-                    if w.drawable(img) {
-                        self.reset();
-                        self.preview = LOCAL_PREVIEW_ID;
-                        self.large = Some(img);
-                        self.img_px = (img.width, img.height);
-                        self.size = w.fitted(img);
-                        self.local_path = path.to_string();
-                        name := path_basename(path);
-                        self.local_caption = if name.len() > 0 { name } else { path.to_string() };
-                        opened = true;
-                    }
+                    opened = self.open_bytes(w, &data, &path_basename(path));
+                    if opened { self.local_path = path.to_string(); }
                 }
             }
         }
@@ -524,11 +586,27 @@ impl Cache {
         opened
     }
 
+    pub fn play_frames(&mut self, frames: [][]u8, page: u64, paused: bool) {
+        self.playback.frames = frames;
+        self.playback.page = page;
+        self.playback.due = net_tunnel::now_ms() + FRAME_MS;
+        self.play = Some(!paused);
+    }
+
+    pub fn begin_frame(&mut self, visible: bool, autoplay: bool) {
+        self.wake_ms = u64::MAX;
+        self.motion = visible && (self.play ?? autoplay);
+    }
+
+    pub fn toggle_play(&mut self) { self.play = Some(!self.motion); }
+
+    pub fn delay(&self, now: u64) -> i32 { self.wake_ms.saturating_sub(now).min(2000).i32() }
+
     pub fn gliding(&self) -> bool { self.lens.gliding }
 
     pub fn animate(&mut self) -> bool {
         l := &mut self.lens;
-        if !l.gliding { return false; }
+        if !l.gliding { return self.wake_ms != u64::MAX && self.wake_ms <= net_tunnel::now_ms(); }
         now := ui_window::ticks();
         k := 1.0 - (-(now.saturating_sub(l.ticks)).f64() / 1000000000.0 * 16.0).exp();
         l.ticks = now;
@@ -841,7 +919,10 @@ impl Cache {
         w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, if ui_window::phone() { 1.0 } else { 0.84 });
 
         mut hint := if total > 1 { "Loading image…   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Loading image…   ·   Esc Back" };
-        shown := if self.large.is_some() { self.large } else { self.find(self.blob) };
+        if self.motion {
+            if Some(img) := &mut self.large { self.playback.paint(w, img, &mut self.wake_ms); }
+        }
+        shown := if self.large.is_some() { self.large } else { self.find(w, self.blob) };
         if ui_window::phone() {
             hint = if self.large.is_none() { "Loading image…" } else { "" };
             if Some(image) := shown {
@@ -986,8 +1067,20 @@ impl Cache {
             right_edge = pr.x;
         }
 
+        self.play_rect.w = 0;
+        if self.playback.due != 0 {
+            r := ui_geometry::Rect { x: right_edge - 66, y: self.back_rect.y, w: 62, h: self.back_rect.h };
+            label := if self.motion { "Pause" } else { "Play" };
+            hot := ui_geometry::contains(r, px.i64(), py.i64());
+            w.pill(r, 0xffffff, if hot { 0.18 } else { 0.08 }, 0xffffff, 0.04, 0xffffff, 0.18);
+            lw := w.label_width(label, 13.0, 540.0) ?? 36;
+            w.label(r.x + (r.w - lw) / 2, mid + 5, lw + 4, label, 0xf2e9e7, 13.0, 540.0);
+            w.describe(.Button, label, "", false, r.x, r.y, r.w, r.h);
+            self.play_rect = r;
+            right_edge = r.x;
+        }
         cap_x := self.back_rect.x + self.back_rect.w + 16;
-        cap_w := (right_edge - cap_x - 16).max(60);
+        cap_w := (right_edge - cap_x - 16).max(0);
         cap_el := ui_window::ellipsis(w, &caption, cap_w, 14.5, 540.0);
         w.label(cap_x, 38, cap_w, &cap_el, 0xf2e9e7, 14.5, 540.0);
         w.describe(.Heading, &caption, "", false, cap_x, 18, cap_w, 28);
@@ -1006,10 +1099,11 @@ impl Cache {
         w.present();
     }
 
-    pub fn find(&mut self, blob: [32]u8) -> ui_window::Image? {
+    fn find(&mut self, w: &ui_window::Window, blob: [32]u8) -> ui_window::Image? {
         for i in self.entries.len() {
             if self.entries[i].blob == blob {
-                e := self.entries.remove(i);
+                mut e := self.entries.remove(i);
+                if self.motion { e.gif.paint(w, &mut e.image, &mut self.wake_ms); }
                 image := e.image;
                 self.entries.push(e);
                 return Some(image);

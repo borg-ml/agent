@@ -6,6 +6,7 @@ use ui_motion;
 use ui_orbit;
 use ui_transcript;
 use ui_window;
+use net_tunnel;
 
 // A small cache of decoded geometry and one current texture per card. No
 // animation timers, file access or player decisions live in the transcript.
@@ -70,6 +71,16 @@ impl Card {
         f := self.pictures[self.page];
         self.data[f.start..f.start + f.size]
     }
+    pub fn zoom(&self, cache: &mut ui_images::Cache, w: &ui_window::Window) -> bool {
+        if !cache.open_bytes(w, self.picture(), &self.title) { return false; }
+        if self.pictures.len() > 1 && self.kind != "pdf" {
+            mut frames := [][]u8();
+            for f in &self.pictures { frames.push(self.data[f.start..f.start + f.size].to_vec()); }
+            cache.play_frames(frames, self.page, self.paused);
+        }
+        true
+    }
+
     fn set(&mut self, data: []u8) {
         self.redraw = true;
         self.failed = true;
@@ -247,7 +258,7 @@ impl Cards {
         if !active { self.hide(); return; }
         for c in &self.cards {
             if c.animating() {
-                if self.animate_at == 0 { self.animate_at = ui_window::ticks() + 125; }
+                if self.animate_at == 0 { self.animate_at = net_tunnel::now_ms() + ui_images::FRAME_MS; }
                 return;
             }
         }
@@ -255,9 +266,9 @@ impl Cards {
     }
     pub fn delay(&self) -> i32 {
         if self.animate_at == 0 { return 2000; }
-        now := ui_window::ticks();
+        now := net_tunnel::now_ms();
         if self.animate_at <= now { return 0; }
-        (self.animate_at - now).min(125).i32()
+        (self.animate_at - now).min(ui_images::FRAME_MS).i32()
     }
     pub fn tick(&mut self) -> bool {
         if self.animate_at == 0 || self.delay() > 0 { return false; }

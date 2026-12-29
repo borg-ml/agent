@@ -7,6 +7,7 @@ module daemon_full_capabilities_test;
 // agent.toml loading. Every daemon runs in-process on temp dirs and is driven through its poll loop.
 
 use strings;
+use sha256;
 use time;
 use fs;
 use process;
@@ -1592,6 +1593,17 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     (gi_ok, gi_out) := tool(&mut d, pi, "show_image", "{\"paths\":[\"dot.gif\"],\"caption\":\"red dot\"}");
     check(t, gi_ok && contains(gi_out.bytes(), b"\"width\":1") && contains(gi_out.bytes(), b"\"blob_id\""),
         f"parity2: show_image decodes GIF and stores blob ({gi_out})");
+
+    // A PNG poster is useful for the model but loses the second frame for the viewer.
+    mut animated := gif1[..gif1.len() - 1].to_vec();
+    animated.append(gif1[19..]);
+    color := animated.len() - 4;
+    animated[color] = 76;
+    fs::write(f"{root}/ws/pulse.gif".bytes(), &animated).ignore();
+    (a_ok, a_out) := tool(&mut d, pi, "show_image", "{\"paths\":[\"pulse.gif\"]}");
+    hash := animated.sha256_digest();
+    check(t, a_ok && contains(a_out.bytes(), &net_tunnel::hex(hash[..])) && contains(a_out.bytes(), b"image/gif"),
+        "parity2: show_image publishes the original animation");
 
     d.settings.scout.fallback.push("gpt-6-luna@high".to_string());
     (confirmed, alt) := tool(&mut d, pi, "scout", "{\"task_name\":\"approved\",\"message\":\"inspect store\",\"confirm_route\":\"openai/gpt-6-luna@high\"}");

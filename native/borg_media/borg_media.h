@@ -103,6 +103,18 @@ BORG_MEDIA_API int borg_img_decode(const uint8_t *data, size_t len, borg_img *ou
 BORG_MEDIA_API int borg_img_decode_file(const char *path, borg_img *out);
 BORG_MEDIA_API void borg_img_free(borg_img *img);
 
+/* Streaming GIF playback (64 MiB input, 8 Mi pixels). Probe checks for two
+ * image records without copying the input or decoding their pixels. Open
+ * owns a compressed copy and returns NULL for still or unsupported input. */
+typedef struct borg_gif borg_gif;
+BORG_MEDIA_API int borg_gif_animated(const uint8_t *data, size_t len);
+BORG_MEDIA_API borg_gif *borg_gif_open(const uint8_t *data, size_t len);
+/* First call presents frame one. Returns its duration in ms (100 if unset
+ * or zero), 0 after the last pass, or a negative error. The RGBA view is
+ * borrowed until next/free; never pass it to borg_img_free. */
+BORG_MEDIA_API int borg_gif_next(borg_gif *gif, borg_img *out);
+BORG_MEDIA_API void borg_gif_free(borg_gif *gif);
+
 BORG_MEDIA_API int borg_img_resize(const borg_img *src, uint32_t width, uint32_t height,
                                    borg_img_filter filter, borg_img *out);
 /* Resize to the pixel size of the fitted cell box (cols*cell_w x rows*cell_h). */

@@ -1823,13 +1823,17 @@ impl Window {
     // Dynamic cards update their existing texture instead of churning Vulkan allocations.
     pub fn rgba(&self, image: &mut Image, width: u32, height: u32, pixels: &[u8]) -> bool {
         if width == 0 || height == 0 || width > 4096 || height > 4096 || pixels.len() != width.u64() * height.u64() * 4 { return false; }
+        unsafe { self.upload_rgba(image, width, height, pixels.cptr()) }
+    }
+
+    pub fn upload_rgba(&self, image: &mut Image, width: u32, height: u32, pixels: CPtr) -> bool {
         if image.vk == self.vk && image.texture != 0 {
             if image.width == width && image.height == height {
-                return unsafe { gui_vk_update_texture(self.vk, image.texture, 0, 0, width, height, pixels.cptr()) == 0 };
+                return unsafe { gui_vk_update_texture(self.vk, image.texture, 0, 0, width, height, pixels) == 0 };
             }
             image.release();
         }
-        texture := unsafe { gui_vk_create_texture(self.vk, width, height, pixels.cptr()) };
+        texture := unsafe { gui_vk_create_texture(self.vk, width, height, pixels) };
         image.* = Image { vk: self.vk, texture, width, height };
         texture != 0
     }

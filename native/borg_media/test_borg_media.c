@@ -284,7 +284,7 @@ static void test_codecs(borg_buf *png_out)
     static const uint8_t gif[] = {
         'G', 'I', 'F', '8', '9', 'a', 2, 0, 1, 0, 0x80, 0, 0,
         0xFF, 0, 0, 0, 0, 0xFF,                    /* global color table */
-        0x21, 0xF9, 4, 0x01, 0, 0, 1, 0,           /* GCE: transparent index 1 */
+        0x21, 0xF9, 4, 0x01, 7, 0, 1, 0,           /* GCE: 70 ms, transparent index 1 */
         0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0,           /* image descriptor */
         2, 2, 0x44, 0x0A, 0, 0x3B};                /* LZW: clear,0,1,end */
     CHECK_RC(borg_img_decode(gif, sizeof gif, &dec), BORG_OK);
@@ -293,6 +293,25 @@ static void test_codecs(borg_buf *png_out)
         CHECK(dec.rgba[0] == 255 && dec.rgba[1] == 0 && dec.rgba[3] == 255);
         CHECK(dec.rgba[7] == 0); /* transparent */
     }
+    CHECK(!borg_gif_animated(gif, sizeof gif) && !borg_gif_open(gif, sizeof gif));
+
+    /* Append a one-pixel blue delta at x=1, with no transparency this time. */
+    const uint8_t delta[] = {0x2C, 1, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 1, 0, 0x3B};
+    uint8_t anim[sizeof gif - 1 + sizeof delta];
+    memcpy(anim, gif, sizeof gif - 1);
+    memcpy(anim + sizeof gif - 1, delta, sizeof delta);
+    CHECK(borg_gif_animated(anim, sizeof anim) == 1);
+    borg_gif *player = borg_gif_open(anim, sizeof anim);
+    memset(anim, 0, sizeof anim); /* open owns the input */
+    borg_img view = {0};
+    CHECK_RC(borg_gif_next(player, &view), 70);
+    CHECK(view.width == 2 && view.height == 1 && view.rgba && dec.rgba &&
+          !memcmp(view.rgba, dec.rgba, 8));
+    CHECK(borg_gif_next(player, &view) > 0);
+    const uint8_t red_blue[] = {255, 0, 0, 255, 0, 0, 255, 255};
+    CHECK(view.width == 2 && view.height == 1 && view.rgba && !memcmp(view.rgba, red_blue, 8));
+    CHECK_RC(borg_gif_next(player, &view), 0);
+    borg_gif_free(player);
     borg_img_free(&dec);
 
     static const uint8_t junk[] = "not an image at all";
