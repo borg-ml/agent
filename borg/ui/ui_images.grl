@@ -887,10 +887,16 @@ impl Cache {
         w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if hover_hdr { 0.30 } else { 0.0 });
 
         w.set_layer(1);
-        self.back_rect = ui_geometry::Rect { x: 24, y: 18, w: 78, h: 30 };
+        // Lift the pill one point to balance the glass bar's heavier bottom rim.
+        self.back_rect = ui_geometry::Rect { x: hdr_r.x + 8, y: hdr_r.y + 7, w: 78, h: 30 };
         hov_back := has_ptr && ui_geometry::contains(self.back_rect, px.i64(), py.i64());
         w.pill(self.back_rect, 0xf27d24, if hov_back { 0.28 } else { 0.16 }, 0xdc6418, if hov_back { 0.18 } else { 0.10 }, 0xffb870, if hov_back { 0.60 } else { 0.38 });
-        w.label(34, 38, 68, "‹  Back", if hov_back { 0xffffff } else { 0xffdec0 }, 14.0, 560.0);
+        ink := if hov_back { 0xffffffu32 } else { 0xffdec0u32 };
+        label_w := w.label_width("Back", 14.0, 560.0) ?? 31;
+        left := self.back_rect.x + (self.back_rect.w - 13 - label_w) / 2;
+        mid := self.back_rect.y + self.back_rect.h / 2;
+        w.chevron(left, mid - 5, ink, 1.0, -1.5708);
+        w.label(left + 13, mid + 5, label_w + 4, "Back", ink, 14.0, 560.0);
         w.describe(.Button, "Back", "", false, self.back_rect.x, self.back_rect.y, self.back_rect.w, self.back_rect.h);
 
         self.zoom_out_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
