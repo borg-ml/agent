@@ -177,7 +177,7 @@ struct HostRec {
     host_id: []u8,
     identity_pub: []u8,
     ident: u64,
-    ticket: []u8,
+    tickets: [][]u8,
     allowed: []Allowed,
     conn_id: u64,
     allowlist_ready: bool,
@@ -732,7 +732,7 @@ impl RelayServer {
             return;
         }
         if fresh {
-            self.hosts.push(HostRec { host_id: net_tunnel::own(host_id), identity_pub: presented, ident, ticket: []u8(), allowed: []Allowed(), conn_id: 0, allowlist_ready: false, allowlist_since_ms: self.now, last_seen_ms: self.now, push_window_ms: 0, push_count: 0 });
+            self.hosts.push(HostRec { host_id: net_tunnel::own(host_id), identity_pub: presented, ident, tickets: [][]u8(), allowed: []Allowed(), conn_id: 0, allowlist_ready: false, allowlist_since_ms: self.now, last_seen_ms: self.now, push_window_ms: 0, push_count: 0 });
         }
         h := self.host_index(host_id) ?? return;
         old := self.hosts[h].conn_id;
@@ -743,9 +743,8 @@ impl RelayServer {
         self.hosts[h].allowlist_ready = false;
         self.hosts[h].allowlist_since_ms = self.now;
         self.hosts[h].last_seen_ms = self.now;
-        if ticket.len() > 0 {
-            self.hosts[h].ticket = ticket;
-        }
+        self.hosts[h].tickets.clear();
+        if ticket.len() > 0 { self.hosts[h].tickets.push(ticket); }
         self.conns[i].role = .Host;
         self.conns[i].host_id = net_tunnel::own(host_id);
         rest := self.conns[i].http.take_remaining();
@@ -811,8 +810,11 @@ impl RelayServer {
                 return;
             }
             raw := decode_ticket(ticket[..]) ?? []u8();
-            expected := self.hosts[h].ticket.clone();
-            if (expected.len() == 0) || !net_tunnel::ct_eq(raw[..], expected[..]) {
+            mut accepted := false;
+            for expected in &self.hosts[h].tickets {
+                if net_tunnel::ct_eq(raw[..], expected[..]) { accepted = true; }
+            }
+            if !accepted {
                 self.reject(i, 403, b"pairing ticket refused");
                 return;
             }
@@ -912,14 +914,19 @@ impl RelayServer {
         }
         cmd := parts[0];
         arg := parts[1];
-        if cmd == b"ticket" {
-            if arg == b"-" {
-                self.hosts[h].ticket = []u8();
-            } else if Some(raw) := net_tunnel::unb64url(arg) {
-                if raw.len() == ffi_crypto::BORG_PAIR_RELAY_TICKET_LEN {
-                    self.hosts[h].ticket = raw;
+        if cmd == b"ticket" || cmd == b"tickets" {
+            // Atomically replace, never accumulate registrations across an expiry,
+            // a revoked invitation, or a reconnect of the same host.
+            mut active := [][]u8();
+            if arg != b"-" {
+                if arg.len() > 128 * 44 { return; }
+                for encoded in arg.split_byte(b',') {
+                    raw := net_tunnel::unb64url(encoded) ?? return;
+                    if raw.len() != ffi_crypto::BORG_PAIR_RELAY_TICKET_LEN || active.len() >= 128 { return; }
+                    active.push(raw);
                 }
             }
+            self.hosts[h].tickets = active;
         } else if cmd == b"allow" {
             public := net_tunnel::unb64url(arg) ?? return;
             ident := net_tunnel::identity_from_public(public[..]);

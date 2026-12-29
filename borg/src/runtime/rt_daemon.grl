@@ -5281,14 +5281,25 @@ impl Daemon {
     }
 
     fn relay_sync_ticket(&mut self) {
-        ticket := self.current_ticket();
-        mut msg := own(b"ticket ");
-        if ticket.len() == 0 {
-            msg.push(b'-');
-        } else {
-            msg.append(&ticket);
+        mut active := [][]u8();
+        now := wall_ms();
+        for w in &self.pairings {
+            if w.expires_ms > now { active.push(w.ticket.clone()); }
         }
+        // Keep the newest single-ticket path for an older relay. Updated
+        // relays also admit all other concurrent short-lived invitations.
+        mut msg := own(b"ticket ");
+        if active.len() == 0 { msg.push(b'-'); } else { msg.append(&active[active.len() - 1]); }
         self.relay_control(&msg);
+        if active.len() > 1 {
+            mut all := own(b"tickets ");
+            first := active.len().saturating_sub(128);
+            for k in first..active.len() {
+                if k > first { all.push(b','); }
+                all.append(&active[k]);
+            }
+            self.relay_control(&all);
+        }
     }
 
     fn relay_down(&mut self) {

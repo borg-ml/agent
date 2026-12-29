@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Several invitations can stay open at once on the updated relay, without issuing a new QR code when a second phone joins.
 - The northern lights behind the composer glow in shorter, softer patches rather than tracing a continuous wave.
 - On phones and remote connections, tap to load large or unknown-size images and file previews. Small and cached previews, including animated GIFs, still display inline.
 - Going back to Sessions or backgrounding the phone stops streaming the chat and polling its details. Approvals and unread counts keep updating, and reopening shows cached messages while catching up.
