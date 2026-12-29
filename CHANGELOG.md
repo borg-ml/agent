@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- The main running spinner flows through five ribbon shapes with shifting aurora colors. Reduced motion keeps it still.
+
 ## 0.32.6 (2026-12-29)
 
 - The main running timer now has a folded ribbon spinner. Sidebar, tool and subagent indicators stay compact.

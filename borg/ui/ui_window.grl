@@ -1106,10 +1106,10 @@ impl Window {
     }
 
     pub fn running(&mut self, x: i64, y: i64, agent: bool) -> bool {
-        phase := if self.animate_activity { ticks() % 3_600_000_000 } else { 0 };
+        phase := if self.animate_activity { ticks() % ui_aurora::RIBBON_NS } else { 0 };
         if self.ribbon.texture == 0 || phase != self.ribbon_phase || agent != self.ribbon_agent {
             if self.ribbon_pixels.len() == 0 { self.ribbon_pixels = []u8[0; ui_aurora::RIBBON * ui_aurora::RIBBON * 4]; }
-            ui_aurora::ribbon(&mut self.ribbon_pixels, phase.f64() * (6.28318530718 / 3.6e9), agent);
+            ui_aurora::ribbon(&mut self.ribbon_pixels, phase, agent);
             mut image := self.ribbon;
             if !self.rgba(&mut image, ui_aurora::RIBBON.u32(), ui_aurora::RIBBON.u32(), &self.ribbon_pixels) { return false; }
             self.ribbon = image;
