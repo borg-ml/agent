@@ -406,6 +406,44 @@ fn env_or(name: &[u8]) -> []u8 {
 
 // ---- JSON helpers -----------------------------------------------------------------------------
 
+// Only opt-in browsers cache these two sections. Session state, selectors,
+// route hints and pending work are always delivered, even on a cache hit.
+fn settings_delta(doc: json::Value, params: &json::Value) -> json::Value {
+    if params.get("if_models").is_none() && params.get("if_prefs").is_none() { return doc; }
+    mut members := match doc { .Object(ms) => ms, _ => return json::Value::Null };
+    mut prefs := []json::Member();
+    mut models := []json::Member();
+    mut out := []json::Member();
+    while Some(m) := members.pop() {
+        k := &m.key;
+        if k == "model_entries" || k == "models" || k == "catalog_fetched_ms" || k == "custom_providers" ||
+            k == "lanes" || k == "pinned_models" { models.push(m); }
+        else if k == "home" || k == "response_language" || k == "fallback_chain" || k == "fallback_editable" ||
+            k == "streaming_word" || k == "diff_expansion" || k == "auto_expand_tools" || k == "auto_expand_thinking" ||
+            k == "tool_click_inline" || k == "action_descriptors" || k == "stream_tool_calls" || k == "show_done_at" ||
+            k == "user_label" || k == "assistant_label" || k == "ui_language" || k == "cursor" || k == "icons" ||
+            k == "animations" || k == "ui_sidebar" || k == "refresh_fps" || k == "streaming_refresh_fps" ||
+            k == "horizontal_margin" || k == "composer_max_height" || k == "show_footer" || k == "recent_directory_limit" ||
+            k == "key_hints" || k == "notifications" || k == "sound" || k == "keep_awake" || k == "auto_copy" ||
+            k == "capture" || k == "dictation" || k == "lsp_summary" || k == "mcp_summary" || k == "remote_summary" { prefs.push(m); }
+        else { out.push(m); }
+    }
+    settings_part(&mut out, models, "models_tag", &jget_str(params, b"if_models"));
+    settings_part(&mut out, prefs, "prefs_tag", &jget_str(params, b"if_prefs"));
+    jobj(out)
+}
+
+fn settings_part(out: &mut []json::Member, part: []json::Member, field: &str, prior: &str) {
+    doc := jobj(part);
+    digest := net_tunnel::hex(&sha256(json::to_text(&doc).bytes()));
+    out.push(jm(field, jstr(&digest)));
+    if prior.bytes() != digest {
+        if json::Value::Object(mut items) := doc {
+            while Some(m) := items.pop() { out.push(m); }
+        }
+    }
+}
+
 pub fn jm(key: &str, value: json::Value) -> json::Member {
     json::Member { key: key.to_string(), value }
 }
@@ -29489,7 +29527,7 @@ impl Daemon {
                     self.ensure_warm_acp(&warm_cwd, warm_full);
                 }
             }
-            return self.settings_json(si);
+            return settings_delta(self.settings_json(si), params);
         }
         if method == b"models.list" {
             if self.gemini_asked_ms == 0 { self.ask_gemini_account(); }

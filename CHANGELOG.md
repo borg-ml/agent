@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Reconnecting phones and desktop clients skip unchanged model menus and preferences without delaying questions, permissions or turn status.
 - Browser guests join without an install or account. The same-origin `/join/` page streams messages, attributes guest prompts, and reconnects in memory without saving invite secrets.
 - Use `borg share SESSION_ID` for a view-only browser invite, `--chat` for a trusted collaborator, and `--stop` to disconnect guests. Guests cannot approve actions or browse other chats.
 - Sign in once on a phone, get approval from a trusted computer, then choose which linked computers to pair. QR pairing stays available without an account.
