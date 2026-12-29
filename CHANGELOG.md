@@ -5,14 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.33.0)
 
-- The aurora turns violet and pink while you dictate. Bass, mids and treble move different folds on desktop and iPhone. Android follows the recognizer’s volume when available.
-- The running spinner now uses only Borg’s Sunburst colors: salmon, orange and gold.
 This is the first packaged release of the 0.33 series. It fixes Windows startup by using Borg's bundled library instead of looking for a separate `crypto.dll`.
 
 - **Connect your computers.** Sign in on the phone and authorize it from a trusted computer. You can self-host the directory and relay, or keep using QR pairing without an account.
 - **Invite someone to a chat.** Run `borg share --list`, then `borg share SESSION_ID`. Guests can watch from a browser without an install. Only use `--chat` with trusted collaborators: their prompts can direct your agent.
 - **Use less mobile data.** Reconnects skip unchanged chats and settings. Hidden chats stop streaming details. Large successful tool cards load on demand. Borg retries after network changes and distinguishes queued prompts from delivered ones.
-- **See GIFs inline**, a folded-ribbon spinner, and softer northern lights behind the composer.
+- **See GIFs move inline.** Update both `borgd` and `borg-ui` for animated images in new messages. The folded spinner now uses Sunburst colors and the northern lights behind the composer are softer.
+- **See your voice while dictating.** A violet and pink aurora reacts to bass, mids and treble on desktop and iPhone. On Android it follows the recognizer’s volume when available.
 
 [Set up Connect and browser guests](https://github.com/borg-ml/agent/blob/v0.33.1/docs/borg-connect.md) · [Slow-link measurements](https://github.com/borg-ml/agent/blob/v0.33.1/docs/remote-low-bandwidth.md) · [All changes since 0.32.6](https://github.com/borg-ml/agent/compare/v0.32.6...v0.33.1)
 
