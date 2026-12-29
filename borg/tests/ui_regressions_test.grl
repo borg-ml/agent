@@ -541,7 +541,23 @@ fn test_composer_prompt_history() {
     println("  ok test_composer_prompt_history");
 }
 
+fn test_dictation_stays_in_originating_draft() {
+    // Both are unsent threads (nil session IDs); the current one is not the recording's owner.
+    mut origin := ui_composer::new(borg_types::Uuid::nil());
+    origin.draft_key = b"original-draft".to_vec();
+    mut other := ui_composer::new(borg_types::Uuid::nil());
+    other.draft_key = b"current-draft".to_vec();
+    other.insert_text("Keep this draft");
+    mut drafts := [other, origin];
+    _ := ui_composer::insert_dictation(&mut drafts[..], b"original-draft", "Delayed transcript");
+    assert_true(drafts[0].text() == b"Keep this draft", "dictation must not overwrite the visible draft");
+    assert_true(drafts[1].text() == b"Delayed transcript", "dictation arrives in the originating draft");
+    _ := ui_composer::insert_dictation(&mut drafts[..], b"missing-draft", "Unroutable transcript");
+    assert_true(drafts[0].text() == b"Keep this draft" && drafts[1].text() == b"Delayed transcript", "missing origin must not insert into another draft");
+}
+
 fn main() {
+    test_dictation_stays_in_originating_draft();
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
     test_goal_ui_state_and_popover();

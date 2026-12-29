@@ -160,6 +160,20 @@ impl Network {
         app.directory_archived = archived;
     }
 
+    pub fn take_dictation_text(&mut self, app: &mut ui_sessions::Browser) -> ([]u8, string)? {
+        if Some(result) := app.take_dictation_text() { return Some(result); }
+        for i in self.others.len() {
+            if Some(result) := self.others[i].take_dictation_text() { return Some(result); }
+        }
+        None
+    }
+
+    pub fn dictating_into(&self, app: &ui_sessions::Browser, draft: &[u8]) -> bool {
+        if app.dictating_into(draft) { return true; }
+        for peer in &self.others { if peer.dictating_into(draft) { return true; } }
+        false
+    }
+
     pub fn choose_computer(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, picker: &mut ui_new::Picker, id: &str) -> bool {
         if !self.launchable(app, id) { return false; }
         if picker.changing && id == app.machine_id && app.viewing && app.active.is_nil() { picker.open = false; return true; }

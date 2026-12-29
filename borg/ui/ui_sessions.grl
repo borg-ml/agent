@@ -363,6 +363,7 @@ pub struct Browser {
     dict_bands: u32 = 0,
     dict_at: u64 = 0,
     dict_text: string = "".to_string(),
+    dict_draft: []u8 = [],
     pub dict_since_ms: u64 = 0,
     pub notice: string = "".to_string(),
     pub notice_until_ms: u64 = 0,
@@ -876,18 +877,20 @@ impl Browser {
         if ui_window::clone(url.bytes()) { self.toast("Copied link"); }
     }
 
-    pub fn take_dictation_text(&mut self) -> string {
-        if self.dict_text.len() == 0 { return "".to_string(); }
-        out := self.dict_text.to_string();
-        self.dict_text = "".to_string();
-        out
+    pub fn take_dictation_text(&mut self) -> ([]u8, string)? {
+        if self.dict_text.len() == 0 { return None; }
+        Some((mem::replace(&mut self.dict_draft, []u8()), mem::replace(&mut self.dict_text, "".to_string())))
+    }
+
+    pub fn dictating_into(&self, draft: &[u8]) -> bool {
+        draft.len() > 0 && self.dict_draft[..] == draft && (self.dict_state != 0 || self.dict_text.len() > 0)
     }
 
     pub fn voice_bands(&self) -> u32 {
         if self.dict_state == 1 && net_tunnel::now_ms().saturating_sub(self.dict_at) < 160 { self.dict_bands } else { 0 }
     }
 
-    pub fn toggle_dictation(&mut self, meter: bool = true) {
+    pub fn toggle_dictation(&mut self, draft: &[u8], meter: bool) {
         if !self.online || self.link.conn.failed {
             self.toast("borgd is offline");
             return;
@@ -917,6 +920,7 @@ impl Browser {
         self.dict_bands = 0;
         payload := if meter && self.machine_id == "local" { "{\"bands\":true}" } else { "{}" };
         if self.invoke_control("dictation.start", payload, "dictation.start") {
+            self.dict_draft = draft.to_vec();
             self.dict_state = 1;
             self.dict_since_ms = net_tunnel::wall_ms();
             self.toast("Listening… click Mic to stop");
@@ -3189,7 +3193,6 @@ impl Browser {
                         trimmed := ts.bytes().trim().to_text_lossy();
                         if trimmed.len() > 0 {
                             self.dict_text = trimmed;
-                            self.toast("Dictation inserted");
                         } else {
                             self.toast("Nothing transcribed");
                         }
