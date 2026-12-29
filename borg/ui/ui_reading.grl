@@ -84,6 +84,7 @@ struct Row {
     date_divider: bool = false,
     borg_badge: bool = false,
     pending_prompt: bool = false,
+    local_echo: bool = false,
     streaming_badge: bool = false,
     tool_row: bool = false,
     section_hdr: bool = false,
@@ -915,7 +916,8 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             }
             rows.push(Row { code: code && !(html && ui_images::html_preview_available()), output, html, tint,
                 source: code && !output && !(html && ui_images::html_preview_available()), borg_badge: is_borg,
-                streaming_badge: is_borg && msg.streaming, pending_prompt: pending, h: if pending { 28 } else { 24 },
+                streaming_badge: is_borg && msg.streaming, pending_prompt: pending, local_echo: pending && msg.tool_meta.len() == 0,
+                h: if pending { 28 } else { 24 },
                 created_ms: msg.created_ms, turn_end_ms: tend,
                 turn_meta: tm, meta_changed: mchg,
                 block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
@@ -3793,6 +3795,12 @@ impl Reader {
     }
 
     fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
+        if row.pending_prompt && ui_window::phone() {
+            label := if row.local_echo { app.echo_status().to_string() } else { f"{row.text} on host" };
+            w.label(left, y - 1, width, &label, row.tint, 12.5, 620.0);
+            w.describe(.Status, &label, "", false, left, y - 16, width, 20);
+            return;
+        }
         uw := w.label_width(&row.text, 12.5, 620.0) ?? 30;
         if row.pending_prompt {
             badge := ui_geometry::Rect { x: left, y: y - 15, w: uw + 32, h: 20 };

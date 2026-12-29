@@ -1203,10 +1203,13 @@ fn test_push(t: &mut Tally) {
     unauth := push_post(&mut relay, cctx, dpop(new_identity(), host.host_id[..])[..], body[..], &mut apns);
     check(t, unauth.status == 401, f"push: relay refuses an unauthenticated wake ({unauth.status})");
     r1 := push_post(&mut relay, cctx, dpop(host.identity, host.host_id[..])[..], body[..], &mut apns);
-    check(t, (r1.status == 200) && contains(r1.body[..], b"\"sent\":true"), f"push: relay dispatched the wake ({r1.status})");
+    check(t, net_push::wake_outcome(r1.status, &r1.body) == .Sent, f"push: relay dispatched the wake ({r1.status})");
     check(t, (apns.seen.requests == 2) && apns.seen.ok && wake_matches(&apns.seen.wake, host.host_id[..], ffi_push::BORG_WAKE_AGENT_BLOCKED, 31337, 0), "push: relay-dispatched wake opened by the device keys");
     r2 := push_post(&mut relay, cctx, dpop(host.identity, host.host_id[..])[..], body[..], &mut apns);
-    check(t, r2.status == 429, f"push: relay rate-limits wakes ({r2.status})");
+    check(t, r2.status == 429 && net_push::wake_outcome(r2.status, &r2.body) == .Retry, f"push: retry rate-limited wake ({r2.status})");
+    check(t, net_push::wake_outcome(200, b"{\"ok\":true,\"sent\":false,\"reason\":\"attached\"}") == .NotSent, "push: no retry or delivery for attached phone");
+    check(t, net_push::wake_outcome(502, b"{\"status\":410}") == .NotSent && net_push::wake_outcome(502, b"{\"status\":503}") == .Retry,
+        "push: retry provider outage but not expired token");
     hl.close();
     relay.step(5);
     relay.shutdown();

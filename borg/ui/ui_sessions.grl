@@ -262,6 +262,9 @@ pub struct SettingsState {
     pub remote_summary: string = "".to_string()
 }
 
+// Only SendPrompt/SteerTurn have an ACK that confirms the message itself.
+enum PhonePrompt: u8 { None, Sending, Replaying }
+
 pub struct Browser {
     pub machine_id: string = "".to_string(),
     pub machines: []Machine = []Machine(),
@@ -402,6 +405,7 @@ pub struct Browser {
     status_buf: []u8 = [],
     status_total: u64 = 0,
     pub pending: bool = false,
+    phone_prompt: PhonePrompt = .None,
     upload: ui_attachment::Upload? = None,
     pub creating: bool = false,
     // Only explicit draft selections travel with the first send. Never change host defaults.
@@ -2566,6 +2570,7 @@ impl Browser {
 
     fn queued_prompt(&mut self, rc: i32, cmd: &[u8], control: bool) -> bool {
         if !self.queued(rc, cmd, false) { return false; }
+        if ui_window::phone() && !control { self.phone_prompt = .Sending; }
         if !self.legacy_archive { return true; }
         for i in self.archived_rows.len() {
             if !self.archived_rows[i].id.eq(&self.active) { continue; }
@@ -2596,6 +2601,7 @@ impl Browser {
         for i in 16 { self.command[i] = cmd[i]; }
         self.deadline = net_tunnel::now_ms() + 15000;
         self.pending = true;
+        self.phone_prompt = .None;
         self.delivered = false;
         self.error = "".to_string();
         self.dirty = true;
@@ -2723,6 +2729,18 @@ impl Browser {
         if !self.live || !self.online { return; }
         _ := unsafe { ffi_client::borg_client_load_older(self.client, self.active.as_slice().cptr(), now) };
         self.flush_tx(now);
+    }
+
+    pub fn echo_status(&self) -> &static str {
+        if self.phone_prompt != .None {
+            if self.delivered { return "Delivered to host"; }
+            if !self.online { return "Queued on phone"; }
+        }
+        if !self.online { return "Waiting for connection"; }
+        if self.creating { return "Starting chat…"; }
+        if self.upload.is_some() { return "Uploading…"; }
+        if !self.pending { return "Checking delivery…"; }
+        "Sending…"
     }
 
     pub fn drop_echo(&mut self) {
@@ -3943,7 +3961,7 @@ impl Browser {
             };
             if rc == 0 {
                 self.last_push_token = tok;
-                self.link.note("Registered native push token");
+                self.link.note("Queued push token registration");
             }
         }
     }
@@ -3994,6 +4012,7 @@ impl Browser {
                     // outbox and replay automatically on reconnect instead of aborting as uncertain.
                     durable_outbox := ui_window::phone() && !self.cell && self.upload.is_none() && self.review_target.is_nil();
                     if self.pending && !durable_outbox { return self.uncertain(); }
+                    if self.pending && self.phone_prompt == .Sending { self.phone_prompt = .Replaying; }
                     self.cancel_review();
                     self.list_due = 0;
                     self.list_rpc_id = [0; 16];
@@ -4083,6 +4102,7 @@ impl Browser {
                     } else {
                         self.pending = false;
                         self.delivered = true;
+                        if self.phone_prompt == .Replaying && self.notice.len() == 0 { self.toast("Delivered to host"); }
                         if self.legacy_archive && !self.restore_on_accept.is_nil() && e.ack_status == borg_proto::ACK_STATUS_ACCEPTED.u32() {
                             _ := self.set_archived(self.restore_on_accept, false);
                         }
@@ -4223,7 +4243,15 @@ impl Browser {
             if self.detach_after_send && !self.needs_send_sync() { self.detach(now); }
             self.request_status();
             if self.images.expire() { self.dirty = true; }
-            if self.pending && self.online && net_tunnel::now_ms() >= self.deadline { return self.uncertain(); }
+            if self.pending && self.online && net_tunnel::now_ms() >= self.deadline {
+                if self.phone_prompt == .None { return self.uncertain(); }
+                // The ACK may still be in this frame's backlog. Otherwise reuse the same
+                // outbox ID on reconnect; restoring the draft too would invite a second send.
+                if !self.events_pending && !self.link.has_pending() {
+                    _ := ffi_client::borg_client_transport_failed(c, self.link.gen, ffi_client::BorgTransportError::Timeout.u32(), now_list);
+                    return true;
+                }
+            }
             if self.token.len() != 0 && !self.reviewing() {
                 self.cancel_review();
                 self.fail("Cell review expired");

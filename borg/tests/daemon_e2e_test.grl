@@ -1775,6 +1775,7 @@ impl RClient {
             }
         }
         if !self.up {
+            unsafe { _ := ffi_client::borg_client_tick(self.c, wclock()); }
             return;
         }
         self.conn.pump();
@@ -1986,6 +1987,16 @@ fn test_relay_pairing(t: &mut Tally) {
     unsafe {
         ffi_client::borg_client_send_prompt(p.c, sid.cptr(), pt.cstr(), CPtr::null(), 0, wclock(), cmd.cptr_mut());
     }
+    // Let the host act but drop the phone's link before it reads the ACK.
+    p.pump();
+    deadline = now() + 10000;
+    while d.pending_approvals(si) == 0 && now() < deadline {
+        relay.step(5);
+        d.step(5);
+    }
+    p.fail();
+    check(t, ack_status(spin3_until_ack(&mut p, &mut d, &mut relay, &cmd, 10000)) == borg_proto::ACK_STATUS_DUPLICATE.u32(),
+        "relay: an unconfirmed prompt resumes with its original ID, without a second turn");
     deadline = now() + 15000;
     while (rapproval(&p, 0).is_none()) && (now() < deadline) {
         spin3(&mut p, &mut d, &mut relay);
@@ -2054,6 +2065,7 @@ fn test_relay_pairing(t: &mut Tally) {
         relay.step(5);
         for w in &d.wakes {
             if w.status != 0 {
+                check(t, w.status == 501 && !w.sent, f"relay: unconfigured provider did not send the wake ({w.status})");
                 answered = true;
             }
         }

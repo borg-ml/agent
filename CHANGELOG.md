@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Phones distinguish drafts, messages queued on the phone and host-confirmed delivery. Timed-out messages resume without sending twice, and temporary push relay failures are retried.
 - On reconnect, updated clients compare the summaries saved on the phone and download only changed rows when possible. Cold opens page conversations with recent and urgent chats first.
 - Several invitations can stay open at once on the updated relay, without issuing a new QR code when a second phone joins.
 - The northern lights behind the composer glow in shorter, softer patches rather than tracing a continuous wave.

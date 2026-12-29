@@ -23229,12 +23229,13 @@ impl Daemon {
             self.pushes[i].job.step();
             if self.pushes[i].job.done {
                 t := self.pushes.remove(i);
+                status := if t.job.ok { t.job.status } else { 0 };
+                outcome := net_push::wake_outcome(status, &t.job.body);
                 if t.wake < self.wakes.len() {
-                    self.wakes[t.wake].status = t.job.status;
-                    self.wakes[t.wake].sent = t.job.ok;
+                    self.wakes[t.wake].status = status;
+                    self.wakes[t.wake].sent = outcome == .Sent;
                 }
-                transient := (t.job.status == 0) || (t.job.status == 429) || (t.job.status >= 500);
-                if !t.job.ok && transient {
+                if outcome == .Retry {
                     self.queue_wake_retry(t.device_id, t.blob, t.wake, t.attempts, t.expires_ms);
                 }
             } else {

@@ -804,6 +804,28 @@ impl HttpsJob {
     }
 }
 
+// The daemon receives a relay receipt, not the provider's raw HTTP response.
+// A 200 may skip an attached device; a 502 may wrap a permanent token rejection.
+pub enum WakeOutcome: u8 { Sent, Retry, NotSent }
+
+pub fn wake_outcome(status: u64, body: &[u8]) -> WakeOutcome {
+    if status == 200 {
+        reply := json::parse(body) ?? return .NotSent;
+        ok := (reply.get("ok") ?? return .NotSent).as_bool() ?? false;
+        sent := (reply.get("sent") ?? return .NotSent).as_bool() ?? false;
+        if ok && sent { return .Sent; }
+        return .NotSent;
+    }
+    mut code := status;
+    if status == 502 {
+        if Ok(reply) := json::parse(body) {
+            if Some(inner) := reply.get("status") { code = (inner.as_i64() ?? 502).max(0).u64(); }
+        }
+    }
+    if code == 0 || code == 408 || code == 429 || (code >= 500 && code != 501) { return .Retry; }
+    .NotSent
+}
+
 // ---- Push jobs ------------------------------------------------------------------------------------
 
 pub enum Provider: u8 {

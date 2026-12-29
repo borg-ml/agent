@@ -169,14 +169,14 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     blocked := app.running && !is_compact && !cell_run &&
         (app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT || app.turn_state == borg_proto::TURN_STATE_AWAITING_APPROVAL);
     stopping := app.running && app.turn_state == borg_proto::TURN_STATE_CANCELLING;
-    can_stop := (app.running || cell_run || is_compact) && !stopping;
+    can_stop := (app.running || cell_run || is_compact) && !stopping && (app.online || !ui_window::phone());
     is_run := can_stop && !blocked && !has_app;
     mut st_col: u32 = if app.focused_subagent { ui_palette::SUBAGENT_PURPLE } else { ui_palette::TEXT_MUTED };
     mut st_txt := "idle".to_string();
     mut run_secs: u64 = 0;
     if !app.online {
         st_col = ui_palette::ERR_CORAL;
-        st_txt = "offline".to_string();
+        st_txt = if ui_window::phone() { app.link_state_label() } else { "offline".to_string() };
     } else if app.viewing && !app.active.is_nil() && !app.live {
         st_col = ui_palette::WARN_AMBER;
         st_txt = "syncing…".to_string();
@@ -275,7 +275,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
                 w.label(cx, sy, sw + 2, &st_txt, disp_col, 13.0, st_wt);
             }
             tip := if !waiting { st_txt } else if app.shells_count > 0 || app.watches_count > 0 { "Waiting on background tasks or watchers".to_string() } else { "Waiting for subagents or events".to_string() };
-            w.describe(.Button, &tip, "", false, sr.x, sr.y, sr.w, sr.h);
+            w.describe(if ui_window::phone() && !app.online { .Status } else { .Button }, &tip, "", false, sr.x, sr.y, sr.w, sr.h);
             cx += sw;
         }
         has_prev = true;
@@ -1606,6 +1606,7 @@ impl Composer {
             w.glass_pill(nr, 0xf29a4b, in_n);
             w.set_text_alpha(in_n);
             w.label(nr.x + 16, nr.y + 20, nw - 28, &label, 0xf6ede8, 12.0, 560.0);
+            if app.notice.len() > 0 { w.describe(.Status, &app.notice, "", false, nr.x, nr.y, nr.w, nr.h); }
             w.set_text_alpha(1.0);
         }
         if code {
@@ -1747,7 +1748,9 @@ impl Composer {
         // Right-side Paper Airplane send/steer/queue button, or Stop when running with empty input
         has_input := display.len() > 0 || self.images.len() > 0 || code;
         is_stop_btn := !slow && !code && !has_input && app.running;
-        action := if slow { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.images.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Send now" } else { "Queue" } } else { "Send" };
+        action := if slow && self.sent && ui_window::phone() { app.echo_status() }
+            else if slow { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" }
+            else if self.images.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Send now" } else { "Queue" } } else { "Send" };
         btn_w: i64 = if code { 72 } else { 32 };
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, btn_y, btn_w, btn_h);
         self.hits.send = btn_r;
@@ -1813,6 +1816,7 @@ impl Composer {
             er := rect(dock_r.x + 14, height - 26, width, 20);
             self.hits.error = er;
             w.label(dock_r.x + 14, height - 13, width, &err_msg, 0xff7b88, 12.5, 550.0);
+            w.describe(.Button, &err_msg, "", false, er.x, er.y, er.w, er.h);
         } else if self.rejected || self.lines.len() == 0 {
             msg := if code { "Invalid edit or over 16384 bytes" } else { "Invalid edit or over 1 MiB" };
             mw := w.label_width(msg, 12.5, 500.0) ?? 200;
@@ -2062,6 +2066,10 @@ impl Composer {
         self.sync_images_with_text();
         text := self.editor.text().to_text_lossy();
         if text.bytes().trim().len() == 0 && self.images.len() == 0 { return; }
+        if ui_window::phone() && !app.online {
+            app.toast("Not sent. Reconnect to send.");
+            return;
+        }
         if self.id.is_nil() {
             if text.len() > ui_buffer::CHAT_MAX_BYTES { self.rejected = true; return; }
             if self.create_id.len() == 0 { self.create_id = net_tunnel::uuid_v7(); }
