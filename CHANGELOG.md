@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Larger text and tool updates and history pages now use less bandwidth. Smaller send batches keep approvals and pings responsive.
 - Reduce streamed tool traffic without shortening approval details or completed results.
 - On slow connections, Borg no longer throws away and re-downloads a session list that is still arriving.
 - Animated GIFs shared in chat now play inline and in the full-screen viewer. Play or pause them in the viewer. Reduced motion keeps them still until you press Play.

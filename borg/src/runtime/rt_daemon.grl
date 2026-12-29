@@ -1208,6 +1208,7 @@ $copy enum Wire {
 }
 
 struct Out {
+    flags: u64 = 0,
     lane: u64,
     kind: u64,
     stream: u64,
@@ -5499,19 +5500,23 @@ impl Daemon {
         }
     }
 
-    fn peer_has_runnable_output(&self, i: u64) -> bool {
+    // Sealing fixes wire order. Bound even L1 snapshots so a later control frame can
+    // jump the unsent tail. Poll and flush must agree when a slow socket is full.
+    fn peer_can_seal(&self, i: u64) -> bool {
         p := &self.conns[i];
-        if p.closed || !p.has_tunnel || !p.tunnel.established() {
-            return false;
-        }
-        const MAX_SEALED_BACKLOG: u64 = 131072;
-        base_backlog := if p.wire == Wire::Relay {
+        backlog := if p.wire == Wire::Relay {
             if self.relay.live && self.relay.online { self.relay.conn.backlog() } else { return false; }
         } else {
             p.conn.backlog()
         };
-        has_urgent := (p.tunnel.sched.queued_frames(0) > 0) || (p.tunnel.sched.queued_bytes(1) > 0);
-        if (base_backlog >= MAX_SEALED_BACKLOG) && !has_urgent {
+        // Reserve one more batch for L0, including control from another relay channel.
+        limit := net_tunnel::DEFAULT_TX_BACKLOG;
+        (backlog < limit) || ((backlog < 2 * limit) && (p.tunnel.sched.queued_frames(net_mux::L0_CONTROL) > 0))
+    }
+
+    fn peer_has_runnable_output(&self, i: u64) -> bool {
+        p := &self.conns[i];
+        if p.closed || !p.has_tunnel || !p.tunnel.established() || !self.peer_can_seal(i) {
             return false;
         }
         if p.tunnel.sched.has_runnable() {
@@ -6506,57 +6511,28 @@ impl Daemon {
         if self.conns[i].closed {
             return;
         }
-        const MAX_SEALED_BACKLOG: u64 = 131072;
-        base_backlog := if self.conns[i].wire == Wire::Relay {
-            if self.relay.live { self.relay.conn.backlog() } else { 0 }
-        } else {
-            self.conns[i].conn.backlog()
-        };
-        mut units := [][]u8();
-        mut sealed_bytes := base_backlog;
-        if self.conns[i].has_tunnel {
-            loop {
-                if self.conns[i].tunnel.established() {
-                    drain_outq(&mut self.conns[i]);
-                }
-                mut got: u64 = 0;
-                loop {
-                    // Never let L3 bulk image chunks fill the socket beyond 128 KiB and
-                    // starve high-priority L0/L1 pings, cancels, or approvals.
-                    has_urgent := (self.conns[i].tunnel.sched.queued_frames(0) > 0)
-                        || (self.conns[i].tunnel.sched.queued_bytes(1) > 0);
-                    if (sealed_bytes >= MAX_SEALED_BACKLOG) && !has_urgent {
-                        break;
-                    }
-                    u := self.conns[i].tunnel.poll_transmit() ?? break;
-                    sealed_bytes += u.len();
-                    units.push(u);
-                    got += 1;
-                }
-                if got == 0 {
-                    break;
+        relay := self.conns[i].wire == Wire::Relay;
+        if self.conns[i].has_tunnel && self.peer_can_seal(i) {
+            if self.conns[i].tunnel.established() {
+                drain_outq(&mut self.conns[i]);
+            }
+            while self.peer_can_seal(i) {
+                u := self.conns[i].tunnel.poll_transmit() ?? break;
+                if relay {
+                    mut msg := []u8();
+                    net_tunnel::put_be32(&mut msg, self.conns[i].chan);
+                    msg.append(&u);
+                    self.relay.conn.send(&net_tunnel::ws_message(true, .Binary, &msg));
+                } else {
+                    self.conns[i].conn.send(&u);
                 }
             }
         }
-        if self.conns[i].wire == Wire::Relay {
-            chan := self.conns[i].chan;
-            for u in &units {
-                mut msg := []u8();
-                net_tunnel::put_be32(&mut msg, chan);
-                msg.append(u);
-                if self.relay.live {
-                    self.relay.conn.send(&net_tunnel::ws_message(true, .Binary, &msg));
-                }
-            }
-            if self.relay.live && (units.len() > 0) {
+        if relay {
+            if self.relay.live && (self.relay.conn.backlog() > 0) {
                 self.relay.conn.flush_tx();
             }
-            return;
-        }
-        for u in &units {
-            self.conns[i].conn.send(u);
-        }
-        if self.conns[i].conn.backlog() > 0 {
+        } else if self.conns[i].conn.backlog() > 0 {
             self.conns[i].conn.flush_tx();
         }
     }
@@ -6639,7 +6615,8 @@ impl Daemon {
                 self.conns[i].outq.push(Out { lane: 0, kind: k, stream: 0, payload });
             }
         } else {
-            self.conns[i].outq.push(Out { lane, kind: k, stream: 1, payload });
+            (flags, body) := self.conns[i].tunnel.prepare_payload(lane, k, payload);
+            self.conns[i].outq.push(Out { lane, kind: k, stream: 1, flags, payload: body });
         }
     }
 
@@ -30800,7 +30777,7 @@ fn drain_outq(p: &mut Peer) {
             p.outq.push(o);
             continue;
         }
-        sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload.clone()) {
+        sent := match p.tunnel.sched.enqueue(lane, o.kind, o.stream, o.flags, o.payload.clone()) {
             Err(e) => {
                 if e == .QueueFull {
                     p.outq.push(o);

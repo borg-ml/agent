@@ -194,13 +194,22 @@ fn msg_prompt(session: &[u8], text: &[u8]) -> []u8 {
     return own(b.bytes());
 }
 
-fn msg_commit(session: &[u8], seq: u64) -> []u8 {
+fn msg_commit(session: &[u8], seq: u64, approval: bool = false) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::RenderBlockCommitBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_session_id(&mut b, session).expect("set_session_id succeeds");
     m.set_block_id(&mut b, 41).expect("set_block_id succeeds");
     m.set_seq(&mut b, seq).expect("set_seq succeeds");
     m.set_turn_id(&mut b, 3).expect("set_turn_id succeeds");
+    block := m.init_block(&mut b).expect("block");
+    if approval {
+        a := block.init_approval_card(&mut b).expect("approval");
+        a.set_approval_id(&mut b, session).expect("approval id");
+        a.set_detail(&mut b, &[]u8[97; 4096]).expect("detail");
+    } else {
+        md := block.init_markdown(&mut b).expect("markdown");
+        md.set_text(&mut b, &[]u8[97; 4096]).expect("text");
+    }
     b.finish(kind(.RenderBlockCommit)).expect("finish succeeds");
     return own(b.bytes());
 }
@@ -289,6 +298,21 @@ fn test_engine(t: &mut Tally) {
     }
     shuttle(&mut c, &mut s);
     check(t, first_of(&mut s, kind(.SendPrompt)).is_some(), "engine: server credit releases the next command");
+    // A render larger than both the lane cap and the credit window still fits on the wire.
+    s.sched = net_mux::Scheduler::new(512, 512);
+    c.sched = net_mux::Scheduler::new(512, 512);
+    commit := msg_commit(&session, 1);
+    send(&mut s, kind(.RenderBlockCommit), commit.clone());
+    down := s.poll_transmit() ?? panic("render");
+    h := net_mux::unpack_header(&down).expect("header");
+    n := h.payload_len.u64();
+    check(t, (h.flags.u64() == net_mux::FLAG_ZSTD) && (n < 512) && (down.len() == n + ffi_crypto::BORG_FRAME_OVERHEAD),
+        "engine: compressed wire length");
+    c.feed(&down);
+    got := first_of(&mut c, kind(.RenderBlockCommit)) ?? panic("commit");
+    l1 := net_mux::L1_FOCUSED_LIVE;
+    check(t, got.payload == commit && s.sched.lane_credit(l1).tx_window == 512 - n && c.sched.lane_credit(l1).rx_window == 512 - n,
+        "engine: lossless render, wire credit both ways");
     send(&mut c, kind(.Hello), msg_hello());
     wire := c.poll_transmit() ?? []u8();
     s.feed(wire[..]);
@@ -427,7 +451,7 @@ fn test_direct(t: &mut Tally) {
         if Some(f) := first_of(live(&mut server), kind(.SendPrompt)) {
             p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_prompt = (p.text_bytes() == b"run the tests") && (p.session_id() == session[..]);
-            send(live(&mut server), kind(.RenderBlockCommit), msg_commit(session[..], 12));
+            send(live(&mut server), kind(.RenderBlockCommit), msg_commit(session[..], 12, true));
         }
     }
     check(t, got_welcome && got_prompt, "direct: Welcome and SendPrompt delivered");
@@ -437,10 +461,10 @@ fn test_direct(t: &mut Tally) {
         spin(&mut server, &mut client);
         if Some(f) := first_of(client.tunnel(), kind(.RenderBlockCommit)) {
             rc := borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
-            got_commit = (rc.seq() == 12) && (rc.block_id() == 41);
+            got_commit = (rc.seq() == 12) && (rc.block_id() == 41) && rc.block().has_approval_card() && (f.flags == 0);
         }
     }
-    check(t, got_commit, "direct: RenderBlockCommit delivered");
+    check(t, got_commit, "direct: embedded approval delivered uncompressed");
     client.close();
     deadline = net_tunnel::now_ms() + 5000;
     while (server.links.len() > 0) && (net_tunnel::now_ms() < deadline) {
@@ -727,7 +751,8 @@ fn test_relay(t: &mut Tally) {
             welcome = true;
         }
         if Some(f) := first_of(pc.tunnel(), kind(.RenderBlockCommit)) {
-            commit = borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds").seq() == 77;
+            rc := borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
+            commit = (f.flags.u64() == net_mux::FLAG_ZSTD) && (rc.seq() == 77);
         }
     }
     check(t, (got == 2) && welcome && commit, "relay: Cap'n Proto v2 exchange end to end");

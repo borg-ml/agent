@@ -66,7 +66,7 @@ const POLLHUP: u64 = 16;
 
 // Bytes a link lets the transport queue before it stops sealing more frames, so a control frame
 // enqueued later still overtakes the bulk not yet sealed.
-const DEFAULT_TX_BACKLOG: u64 = 16384;
+pub const DEFAULT_TX_BACKLOG: u64 = 16384;
 // Bytes read ahead of the consumer before a connection stops reading (backpressure).
 const MAX_RX_BUFFER: u64 = 4194304;
 
@@ -1482,6 +1482,29 @@ fn blob_chunk(transfer_id: &[u8], offset: u64, data: &[u8]) -> borg_proto::Statu
     own(b.bytes())
 }
 
+// Render messages can also contain approvals, opaque widgets or notices. Only compress
+// known data variants; never infer eligibility from the lane or the outer kind alone.
+fn compressible_render(kind: u64, payload: &[u8]) -> bool {
+    lane := net_mux::L1_FOCUSED_LIVE;
+    block := if kind == borg_proto::Kind::RenderBlockDelta.u8().u64() {
+        d := borg_proto::RenderBlockDelta::decode(lane, payload) ?? return false;
+        if d.op().u16() == borg_proto::DELTA_OP_APPEND_TEXT {
+            return d.has_text() && !d.has_block();
+        }
+        if (d.op().u16() != borg_proto::DELTA_OP_REPLACE) || d.has_text() { return false; }
+        d.block()
+    } else if kind == borg_proto::Kind::RenderBlockCommit.u8().u64() {
+        c := borg_proto::RenderBlockCommit::decode(lane, payload) ?? return false;
+        c.block()
+    } else if kind == borg_proto::Kind::SnapshotChunk.u8().u64() {
+        c := borg_proto::SnapshotChunk::decode(lane, payload) ?? return false;
+        c.block()
+    } else {
+        return false;
+    };
+    block.has_markdown() || block.has_thinking() || block.has_tool_call_card() || block.has_diff_hunk()
+}
+
 fn empty_host() -> PairedHost {
     PairedHost { root_pub: []u8(), server_public: []u8(), cert_sig: []u8() }
 }
@@ -1855,9 +1878,24 @@ impl Tunnel {
         Some(self.inbox.remove(0))
     }
 
+    // Prepare once, before either daemon or mux admission: both charge wire payload bytes.
+    pub fn prepare_payload(&self, lane: u64, kind: u64, payload: []u8) -> (u64, []u8) {
+        if self.server && (lane == net_mux::L1_FOCUSED_LIVE) && (payload.len() > 512)
+            && (payload.len() <= borg_proto::MAX_FRAME_PAYLOAD) && compressible_render(kind, &payload) {
+            mut buf := []u8[0; payload.len()];
+            mut n := ffi_crypto::SizeOut { val: 0 };
+            rc := unsafe { ffi_crypto::borg_zstd_compress(&payload, 3, &mut buf, &mut n) };
+            if (rc == ffi_crypto::BORG_CRYPTO_OK) && (n.val < payload.len()) {
+                return (net_mux::FLAG_ZSTD, buf[..n.val].to_vec());
+            }
+        }
+        (0, payload)
+    }
+
     // Queues one Cap'n Proto v2 message on its lane (checked against the schema's lane rules).
     pub fn send(&mut self, lane: u64, kind: u64, stream_id: u64, payload: []u8) -> net_mux::MuxError!() {
-        self.sched.enqueue(lane, kind, stream_id, 0, payload)
+        (flags, body) := self.prepare_payload(lane, kind, payload);
+        self.sched.enqueue(lane, kind, stream_id, flags, body)
     }
 
     // Auto-chunks `blob` into BlobChunkCmd messages that each fit the 4096-byte L3 cap; FIN marks
