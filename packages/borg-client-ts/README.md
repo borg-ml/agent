@@ -49,6 +49,42 @@ Pure-TypeScript Borg Remote v2 client SDK (`@borg/client`) for web, Bun, and Nod
 - `web_adapter.ts`: `createExternalStoreBinding` / `bindSelector` for React 18/19 without a
   React dependency.
 
+## Shared session page
+
+With the package dependencies available, `bun run build:guest` produces static
+files in `dist/join/`. Publish **only that directory**, including the JS chunks,
+at `/join/` on the same HTTPS authority as the WSS relay. For example, alongside
+the existing WebSocket routes in a Caddy site (with `dist/join/` copied to
+`/srv/borg/dist/join/`):
+
+```caddyfile
+handle /join/* {
+    root * /srv/borg/dist
+    header {
+        Cache-Control "no-store"
+        Content-Security-Policy "frame-ancestors 'none'"
+        Referrer-Policy "no-referrer"
+        X-Content-Type-Options "nosniff"
+        Cross-Origin-Opener-Policy "same-origin"
+    }
+    encode gzip
+    file_server
+}
+```
+
+The page supplies the remaining CSP directives. Use a trusted, dedicated origin:
+whoever serves its JavaScript could read invitations and messages. Don’t redirect
+`/join/`, inject analytics, or log request headers (especially
+`Sec-WebSocket-Protocol`, which carries relay admission credentials).
+
+Give each guest a separate host-generated link. The fragment is a secret, not a
+URL query. The page removes it before loading the tunnel, then uses a fresh
+identity and an in-memory SDK client for that invitation. Keep the tab open:
+reconnects reuse the paired keys and pending prompt ID until expiry. Leaving or
+reloading discards them. There’s no browser transcript cache or relay-side room
+store. The host must enforce scope, expiry, revocation and prompt attribution;
+neither the display name nor the fragment’s `mode` grants permission.
+
 ## Verify
 
 ```sh

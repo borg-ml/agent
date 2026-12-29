@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; worker-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#171518">
+  <title>Shared session · Borg</title>
+  <script type="module" src="./guest.js"></script>
+  <link rel="stylesheet" href="./guest.css">
+</head>
+<body>
+  <svg width="0" height="0" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <path fill="currentColor" stroke="none" fill-rule="evenodd" d="M1 1h11l3 3v3l-1.6 1.4L15 10v2l-3 3H1zm4 3v2.5h6V4zm0 5.5V12h6V9.5zM20 1h8l3 3v8l-3 3h-8l-3-3V4zm1 3.5v7h6v-7zM1 17h11l3 3v5l-3 2 3.5 4H11l-3.5-4H5v4H1zm4 3.5v3h6v-3zM20 17h8l3 3v2h-4v-1.5h-6v7h6V26h-3v-3h7v5l-3 3h-8l-3-3v-8z"/>
+    </symbol>
+    <symbol id="lock" viewBox="0 0 24 24">
+      <rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>
+    </symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+  </svg>
+  <main id="gate">
+    <section class="card" aria-labelledby="heading">
+      <div class="brand"><svg class="logo" aria-hidden="true"><use href="#mark"/></svg>Borg</div>
+      <h1 id="heading">Shared session</h1>
+      <p id="detail" role="status">Opening your invitation…</p>
+      <noscript>Enable JavaScript to join.</noscript>
+      <form id="join" autocomplete="off" hidden>
+        <label for="name">Display name</label>
+        <input id="name" placeholder="Your name" maxlength="48" required spellcheck="false" autocorrect="off" aria-describedby="hint">
+        <p id="hint" role="status"></p>
+        <button id="enter" class="primary">Join session <svg aria-hidden="true"><use href="#arrow"/></svg></button>
+        <div class="privacy"><svg aria-hidden="true"><use href="#lock"/></svg>Encrypted <span>·</span> <time id="until"></time></div>
+      </form>
+    </section>
+  </main>
+  <main id="room" hidden>
+    <header>
+      <svg class="logo" role="img" aria-label="Borg"><use href="#mark"/></svg>
+      <div class="title">
+        <h1 id="title" dir="auto"></h1>
+        <div class="meta"><span id="access"></span> · <time id="expiry"></time></div>
+      </div>
+      <span id="status" role="status"></span>
+      <button id="leave">Leave</button>
+    </header>
+    <section id="thread" tabindex="0" aria-label="Conversation">
+      <div id="messages" class="column" role="log" aria-label="Messages"></div>
+      <p id="empty" role="status"></p>
+      <div id="activity" class="column" role="status"></div>
+    </section>
+    <footer class="column">
+      <button id="latest" hidden><svg aria-hidden="true"><use href="#arrow"/></svg>Latest</button>
+      <form id="composer" autocomplete="off" hidden>
+        <textarea id="draft" aria-label="Prompt for Borg" placeholder="Message Borg…" rows="1" spellcheck="false" autocorrect="off" dir="auto"></textarea>
+        <button id="send" class="primary" aria-label="Send prompt" disabled><svg aria-hidden="true"><use href="#arrow"/></svg></button>
+      </form>
+      <div class="note"><svg aria-hidden="true"><use href="#lock"/></svg><span id="identity"></span><span id="feedback" role="status"></span></div>
+    </footer>
+  </main>
+</body>
+</html>

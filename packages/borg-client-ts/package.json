@@ -13,6 +13,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test tests",
+    "build:guest": "bun build guest/guest.ts guest/guest.css --target browser --splitting --minify --outdir dist/join && cp guest/index.html dist/join/",
     "pack": "bun scripts/pack.mjs"
   },
   "dependencies": {

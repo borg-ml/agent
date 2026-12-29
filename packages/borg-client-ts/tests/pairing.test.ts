@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseInvite } from "../guest/invite.ts";
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -63,6 +64,20 @@ describe("SHA-256 and base64url", () => {
     for (const bad of ["QQ==", "Q+", "QR", "QUJDR", "QU I", " QUI", "QUI\n"]) expect(code(() => base64UrlDecode(bad))).toBe("format");
     expect(new TextDecoder().decode(base64UrlDecode("QUI"))).toBe("AB");
   });
+});
+
+test("guest links bind one canonical session and mode to the serving WSS authority", () => {
+  const host = "relay.example:7443";
+  const link = (relayUrl: string) => "#v=1&session=01945000-0000-7000-8000-0123456789ab&mode=view&invite=" +
+    encodeURIComponent(encodePairingUri({ ...MINIMAL, relayUrl }));
+  const good = link(`wss://${host}`);
+  expect(parseInvite(good, host)).toMatchObject({ chat: false, session: "019450000000700080000123456789ab" });
+  expect(parseInvite(good.replace("mode=view", "mode=chat"), host)?.chat).toBeTrue();
+  for (const bad of [good + "&mode=chat", good.replace("-7000-", ""), good.replace("v=1", "v=2"),
+    link(`ws://${host}`), link("wss://relay.example"), link(`wss://other@${host}`), link(`wss://${host}/other`),
+    link(`wss://${host}?secret`), link("wss://elsewhere.example:7443")]) {
+    expect(parseInvite(bad, host)).toBeUndefined();
+  }
 });
 
 describe("borg-pair://v2/ URI", () => {
