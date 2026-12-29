@@ -3012,6 +3012,7 @@ pub struct Daemon {
     dict: []tool_dictation::Dictation,
     dict_peer: u64,
     dict_rec: string,
+    dict_meter: []u8,
     dict_level_ms: u64,
     pushes: []PushTask,
     account: rt_connect::Host,
@@ -3788,6 +3789,7 @@ impl Daemon {
             dict: []tool_dictation::Dictation(),
             dict_peer: 0,
             dict_rec: "".to_string(),
+            dict_meter: []u8(),
             dict_level_ms: 0,
             pushes: []PushTask(),
             account: rt_connect::Host { .. },
@@ -23926,6 +23928,7 @@ impl Daemon {
         }
         self.dict_peer = 0;
         self.dict_rec = "".to_string();
+        self.dict_meter.clear();
     }
 
     // Downloads and verifies the managed parakeet.cpp runtime(s) and GGUF model in the background.
@@ -24024,6 +24027,21 @@ impl Daemon {
             return;
         }
         self.dict_level_ms = now;
+        // The local GUI explicitly opts into three ephemeral meter bytes. Use
+        // the recording UUID, never the active chat. Drop rather than queue
+        // stale levels behind a busy client. JSON capture keeps its own HUD.
+        if self.dict_meter.len() == 16 {
+            if reads == 0 { return; }
+            for i in self.conns.len() {
+                if self.conns[i].id != self.dict_peer || self.conns[i].closed || self.conns[i].wire != Wire::Local { continue; }
+                if self.conns[i].outq.len() > 0 { return; }
+                bands := self.dict[0].voice_bands();
+                frame := enc_blob_chunk(&self.dict_meter, 0, 3, bands[..]) ?? return;
+                self.send(i, .BlobChunkEvt, frame);
+                return;
+            }
+            return;
+        }
         level := self.dict[0].hud_level();
         mut line := json::to_text(&jobj([]json::Member[jm("event", jstr(b"level")), jm("value", json::Value::Float(level))]));
         line.append("\n");
@@ -25229,7 +25247,12 @@ impl Daemon {
             }
             self.dict.push(d);
             self.dict_peer = self.conns[i].id;
-            self.dict_rec = uuid_text(&new_uuid());
+            recording := new_uuid();
+            self.dict_rec = uuid_text(&recording);
+            self.dict_meter.clear();
+            if self.conns[i].wire == Wire::Local && !self.conns[i].json && jget_bool(params, b"bands") {
+                self.dict_meter = recording;
+            }
             return jobj([]json::Member[jm("recording_id", jstr(self.dict_rec.bytes()))]);
         }
         if method == b"dictation.stop" {
@@ -25243,6 +25266,7 @@ impl Daemon {
             d.shutdown();
             self.dict_peer = 0;
             self.dict_rec = "".to_string();
+            self.dict_meter.clear();
             if text.trim().len() == 0 {
                 if why.len() > 0 {
                     return derr(&why);

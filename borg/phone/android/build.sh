@@ -28,6 +28,11 @@ IFS=. read -r major minor patch <<<"$version"
 rm -rf "$stage" "$work/graphics" "$work/classes"; mkdir -p "$stage/lib" "$work/classes" "$work/res"
 cp -RL "$GRAIL_HOME/graphics" "$work/graphics"
 patch -s -d "$work/graphics" -p1 < "$ui/gpu/grail_graphics_crossplatform.patch"
+cp "$ui"/android/java/ml/grail/ui/*.java "$work/classes/"
+[[ $(git hash-object "$work/classes/GrailActivity.java") == 7ad7e8be3b2ffc13eb46ef52f42528fb7f9c7e0b ]] || {
+    echo "grail-ui GrailActivity.java changed; review $here/dictate.patch" >&2; exit 1;
+}
+patch -s -F 0 "$work/classes/GrailActivity.java" < "$here/dictate.patch"
 roots=()
 for d in ui src/client src/core src/ffi src/net src/tui; do roots+=(--module-root "$borg/$d"); done
 for d in src access/src text/src; do roots+=(--module-root "$ui/$d"); done
@@ -54,6 +59,7 @@ for abi in "${abis[@]}"; do
     "${cc[@]}" -std=gnu11 -I"$ui/gpu" -I"$work/graphics/include" -c "$ui/gpu/grail_ui_vk.c" -o "$obj/ui_vk.o"
     "${cc[@]}" -std=gnu11 -Werror -I"$ui/wayland" -I"$ui/phone" -I"$glue" -c "$ui/android/grail_android.c" -o "$obj/platform.o"
     "${cc[@]}" -std=gnu11 -Werror -I"$ui/wayland" -I"$ui/phone" -I"$glue" -c "$ui/phone/grail_phone.c" -o "$obj/phone.o"
+    "${cc[@]}" -std=gnu11 -Werror -c "$here/../dictate.c" -o "$obj/dictate.o"
     "${cc[@]}" -w -I"$glue" -c "$glue/android_native_app_glue.c" -o "$obj/glue.o"
     for src in borg_crypto/borg_crypto borg_tls/borg_tls borg_push/borg_push borg_sys/borg_sys_posix \
                borg_media/borg_img borg_media/borg_dict borg_media/borg_cua ../proto/gen/c/borg_proto; do
@@ -127,7 +133,7 @@ cat > "$work/res/mipmap-anydpi-v26/icon.xml" <<'XML'
 </adaptive-icon>
 XML
 "$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
-"$JAVA_HOME/bin/javac" --release 11 -cp "$jar" -d "$work/classes" "$ui"/android/java/ml/grail/ui/*.java
+"$JAVA_HOME/bin/javac" --release 11 -cp "$jar" -d "$work/classes" "$work/classes"/*.java
 "$tools/d8" --release --lib "$jar" --min-api 30 --output "$stage" "$work"/classes/ml/grail/ui/*.class
 ver_code=$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch))
 own=$HOME/.local/share/borg-android/app-key.jks # the published app's, where there is one

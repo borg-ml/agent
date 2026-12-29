@@ -50,6 +50,65 @@ pub fn paint(pixels: &mut []u8, t: f64, energy: f64) {
     }
 }
 
+// Speech drives a separate, warmer curtain. Attack is fast enough for consonants;
+// a longer release lets a word settle instead of flickering between samples.
+fn follow(old: f64, target: f64, dt: f64) -> f64 {
+    tau := if target > old { 0.023 } else { 0.112 };
+    old + (target - old) * dt / (tau + dt)
+}
+
+pub struct Voice {
+    low: f64 = 0.0,
+    mid: f64 = 0.0,
+    high: f64 = 0.0
+}
+
+impl Voice {
+    pub fn quiet() -> Voice { Voice { .. } }
+
+    pub fn advance(&mut self, bands: u32, dt: f64) {
+        self.low = follow(self.low, (bands & 255).f64() / 255.0, dt);
+        self.mid = follow(self.mid, ((bands >> 8) & 255).f64() / 255.0, dt);
+        self.high = follow(self.high, ((bands >> 16) & 255).f64() / 255.0, dt);
+    }
+
+    pub fn strength(&self) -> f64 { self.low.max(self.mid).max(self.high) }
+}
+
+// A wide violet bloom follows low pitches. The pink fold curls forward with
+// vowels; high frequencies lift a few fine peach threads, not a whole wave.
+pub fn listen(pixels: &mut []u8, t: f64, v: &Voice) {
+    strength := v.strength();
+    for i in WIDTH {
+        x := (i.f64() + 0.5) * 2.0 / WIDTH.f64() - 1.0;
+        turn := x + 0.116 * (4.2 * x + 1.12 * t + 0.82 * v.mid).sin();
+        wave := (5.4 * turn - 0.92 * t).sin();
+        curve := 0.264 + 0.062 * wave + (0.023 + 0.052 * v.mid) * (9.0 * x + t + 1.7 * v.mid).sin();
+        bloom := bell((x + 0.16 - 0.12 * (0.70 * t).cos()) * (1.34 - 0.36 * v.low));
+        ember := bell((x - 0.17 * (1.1 * t).sin() - 0.15 * v.mid) * (3.45 - 0.93 * v.mid));
+        flare := bell((x + 0.22 + 0.21 * (0.8 * t).cos() - 0.09 * v.low) * 3.65);
+        tips := bell((x - 0.31 + 0.13 * (1.17 * t).cos() - 0.10 * v.high) * 4.0);
+        silk := 0.44 + 0.56 * (21.0 * turn + 1.4 * t + 2.1 * v.high).cos();
+        edge := (1.0 - x * x).max(0.0);
+        for j in HEIGHT {
+            y := 1.0 - (j.f64() + 0.5) / HEIGHT.f64();
+            wash := bloom * bell((y - 0.217 - 0.12 * v.low) * (1.64 - 0.35 * v.low));
+            dy := y - curve - 0.088 * v.low - 0.055 * v.mid;
+            violet := flare * bell((dy + 0.027 * wave) * (if dy < 0.0 { 7.0 } else { 3.6 - 1.6 * v.low }));
+            rose := ember * (0.42 * bell(dy * 10.3) + 0.58 * bell(dy * (if dy < 0.0 { 6.6 } else { 3.7 - 1.5 * v.mid })));
+            thread := tips * bell((dy - 0.062 - 0.13 * silk * v.high) * (7.2 - 3.1 * v.high)) * (0.16 + 0.84 * v.high);
+            r := (53.0 + 34.0 * v.low) * wash + (80.0 + 62.0 * v.low) * violet + (123.0 + 132.0 * v.mid) * rose + 238.0 * thread;
+            g := 16.0 * wash + 27.0 * violet + 40.0 * rose + 128.0 * thread;
+            b := (104.0 + 53.0 * v.low) * wash + 144.0 * violet + (76.0 + 24.0 * strength) * rose + 98.0 * thread;
+            at := (j * WIDTH + i) * 4;
+            pixels[at] = r.min(255.0).u8();
+            pixels[at + 1] = g.min(255.0).u8();
+            pixels[at + 2] = b.min(255.0).u8();
+            pixels[at + 3] = (255.0 * edge * (wash + violet + rose + thread).min(1.0) * (1.0 - bell(y * 6.0))).u8();
+        }
+    }
+}
+
 // Five overlapping poses on a circle. Smoothstep leaves a little time to
 // appreciate each shape without pausing the rotation or the moving light.
 fn pose(beat: f64, at: f64) -> f64 {

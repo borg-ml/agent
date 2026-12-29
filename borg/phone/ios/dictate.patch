@@ -1,0 +1,26 @@
+--- grail_ios.m
++++ grail_ios.m
+@@ -411,2 +411,6 @@
+ /* Native iOS voice dictation via AVAudioEngine + SFSpeechRecognizer (main queue). */
++extern uint32_t borg_meter_start(uint64_t gen);
++extern void borg_meter_stop(void);
++extern void borg_meter_pcm(uint32_t tag, const float *pcm, uint32_t count, uint32_t stride, float rate);
++
+ static AVAudioEngine *dict_engine;
+@@ -420,2 +424,3 @@
+ {
++    borg_meter_stop();
+     if (dict_engine) {
+@@ -478,4 +483,8 @@
+     SFSpeechAudioBufferRecognitionRequest *req = dict_req;
++    uint32_t tag = borg_meter_start(gen);
++    float rate = (float)fmt.sampleRate;
+     [input installTapOnBus:0 bufferSize:1024 format:fmt block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+         (void)when;
++        float *const *channels = buffer.floatChannelData;
++        borg_meter_pcm(tag, channels ? channels[0] : NULL, buffer.frameLength, (uint32_t)buffer.stride, rate);
+         [req appendAudioPCMBuffer:buffer];
+@@ -568,2 +577,3 @@
+         uint64_t gen = dict_gen;
++        borg_meter_stop();
+         phone_dictate_state(&phone_window, 2);

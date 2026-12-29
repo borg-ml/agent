@@ -78,6 +78,7 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
             wl != 0 && gui_wl_play_media(wl, ffi_client::cstring(path).cstr()) == 0
         }
     }
+    extern "C" lib "grail_wl" fn borg_dictate_bands() -> u32;
     extern "C" lib "grail_wl" fn gui_wl_dictate_start(w: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_dictate_stop(w: u64);
     extern "C" lib "grail_wl" fn gui_wl_dictate_cancel(w: u64);
@@ -561,6 +562,8 @@ pub struct Window {
     ribbon_phase: u64 = 0,
     aurora: Image = Image { .. },
     light_pixels: []u8 = [],
+    listening: bool = false,
+    voice: ui_aurora::Voice = ui_aurora::Voice::quiet(),
     light_time: f64 = 0.0,
     light_at: u64 = 0,
     light_energy: f64 = -1.0,
@@ -1260,19 +1263,32 @@ impl Window {
         }
     }
 
-    pub fn atmosphere(&mut self, r: ui_geometry::Rect, state: ui_glass::GlowState) {
+    pub fn atmosphere(&mut self, r: ui_geometry::Rect, state: ui_glass::GlowState, listening: bool = false, bands: u32 = 0) {
         if self.contrast || self.reduced_transparency || r.w <= 0 || r.h <= 0 { return; }
-        energy := (state.intensity / 0.42).clamp(0.0, 1.0);
+        energy := if listening { 1.0 } else { (state.intensity / 0.42).clamp(0.0, 1.0) };
         now := ticks();
         elapsed := now.saturating_sub(self.light_at);
         drift := self.animate_activity && energy > 0.01 && self.foreground();
-        if self.aurora.texture == 0 || self.light_energy != energy || (drift && elapsed >= 32_000_000) {
+        if self.aurora.texture == 0 || self.light_energy != energy || self.listening != listening || (drift && elapsed >= 32_000_000) {
             if self.light_pixels.len() == 0 { self.light_pixels = []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4]; }
-            if drift { self.light_time += (elapsed.f64() * 1.0e-9).min(0.1) * energy; }
-            ui_aurora::paint(&mut self.light_pixels, self.light_time, energy);
+            dt := (elapsed.f64() * 1.0e-9).min(0.1);
+            if !listening || !drift || elapsed > 400_000_000 { self.voice = ui_aurora::Voice::quiet(); }
+            if listening {
+                if drift {
+                    mut input := bands;
+                    @if target.env != .host { input = unsafe { borg_dictate_bands() }; }
+                    self.voice.advance(input, dt);
+                    self.light_time += dt * (0.50 + 1.49 * self.voice.strength());
+                }
+                ui_aurora::listen(&mut self.light_pixels, self.light_time, &self.voice);
+            } else {
+                if drift { self.light_time += dt * energy; }
+                ui_aurora::paint(&mut self.light_pixels, self.light_time, energy);
+            }
             mut image := self.aurora;
             if !self.rgba(&mut image, ui_aurora::WIDTH.u32(), ui_aurora::HEIGHT.u32(), &self.light_pixels) { return; }
             self.aurora = image;
+            self.listening = listening;
             self.light_energy = energy;
             self.light_at = now;
         }
@@ -1281,7 +1297,8 @@ impl Window {
         width := (r.w + r.h / 3).min(1800);
         height := (r.h * 2 / 3).min(560).min(r.w * 3 / 2);
         left := r.x + (r.w - width) / 2;
-        alpha := (0.11 + 0.139 * energy) * (if self.transparent_window { 0.85 } else { 1.0 });
+        intensity := if listening { 0.216 + 0.176 * self.voice.strength() } else { 0.11 + 0.139 * energy };
+        alpha := intensity * (if self.transparent_window { 0.85 } else { 1.0 });
         unsafe {
             gui_vk_push_glyph(self.vk, 0, left.f32() * s, (r.y + r.h - height).f32() * s,
                 width.f32() * s, height.f32() * s, r.x.f32() * s, r.y.f32() * s, r.w.f32() * s, r.h.f32() * s,

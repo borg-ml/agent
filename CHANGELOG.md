@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.33.0)
 
+- The aurora turns violet and pink while you dictate. Bass, mids and treble move different folds on desktop and iPhone. Android follows the recognizer’s volume when available.
 - The running spinner now uses only Borg’s Sunburst colors: salmon, orange and gold.
 This is the first packaged release of the 0.33 series. It fixes Windows startup by using Borg's bundled library instead of looking for a separate `crypto.dll`.
 

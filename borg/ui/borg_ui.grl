@@ -1419,7 +1419,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if chat > 0 {
                     bottom := if editing { cell.prepare(w, app, chat) } else { drafts[draft].prepare(w, app, chat) };
                     app.html_previews.begin(w, visible, reduced || !app.cfg.animations);
-                    w.atmosphere(rect(sb_w, 0, chat, height), glow_state);
+                    w.atmosphere(rect(sb_w, 0, chat, height), glow_state, app.dict_state == 1, app.voice_bands());
                     reader.paint(w, app, bottom, chat);
                     app.html_previews.finish();
                     app.previews.finish(showing_chat);
@@ -1427,7 +1427,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         empty_w := (chat - 64).max(240);
                         w.label(sb_w + (chat - empty_w) / 2, 102, empty_w, "No messages yet — ask Borg anything below.", MUTED, 15.0, 400.0);
                     }
-                    w.glow(rect(sb_w, 0, chat, height), glow_state, 0.50);
+                    if app.dict_state != 1 { w.glow(rect(sb_w, 0, chat, height), glow_state, 0.50); }
                     if app.active.is_nil() && !app.creating && !editing {
                         new_chat.destination(w, app, sb_w, chat, bottom);
                     }
@@ -3301,7 +3301,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                                 app.toast("Transcribing…");
                             }
                         } else {
-                            app.toggle_dictation();
+                            app.toggle_dictation(!reduced && app.cfg.animations && !w.is_contrast() && !w.reduced_transparency);
                         }
                         app.dirty = true;
                         continue;

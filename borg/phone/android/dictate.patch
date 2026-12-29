@@ -1,0 +1,29 @@
+--- GrailActivity.java
++++ GrailActivity.java
+@@ -125 +125,2 @@
+-    private static native void dictateState(int state);
++    private static native void dictateState(int state);
++    private static native void dictateRms(float db);
+@@ -816,2 +817,3 @@
+             stoppingDictate = true;
++            dictateRms(0);
+             dictateState(2);
+@@ -866,2 +868,3 @@
+         dictating = false;
++        dictateRms(0);
+         stoppingDictate = false;
+@@ -901,2 +904,3 @@
+         }
++        SpeechRecognizer source = recognizer;
+         recognizer.setRecognitionListener(new RecognitionListener() {
+@@ -906,3 +910,5 @@
+             @Override public void onBeginningOfSpeech() {}
+-            @Override public void onRmsChanged(float rmsdB) {}
++            @Override public void onRmsChanged(float rmsdB) {
++                if (recognizer == source && dictating && !stoppingDictate) dictateRms(rmsdB);
++            }
+             @Override public void onBufferReceived(byte[] buffer) {}
+@@ -911,2 +917,3 @@
+                     stoppingDictate = true;
++                    dictateRms(0);
+                     dictateState(2);

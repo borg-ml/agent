@@ -14,13 +14,19 @@ min=16.0
 cc=(xcrun --sdk "$sdk" clang -arch arm64 "$minflag" -O2 -Wall -Wextra)
 cp -RL "$GRAIL_HOME/graphics" "$work/graphics"
 patch -s -d "$work/graphics" -p1 < "$ui/gpu/grail_graphics_crossplatform.patch"
+cp "$ui/ios/grail_ios.m" "$work/grail_ios.m"
+[[ $(git hash-object "$work/grail_ios.m") == baddae55e5efc43725b19e94c6d88096ea1e5ed0 ]] || {
+    echo "grail-ui grail_ios.m changed; review $here/dictate.patch" >&2; exit 1;
+}
+patch -s -F 0 "$work/grail_ios.m" < "$here/dictate.patch"
 for src in grail_core grail_reflect grail_wire grail_shader_library grail_vk_common grail_vk_probe \
            grail_vulkan grail_d3d12 grail_graph grail_sdl grail_null grail_null_window; do
     "${cc[@]}" -std=c11 -I"$work/graphics/include" -I"$DEPS/include" -c "$work/graphics/src/$src.c" -o "$work/gfx_$src.o"
 done
 "${cc[@]}" -std=gnu11 -I"$ui/gpu" -I"$work/graphics/include" -c "$ui/gpu/grail_ui_vk.c" -o "$work/ui_vk.o"
 "${cc[@]}" -std=gnu11 -Werror -I"$ui/wayland" -I"$ui/phone" -c "$ui/phone/grail_phone.c" -o "$work/phone.o"
-"${cc[@]}" -fobjc-arc -Werror -I"$ui/wayland" -I"$ui/phone" -c "$ui/ios/grail_ios.m" -o "$work/platform.o"
+"${cc[@]}" -fobjc-arc -Werror -I"$ui/wayland" -I"$ui/phone" -c "$work/grail_ios.m" -o "$work/platform.o"
+"${cc[@]}" -std=gnu11 -Werror -c "$here/../dictate.c" -o "$work/dictate.o"
 for src in borg_crypto/borg_crypto borg_tls/borg_tls borg_push/borg_push borg_sys/borg_sys_posix borg_sys/borg_libc_darwin \
            borg_media/borg_img borg_media/borg_dict borg_media/borg_cua ../proto/gen/c/borg_proto; do
     "${cc[@]}" -std=c11 -I"$DEPS/include" -I"$n/borg_crypto" -I"$n/borg_tls" -I"$n/borg_push" -I"$n/borg_sys" \

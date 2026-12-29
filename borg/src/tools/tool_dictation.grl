@@ -412,6 +412,47 @@ pub fn decode_wav(wav: &[u8]) -> DictError!WavAudio {
 
 // ---------- controller ----------
 
+// Three speech bands for the local compositor, not an FFT. At the capture rate
+// (16 kHz), two second-order Butterworth sections split below 350 Hz and
+// above 2.3 kHz. The remaining power is the middle band. Warm up on the
+// first 5 ms to avoid a spurious high-frequency edge at the window boundary.
+fn band_power(sum: f64, samples: f64) -> u8 {
+    rms := (sum.max(0.0) / samples).sqrt() / 32768.0;
+    (255.0 * (rms - 0.002).max(0.0) / (rms + 0.019)).u8()
+}
+
+fn speech_bands(pcm: &[u8]) -> [3]u8 {
+    n := (pcm.len() / 2).min(640);
+    if n <= 80 { return [0; 3]; }
+    at := pcm.len() - n * 2;
+    mut x1 := 0.0;
+    mut x2 := 0.0;
+    mut lo1 := 0.0;
+    mut lo2 := 0.0;
+    mut hi1 := 0.0;
+    mut hi2 := 0.0;
+    mut bass := 0.0;
+    mut air := 0.0;
+    mut total := 0.0;
+    for i in n {
+        k := at + i * 2;
+        sample := pcm[k].u16() | (pcm[k + 1].u16() << 8);
+        x := (sample ^ 0x8000).f64() - 32768.0;
+        lo := 0.0042988473 * (x + 2.0 * x1 + x2) + 1.8061542062 * lo1 - 0.8233495955 * lo2;
+        hi := 0.5205075876 * (x - 2.0 * x1 + x2) + 0.7961072258 * hi1 - 0.2859231247 * hi2;
+        x2 = x1; x1 = x;
+        lo2 = lo1; lo1 = lo;
+        hi2 = hi1; hi1 = hi;
+        if i >= 80 {
+            bass += lo * lo;
+            air += hi * hi;
+            total += x * x;
+        }
+    }
+    count := (n - 80).f64();
+    [band_power(bass, count), band_power(total - bass - air, count), band_power(air, count)]
+}
+
 pub struct Dictation {
     pub mode: DictMode,
     state: DictState,
@@ -482,6 +523,8 @@ impl Dictation {
         v := (l.rms.f64() * 6.5).sqrt();
         if v > 1.0 { 1.0 } else { v }
     }
+    pub fn voice_bands(&self) -> [3]u8 { speech_bands(&self.pcm) }
+
     pub fn vad(&self) -> &VadTracker {
         &self.vad
     }
