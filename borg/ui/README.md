@@ -44,7 +44,7 @@ Press Ctrl+K in the picker or chat for recent sessions. Type a title, directory
 or computer name to search recent and archived chats together. Archived matches
 are labeled and stay archived when opened. The desktop sidebar has separate
 scroll areas for recent and archived chats. Click **Archived** to fold or expand
-it. A number inside the spinner counts running and waiting subagents together.
+it. The number below the status icon counts running and waiting subagents together.
 The count stays visible when the parent pauses and disappears at zero.
 Drag either scrollbar or click its track to jump through long lists. The
 Archived heading shows the visible range while the list overflows. Opening an

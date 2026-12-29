@@ -474,14 +474,12 @@ impl Sidebar {
                 is_queued := !is_arch_row && (row.state == borg_proto::TURN_STATE_QUEUED || row.state == borg_proto::TURN_STATE_AWAITING_INPUT);
                 is_failed := !is_arch_row && row.state == borg_proto::TURN_STATE_FAILED;
 
-                agents := agent_total(row);
-                running_color := if is_active { ui_palette::RUNNING_WARM } else { ui_palette::RUNNING_PEACH };
                 if has_approval {
                     w.pill(rect(icon_x + 1, sy1 - 3, 7, 7), GOLD, 0.98, GOLD, 0.98, 0, 0.0);
                 } else if !is_arch_row && row.needs_attention {
                     attention(w, icon_x + 4, sy1);
                 } else if is_running {
-                    if agents == 0 || agents >= 100 { w.spinner(icon_x, sy1 - 5, running_color, 0.96); }
+                    w.spinner(icon_x, sy1 - 5, if is_active { ui_palette::RUNNING_WARM } else { ui_palette::RUNNING_PEACH }, 0.96);
                 } else if is_queued {
                     w.hourglass_icon(icon_x, sy1 - 5, WAITING_TEAL, 0.92);
                 } else if is_failed {
@@ -490,18 +488,12 @@ impl Sidebar {
                     w.pill(rect(icon_x + 1, sy1 - 3, 6, 6), UNREAD_RED, 0.98, UNREAD_RED, 0.98, 0, 0.0);
                 }
 
+                agents := agent_total(row);
                 if agents > 0 {
-                    // Keep approval, error and unread indicators visible above the count.
-                    ring := is_running && !has_approval && !row.needs_attention && agents < 100;
-                    cx := icon_x + 3;
-                    occupied := has_approval || row.needs_attention || is_running || is_queued || is_failed || (!is_active && row.unread > 0);
-                    cy := if occupied && !ring { sy2 - 4 } else { sy1 };
-                    if ring { w.spinner_ring(cx.f64(), cy.f64(), 9.5, running_color, 1.0); }
                     label := if agents > 999 { "999+".to_string() } else { f"{agents}" };
-                    size := if agents < 10 { 11.5 } else if agents < 100 { 10.5 } else { 9.5 };
-                    width := w.label_width_tabular(&label, size, 650.0) ?? 12;
-                    color := if row.running_subagents > 0 { ui_palette::SUBAGENT_PURPLE } else { WAITING_TEAL };
-                    w.label_tabular(cx - width / 2, cy + 4, width + 2, &label, if ring { 0xffe6d5 } else { color }, size, 650.0);
+                    size := if agents < 100 { 11.5 } else { 9.5 };
+                    width := w.label_width_tabular(&label, size, 600.0) ?? 12;
+                    w.label_tabular(icon_x + 4 - width / 2, sy2, width + 2, &label, ui_palette::SUBAGENT_PURPLE, size, 600.0);
                 }
 
                 // Reserve a fixed right slot for the hover Archive/Unarchive icon so titles never shift on hover.

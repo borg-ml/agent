@@ -1093,20 +1093,15 @@ impl Window {
 
     // Smooth 60 fps native GPU anti-aliased Liquid Glass comet-ring spinner.
     pub fn spinner(&mut self, x: i64, y: i64, rgb: u32, alpha: f64) {
-        self.spinner_ring(x.f64() + 4.5, y.f64() + 4.5, 4.4, rgb, alpha);
-    }
-
-    pub fn spinner_ring(&mut self, x: f64, y: f64, radius: f64, rgb: u32, alpha: f64) {
         if alpha <= 0.01 { return; }
         s := self.scale.f32();
         (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
         phase := if self.animate_activity { (((ticks() % 920_000_000).f64() / 920_000_000.0) * 6.28318530718).f32() } else { 0.0 };
-        cx := (x + self.origin_x.f64()).f32() * s;
-        cy := y.f32() * s;
-        r := radius.f32() * s;
-        self.note_activity(cx - r, cy - r, 2.0 * r, 2.0 * r);
+        cx := ((x + self.origin_x).f32() + 4.5) * s;
+        cy := (y.f32() + 4.5) * s;
+        self.note_activity(cx - 4.5 * s, cy - 4.5 * s, 9.0 * s, 9.0 * s);
         unsafe {
-            gui_vk_push_spinner(self.vk, self.layer, cx, cy, r, 1.6 * s,
+            gui_vk_push_spinner(self.vk, self.layer, cx, cy, 4.4 * s, 1.6 * s,
                 clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), phase);
         }
     }
