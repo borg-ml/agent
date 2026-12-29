@@ -28,6 +28,7 @@ use ffi_crypto;
 use ffi_media;
 use ffi_push;
 use borg_proto;
+use borg_catalog;
 use borg_types;
 use borg_artifact;
 use borg_state_machines;
@@ -931,7 +932,7 @@ fn ts(v: u16) -> borg_proto::TurnState {
     borg_proto::TurnState(v)
 }
 
-fn enc_welcome(host_id: &[u8], epoch: u64) -> borg_proto::Status![]u8 {
+fn enc_welcome(host_id: &[u8], epoch: u64, caps: u32) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::WelcomeBuilder::init_root(&mut b)?;
     m.set_proto_version(&mut b, 2)?;
@@ -940,7 +941,7 @@ fn enc_welcome(host_id: &[u8], epoch: u64) -> borg_proto::Status![]u8 {
     m.set_daemon_epoch(&mut b, epoch)?;
     m.set_heartbeat_ms(&mut b, HEARTBEAT_MS.u32())?;
     m.set_initial_credit_bytes(&mut b, INITIAL_CREDIT.u32())?;
-    m.set_render_caps(&mut b, 0)?;
+    m.set_render_caps(&mut b, caps)?;
     b.finish(kind_u(.Welcome))?;
     own(b.bytes())
 }
@@ -1247,6 +1248,8 @@ struct CellReview {
     expires: u64
 }
 
+struct CatalogRow { si: u64, priority: u64, updated: u64 }
+
 struct Peer {
     review: CellReview?,
     id: u64,
@@ -1262,6 +1265,8 @@ struct Peer {
     device_id: []u8,
     announced: bool,
     welcomed: bool,
+    compact_catalog: bool,
+    catalog_rows: []u64,
     subs: [][]u8,
     has_focus: bool,
     focus: []u8,
@@ -1298,6 +1303,8 @@ fn new_peer(id: u64, wire: Wire, conn: net_tunnel::Conn, chan: u64) -> Peer {
         device_id: []u8(),
         announced: false,
         welcomed: false,
+        compact_catalog: false,
+        catalog_rows: []u64(),
         subs: [][]u8(),
         has_focus: false,
         focus: []u8(),
@@ -2894,6 +2901,7 @@ pub struct Daemon {
     relay: RelayLink,
     conns: []Peer,
     sessions: []Session,
+    catalog_versions: []borg_catalog::Index,
     pub devices: []KnownDevice,
     pub pairings: []PairWindow,
     verifier: tool_registry::ConfirmationVerifier,
@@ -3667,6 +3675,7 @@ impl Daemon {
             relay: new_relay_link(),
             conns: []Peer(),
             sessions: []Session(),
+            catalog_versions: []borg_catalog::Index(),
             devices: []KnownDevice(),
             pairings: []PairWindow(),
             verifier,
@@ -7360,15 +7369,17 @@ impl Daemon {
                 return;
             }
             self.conns[i].welcomed = true;
-            welcome := enc_welcome(&self.keys.host_id, self.epoch) ?? []u8();
+            caps := h.render_caps() & borg_catalog::CONDITIONAL;
+            self.conns[i].compact_catalog = caps != 0;
+            welcome := enc_welcome(&self.keys.host_id, self.epoch, caps) ?? []u8();
             self.send(i, .Welcome, welcome);
-            for si in self.sessions.len() {
-                if self.sessions[si].parent.len() > 0 {
-                    continue;
+            if caps == 0 {
+                for si in self.sessions.len() {
+                    if self.sessions[si].parent.len() > 0 { continue; }
+                    self.load_preview(si);
+                    summary := enc_summary(&self.sessions[si]) ?? []u8();
+                    self.send(i, .SessionSummary, summary);
                 }
-                self.load_preview(si);
-                summary := enc_summary(&self.sessions[si]) ?? []u8();
-                self.send(i, .SessionSummary, summary);
             }
             for si in self.sessions.len() {
                 raw := self.sessions[si].raw.clone();
@@ -24022,6 +24033,74 @@ impl Daemon {
         ])
     }
 
+    // Keep only fingerprints, never copies of session text per viewer. A lost
+    // revision costs a fresh page, not a stale or missing row. A cache hit is
+    // independent of uptime: the client hashes its actual SQLite contents.
+    fn catalog_request(&mut self, i: u64, params: &json::Value) -> DaemonError!json::Value {
+        mut fields := []json::Member();
+        if !jget_bool(params, b"next") {
+            key := net_tunnel::unhex(jget_str(params, b"catalog").bytes()) ?? return derr(b"bad catalog key");
+            if key.len() != 32 { return derr(b"invalid catalog key"); }
+            mut current := borg_catalog::Index { .. };
+            for si in self.sessions.len() {
+                if self.sessions[si].parent.len() > 0 { continue; }
+                self.load_preview(si);
+                summary := enc_summary(&self.sessions[si]) ?? return derr(b"cannot encode session");
+                current.add(&self.sessions[si].raw, &summary);
+            }
+            current.seal();
+            self.conns[i].catalog_rows.clear();
+            mut old: u64? = None;
+            mut known := false;
+            for k in self.catalog_versions.len() {
+                if self.catalog_versions[k].key[..] == key { old = Some(k); }
+                if self.catalog_versions[k].key == current.key { known = true; }
+            }
+            if current.key[..] != key {
+                mut pending := []CatalogRow();
+                for si in self.sessions.len() {
+                    s := &self.sessions[si];
+                    if s.parent.len() > 0 { continue; }
+                    if Some(k) := old {
+                        if self.catalog_versions[k].same_row(&current, &s.raw) { continue; }
+                    }
+                    priority: u64 = if s.needs_attention || s.approvals.len() > 0 { 2 } else if s.archived { 0 } else { 1 };
+                    pending.push(CatalogRow { si, priority, updated: s.updated_ms });
+                }
+                pending.sort_by(|a,b| a.priority < b.priority || (a.priority == b.priority && a.updated < b.updated));
+                for row in &pending { self.conns[i].catalog_rows.push(row.si); }
+                mut ids := []u8();
+                if Some(k) := old {
+                    for entry in &self.catalog_versions[k].rows {
+                        if current.lookup(entry.id[..]).is_none() { ids.append(entry.id[..]); }
+                    }
+                    if ids.len() != 0 { fields.push(jm("removed", jstr(&net_tunnel::b64url(&ids)))); }
+                } else if jget_bool(params, b"cached") {
+                    // A client from before a restart can still prune disappeared
+                    // sessions. Apply only to rows it had when it asked.
+                    for entry in &current.rows { ids.append(entry.id[..]); }
+                    fields.push(jm("present", jstr(&net_tunnel::b64url(&ids))));
+                }
+            }
+            if !known && current.rows.len() <= 32768 {
+                if self.catalog_versions.len() >= 8 { self.catalog_versions.remove(0); }
+                self.catalog_versions.push(current);
+            }
+        }
+        // Bound each page and re-read at send time so a concurrent live update
+        // cannot be overwritten by an older snapshot for the same row.
+        mut left: u64 = 32768;
+        while self.conns[i].catalog_rows.len() > 0 {
+            si := self.conns[i].catalog_rows.pop() ?? break;
+            summary := enc_summary(&self.sessions[si]) ?? return derr(b"cannot encode session");
+            if summary.len() > left { self.conns[i].catalog_rows.push(si); break; }
+            left -= summary.len();
+            self.send(i, .SessionSummary, summary);
+        }
+        fields.push(jm("more", jbool(self.conns[i].catalog_rows.len() > 0)));
+        jobj(fields)
+    }
+
     fn rpc_call(&mut self, i: u64, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
         // Control requests from a paired UI must obey the same roles as native session frames.
         // Device administration, host configuration and peer delegation are owner operations.
@@ -24117,6 +24196,9 @@ impl Daemon {
             return jobj([]json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes())), jm("attached_viewers", jint(self.attached_viewers(&self.sessions[si].raw))), jm("pending_prompts", self.pending_prompts_json(si))]);
         }
         if method == b"sessions.list" {
+            if self.conns[i].compact_catalog && (params.get("catalog").is_some() || jget_bool(params, b"next")) {
+                return self.catalog_request(i, params);
+            }
             include_subs := match params.get("include_subagents") {
                 Some(v) => v.as_bool() ?? true,
                 None => true

@@ -317,7 +317,7 @@ struct Client {
 
     // database
     db: u64,
-    st: [17]u64,
+    st: [client_sqlite::S_COUNT]u64,
     in_batch: bool,
     memory_only: bool,
     owner_id: i64,
@@ -662,7 +662,7 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
     }
     // Highest outbox sequence copied over (AUTOINCREMENT state for the new database).
     mut max_outbox_seq: i64 = 0;
-    mut nst: [17]u64 = [0; 17];
+    mut nst: [client_sqlite::S_COUNT]u64 = [0; client_sqlite::S_COUNT];
     for i in client_sqlite::S_COUNT {
         mut sout := client_sqlite::PtrOut { val: 0 };
         if unsafe { client_sqlite::sqlite3_prepare_v3(mem, client_sqlite::sql_text(i), -1, client_sqlite::SQLITE_PREPARE_PERSISTENT, &mut sout, 0) } != client_sqlite::SQLITE_OK {
@@ -3319,7 +3319,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         snap_max: def_u32(cfg.max_snapshot_bytes, 268435456),
         page_blocks: 0,
         db: 0,
-        st: [0; 17],
+        st: [0; client_sqlite::S_COUNT],
         in_batch: false,
         memory_only: false,
         owner_id,
@@ -4799,6 +4799,20 @@ pub extern "C" as "borg_client_sync_state" fn borg_client_sync_state(c_addr: u64
 }
 
 // ---- Cold-start cache reads ------------------------------------------------
+
+// Only clear stale sidebar metadata. A missing catalog entry is never permission
+// to discard a cached transcript, a durable outbox command or subscription state.
+pub extern "C" as "borg_client_clear_summary" fn borg_client_clear_summary(c_addr: u64, session_id: u64) -> i32 {
+    if c_addr == 0 || session_id == 0 { return BORG_CLIENT_ERR_ARG; }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := id16_from_slice(&c_read_bytes(session_id, 16));
+    rc := mut_begin(c);
+    if rc != BORG_CLIENT_OK { return rc; }
+    stmt := stmt_reset(c, client_sqlite::S_SUMMARY_CLEAR);
+    bind_id16(stmt, 1, &id);
+    mut_end(c, step_done(stmt))
+}
 
 pub extern "C" as "borg_client_cached_sessions" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_addr: u64) -> i32 {
     if (c_addr == 0) || (out_addr == 0) || (count_addr == 0) {

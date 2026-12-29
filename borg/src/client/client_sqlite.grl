@@ -37,7 +37,8 @@ pub const S_OB_DEL: u64 = 13;
 pub const S_OB_DROP: u64 = 14;
 pub const S_OB_COUNT: u64 = 15;
 pub const S_META_PUT: u64 = 16;
-pub const S_COUNT: u64 = 17;
+pub const S_SUMMARY_CLEAR: u64 = 17;
+pub const S_COUNT: u64 = 18;
 
 pub const SCHEMA_VERSION: i32 = 3;
 
@@ -114,6 +115,9 @@ pub fn sql_text(id: u64) -> CStr {
     }
     if id == S_OB_DROP {
         return unsafe { "DELETE FROM outbox WHERE seq=?1".cstr() };
+    }
+    if id == S_SUMMARY_CLEAR {
+        return unsafe { "UPDATE sessions SET summary=NULL,title=NULL,updated_at_ms=0,unread=0,pending_approvals=0 WHERE session_id=?1".cstr() };
     }
     if id == S_OB_COUNT {
         return unsafe { "SELECT sent_gen FROM outbox".cstr() };

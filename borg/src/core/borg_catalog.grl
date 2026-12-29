@@ -1,0 +1,54 @@
+module borg_catalog;
+use sha256;
+
+// Hello/Welcome capability: the client requests its catalog via sessions.list
+// rather than receiving an unconditional summary stream *and* a JSON list.
+pub const CONDITIONAL: u32 = 0x40000000;
+
+pub struct Entry {
+    pub id: [16]u8,
+    pub digest: [32]u8
+}
+
+// Derived entirely from the canonical summary bytes which the client has
+// actually persisted. A partial write or a cleared cache cannot skip a row.
+pub struct Index {
+    pub rows: []Entry = [],
+    pub key: [32]u8 = [0; 32]
+}
+
+impl Index {
+    pub fn add(&mut self, id: &[u8], summary: &[u8]) {
+        mut row := Entry { id: [0; 16], digest: [0; 32] };
+        h := summary.sha256_digest();
+        for k in 32 { row.digest[k] = h[k]; }
+        for k in 16 { row.id[k] = id[k]; }
+        self.rows.push(row);
+    }
+
+    pub fn seal(&mut self) {
+        self.rows.sort_by(|a, b| a.id[..] < b.id[..]);
+        mut data := []u8();
+        for row in &self.rows { data.append(row.digest[..]); }
+        h := data.sha256_digest();
+        for k in 32 { self.key[k] = h[k]; }
+    }
+
+    pub fn same_row(&self, fresh: &Index, id: &[u8]) -> bool {
+        a := self.lookup(id) ?? return false;
+        b := fresh.lookup(id) ?? return false;
+        self.rows[a].digest == fresh.rows[b].digest
+    }
+
+    pub fn lookup(&self, id: &[u8]) -> u64? {
+        mut lo: u64 = 0;
+        mut hi := self.rows.len();
+        while lo < hi {
+            mid := lo + (hi - lo) / 2;
+            r := &self.rows[mid];
+            if r.id[..] == id { return Some(mid); }
+            if r.id[..] < id { lo = mid + 1; } else { hi = mid; }
+        }
+        None
+    }
+}

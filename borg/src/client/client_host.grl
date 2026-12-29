@@ -1,6 +1,7 @@
 module client_host;
 use borg_paths;
 use borg_proto;
+use borg_catalog;
 use client_link;
 use ffi_client;
 use ffi_client::cstring;
@@ -477,7 +478,7 @@ pub fn open_host(id: &str) -> Attached? {
         }
     }
     mut out := ffi_client::PtrOut { val: 0 };
-    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
+    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL, .. };
     cfg.identity_private_len = device.len();
     cfg.server_identity_public_len = host.len();
     db := cstring(&cache_for(hex));
@@ -547,7 +548,7 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     if device.len() == 0 { device = new_device_key(); }
     if device.len() == 0 { return "Could not create this device's key".to_string(); }
     mut out := ffi_client::PtrOut { val: 0 };
-    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
+    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL, .. };
     cfg.identity_private_len = device.len();
     // Stage QR pairing in memory so failed/cancelled re-pairing never destroys existing
     // credentials, cache.db, or durable mobile outbox; save() commits atomically on Welcome.

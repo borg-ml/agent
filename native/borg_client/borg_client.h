@@ -421,6 +421,8 @@ typedef struct BorgCachedSession {
 /* Every cached session, newest updated_at_ms first. The array and blobs are owned by the client and
  * stay valid until the next borg_client_cached_sessions call or borg_client_free. */
 BORG_CLIENT_API int borg_client_cached_sessions(BorgClient *c, const BorgCachedSession **out, size_t *count);
+/* Prune a removed sidebar entry without losing the outbox or local blocks. */
+BORG_CLIENT_API int borg_client_clear_summary(BorgClient *c, const uint8_t *session_id);
 
 typedef struct BorgCachedBlock {
     const uint8_t *block;     /* canonical single-segment RenderBlock Cap'n Proto message */

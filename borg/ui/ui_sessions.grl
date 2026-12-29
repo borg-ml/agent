@@ -14,6 +14,7 @@ use json;
 use borg_alert;
 use borg_paths;
 use borg_proto;
+use borg_catalog;
 use borg_types;
 use ffi_client;
 use ffi_sys;
@@ -388,6 +389,8 @@ pub struct Browser {
     list_rpc_id: [16]u8 = [0; 16],
     list_rpc_buf: []u8 = [],
     list_rpc_total: u64 = 0,
+    compact_catalog: bool = false,
+    list_base: borg_catalog::Index = borg_catalog::Index { .. },
     list_due: u64 = 0,
     list_retries: u8 = 0,
     list_retry_at: u64 = 0,
@@ -584,7 +587,7 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         cwd: s.cwd().to_string(), model: s.model().to_string(),
         effort: s.effort().to_string(), speed: s.speed().to_string(),
         prompt: preview_text(s.preview()),
-        response: "".to_string(),
+        response: if !s.latest_from_user() && s.latest_text() != s.preview() { lt.to_string() } else { "".to_string() },
         latest_text: lt, latest_from_user: s.latest_from_user(),
         turn_at_ms: if s.turn_at_ms() > 0 { s.turn_at_ms() } else { s.updated_at_ms() },
         updated_ms: s.updated_at_ms(),
@@ -1220,10 +1223,57 @@ impl Browser {
         self.invoke_control("plan.add", &payload, "plan.add")
     }
 
-    pub fn refresh_sessions_list(&mut self) {
+    fn catalog_payload(&mut self, next: bool) -> string {
+        if !self.compact_catalog { return "{\"include_subagents\":false}".to_string(); }
+        if next { return "{\"next\":true}".to_string(); }
+        self.list_base = borg_catalog::Index { .. };
+        mut ptr: CPtr = CPtr::null();
+        mut n := ffi_client::SizeOut { val: 0 };
+        unsafe {
+            rc := ffi_client::borg_client_cached_sessions(self.client, &mut ptr, &mut n);
+            if rc == 0 && n.val > 0 {
+                for r in ptr.to_vec<ffi_client::BorgCachedSession>(n.val) {
+                    if r.summary_len > 0 {
+                        stored := r.summary.to_vec<u8>(r.summary_len);
+                        self.list_base.add(r.session_id[..], &stored);
+                    }
+                }
+            }
+        }
+        self.list_base.seal();
+        key := net_tunnel::hex(self.list_base.key[..]).to_text_lossy();
+        cached := self.list_base.rows.len() > 0;
+        f"{{\"catalog\":\"{key}\",\"cached\":{cached}}}"
+    }
+
+    fn apply_catalog(&mut self, page: &json::Value) -> bool {
+        more := (page.get("more") ?? return false).as_bool() ?? return false;
+        if page.get("present").is_some() || page.get("removed").is_some() {
+            full := page.get("present").is_some();
+            v := page.get(if full { "present" } else { "removed" }) ?? return false;
+            ids := net_tunnel::unb64url((v.as_str() ?? return false).bytes()) ?? return false;
+            if ids.len() % 16 != 0 { return false; }
+            mut j: u64 = 0;
+            for old in &self.list_base.rows {
+                while j < ids.len() && ids[j..j+16] < old.id[..] { j += 16; }
+                found := j < ids.len() && ids[j..j+16] == old.id[..];
+                if found != full && unsafe { ffi_client::borg_client_clear_summary(self.client, old.id[..].cptr()) != 0 } { return false; }
+            }
+        }
+        self.list_base = borg_catalog::Index { .. };
+        self.list_retries = 0;
+        self.list_retry_at = 0;
+        self.list_loaded = !more;
+        if more { self.request_sessions_list(true); }
+        self.refresh()
+    }
+
+    pub fn refresh_sessions_list(&mut self) { self.request_sessions_list(false); }
+
+    fn request_sessions_list(&mut self, next: bool) {
         if !self.online || self.link.conn.failed { return; }
         cmd := net_tunnel::uuid_v7();
-        payload := "{\"include_subagents\":false}";
+        payload := self.catalog_payload(next);
         data := encode_extension(&cmd, borg_types::Uuid::nil(), b"borg.control", "sessions.list", payload.bytes()) ?? return;
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
             cmd.cptr(), &data, net_tunnel::now_ms()) };
@@ -1254,11 +1304,15 @@ impl Browser {
         ok := match doc.get("ok") { Some(v) => v.as_bool() ?? false, None => false };
         if !ok { self.schedule_list_retry(); return; }
         Some(res) := doc.get("result") else { self.schedule_list_retry(); return; };
+        // Older daemons omit this hint. The daemon always enforces the actual command.
+        self.can_operate = match doc.get("can_operate") { Some(v) => v.as_bool() ?? false, None => true };
+        if self.compact_catalog {
+            if !self.apply_catalog(res) { self.schedule_list_retry(); }
+            return;
+        }
         Some(arr) := res.as_array() else { self.schedule_list_retry(); return; };
         self.list_retries = 0;
         self.list_retry_at = 0;
-        // Older daemons omit this hint. The daemon always enforces the actual command.
-        self.can_operate = match doc.get("can_operate") { Some(v) => v.as_bool() ?? false, None => true };
         mut changed := false;
         if ui_window::phone() && (arr.len() > 0 || self.list_loaded) {
             // Reconcile deletions only when the host returned sessions or already confirmed an empty list,
@@ -3594,7 +3648,7 @@ impl Browser {
                 for old in prev_src {
                     if old.id.eq(&id) {
                         if item.prompt.len() == 0 && old.prompt.len() > 0 { item.prompt = old.prompt.to_string(); }
-                        if old.response.len() > 0 { item.response = old.response.to_string(); }
+                        if item.response.len() == 0 && old.response.len() > 0 { item.response = old.response.to_string(); }
                         break;
                     }
                 }
@@ -3966,6 +4020,10 @@ impl Browser {
                     // The engine replays subscription and focus itself; SyncState follows Welcome.
                     welcome := e.capnp.to_vec<u8>(e.capnp_len);
                     self.legacy_archive = needs_archive_restore(&welcome);
+                    self.compact_catalog = match borg_proto::Welcome::decode(0, &welcome) {
+                        Ok(msg) => (msg.render_caps() & borg_catalog::CONDITIONAL) != 0,
+                        Err(_) => false
+                    };
                     wmsg := f"Welcome ({self.link.active_route_label})";
                     self.link.note(&wmsg);
                     if !client_host::save(c, &self.host, &mut self.pending_pair) { self.error = "Could not save this pairing".to_string(); }
