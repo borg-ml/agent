@@ -5,11 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.33.4)
 
-- Idle sessions now show no aurora colour at all, while sessions parked in `waiting` (e.g. waiting on subagents or watchers) gently drift in deep blue and violet with no aurora green.
+- **Voice-reactive dictation aurora (desktop & phone):** fixed the daemon meter drop race when audio arrives between ticks, switched Linux PipeWire capture to unbuffered 20 ms chunks (`stdbuf -o0 pw-record --latency 20ms`), added adaptive noise-floor tracking, three-band motion, smooth gap decay, and a partial-result fallback on Android, and calibrated listening colors and lift above the composer dock for the linear HDR compositor.
+- **Calmer aurora states:** slowed aurora drift by 50%, removed all aurora colour in `idle` sessions (and the Sessions list), and added a gentle deep blue-violet drift with zero aurora green while parked in `waiting`.
 
 ## 0.33.4 (2026-12-29)
 
-- Voice-reactive dictation aurora now moves reliably and unmistakably on both desktop and phone: fixed the daemon meter drop race when audio arrives between ticks, switched Linux PipeWire capture to unbuffered 20 ms chunks (`stdbuf -o0 pw-record --latency 20ms`), added adaptive noise-floor tracking, three-band motion, smooth gap decay, and a partial-result fallback on Android, calibrated listening colors and lift above the composer dock for the linear HDR compositor, and slowed aurora drift by 50%.
+- Tagged without publishing; superseded by 0.33.5.
 
 ## 0.33.3 (2026-12-29)
 
