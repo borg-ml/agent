@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.1)
+## Unreleased (since 0.33.2)
+
+## 0.33.2 (2026-12-29)
 
 - Faster, more reliable images on phones and off-LAN connections: `borgd` serves compact resized previews inline (preserving transparency for PNGs and exact originals when opening the lightbox), streams image chunks lazily with explicit cancellation when backing out or switching images, bounds remote TCP and relay queues so chat controls stay responsive during downloads, and keeps open image downloads resumable with live progress across brief drops.
 
