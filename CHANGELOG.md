@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- The northern lights behind the composer glow in shorter, softer patches rather than tracing a continuous wave.
 - On phones and remote connections, tap to load large or unknown-size images and file previews. Small and cached previews, including animated GIFs, still display inline.
 - Going back to Sessions or backgrounding the phone stops streaming the chat and polling its details. Approvals and unread counts keep updating, and reopening shows cached messages while catching up.
 - Larger text and tool updates and history pages now use less bandwidth. Smaller send batches keep approvals and pings responsive.
