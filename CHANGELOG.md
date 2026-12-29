@@ -5,7 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.33.0)
 
-- Fix Windows startup by using the bundled Borg library instead of looking for a separate `crypto.dll`. This patch includes all 0.33.0 features.
+This is the first packaged release of the 0.33 series. It fixes Windows startup by using Borg's bundled library instead of looking for a separate `crypto.dll`.
+
+- **Connect your computers.** Sign in on the phone and authorize it from a trusted computer. You can self-host the directory and relay, or keep using QR pairing without an account.
+- **Invite someone to a chat.** Run `borg share --list`, then `borg share SESSION_ID`. Guests can watch from a browser without an install. Only use `--chat` with trusted collaborators: their prompts can direct your agent.
+- **Use less mobile data.** Reconnects skip unchanged chats and settings. Hidden chats stop streaming details. Large successful tool cards load on demand. Borg retries after network changes and distinguishes queued prompts from delivered ones.
+- **See GIFs inline**, a folded-ribbon spinner, and softer northern lights behind the composer.
+
+[Set up Connect and browser guests](https://github.com/borg-ml/agent/blob/v0.33.1/docs/borg-connect.md) · [Slow-link measurements](https://github.com/borg-ml/agent/blob/v0.33.1/docs/remote-low-bandwidth.md) · [All changes since 0.32.6](https://github.com/borg-ml/agent/compare/v0.32.6...v0.33.1)
+
 ## 0.33.0 (2026-12-29)
 
 - Find the session ID for a browser invitation with `borg share --list` on the host.
