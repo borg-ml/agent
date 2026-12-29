@@ -1,0 +1,172 @@
+module rt_guests;
+
+// One memory-only v2 window becomes one pinned reconnect grant. Never a Device or PairWindow.
+use net_tunnel;
+use ffi_push;
+use tool_mcp;
+use borg_types;
+use borg_proto;
+use borg_types::Block;
+
+pub struct Command {
+    pub id: []u8,
+    pub seq: u64
+}
+
+pub struct Grant {
+    pub id: u64,
+    pub session: []u8,
+    pub chat: bool,
+    pub expires_ms: u64,
+    pub deadline_ms: u64,
+    pub ticket: []u8,
+    pub psk: []u8,
+    pub device: []u8,
+    pub public: []u8,
+    pub name: string,
+    pub commands: []Command
+}
+
+impl Grant {
+    pub fn live(&self) -> bool {
+        (net_tunnel::wall_ms() < self.expires_ms) && (net_tunnel::now_ms() < self.deadline_ms)
+    }
+}
+
+fn alnum(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')
+}
+
+// Use only the configured WSS origin. No userinfo, paths, query strings, hints or host label.
+pub fn authority(relay: &[u8]) -> string? {
+    if !relay.starts_with(b"wss://") || relay.len() <= 6 || relay.len() > 255 { return None; }
+    mut end := relay.len();
+    if relay[end - 1] == b'/' { end -= 1; }
+    host := relay[6..end];
+    if host.len() == 0 { return None; }
+    if Some(hp) := net_tunnel::split_host_port(host) {
+        (h, p) := hp;
+        if h.len() == 0 || p.len() > 5 || (host[0] != b'[' && h.find(":").is_some()) { return None; }
+        port := net_tunnel::parse_dec(&p) ?? return None;
+        if port == 0 || port > 65535 { return None; }
+    }
+    for c in host {
+        if !alnum(c) && c != b'-' && c != b'.' && c != b':' && c != b'[' && c != b']' { return None; }
+    }
+    Some(host.to_text_lossy())
+}
+
+pub fn invite_url(g: &Grant, authority: &str, session: &str, host: &[u8], root_sha: &[u8]) -> string? {
+    mut info := ffi_push::BorgPairInfo { .. };
+    for i in 16 { info.host_id[i] = host[i]; }
+    for i in 32 {
+        info.root_pubkey_sha256[i] = root_sha[i];
+        info.psk[i] = g.psk[i];
+    }
+    info.expires_ms = g.expires_ms;
+    relay := f"wss://{authority}";
+    for i, c in relay.bytes() { info.relay_url[i] = c; }
+    mut out := []u8[0; 1024];
+    mut n := ffi_push::SizeOut { val: 0 };
+    rc := unsafe { ffi_push::borg_pair_encode_uri(info, &mut out, &mut n) };
+    unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
+    if rc != ffi_push::BORG_PUSH_OK { return None; }
+    mode := if g.chat { "chat" } else { "view" };
+    mut url := f"https://{authority}/join/#v=1&session={session}&mode={mode}&invite=";
+    // The encoder emits the fixed scheme and an unpadded base64url body.
+    url.append(&out[..n.val].to_text_lossy().replace(":", "%3A").replace("/", "%2F"));
+    for i in out.len() { out[i] = 0; }
+    Some(url)
+}
+
+pub fn label(raw: &[u8]) -> string? {
+    name := raw.trim();
+    if name.len() == 0 || name.len() > 48 { return None; }
+    for c in raw {
+        if !alnum(c) && c != b' ' && c != b'.' && c != b'_' && c != b'-' && c != 39 { return None; }
+    }
+    Some(name.to_text_lossy())
+}
+
+pub fn plain(text: &[u8]) -> bool {
+    if text.len() > 16384 || text.trim().len() == 0 { return false; }
+    for c in text {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 127 { return false; }
+    }
+    true
+}
+
+pub fn state(s: u16) -> u16 {
+    if s == borg_proto::TURN_STATE_IDLE || s == borg_proto::TURN_STATE_COMPLETED ||
+        s == borg_proto::TURN_STATE_FAILED || s == borg_proto::TURN_STATE_CANCELLED { return s; }
+    borg_proto::TURN_STATE_RUNNING
+}
+
+pub fn summary(session: &[u8], s: u16, updated: u64) -> borg_proto::Status![]u8 {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SessionSummaryBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, session)?;
+    m.set_title(&mut b, b"Shared chat")?;
+    m.set_state(&mut b, borg_proto::TurnState(state(s)))?;
+    m.set_updated_at_ms(&mut b, updated)?;
+    b.finish(borg_proto::Kind::SessionSummary.u8().u64())?;
+    b.bytes().to_vec()
+}
+
+// Rebuild, never forward. In particular Markdown.meta identifies the provider/model, and
+// APPEND_TEXT can also carry hidden reasoning or raw tool output with no block tag on the wire.
+pub fn markdown(text: &str) -> Block {
+    Block::Markdown(borg_types::MarkdownBlock { text: text.to_string(), meta: "".to_string() })
+}
+
+// Hold back the unfinished word (including a Bearer prefix) until it can be scrubbed as
+// a unit. Apply this same boundary to an in-progress snapshot and its next append.
+fn complete(text: &[u8]) -> u64 {
+    mut end := text.len();
+    while end > 0 && text[end - 1] > 32 { end -= 1; }
+    mut i := end;
+    while i > 0 && text[i - 1] <= 32 { i -= 1; }
+    if text[..i].ends_with(b"Bearer") || text[..i].ends_with(b"bearer") {
+        while i > 0 && text[i - 1] > 32 { i -= 1; }
+        return i;
+    }
+    end
+}
+
+fn scrub(text: &[u8]) -> string {
+    lower := text.to_lower();
+    if lower.find("borg-pair:").is_some() || lower.find("borg-pair%").is_some() {
+        return "[redacted:invite]".to_string();
+    }
+    tool_mcp::scrub_secrets(text)
+}
+
+pub fn appended(text: &[u8], delta: &[u8]) -> string? {
+    if !text.ends_with(delta) { return None; }
+    start := complete(text[..text.len() - delta.len()]);
+    end := complete(text);
+    if start > end || end - start > 8192 { return None; }
+    safe := scrub(text[start..end]);
+    if safe.len() > 8192 { return None; }
+    Some(safe)
+}
+
+pub fn visible(block: &Block, open: bool) -> Block? {
+    match block {
+        .Markdown(m) => {
+            text := m.text.bytes();
+            end := if open { complete(text) } else { text.len() };
+            return Some(markdown(&scrub(text[..end])));
+        },
+        .Notice(n) => {
+            if n.code == "user_prompt" {
+                return Some(Block::Notice(borg_types::NoticeBlock {
+                    level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO),
+                    code: "user_prompt".to_string(), text: scrub(n.text.bytes())
+                }));
+            }
+        },
+        _ => {}
+    }
+    None
+}

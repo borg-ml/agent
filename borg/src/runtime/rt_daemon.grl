@@ -42,6 +42,7 @@ use rt_connect;
 use net_connect;
 use net_connect_box;
 use rt_durable;
+use rt_guests;
 use rt_undo;
 use rt_context;
 use rt_subagents;
@@ -1267,6 +1268,8 @@ struct Peer {
     has_tunnel: bool,
     tunnel: net_tunnel::Tunnel,
     pair_psk: []u8,
+    guest: u64 = 0,
+    guest_snapshot_after: u64 = 0,
     device_id: []u8,
     announced: bool,
     welcomed: bool,
@@ -2223,6 +2226,25 @@ struct Session {
     ctx_synced: bool
 }
 
+// Keep every live view sequence contiguous. A filtered block (including its otherwise
+// untyped text appends) projects to empty Markdown, never to its original bytes.
+fn guest_render(s: &Session, bi: u64, kind: borg_proto::Kind, append: &[u8]) -> borg_proto::Status![]u8 {
+    b := &s.blocks[bi];
+    if kind == .RenderBlockDelta && append.len() > 0 && append.len() <= 8192 {
+        match &b.block {
+            .Markdown(m) => {
+                if Some(safe) := rt_guests::appended(m.text.bytes(), append) {
+                    return enc_delta(&s.raw, b.block_id, b.last_seq, false, safe.bytes(), &Block::Opaque(0));
+                }
+            },
+            _ => {}
+        }
+    }
+    clean := rt_guests::visible(&b.block, b.open) ?? rt_guests::markdown("");
+    if kind == .RenderBlockDelta { return enc_delta(&s.raw, b.block_id, b.last_seq, true, b"", &clean); }
+    borg_types::encode_commit_at(&s.sid, BlockId(b.block_id), Seq(b.last_seq), TurnId(b.turn), &clean, b.created_ms)
+}
+
 fn enc_summary(s: &Session) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::SessionSummaryBuilder::init_root(&mut b)?;
@@ -2909,6 +2931,8 @@ pub struct Daemon {
     catalog_versions: []borg_catalog::Index,
     pub devices: []KnownDevice,
     pub pairings: []PairWindow,
+    guests: []rt_guests::Grant,
+    next_guest: u64 = 0,
     verifier: tool_registry::ConfirmationVerifier,
     goals: rt_subagents::GoalPlanManager,
     prefix_tools: []rt_context::ToolSchema,
@@ -3684,6 +3708,7 @@ impl Daemon {
             catalog_versions: []borg_catalog::Index(),
             devices: []KnownDevice(),
             pairings: []PairWindow(),
+            guests: []rt_guests::Grant(),
             verifier,
             goals: rt_subagents::GoalPlanManager::new(ctx_store),
             prefix_tools: builtin_tool_schemas(),
@@ -3950,6 +3975,7 @@ impl Daemon {
         }
         id := net_tunnel::identity_device_id(h);
         free_identity(h);
+        if self.guest_device(&id).is_some() { return derr(b"guest identity in use"); }
         cfgdir := self.cfg.config_dir.bytes().to_vec();
         _ := mkdir_p(&device_dir(&cfgdir));
         psk_file := psk_path(&cfgdir, &id);
@@ -4059,6 +4085,106 @@ impl Daemon {
         }
         wipe(&mut psk);
         ()
+    }
+
+    // ---- session guests -----------------------------------------------------------------------
+
+    fn share(&mut self, stop: bool, params: &json::Value) -> DaemonError!json::Value {
+        raw := parse_uuid_text(jget_str(params, b"session_id").bytes()) ?? return derr(b"session_id must be a UUID");
+        si := self.find_session(&raw) ?? return derr(b"unknown session");
+        if self.sessions[si].parent.len() != 0 { return derr(b"only a top-level session can be shared"); }
+        if stop {
+            self.prune_guests(&raw, false);
+            return jobj([]json::Member[jm("ok", jbool(true))]);
+        }
+        mode := if params.get("mode").is_some() { jget_str(params, b"mode") } else { "view".to_string() };
+        if mode != "view" && mode != "chat" { return derr(b"mode must be view or chat"); }
+        ttl := if params.get("ttl_secs").is_some() { jget_u64(params, b"ttl_secs", 0) } else { 1800 };
+        if ttl < 60 || ttl > 86400 { return derr(b"ttl_secs must be 60 to 86400"); }
+        authority := rt_guests::authority(self.cfg.relay_url.bytes()) ?? return derr(b"sharing requires a configured wss:// relay origin");
+        if !self.relay.enabled || !self.relay.tls { return derr(b"WSS relay is disabled"); }
+        self.prune_guests(b"", false);
+        if self.guests.len() >= 64 { return derr(b"too many active guest invitations"); }
+        mut psk := []u8[0; 32];
+        if unsafe { ffi_sys::borg_csprng(&mut psk) } != 0 {
+            wipe(&mut psk);
+            return derr(b"cannot generate guest invite");
+        }
+        expires_ms := wall_ms() + ttl * 1000;
+        session := uuid_text(&raw);
+        self.next_guest += 1;
+        mut g := rt_guests::Grant {
+            id: self.next_guest, session: raw, chat: mode == "chat", expires_ms, deadline_ms: mono_ms() + ttl * 1000,
+            ticket: relay_ticket(&self.keys.host_id, &psk), psk, device: []u8(), public: []u8(),
+            name: "".to_string(), commands: []rt_guests::Command()
+        };
+        url := match rt_guests::invite_url(&g, &authority, &session, &self.keys.host_id, &sha256(&self.keys.root_pub)) {
+            Some(u) => u,
+            None => {
+                wipe(&mut g.psk);
+                return derr(b"cannot encode guest invite");
+            }
+        };
+        self.guests.push(g);
+        self.relay_sync_ticket();
+        jobj([]json::Member[jm("url", jstr(url.bytes())), jm("expires_ms", jint(expires_ms)),
+            jm("mode", jstr(mode.bytes())), jm("session_id", jstr(session.bytes()))])
+    }
+
+    fn guest_tickets(&self) -> [][]u8 {
+        mut tickets := [][]u8();
+        for g in &self.guests {
+            if g.public.len() == 0 && g.live() { tickets.push(g.ticket.clone()); }
+        }
+        tickets
+    }
+
+    fn guest_device(&self, device: &[u8]) -> u64? {
+        for i, g in &self.guests {
+            if g.device.len() == 16 && g.device[..] == device { return Some(i); }
+        }
+        None
+    }
+
+    // Peer holds a stable, never-reused grant id, not a removable array index or a device role.
+    fn guest_scope(&self, i: u64) -> (u64, u64)? {
+        for gi, g in &self.guests {
+            if g.id != self.conns[i].guest { continue; }
+            if !g.live() { return None; }
+            si := self.find_session(&g.session) ?? return None;
+            if self.sessions[si].parent.len() != 0 { return None; }
+            return Some((gi, si));
+        }
+        None
+    }
+
+    fn prune_guests(&mut self, session: &[u8], all: bool) {
+        mut i := self.guests.len();
+        mut changed := false;
+        while i > 0 {
+            i -= 1;
+            if !all && self.guests[i].session[..] != session && self.guests[i].live() { continue; }
+            for k in self.conns.len() {
+                if self.conns[k].guest != self.guests[i].id { continue; }
+                // Best effort: distinguish owner revocation from network loss. Never
+                // wait for delivery, and never send queued chat after revocation.
+                if self.conns[k].welcomed && self.guests[i].live() && self.conns[k].outq.len() == 0 {
+                    payload := enc_protocol_error(borg_proto::ERROR_CODE_UNAUTHORIZED, true, b"sharing ended", 0) ?? []u8();
+                    self.enqueue(k, .ProtocolError, payload);
+                    self.flush_peer(k);
+                }
+                self.conns[k].closed = true;
+            }
+            mut g := self.guests.remove(i);
+            if g.device.len() == 16 {
+                mut msg := own(b"revoke ");
+                msg.append(&net_tunnel::hex(&g.device));
+                self.relay_control(&msg);
+            }
+            wipe(&mut g.psk);
+            changed = true;
+        }
+        if changed { self.relay_sync_ticket(); }
     }
 
     // ---- pairing windows ----------------------------------------------------------------------
@@ -5188,6 +5314,7 @@ impl Daemon {
     }
 
     fn close_relay_full(&mut self) {
+        self.prune_guests(b"", true);
         self.relay_down();
         if self.relay.ctx != 0 {
             net_tunnel::tls_client_ctx_free(self.relay.ctx);
@@ -5328,6 +5455,7 @@ impl Daemon {
         for w in &self.pairings {
             if w.expires_ms > now { active.push(w.ticket.clone()); }
         }
+        for ticket in self.guest_tickets() { active.push(ticket); }
         // Keep the newest single-ticket path for an older relay. Updated
         // relays also admit all other concurrent short-lived invitations.
         mut msg := own(b"ticket ");
@@ -5381,6 +5509,9 @@ impl Daemon {
         mut publics := [][]u8();
         for d in &self.devices {
             publics.push(d.public.clone());
+        }
+        for g in &self.guests {
+            if g.public.len() > 0 && g.live() { publics.push(g.public.clone()); }
         }
         for p in &publics {
             self.relay_allow(p);
@@ -5934,7 +6065,7 @@ impl Daemon {
                 timeout = timeout.min(1000);
             }
         }
-        if self.pairings.len() > 0 {
+        if self.pairings.len() > 0 || self.guests.len() > 0 {
             timeout = timeout.min(1000);
         }
         now_wall := wall_ms();
@@ -5975,6 +6106,7 @@ impl Daemon {
         if self.stopping {
             return false;
         }
+        self.prune_guests(b"", false);
         prev_conns := self.conns.len();
         self.accept_local();
         self.accept_direct();
@@ -6483,11 +6615,32 @@ impl Daemon {
                     break;
                 }
             }
+            if keys.psk.len() == 0 && self.conns[i].wire == Wire::Relay {
+                for g in &self.guests {
+                    if g.public.len() > 0 || !g.live() { continue; }
+                    mut none := []u8();
+                    mut id_len := ffi_crypto::SizeOut { val: 0 };
+                    if unsafe { ffi_crypto::borg_handshake_verify_pairing_hello(&msg, g.psk.cptr(), &mut none, &mut id_len) } == 0 {
+                        self.conns[i].guest = g.id;
+                        keys.psk = g.psk.clone();
+                        break;
+                    }
+                }
+            }
             if keys.psk.len() != 32 {
                 self.conns[i].closed = true;
                 return;
             }
             self.conns[i].pair_psk = keys.psk.clone();
+        } else if Some(gi) := self.guest_device(&dev) {
+            if self.conns[i].wire != Wire::Relay || !self.guests[gi].live() {
+                self.conns[i].closed = true;
+                return;
+            }
+            self.conns[i].guest = self.guests[gi].id;
+            self.conns[i].pair_psk = self.guests[gi].psk.clone();
+            keys.psk = self.guests[gi].psk.clone();
+            keys.clients.push(net_tunnel::PeerIdentity { device_id: dev, public: self.guests[gi].public.clone() });
         } else {
             di := match self.find_device(&dev) {
                 Some(x) => x,
@@ -6514,6 +6667,26 @@ impl Daemon {
         wipe(&mut data);
     }
 
+    // A verified, finished v2 tunnel is necessary but not sufficient. Recheck the grant and
+    // claim it here, on the daemon thread, so two in-flight pairing hellos cannot both win.
+    fn admit_guest(&mut self, i: u64) -> bool {
+        (gi, _) := self.guest_scope(i) ?? return false;
+        if !net_tunnel::ct_eq(&self.guests[gi].psk, &self.conns[i].pair_psk) { return false; }
+        dev := self.conns[i].tunnel.peer_device.clone();
+        public := self.conns[i].tunnel.peer_public.clone();
+        if dev.len() != 16 || public.len() == 0 || dev == self.keys.host_id || self.find_device(&dev).is_some() { return false; }
+        if !self.conns[i].tunnel.pairing {
+            return self.guests[gi].device == dev && self.guests[gi].public == public;
+        }
+        if self.guests[gi].public.len() != 0 || self.guest_device(&dev).is_some() { return false; }
+        self.guests[gi].device = dev;
+        self.guests[gi].public = public.clone();
+        self.relay_allow(&public);
+        self.relay_sync_ticket();
+        if self.relay.live && self.relay.online { self.relay.conn.flush_tx(); }
+        true
+    }
+
     fn peer_inbound(&mut self, i: u64) {
         if self.conns[i].closed || !self.conns[i].has_tunnel {
             return;
@@ -6527,7 +6700,15 @@ impl Daemon {
         }
         if !self.conns[i].announced {
             self.conns[i].announced = true;
-            if self.conns[i].tunnel.pairing {
+            if self.conns[i].guest != 0 {
+                admitted := self.admit_guest(i);
+                wipe(&mut self.conns[i].pair_psk);
+                self.conns[i].pair_psk.clear();
+                if !admitted {
+                    self.conns[i].closed = true;
+                    return;
+                }
+            } else if self.conns[i].tunnel.pairing {
                 public := self.conns[i].tunnel.peer_public.clone();
                 mut psk := self.conns[i].pair_psk.clone();
                 wipe(&mut self.conns[i].pair_psk);
@@ -6590,6 +6771,9 @@ impl Daemon {
     }
 
     fn flush_peer(&mut self, i: u64) {
+        if self.conns[i].guest != 0 && self.guest_scope(i).is_none() {
+            self.conns[i].closed = true;
+        }
         if self.conns[i].closed {
             return;
         }
@@ -6666,7 +6850,12 @@ impl Daemon {
 
     // ---- sending -------------------------------------------------------------------------------
 
+    // The ordinary fanout and direct replies are never a source of guest frames.
     fn send(&mut self, i: u64, kind: borg_proto::Kind, payload: []u8) {
+        if self.conns[i].guest == 0 { self.enqueue(i, kind, payload); }
+    }
+
+    fn enqueue(&mut self, i: u64, kind: borg_proto::Kind, payload: []u8) {
         if payload.len() == 0 {
             return;
         }
@@ -6702,14 +6891,32 @@ impl Daemon {
         }
     }
 
-    fn to_subscribers(&mut self, sid: &[u8], kind: borg_proto::Kind, payload: &[u8]) {
-        if payload.len() == 0 {
+    fn guest_send(&mut self, i: u64, si: u64, kind: borg_proto::Kind, payload: []u8) {
+        (_, assigned) := self.guest_scope(i) ?? return;
+        if si != assigned || !self.conns[i].welcomed { return; }
+        // Do not grow an unbounded outbox for an idle guest that stops granting credit.
+        if self.conns[i].outq.len() >= 512 {
+            self.conns[i].closed = true;
             return;
         }
+        self.enqueue(i, kind, payload);
+    }
+
+    fn to_subscribers(&mut self, si: u64, bi: u64, kind: borg_proto::Kind, payload: &[u8], append: &[u8]) {
+        mut projected := []u8();
         for i in self.conns.len() {
-            if self.conns[i].welcomed && self.conns[i].subscribed(sid) {
-                self.send(i, kind, payload.to_vec());
+            if self.conns[i].closed || !self.conns[i].welcomed { continue; }
+            if self.conns[i].guest == 0 {
+                if self.conns[i].subscribed(&self.sessions[si].raw) { self.send(i, kind, payload.to_vec()); }
+                continue;
             }
+            if self.conns[i].guest_snapshot_after == 0 { continue; }
+            (_, assigned) := self.guest_scope(i) ?? continue;
+            if assigned != si { continue; }
+            if projected.len() == 0 {
+                projected = guest_render(&self.sessions[si], bi, kind, append) ?? []u8();
+            }
+            self.guest_send(i, si, kind, projected.clone());
         }
     }
 
@@ -6718,7 +6925,7 @@ impl Daemon {
             return;
         }
         for i in self.conns.len() {
-            if self.conns[i].welcomed {
+            if self.conns[i].welcomed && self.conns[i].guest == 0 {
                 self.send(i, kind, payload.to_vec());
             }
         }
@@ -6770,7 +6977,7 @@ impl Daemon {
         raw := self.sessions[si].raw.clone();
         payload := enc_delta(&raw, id, seq, true, b"", &block) ?? []u8();
         self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: seq, created_ms: now, open: true, mem_only: false, from_stream: false });
-        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+        self.to_subscribers(si, self.sessions[si].blocks.len() - 1, .RenderBlockDelta, &payload, b"");
         id
     }
 
@@ -6796,7 +7003,7 @@ impl Daemon {
         self.sessions[si].blocks[bi].last_seq = seq;
         raw := self.sessions[si].raw.clone();
         payload := enc_delta(&raw, block_id, seq, false, text, &Block::Opaque(0)) ?? []u8();
-        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+        self.to_subscribers(si, bi, .RenderBlockDelta, &payload, text);
     }
 
     // Streams live stdout/stderr chunks onto an open ToolCallCard block (Code Mode & shells).
@@ -6826,7 +7033,7 @@ impl Daemon {
         self.sessions[si].blocks[bi].last_seq = seq;
         raw := self.sessions[si].raw.clone();
         payload := enc_delta(&raw, block_id, seq, false, text, &Block::Opaque(0)) ?? []u8();
-        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+        self.to_subscribers(si, bi, .RenderBlockDelta, &payload, text);
     }
 
     fn block_replace(&mut self, si: u64, block_id: u64, block: Block) {
@@ -6836,7 +7043,7 @@ impl Daemon {
         payload := enc_delta(&raw, block_id, seq, true, b"", &block) ?? []u8();
         self.sessions[si].blocks[bi].block = block;
         self.sessions[si].blocks[bi].last_seq = seq;
-        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+        self.to_subscribers(si, bi, .RenderBlockDelta, &payload, b"");
     }
 
     pub fn is_disk_full(&self) -> bool {
@@ -6944,8 +7151,7 @@ impl Daemon {
         sid := self.sessions[idx].sid;
         payload := borg_types::encode_commit_at(&sid, BlockId(id), Seq(seq), TurnId(turn), &blk, now) ?? []u8();
         self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn, block: blk, last_seq: seq, created_ms: now, open: false, mem_only: true, from_stream: false });
-        sraw := self.sessions[idx].raw.clone();
-        self.to_subscribers(&sraw, .RenderBlockCommit, &payload);
+        self.to_subscribers(idx, self.sessions[idx].blocks.len() - 1, .RenderBlockCommit, &payload, b"");
     }
 
     fn store_put_blob(&mut self, data: &[u8], mime: &str, si: u64?) -> string {
@@ -7028,8 +7234,7 @@ impl Daemon {
             self.sessions[si].blocks[bi].mem_only = true;
         }
         payload := borg_types::encode_commit_at(&sid, BlockId(block_id), Seq(seq), TurnId(turn), &self.sessions[si].blocks[bi].block, created_ms) ?? []u8();
-        raw := self.sessions[si].raw.clone();
-        self.to_subscribers(&raw, .RenderBlockCommit, &payload);
+        self.to_subscribers(si, bi, .RenderBlockCommit, &payload, b"");
         if failed || self.is_storage_degraded() {
             if failed {
                 self.record_storage_error(fail_df, &fail_err);
@@ -7227,6 +7432,9 @@ impl Daemon {
         raw := self.sessions[si].raw.clone();
         payload := enc_turn_state(&raw, self.sessions[si].turn.id, state, detail) ?? []u8();
         self.to_all(.TurnStateChanged, &payload);
+        for i in self.conns.len() {
+            if self.conns[i].guest_snapshot_after != 0 { self.guest_turn(i, si); }
+        }
         self.broadcast_summary(si);
         if self.sessions[si].parent.len() > 0 {
             self.tree_delta(si);
@@ -7234,6 +7442,60 @@ impl Daemon {
     }
 
     // ---- subscriptions and snapshots -----------------------------------------------------------
+
+    fn guest_turn(&mut self, i: u64, si: u64) {
+        s := &self.sessions[si];
+        payload := enc_turn_state(&s.raw, s.turn.id, rt_guests::state(s.state), b"") ?? []u8();
+        self.guest_send(i, si, .TurnStateChanged, payload);
+    }
+
+    // Always replace the client's view on reconnect. No unbounded replay, pagination, team
+    // snapshot or fast-path forwarding of raw journal frames. Reserve room for live text first.
+    fn guest_snapshot(&mut self, i: u64, si: u64, requested: u64) {
+        limit := if requested == 0 { PAGE_BLOCKS } else { requested.min(PAGE_BLOCKS) };
+        now := mono_ms();
+        if now < self.conns[i].guest_snapshot_after { return; }
+        self.conns[i].guest_snapshot_after = now + 500;
+        snap := self.next_snap;
+        self.next_snap += 1;
+        raw := self.sessions[si].raw.clone();
+        mut newest := []rt_durable::JournalBlock();
+        mut budget := PAGE_BYTES;
+        mut bi := self.sessions[si].blocks.len();
+        while bi > 0 && newest.len() < limit {
+            bi -= 1;
+            b := &self.sessions[si].blocks[bi];
+            if !b.open && !b.mem_only { continue; }
+            clean := rt_guests::visible(&b.block, b.open) ?? continue;
+            bytes := match &clean { .Markdown(m) => m.text.len(), .Notice(n) => n.text.len(), _ => 0 };
+            cost := bytes.min(60000) + 256;
+            if cost > budget { break; }
+            budget -= cost;
+            newest.push(rt_durable::JournalBlock { block: clean, block_id: BlockId(b.block_id), seq: Seq(b.last_seq), turn: TurnId(b.turn), created_ms: b.created_ms });
+        }
+        if newest.len() < limit && budget > 0 {
+            if Ok(page) := rt_durable::read_block_page(&self.store, &self.sessions[si].sid, Seq(0), limit - newest.len(), budget) {
+                mut frames := page.blocks;
+                while Some(frame) := frames.pop() {
+                    if frame.frame.len() > budget { break; }
+                    budget -= frame.frame.len();
+                    m := borg_proto::RenderBlockCommit::decode(lane_of(kind_u(.RenderBlockCommit)), &frame.frame) ?? continue;
+                    if m.session_id() != raw { continue; }
+                    clean := rt_guests::visible(&Block::read(&m.block()), false) ?? continue;
+                    newest.push(rt_durable::JournalBlock { block: clean, block_id: BlockId(m.block_id()), seq: frame.seq, turn: TurnId(m.turn_id()), created_ms: frame.created_ms });
+                }
+            }
+        }
+        mut chunks := [][]u8();
+        while Some(b) := newest.pop() {
+            chunk := enc_snap_chunk(&raw, snap, chunks.len(), b.block_id.u64(), b.seq.u64(), b.created_ms, &b.block) ?? continue;
+            chunks.push(chunk);
+        }
+        self.guest_send(i, si, .SnapshotBegin, enc_snap_begin(&raw, snap, chunks.len(), 0, 0, false) ?? []u8());
+        for chunk in chunks { self.guest_send(i, si, .SnapshotChunk, chunk); }
+        self.guest_send(i, si, .SnapshotEnd, enc_snap_end(&raw, snap, self.sessions[si].view_seq) ?? []u8());
+        self.guest_turn(i, si);
+    }
 
     fn send_turn_state(&mut self, i: u64, si: u64) {
         raw := self.sessions[si].raw.clone();
@@ -7392,6 +7654,7 @@ impl Daemon {
     }
 
     fn peer_role_rank(&self, i: u64) -> u64 {
+        if self.conns[i].guest != 0 { return 0; }
         if self.conns[i].wire == Wire::Local { return 4; }
         if self.conns[i].device_id.len() != 16 { return 0; }
         di := self.find_device(&self.conns[i].device_id) ?? return 0;
@@ -7411,7 +7674,94 @@ impl Daemon {
         false
     }
 
+    fn grant_credit(&mut self, i: u64, lane: u64, p: &[u8]) {
+        m := borg_proto::GrantCredit::decode(lane, p) ?? return;
+        l := m.lane().u64();
+        if (l >= 1) && (l <= 3) {
+            self.conns[i].credit[l] = (self.conns[i].credit[l] + m.credit_bytes().u64()).min(64 << 20);
+            // The tunnel scheduler meters the same lane; without this its window drains for good.
+            self.conns[i].tunnel.sched.grant_tx(l, m.credit_bytes().u64());
+        }
+    }
+
+    fn guest_prompt(&mut self, gi: u64, si: u64, lane: u64, p: &[u8]) -> borg_proto::Status![]u8 {
+        m := borg_proto::SendPrompt::decode(lane, p)?;
+        cmd := m.client_cmd_id();
+        if !self.guests[gi].chat || m.session_id() != self.guests[gi].session || m.attachments().len() != 0 {
+            return enc_ack(cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_UNAUTHORIZED, b"not permitted");
+        }
+        if !rt_guests::plain(m.text_bytes()) {
+            return enc_ack(cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"expected plain text up to 16384 bytes");
+        }
+        // Never let a guest choose ids in the host-wide durable command namespace. Keep
+        // retries idempotent for the entire grant, including a reconnect after a lost ack.
+        for seen in &self.guests[gi].commands {
+            if seen.id[..] == cmd { return enc_ack(cmd, borg_proto::ACK_STATUS_DUPLICATE, seen.seq, b"", 0, b""); }
+        }
+        if self.guests[gi].commands.len() >= 1024 {
+            return enc_ack(cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_RATE_LIMITED, b"guest prompt limit reached");
+        }
+        // In particular, never route a chat message into the host's pending question handler.
+        s := &self.sessions[si];
+        if s.archived || s.turn.active || s.turn.pending_steers.len() > 0 || s.queue.len() > 0 ||
+            s.approvals.len() > 0 || s.pending_question.len() > 0 {
+            return enc_ack(cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_RATE_LIMITED, b"session not ready for a prompt");
+        }
+        text := f"[Guest: {self.guests[gi].name}] {m.text()}";
+        r := self.commit_cmd(si, &new_uuid(), kind_u(.SendPrompt), text.bytes(), 0) ??
+            return enc_ack(cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_INTERNAL, b"prompt not recorded");
+        self.guests[gi].commands.push(rt_guests::Command { id: own(cmd), seq: r.seq.u64() });
+        self.submit_prompt(si, text.bytes(), false);
+        enc_ack(cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"")
+    }
+
+    // Closed allowlist. Neither Hello fields nor the requested session select authority.
+    fn guest_frame(&mut self, i: u64, f: &net_tunnel::Inbound) {
+        (gi, si) := self.guest_scope(i) ?? return;
+        k := f.kind.u64();
+        lane := f.lane.u64();
+        p := &f.payload;
+        if !self.conns[i].welcomed {
+            if k != kind_u(.Hello) { self.conns[i].closed = true; return; }
+            h := borg_proto::Hello::decode(lane, p) ?? return;
+            name := rt_guests::label(h.device_name_bytes()) ?? "".to_string();
+            if h.proto_min() > 2 || h.proto_max() < 2 || h.client_version() != "borg-guest/1" || name.len() == 0 ||
+                (self.guests[gi].name.len() != 0 && self.guests[gi].name != name) {
+                self.conns[i].closed = true;
+                return;
+            }
+            self.guests[gi].name = name;
+            // Reconnection replaces a stale phone rather than multiplying a single grant.
+            for k in self.conns.len() {
+                if k != i && self.conns[k].guest == self.guests[gi].id && self.conns[k].welcomed {
+                    self.conns[k].closed = true;
+                }
+            }
+            self.conns[i].welcomed = true;
+            self.guest_send(i, si, .Welcome, enc_welcome(&self.keys.host_id, self.epoch, 0) ?? []u8());
+            summary := rt_guests::summary(&self.sessions[si].raw, self.sessions[si].state, self.sessions[si].updated_ms) ?? []u8();
+            self.guest_send(i, si, .SessionSummary, summary);
+        } else if k == kind_u(.Ping) {
+            m := borg_proto::Ping::decode(lane, p) ?? return;
+            self.guest_send(i, si, .Pong, enc_pong(m.nonce(), m.sent_at_ms()) ?? []u8());
+        } else if k == kind_u(.GrantCredit) {
+            self.grant_credit(i, lane, p);
+        } else if k == kind_u(.SubscribeSession) {
+            m := borg_proto::SubscribeSession::decode(lane, p) ?? return;
+            if m.session_id() == self.guests[gi].session && m.want_snapshot() && m.before_seq() == 0 {
+                self.guest_snapshot(i, si, m.max_blocks().u64());
+            }
+        } else if k == kind_u(.SendPrompt) {
+            ack := self.guest_prompt(gi, si, lane, p) ?? return;
+            self.guest_send(i, si, .CommandAck, ack);
+        }
+    }
+
     fn on_frame(&mut self, i: u64, f: &net_tunnel::Inbound) {
+        if self.conns[i].guest != 0 {
+            self.guest_frame(i, f);
+            return;
+        }
         k := f.kind.u64();
         lane := f.lane.u64();
         p := &f.payload;
@@ -7454,13 +7804,7 @@ impl Daemon {
             m := borg_proto::Ping::decode(lane, p) ?? return;
             self.send(i, .Pong, enc_pong(m.nonce(), m.sent_at_ms()) ?? []u8());
         } else if k == kind_u(.GrantCredit) {
-            m := borg_proto::GrantCredit::decode(lane, p) ?? return;
-            l := m.lane().u64();
-            if (l >= 1) && (l <= 3) {
-                self.conns[i].credit[l] = (self.conns[i].credit[l] + m.credit_bytes().u64()).min(64 << 20);
-                // The tunnel scheduler meters the same lane; without this its window drains for good.
-                self.conns[i].tunnel.sched.grant_tx(l, m.credit_bytes().u64());
-            }
+            self.grant_credit(i, lane, p);
         } else if k == kind_u(.SubscribeSession) {
             m := borg_proto::SubscribeSession::decode(lane, p) ?? return;
             raw := own(m.session_id());
@@ -24343,6 +24687,10 @@ impl Daemon {
                 method == b"watchers.stop" || method == b"pending.recall";
             if rank < 1 || (!read && (!operate || rank < 3)) { return derr(b"device role does not permit this action"); }
         }
+        if method == b"share.create" || method == b"share.stop" {
+            if self.conns[i].wire != Wire::Local || !self.conns[i].json { return derr(b"local CLI socket required"); }
+            return self.share(method == b"share.stop", params);
+        }
         if method == b"daemon.status" {
             return self.status_json();
         }
@@ -29728,6 +30076,7 @@ impl Daemon {
     pub fn shutdown(&mut self) {
         self.account.pause();
         self.stopping = true;
+        self.prune_guests(b"", true);
         while self.peer_exec_jobs.len() > 0 {
             job := self.peer_exec_jobs.remove(0);
             tool_builtins::terminate(&job.proc, 200);

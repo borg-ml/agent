@@ -26,6 +26,7 @@ import tempfile
 import termios
 import time
 import unittest
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -43,11 +44,11 @@ MAX_BINARY_BYTES = 10 * 1024 * 1024
 OK, IDLE, ERR_NOT_FOUND = 0, 1, -12
 ROUTE_LOCAL_IPC, ROUTE_DIRECT_LAN, ROUTE_THIN_RELAY = 0, 1, 4
 LINK_ONLINE = 3
-EV_DIAL, EV_CLOSE_TRANSPORT, EV_WELCOME = 2, 3, 5
+EV_DIAL, EV_CLOSE_TRANSPORT, EV_WELCOME, EV_SESSION_SUMMARY = 2, 3, 5, 6
 EV_RENDER_BLOCK_DELTA, EV_RENDER_BLOCK_COMMIT, EV_SNAPSHOT_APPLIED = 7, 8, 9
-EV_COMMAND_ACK, EV_TURN_STATE_CHANGED = 12, 14
+EV_COMMAND_ACK, EV_APPROVAL_REQUESTED, EV_TURN_STATE_CHANGED = 12, 13, 14
 TURN_COMPLETED, TURN_FAILED, TURN_CANCELLED = 6, 7, 8
-ACK_ACCEPTED, ACK_DUPLICATE = 0, 1
+ACK_ACCEPTED, ACK_DUPLICATE, ACK_REJECTED = 0, 1, 2
 TRANSPORT_IO = 0
 PLATFORM_IOS, PLATFORM_TUI = 1, 5
 SUITE_STANDARD = 1
@@ -124,6 +125,7 @@ def load_lib():
         "borg_client_relay_token": (I, [P, ctypes.c_char_p, SZ, ctypes.POINTER(SZ)]),
         "borg_client_free": (None, [P]),
         "borg_client_set_route": (I, [P, U32, I]),
+        "borg_client_set_recovery_policy": (I, [P, U32]),
         "borg_client_start": (I, [P, U64]),
         "borg_client_stop": (I, [P, U64]),
         "borg_client_transport_connected": (I, [P, U64, U64]),
@@ -351,7 +353,7 @@ class Engine:
     """A libborg_client handle plus the host-side transport loop the sans-IO engine asks for."""
 
     def __init__(self, lib, db, identity_private, psk, *, server_public=None, pairing=None, route,
-                 dial, platform=PLATFORM_TUI, name="borg-e2e/1"):
+                 dial, platform=PLATFORM_TUI, name="borg-e2e/1", device_name=None):
         self.lib, self.dial_route, self.route = lib, dial, route
         self.transport, self.gen, self.events = None, 0, []
         ident, key = ctypes.create_string_buffer(identity_private), ctypes.create_string_buffer(psk)
@@ -362,6 +364,7 @@ class Engine:
         cfg.identity_private_len = len(identity_private)
         cfg.psk = ctypes.cast(key, ctypes.c_char_p)
         cfg.client_version = self._keep[3]
+        cfg.device_name = device_name
         cfg.platform = platform
         cfg.backoff_base_ms, cfg.backoff_max_ms, cfg.connect_timeout_ms = 200, 600, 5000
         if server_public is not None:
@@ -739,7 +742,7 @@ def log_port(text, marker):
 class RelayPairingTest(LiveCase):
     """1: borgd + borg-relay (TLS/WSS), QR-only first contact, live turn, lean flags=0 reconnect."""
 
-    def test_qr_pairing_turn_and_flags0_reconnect(self):
+    def start_relay(self):
         mock = self.start_mock()
         cert, key = make_cert(self.root)
         self.spawn("relay", [str(BIN_DIR / "borg-relay"), "--listen", "127.0.0.1:0", "--tls-cert", str(cert),
@@ -751,6 +754,10 @@ class RelayPairingTest(LiveCase):
         while not self.status().get("relay_connected") and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(self.status().get("relay_connected"), "borgd registered at borg-relay")
+        return relay_url, rport, cert
+
+    def test_qr_pairing_turn_and_flags0_reconnect(self):
+        relay_url, rport, cert = self.start_relay()
 
         r = self.borgd_cli("pair", "--socket", self.sock, "--relay", relay_url, "--json")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -822,6 +829,91 @@ class RelayPairingTest(LiveCase):
         self.assertTrue(ack2 is not None and ack2.ack_status == ACK_ACCEPTED)
         ok, states = e.wait_turn_end(sid, 0)
         self.assertTrue(ok and TURN_COMPLETED in states, f"second turn after reconnect ({states})")
+
+    def test_session_guests_over_wss(self):
+        (self.root / "cfg").mkdir()
+        (self.root / "cfg" / "agent.toml").write_text('permission_mode = "auto"\n')
+        relay, port, cert = self.start_relay()
+        host = self.local_engine("owner.db")
+        host.start()
+        self.assertTrue(host.wait(host.ready, 10))
+        shared = host.create_session(str(self.root / "ws"), "claude", "mock-model")
+        private = host.create_session(str(self.root / "ws"), "openai", "mock-model")
+        self.assertTrue(host.subscribe(shared))
+        params = {"session_id": uuid_text(shared)}
+
+        def invite(**opts):
+            result = self.rpc("share.create", {**params, **opts})["result"]
+            origin, fragment = result["url"].split("#")
+            self.assertEqual(origin, f"https://127.0.0.1:{port}/join/")
+            fields = urllib.parse.parse_qs(fragment)
+            self.assertEqual((fields["v"], fields["session"], fields["mode"]),
+                             (["1"], [uuid_text(shared)], [opts.get("mode", "view")]))
+            info = decode_pair_uri(fields["invite"][0])
+            self.assertEqual((info["relay_url"], info["expires_ms"]), (relay, result["expires_ms"]))
+            return info
+
+        def guest(info, name, key):
+            e = Engine(self.lib, str(self.root / f"{name}.db"), key, info["psk"],
+                       pairing=(info["host_id"], info["root_sha"]), route=ROUTE_THIN_RELAY,
+                       dial=relay_dialer(port, info["host_id"].hex(), str(cert)),
+                       name="borg-guest/1", device_name=name.encode())
+            self.engines.append(e)
+            self.assertEqual(self.lib.borg_client_set_recovery_policy(e.c, 1), OK)  # wantSnapshot even on reconnect
+            e.start()
+            return e
+
+        # Both outstanding invites work, independently of creation order and durable devices.
+        view, chat = invite(), invite(mode="chat")
+        key = new_identity(self.lib)
+        alice = guest(view, "Alice", new_identity(self.lib))
+        bob = guest(chat, "Bob", key)
+        for e in (alice, bob):
+            self.assertTrue(e.wait(lambda: e.count(EV_SESSION_SUMMARY) == 1, 10))
+            self.assertTrue(e.subscribe(shared))
+            self.assertEqual(e.cached_session_ids(), [shared])
+        self.assertEqual(self.status()["devices"], 1)
+        self.assertEqual(self.status()["pairing_windows"], 0)
+        self.assertEqual(alice.wait_ack(alice.send_prompt(shared, "view only")).ack_status, ACK_REJECTED)
+        self.assertEqual(bob.wait_ack(bob.send_prompt(private, "wrong room")).ack_status, ACK_REJECTED)
+        cmd = ctypes.create_string_buffer(16)
+        self.assertEqual(self.lib.borg_client_send_prompt(bob.c, shared, b"upload", b"x" * 32, 1, now_ms(), cmd), OK)
+        self.assertEqual(bob.wait_ack(cmd.raw).ack_status, ACK_REJECTED)
+        self.assertEqual(self.lib.borg_client_subscribe(alice.c, private, 1, 0, now_ms()), OK)
+        host.send_prompt(private, "private-text [[mock:tools]]")
+        self.assertTrue(host.wait(lambda: host.count(EV_APPROVAL_REQUESTED) == 1, 10))
+        self.assertEqual(bob.wait_ack(bob.send_prompt(shared, "hello [[mock:thinking]]")).ack_status, ACK_ACCEPTED)
+        for e in (host, alice, bob):
+            self.assertTrue(e.wait(lambda: ANTHROPIC_REPLY in e.commits(), 10))
+            self.assertIn(b"[Guest: Bob] hello", e.commits())
+        self.assertIn(b"The user wants", host.commits())
+        for e in (alice, bob):
+            self.assertTrue(e.wait(lambda: TURN_COMPLETED in e.turn_states(shared), 5))
+            self.assertEqual(e.count(EV_APPROVAL_REQUESTED), 0)
+            data = b"".join(ev.capnp for ev in e.events)
+            for hidden in (private, b"private-text", b"The user wants", b"mock-model", str(self.root).encode()):
+                self.assertNotIn(hidden, data)
+            seq = [ev.seq for ev in e.events if ev.type in (EV_RENDER_BLOCK_DELTA, EV_RENDER_BLOCK_COMMIT)]
+            self.assertEqual(seq, list(range(seq[0], seq[-1] + 1)))
+
+        self.release(bob)
+        before = len(host.turn_states(shared))
+        host.send_prompt(shared, "while offline [[mock:thinking]]")
+        self.assertTrue(host.wait_turn_end(shared, before)[0])
+        bob = guest(chat, "Bob", key)
+        self.assertFalse(bob.has_pair_ticket())
+        self.assertTrue(bob.wait(lambda: bob.count(EV_SNAPSHOT_APPLIED) > 0, 10))
+        self.assertEqual(bob.count(EV_APPROVAL_REQUESTED), 0)
+        blocks = b"".join(bob.cached_blocks(shared)[0])
+        self.assertIn(ANTHROPIC_REPLY, blocks)
+        self.assertIn(b"while offline", blocks)
+        self.assertNotIn(b"The user wants", blocks)
+        unused = invite()
+        self.assertTrue(self.rpc("share.stop", params)["result"]["ok"])
+        self.assertTrue(alice.wait(lambda: not alice.ready() and not bob.ready(), 5, (bob,)))
+        late = guest(unused, "Late", new_identity(self.lib))
+        self.assertFalse(late.wait(late.ready, 1))
+        self.assertTrue(host.ready())
 
 
 class AcpSteerTest(LiveCase):

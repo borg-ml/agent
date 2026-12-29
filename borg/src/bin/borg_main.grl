@@ -70,6 +70,7 @@ Usage:
   borg service <cmd> [--json]     background service: install, status, restart, uninstall
   borg pair [--json]              enable direct remote if off, create pairing URI & QR code
   borg pair --decode <uri> [--json]   show what a pairing URI contains
+  borg share SESSION_ID [--chat]  invite one browser guest; --stop ends sharing
   borg remote <command> [--json]  remote access: status, enroll, run, sync, pair, peers, unpair
   borg doctor [--json]            check libraries, terminal, network and borgd
   borg dictation [status|install] local dictation runtime/model status or install
@@ -1802,6 +1803,63 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
 }
 
 // ---- borg remote ----
+
+fn share_usage() {
+    println("usage: borg share SESSION_ID [--chat] [--ttl MINUTES] [--json]
+       borg share SESSION_ID --stop [--json]
+
+Create a single-person browser invitation, read-only by default. Run again for
+another participant. The host must stay awake and run a WSS relay with /join/.
+--chat allows prompts with your session's permissions and model usage.
+Only invite people you trust with this conversation. Default: 30 minutes.
+--stop disconnects everyone and revokes unused links for this conversation.");
+}
+
+fn share_cmd(rest: &[[]u8]) -> u64 {
+    mut id := []u8();
+    mut chat := false;
+    mut stop := false;
+    mut raw := false;
+    mut mins: u64 = 30;
+    mut ttl := false;
+    mut i: u64 = 0;
+    while i < rest.len() {
+        a := &rest[i];
+        i += 1;
+        if a == b"--help" || a == b"-h" { share_usage(); return 0; }
+        if a == b"--json" { raw = true; continue; }
+        if a == b"--chat" { chat = true; continue; }
+        if a == b"--stop" { stop = true; continue; }
+        if a == b"--ttl" && i < rest.len() && !ttl {
+            ttl = true;
+            mins = net_tunnel::parse_dec(&rest[i]) ?? 0;
+            if mins == 0 || mins > 1440 { println("Choose a lifetime from 1 to 1440 minutes."); return 2; }
+            i += 1;
+            continue;
+        }
+        if a.starts_with(b"-") || id.len() != 0 { share_usage(); return 2; }
+        id = a.clone();
+    }
+    if id.len() == 0 || (stop && (chat || ttl)) { share_usage(); return 2; }
+    mut params := []json::Member[jm("session_id", js(&id))];
+    if !stop {
+        params.push(jm("mode", js(if chat { b"chat" } else { b"view" })));
+        params.push(jm("ttl_secs", json::Value::Int((mins * 60).i64())));
+    }
+    call := if stop { "share.stop" } else { "share.create" };
+    reply := call_borgd("borg share", call.bytes(), json::Value::Object(params)) ?? return 1;
+    result := reply.get("result") ?? return 1;
+    if raw { println(f"{json::to_text(result)}"); return 0; }
+    if stop { println("Sharing stopped. All guest invitations for this chat were revoked."); return 0; }
+    link := text(&field_text(result, "url"));
+    if link.len() == 0 { println("The host did not return an invitation."); return 1; }
+    if chat { println("Chat invitation: this guest can prompt the agent with this session’s permissions and model usage."); }
+    else { println("Read-only invitation: this guest can see the conversation, including recent history."); }
+    println(f"For one trusted person, valid for {mins} min. Keep the entire link private, including #…");
+    println(f"{link}");
+    println(f"Stop sharing: borg share {text(&id)} --stop");
+    0
+}
 
 fn remote_usage() {
     println("usage: borg remote <command> [--json]
@@ -4638,6 +4696,7 @@ fn main() -> u64 {
         }
         return customize_cmd(&krest);
     }
+    if args.len() > 0 && args[0] == "share" { return share_cmd(args[1..]); }
     cli := tui_app::parse_cli(&args);
     match cli.command {
         .Help => { help(); return 0; },
