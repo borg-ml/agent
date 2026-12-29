@@ -2719,6 +2719,9 @@ fn test_ask_user_bridge_and_goal_pause(t: &mut Tally, mock: &str) {
     qg_after := sub(&rpc(&mut r_ui, &mut d, 6, "question.get", &f"{{\"session_id\":\"{skey}\"}}"), b"result");
     check(t, contains(json::to_text(&qg_after).bytes(), b"\"pending_question\":null"),
         &f"pending_question cleared after answer ({json::to_text(&qg_after)})");
+    j_ans := journal(&d, &sraw);
+    check(t, contains(j_ans.text.bytes(), b"\"resolved_question\"") && contains(j_ans.text.bytes(), b"\"shown_as_prompt\":false") && contains(j_ans.text.bytes(), b"Sort by most recent") && contains(j_ans.text.bytes(), b"Flat with tags"),
+        "question.answer persists structured resolved_question notice for thread display");
 
     // 5. Chat message fallback resolves an open question cleanly with via_chat=true.
     ask2 := f"{{\"id\":102,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Pick release timing?\",\"options\":[\"Now\",\"Later\"]}}}}}}\n";
@@ -2729,6 +2732,9 @@ fn test_ask_user_bridge_and_goal_pause(t: &mut Tally, mock: &str) {
     mcp_c2 := text_at(&mcp_res2, b"content");
     check(t, !rt_daemon::jget_bool(&mcp_res2, b"is_error") && contains(mcp_c2.bytes(), b"Wait until tomorrow morning") && contains(mcp_c2.bytes(), b"\"via_chat\":true"),
         &f"regular chat prompt resolves parked ask_user via_chat ({mcp_c2})");
+    j_chat := journal(&d, &sraw);
+    check(t, contains(j_chat.text.bytes(), b"\"shown_as_prompt\":true"),
+        "chat-answered ask_user marks resolved_question shown_as_prompt=true to avoid thread duplication");
 
     // 6. Dismissing a question resolves cleanly with cancelled=true.
     ask3 := f"{{\"id\":103,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Cancel test?\",\"options\":[\"Yes\",\"No\"]}}}}}}\n";

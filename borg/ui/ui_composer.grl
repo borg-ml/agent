@@ -485,7 +485,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     // 2.5. Active thread elevated `needs_attention` dismissible pill on right of status strip
     (act_attn, act_attn_reason) := app.active_needs_attention();
     mut eff_end_x := end_x;
-    if act_attn && !app.focused_subagent {
+    if act_attn && !app.focused_subagent && !app.question.active() {
         lbl_a := if act_attn_reason.len() > 0 {
             f"! {truncate_cwd(w, &act_attn_reason, (end_x - cx - 32).max(96).min(240))}  ×"
         } else {
@@ -673,7 +673,10 @@ fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     bar := rect(dock_r.x, dock_r.y - 68, dock_r.w, 38);
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
-    w.card(bar, 12.0, 4.0, 1.0, 0x261a14, 0.88, 0x1d1410, 0.90, 0xf0ad32, 0.45);
+    hov_bar := has_ptr && ui_geometry::contains(bar, px.i64(), py.i64());
+    w.glass(bar, 16.0, 4.0, ui_glass::sheet(), px, py, if hov_bar { 0.28 } else { 0.12 });
+    w.set_layer(1);
+    w.card(bar, 16.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP, 0x120e12, ui_glass::POPOVER_FILL_BOT, ui_palette::WARN_AMBER, 0.34);
     // Buttons right-aligned: [Inspect] [Allow session] [Allow once] [Deny]
     mut rx := bar.x + bar.w - 8;
     // Allow once
@@ -682,15 +685,15 @@ fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     hits.allow_once = r_once;
     h_once := has_ptr && ui_geometry::contains(r_once, px.i64(), py.i64());
     w.pill(r_once, 0xf27d24, if h_once { 0.34 } else { 0.22 }, 0xdc6418, if h_once { 0.22 } else { 0.14 }, 0xffb570, if h_once { 0.72 } else { 0.48 });
-    w.label(r_once.x + 9, r_once.y + 17, aw - 12, "Allow once", 0xfaf4f1, 12.0, 600.0);
+    w.label(r_once.x + 9, r_once.y + 17, aw - 12, "Allow once", ui_palette::TEXT_BRIGHT, 12.0, 600.0);
     rx -= aw + 6;
     // Allow session
     sw := (w.label_width("Session", 12.0, 560.0) ?? 48) + 18;
     r_sess := rect(rx - sw, bar.y + 6, sw, 26);
     hits.allow_session = r_sess;
     h_sess := has_ptr && ui_geometry::contains(r_sess, px.i64(), py.i64());
-    w.pill(r_sess, 0x9fcb67, if h_sess { 0.24 } else { 0.13 }, 0x6ea83b, if h_sess { 0.15 } else { 0.08 }, 0x9fcb67, if h_sess { 0.56 } else { 0.32 });
-    w.label(r_sess.x + 9, r_sess.y + 17, sw - 12, "Session", 0xe8f5d6, 12.0, 560.0);
+    w.pill(r_sess, ui_palette::ACCESS_MANUAL, if h_sess { 0.24 } else { 0.13 }, 0x4ea860, if h_sess { 0.15 } else { 0.08 }, ui_palette::ACCESS_MANUAL, if h_sess { 0.56 } else { 0.34 });
+    w.label(r_sess.x + 9, r_sess.y + 17, sw - 12, "Session", 0xdbf8e0, 12.0, 560.0);
     rx -= sw + 6;
     // Deny
     dw := (w.label_width("Deny", 12.0, 560.0) ?? 34) + 18;
@@ -1634,10 +1637,12 @@ impl Composer {
                 hi := px > 0.0 && py > 0.0 && ui_geometry::contains(ir, px.i64(), py.i64());
                 h_rm := hi && ui_geometry::contains(rm_r, px.i64(), py.i64());
                 h_body := hi && !h_rm && im_is_img;
+                w.glass(ir, 13.0, 3.0, ui_glass::pill(), px, py, if hi { 0.25 } else { 0.0 });
+                w.set_layer(1);
                 w.card(ir, 13.0, 3.0, 1.0,
-                    if hi { 0x262025 } else { 0x1b161b }, 1.0,
-                    if hi { 0x1f1a1e } else { 0x151116 }, 1.0,
-                    if h_body { ui_palette::BORG_ORANGE } else { 0xffffff }, if h_body { 0.34 } else if hi { 0.18 } else { 0.09 });
+                    if hi { 0x241d22 } else { 0x161115 }, if hi { 0.76 } else { 0.68 },
+                    if hi { 0x1c161b } else { 0x120e12 }, if hi { 0.80 } else { 0.74 },
+                    if h_body { ui_palette::BORG_ORANGE } else { 0xffffff }, if h_body { 0.36 } else if hi { 0.18 } else { 0.10 });
                 w.paperclip_icon(ir.x.f64() + 14.0, ir.y.f64() + 13.0, 6.2, if h_body { ui_palette::BORG_ORANGE } else if hi { 0xe6dedf } else { 0xa3989d }, 0.92);
                 w.label(ir.x + 26, ir.y + 17, chip.label_w + 4, &chip.label, if h_body { 0xffffff } else { 0xe8e0df }, 12.0, 580.0);
                 if chip.meta.len() > 0 {
@@ -1881,7 +1886,9 @@ impl Composer {
                         card_x := ax.clamp(min_x, max_x);
                         card_y := (chip_top - card_h - 10).max(12);
                         card_r := rect(card_x, card_y, card_w, card_h);
-                        w.card(card_r, 12.0, 3.0, 1.0, 0x1a151c, 1.0, 0x120f15, 1.0, 0xffffff, 0.16);
+                        w.glass(card_r, 16.0, 4.0, ui_glass::sheet(), px, py, 0.22);
+                        w.set_layer(1);
+                        w.card(card_r, 16.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP, 0x120e12, ui_glass::POPOVER_FILL_BOT, 0xffffff, 0.10);
                         img_x := card_x + (card_w - dw) / 2;
                         img_y := card_y + 8;
                         w.card(rect(img_x - 1, img_y - 1, dw + 2, dh + 2), 6.0, 2.0, 1.0, 0x0d0b10, 0.80, 0x0d0b10, 0.80, 0xffffff, 0.10);

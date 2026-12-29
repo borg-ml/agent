@@ -29,6 +29,12 @@ pub struct PlanStep {
     pub status: u8 = PLAN_PENDING
 }
 
+pub struct QuestionAnswerItem {
+    pub header: string = "".to_string(),
+    pub question: string = "".to_string(),
+    pub answer: string = "".to_string()
+}
+
 pub struct Message {
     pub block_id: u64,
     pub user: bool,
@@ -60,6 +66,7 @@ pub struct Message {
     pub expanded: bool = false,
     pub plan_steps: []PlanStep = [],
     pub plan_done: u64 = 0,
+    pub qa_items: []QuestionAnswerItem = [],
     pub meta: string = "".to_string()
 }
 
@@ -457,6 +464,129 @@ fn unwrap_tool_input(raw_inp: &str) -> (string, string) {
         },
         Err(_e) => ("".to_string(), raw_inp.to_string())
     }
+}
+
+pub fn parse_resolved_question_bytes(raw: &[u8]) -> (bool, bool, string, []QuestionAnswerItem) {
+    mut items := []QuestionAnswerItem();
+    v := json::parse(raw.trim()) ?? return (false, false, "".to_string(), items);
+    rq := v.get("resolved_question") ?? return (false, false, "".to_string(), items);
+    if Some(sp) := rq.get("shown_as_prompt") {
+        if Some(b) := sp.as_bool() {
+            if b { return (false, false, "".to_string(), items); }
+        }
+    }
+    mut cancelled := false;
+    if Some(cv) := rq.get("cancelled") {
+        if Some(b) := cv.as_bool() { cancelled = b; }
+    }
+    summary := json_str_field(rq, "summary").bytes().trim().to_text_lossy();
+    if Some(iv) := rq.get("items") {
+        if Some(arr) := iv.as_array() {
+            for it in arr {
+                hdr := json_str_field(it, "header").bytes().trim().to_text_lossy();
+                q := json_str_field(it, "question").bytes().trim().to_text_lossy();
+                a := json_str_field(it, "answer").bytes().trim().to_text_lossy();
+                if q.len() > 0 || a.len() > 0 || hdr.len() > 0 {
+                    items.push(QuestionAnswerItem { header: hdr, question: q, answer: a });
+                }
+            }
+        }
+    }
+    if !cancelled && items.len() == 0 && summary.len() > 0 {
+        items.push(QuestionAnswerItem { header: "".to_string(), question: "".to_string(), answer: summary.to_string() });
+    }
+    if !cancelled && items.len() == 0 {
+        return (false, false, "".to_string(), items);
+    }
+    (true, cancelled, summary, items)
+}
+
+fn parse_input_questions(raw_inp: &str) -> []QuestionAnswerItem {
+    mut out := []QuestionAnswerItem();
+    trimmed := raw_inp.bytes().trim();
+    if trimmed.len() == 0 || trimmed[0] != 123 { return out; }
+    v := json::parse(trimmed) ?? return out;
+    mut qv_opt := v.get("questions");
+    if qv_opt.is_none() {
+        if Some(args) := v.get("Arguments") { qv_opt = args.get("questions"); }
+        else if Some(args) := v.get("arguments") { qv_opt = args.get("questions"); }
+    }
+    qv := qv_opt ?? return out;
+    arr := qv.as_array() ?? return out;
+    for qit in arr {
+        hdr := json_str_field(qit, "header").bytes().trim().to_text_lossy();
+        q := json_str_field(qit, "question").bytes().trim().to_text_lossy();
+        if q.len() > 0 || hdr.len() > 0 {
+            out.push(QuestionAnswerItem { header: hdr, question: q, answer: "".to_string() });
+        }
+    }
+    out
+}
+
+pub fn parse_ask_user_tool_qa(raw_sum: &str, raw_inp: &str, raw_out: &str, status: u16) -> []QuestionAnswerItem {
+    mut items := []QuestionAnswerItem();
+    trimmed := raw_out.bytes().trim();
+    if trimmed == b"Expand to load details" { return items; }
+    in_qs := parse_input_questions(raw_inp);
+    if trimmed.len() > 0 && trimmed[0] == 123 {
+        if Ok(v) := json::parse(trimmed) {
+            if Some(vc) := v.get("via_chat") {
+                if Some(b) := vc.as_bool() { if b { return items; } }
+            }
+            if Some(pv) := v.get("pending") {
+                if Some(b) := pv.as_bool() { if b { return items; } }
+            }
+            mut canc := status == borg_proto::TOOL_STATUS_CANCELLED;
+            if Some(cv) := v.get("cancelled") {
+                if Some(b) := cv.as_bool() { canc = b; }
+            }
+            if canc {
+                if in_qs.len() > 0 { return in_qs; }
+                q0 := raw_sum.bytes().trim().to_text_lossy();
+                if q0.len() > 0 { items.push(QuestionAnswerItem { header: "".to_string(), question: q0, answer: "".to_string() }); }
+                return items;
+            }
+            if Some(av) := v.get("answers") {
+                if Some(arr) := av.as_array() {
+                    for ai in arr.len() {
+                        ait := &arr[ai];
+                        mut q := json_str_field(ait, "question").bytes().trim().to_text_lossy();
+                        mut hdr := "".to_string();
+                        if ai < in_qs.len() {
+                            hdr = in_qs[ai].header.to_string();
+                            if q.len() == 0 { q = in_qs[ai].question.to_string(); }
+                        }
+                        a := json_str_field(ait, "summary").bytes().trim().to_text_lossy();
+                        if a.len() > 0 || q.len() > 0 {
+                            items.push(QuestionAnswerItem { header: hdr, question: q, answer: a });
+                        }
+                    }
+                }
+            }
+            if items.len() == 0 {
+                s := json_str_field(&v, "summary").bytes().trim().to_text_lossy();
+                if s.len() > 0 {
+                    q0 := if in_qs.len() > 0 { in_qs[0].question.to_string() } else { raw_sum.bytes().trim().to_text_lossy() };
+                    h0 := if in_qs.len() > 0 { in_qs[0].header.to_string() } else { "".to_string() };
+                    items.push(QuestionAnswerItem { header: h0, question: q0, answer: s });
+                }
+            }
+            return items;
+        }
+    }
+    if status == borg_proto::TOOL_STATUS_CANCELLED {
+        if in_qs.len() > 0 { return in_qs; }
+        q0 := raw_sum.bytes().trim().to_text_lossy();
+        if q0.len() > 0 { items.push(QuestionAnswerItem { header: "".to_string(), question: q0, answer: "".to_string() }); }
+        return items;
+    }
+    ans_plain := trimmed.to_text_lossy();
+    if ans_plain.len() > 0 {
+        q0 := if in_qs.len() > 0 { in_qs[0].question.to_string() } else { raw_sum.bytes().trim().to_text_lossy() };
+        h0 := if in_qs.len() > 0 { in_qs[0].header.to_string() } else { "".to_string() };
+        items.push(QuestionAnswerItem { header: h0, question: q0, answer: ans_plain });
+    }
+    items
 }
 
 fn unwrap_tool_output(raw_out: &str) -> string {
@@ -1090,10 +1220,14 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
                 turn_m = turn_m.bytes()[9+sep..].to_text_lossy();
             }
         }
+        mut qa_items := []QuestionAnswerItem();
+        if low_tool == "ask_user" && (status == borg_proto::TOOL_STATUS_SUCCEEDED || status == borg_proto::TOOL_STATUS_CANCELLED) {
+            qa_items = parse_ask_user_tool_qa(raw_sum, raw_inp, &t_out, status);
+        }
         if raw_inp.starts_with("--- ") {
             return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, detail_seq, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
         }
-        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, detail_seq, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, detail_seq, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, qa_items, meta: turn_m, .. });
     }
     if block.has_diff_hunk() {
         d := block.diff_hunk();
@@ -1193,9 +1327,20 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             });
         }
         if code == "question" {
+            raw_q := notice.text().to_string();
+            (has_res, res_canc, res_sum, res_items) := parse_resolved_question_bytes(raw_q.bytes());
+            if has_res {
+                st_q: u16 = if res_canc { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_SUCCEEDED };
+                det_q := if res_canc { "Question dismissed".to_string() } else { res_sum };
+                return Some(Message {
+                    block_id: id, user: false, language: "question",
+                    text: raw_q, detail: det_q, status: st_q,
+                    qa_items: res_items, streaming: false, ..
+                });
+            }
             return Some(Message {
                 block_id: id, user: false, language: "question",
-                text: notice.text().to_string(), detail: "".to_string(),
+                text: raw_q, detail: "".to_string(),
                 streaming: false, ..
             });
         }

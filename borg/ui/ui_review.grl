@@ -147,7 +147,7 @@ impl Review {
         if self.serial != 0 {
             if ok && self.shown {
                 self.draw_btn(w, &mut bx, by, "Allow once (F10)", BTN_ALLOW_ONCE, 0xf27d24, 0xdc6418, 0xffb570, 0xfaf4f1, px, py);
-                self.draw_btn(w, &mut bx, by, "Allow session", BTN_ALLOW_SESSION, 0x9fcb67, 0x6ea83b, 0x9fcb67, 0xe8f5d6, px, py);
+                self.draw_btn(w, &mut bx, by, "Allow session", BTN_ALLOW_SESSION, 0x7fd48b, 0x4ea860, 0x7fd48b, 0xdbf8e0, px, py);
                 self.draw_btn(w, &mut bx, by, "Deny (F9)", BTN_DENY, 0xff5e6e, 0xd9384a, 0xff7b88, 0xffd6da, px, py);
             } else if ok {
                 self.draw_btn(w, &mut bx, by, "Next page (PgDn)", BTN_NEXT, 0xf27d24, 0xdc6418, 0xffb570, 0xfaf4f1, px, py);

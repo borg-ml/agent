@@ -646,6 +646,48 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
             it.label = n.code_bytes().to_vec();
             it.text = n.text_bytes().to_vec();
         } else if n.code_bytes() == "question" {
+            if Ok(v) := json::parse(n.text_bytes().trim()) {
+                if Some(rq) := v.get("resolved_question") {
+                    mut shown_p := false;
+                    if Some(sp) := rq.get("shown_as_prompt") {
+                        if Some(b) := sp.as_bool() { shown_p = b; }
+                    }
+                    if !shown_p {
+                        mut canc := false;
+                        if Some(cv) := rq.get("cancelled") {
+                            if Some(b) := cv.as_bool() { canc = b; }
+                        }
+                        mut body := []u8();
+                        if Some(iv) := rq.get("items") {
+                            if Some(arr) := iv.as_array() {
+                                for it_q in arr {
+                                    qt := text_of(it_q, "question");
+                                    at := text_of(it_q, "answer");
+                                    if body.len() > 0 { body.push(10); }
+                                    if canc {
+                                        if qt.len() > 0 { body.append(&qt); }
+                                    } else if qt.len() > 0 && at.len() > 0 {
+                                        body.append(&qt);
+                                        body.append(b"\n\xe2\x86\xb3 ");
+                                        body.append(&at);
+                                    } else if at.len() > 0 {
+                                        body.append(&at);
+                                    }
+                                }
+                            }
+                        }
+                        if body.len() == 0 {
+                            body = text_of(rq, "summary");
+                        }
+                        if canc || body.len() > 0 {
+                            it = tui_widgets::Item::new(.Notice, block_id);
+                            it.label = (if canc { "Question dismissed" } else { "Answered" }).bytes().to_vec();
+                            it.text = if body.len() > 0 { body } else { "Dismissed".bytes().to_vec() };
+                            return Some(it);
+                        }
+                    }
+                }
+            }
             return None;
         } else if n.code_bytes() == "plan" {
             it = plan_item_from_bytes(block_id, n.text_bytes());

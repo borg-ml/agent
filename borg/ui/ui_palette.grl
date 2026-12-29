@@ -163,8 +163,6 @@ pub fn group_rail_style(status: u16) -> (u32, f64) {
         (WAITING_TEAL, 0.28)
     } else if status == ui_transcript::TOOL_STATUS_BACKGROUND {
         (SHELL_BLUE, 0.28)
-    } else if status == borg_proto::TOOL_STATUS_FAILED {
-        (ERR_CORAL, 0.30)
     } else if status == borg_proto::TOOL_STATUS_CANCELLED {
         (WARN_AMBER, 0.26)
     } else {

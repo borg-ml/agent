@@ -1754,6 +1754,36 @@ fn test_question_card_state_and_transcript_filtering() {
     assert_true(tr.latest_question_json().is_some(), "latest_question_json finds question block");
     assert_true(!tr.view(1).is_inspectable(), "question control block is not inspectable");
     assert_true(ui_reading::needs_borg_header(&tr, 2), "silent question block does not suppress assistant header");
+
+    // 8. Resolved question notice clears active card AND parses structured Q&A for the thread
+    res_notice := "{\"pending_question\":null,\"resolved_question\":{\"question_id\":\"q-100\",\"cancelled\":false,\"shown_as_prompt\":false,\"summary\":\"Order: Sort by most recent · Layout: Flat with tags\",\"items\":[{\"header\":\"Order\",\"question\":\"How should sessions sort?\",\"answer\":\"Sort by most recent\"},{\"header\":\"Layout\",\"question\":\"How should sidebar look?\",\"answer\":\"Flat with tags\"}]}}";
+    assert_true(q.apply_notice_text(res_notice), "resolved_question notice clears active card");
+    assert_true(!q.active() && !q.animating(), "card inactive and not animating after resolve");
+    (has_res, res_canc, res_sum, res_items) := ui_transcript::parse_resolved_question_bytes(res_notice.bytes());
+    assert_true(has_res && !res_canc && res_items.len() == 2 && res_items[0].answer == "Sort by most recent" && res_items[1].header == "Layout",
+        f"resolved_question decoded cleanly: sum={res_sum} n={res_items.len()}");
+
+    // 9. Chat-answered resolved notice (shown_as_prompt=true) stays suppressed to avoid duplicating the user's message
+    chat_notice := "{\"pending_question\":null,\"resolved_question\":{\"question_id\":\"q-101\",\"cancelled\":false,\"shown_as_prompt\":true,\"summary\":\"Do it later\",\"items\":[{\"header\":\"\",\"question\":\"When?\",\"answer\":\"Do it later\"}]}}";
+    (has_chat_res, _, _, chat_items) := ui_transcript::parse_resolved_question_bytes(chat_notice.bytes());
+    assert_true(!has_chat_res && chat_items.len() == 0, "shown_as_prompt=true suppresses duplicate Q&A card");
+
+    // 10. Dismissed question notice decodes as cancelled
+    canc_notice := "{\"pending_question\":null,\"resolved_question\":{\"question_id\":\"q-102\",\"cancelled\":true,\"shown_as_prompt\":false,\"summary\":\"Dismissed by user\",\"items\":[{\"header\":\"\",\"question\":\"Ship now?\",\"answer\":\"\"}]}}";
+    (has_canc, is_canc, _, canc_items) := ui_transcript::parse_resolved_question_bytes(canc_notice.bytes());
+    assert_true(has_canc && is_canc && canc_items.len() == 1 && canc_items[0].question == "Ship now?", "dismissed question decoded as cancelled");
+
+    // 11. Historical ask_user tool card (ACP JSON + DirectTool plain text) recovers Q&A cleanly
+    acp_in := "{\"questions\":[{\"header\":\"Gate 5\",\"question\":\"Close Gate 5?\",\"options\":[{\"label\":\"Yes\"}]}]}";
+    acp_out := "{\"ok\":true,\"cancelled\":false,\"answers\":[{\"question\":\"Close Gate 5?\",\"summary\":\"Yes\"}],\"summary\":\"Gate 5: Yes\"}";
+    hist_acp := ui_transcript::parse_ask_user_tool_qa("Close Gate 5?", acp_in, acp_out, borg_proto::TOOL_STATUS_SUCCEEDED);
+    assert_true(hist_acp.len() == 1 && hist_acp[0].header == "Gate 5" && hist_acp[0].answer == "Yes", "historical ACP ask_user tool output parsed");
+    hist_chat := ui_transcript::parse_ask_user_tool_qa("Close Gate 5?", acp_in, "{\"ok\":true,\"via_chat\":true,\"summary\":\"typed\"}", borg_proto::TOOL_STATUS_SUCCEEDED);
+    assert_true(hist_chat.len() == 0, "historical via_chat ask_user tool does not duplicate");
+    hist_lazy := ui_transcript::parse_ask_user_tool_qa("Close Gate 5?", acp_in, "Expand to load details", borg_proto::TOOL_STATUS_SUCCEEDED);
+    assert_true(hist_lazy.len() == 0, "lazy detail placeholder ignored");
+    hist_direct := ui_transcript::parse_ask_user_tool_qa("Pick mode", "", "Fast mode", borg_proto::TOOL_STATUS_SUCCEEDED);
+    assert_true(hist_direct.len() == 1 && hist_direct[0].question == "Pick mode" && hist_direct[0].answer == "Fast mode", "historical direct ask_user output parsed");
     println("  ok test_question_card_state_and_transcript_filtering");
 }
 

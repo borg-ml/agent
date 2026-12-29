@@ -4326,7 +4326,8 @@ impl Browser {
                             }
                         } else if n > 0 && self.transcript.language(n - 1) == "plan" {
                             self.sync_plan_from_transcript();
-        self.sync_question_from_transcript();
+                        } else if n > 0 && self.transcript.language(n - 1) == "question" {
+                            self.sync_question_from_transcript();
                         }
                     }
                 }

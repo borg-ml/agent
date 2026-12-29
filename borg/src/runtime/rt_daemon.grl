@@ -19562,6 +19562,48 @@ impl Daemon {
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, payload.bytes(), b"question");
     }
 
+    fn emit_question_resolved_notice(&mut self, si: u64, pq: &PendingQuestion, result_doc: &json::Value, summary: &str, cancelled: bool, shown_as_prompt: bool) {
+        turn := self.sessions[si].turn.id;
+        qs_v := prov_types::parse_json(pq.questions_json.bytes()) ?? json::Value::Array([]json::Value());
+        mut qs := []json::Value();
+        if Some(arr) := qs_v.as_array() {
+            for qit in arr { qs.push(prov_types::json_clone(qit)); }
+        }
+        mut ans_arr := []json::Value();
+        if Some(av) := result_doc.get("answers") {
+            if Some(arr) := av.as_array() {
+                for ait in arr { ans_arr.push(prov_types::json_clone(ait)); }
+            }
+        }
+        mut items := []json::Value();
+        for qi in qs.len() {
+            q := &qs[qi];
+            q_hdr := jget_str(q, b"header");
+            q_txt := jget_str(q, b"question");
+            mut ans_txt := "".to_string();
+            if !cancelled && (qi < ans_arr.len()) {
+                ans_txt = jget_str(&ans_arr[qi], b"summary");
+            }
+            items.push(jobj([]json::Member[
+                jm("header", jstr(q_hdr.bytes())),
+                jm("question", jstr(q_txt.bytes())),
+                jm("answer", jstr(ans_txt.bytes()))
+            ]));
+        }
+        resolved := jobj([]json::Member[
+            jm("question_id", jstr(pq.id.bytes())),
+            jm("cancelled", jbool(cancelled)),
+            jm("shown_as_prompt", jbool(shown_as_prompt)),
+            jm("summary", jstr(summary.bytes())),
+            jm("items", json::Value::Array(items))
+        ]);
+        payload := json::to_text(&jobj([]json::Member[
+            jm("pending_question", self.pending_question_json(si)),
+            jm("resolved_question", resolved)
+        ]));
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, payload.bytes(), b"question");
+    }
+
     fn take_resolved_question_cell(&mut self, si: u64, token: u64) -> string? {
         mut k: u64 = 0;
         while k < self.sessions[si].resolved_question_cells.len() {
@@ -19789,7 +19831,8 @@ impl Daemon {
         }
         self.persist_attention(si);
         self.broadcast_summary(si);
-        self.emit_question_notice(si);
+        shown_as_prompt := (from_chat_text.len() > 0) || ((pq.wait_kind == QuestionWaitKind::Detached) && !cancelled && (summary.len() > 0));
+        self.emit_question_resolved_notice(si, &pq, &result_doc, &summary, cancelled, shown_as_prompt);
         result_text := json::to_text(&result_doc);
         if pq.wait_kind == QuestionWaitKind::DirectTool {
             wdur := (mono_ms() - pq.started_ms).min(u32::MAX.u64()).u32();

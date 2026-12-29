@@ -251,15 +251,11 @@ impl Popover {
         self.list_rect = rect(x + 8, y + hdr_h, pop_w - 16, vis_body_h);
         self.row_rects.clear();
 
-        // Native Liquid Glass sheet
-        mut mat := ui_glass::sheet();
-        mat.tint_rgb = 0x1a1519;
-        mat.tint_alpha = (ui_glass::GLASS_SHEET_TINT + 0.14).min(0.84);
-        mat.shadow_px = 26.0;
-        mat.shadow_alpha = 0.32;
-        w.glass(self.box, 16.0, 2.0, mat, px, py, if has_ptr { 0.35 } else { 0.0 });
-        w.card(self.box, 16.0, 2.0, 1.0, 0x181317, ui_glass::POPOVER_FILL_TOP * 0.56,
-            0x120e12, ui_glass::POPOVER_FILL_BOT * 0.62, 0xffffff, 0.10);
+        // Native Liquid Glass sheet matching ui_picker / ui_team / ui_goal
+        w.glass(self.box, 18.0, 4.0, ui_glass::sheet(), px, py, if has_ptr { 0.28 * ease } else { 0.20 * ease });
+        w.set_layer(1);
+        w.card(self.box, 18.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP * ease,
+            0x120e12, ui_glass::POPOVER_FILL_BOT * ease, 0xffffff, 0.08 * ease);
 
         // Header
         is_sh := self.mode == MODE_SHELLS;

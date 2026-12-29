@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.33.5)
 
+- **Ask User Liquid Glass redesign & inline thread Q&A:** rebuilt `ui_question.grl` with Borg's native `18px` G2 squircle Liquid Glass sheet, 115 ms cubic-out entrance, borderless rows, squircle keycaps, warm `ui_palette` tokens with inline `Recommended` badges, fixed live `question` notice sync (`ui_sessions.grl`), hid the redundant status-strip attention chip while the card is open, and persisted/rendered answered and dismissed `ask_user` Q&A directly in the thread (both GUI and TUI, with automatic recovery for historical `ask_user` tool cards).
+- **UI surface consistency & calmer failed actions:** aligned the approval bar, composer attachment chips & hover preview, Connection sheet, Project Work board, Choose Project modal, Plan and Background popovers, reading-mode hint bar, floating Paste pill, and Review `Allow session` button to the unified Liquid Glass material and `ui_palette` accents; toned down failed action groups and rows so only the `!` marker is red.
+
 - The `jq` shim now passes two-argument `all` and `any` filters to upstream jq instead of treating the input as an array.
 
 ## 0.33.5 (2026-12-29)
