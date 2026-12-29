@@ -227,6 +227,15 @@ BORG_CLIENT_API int borg_client_mint_relay_token(BorgClient *c, uint64_t link_ge
 /* Atomically commits the actual winning route of a raced transport before starting Noise handshake. */
 BORG_CLIENT_API int borg_client_transport_connected_on(BorgClient *c, uint64_t link_gen, uint32_t actual_route,
                                                        uint64_t now_ms);
+/* Make-before-break on a welcomed link. Probe an enabled direct route from relay, or an
+ * enabled relay during a direct wake probe only (NONE cancels).
+ * Feed the candidate only, in chunks <= MAX_UNIT; also step with empty input until out_len=0.
+ * IDLE: send any output on that candidate. OK: authenticated Welcome atomically replaced the
+ * transport; retire the old socket and use link_gen() for all subsequent callbacks. Negative:
+ * discard the candidate, leaving the working route untouched. */
+BORG_CLIENT_API int borg_client_handover_start(BorgClient *c, uint64_t gen, uint32_t route, uint64_t now_ms);
+BORG_CLIENT_API int borg_client_handover_step(BorgClient *c, uint64_t gen, uint64_t now_ms, const void *data, size_t len,
+                                              void *out, size_t cap, size_t *out_len);
 BORG_CLIENT_API uint32_t borg_client_relay_auth_failures(const BorgClient *c);
 
 /* Emits at most one wire unit (handshake record or one sealed frame, highest

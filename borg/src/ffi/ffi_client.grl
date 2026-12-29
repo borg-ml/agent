@@ -286,6 +286,10 @@ pub extern "C" lib "borg_client" fn borg_client_transport_connected_on(
     actual_route: u32,
     now_ms: u64
 ) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_handover_start(c: u64, gen: u64, route: u32, now_ms: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_handover_step(
+    c: u64, gen: u64, now_ms: u64, data: &[u8], out: &mut [u8], out_len: &mut SizeOut
+) -> i32;
 pub extern "C" lib "borg_client" fn borg_client_relay_auth_failures(c: u64) -> u32;
 pub extern "C" lib "borg_client" fn borg_client_poll_transmit(
     c: u64,

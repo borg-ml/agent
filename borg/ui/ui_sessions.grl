@@ -3776,6 +3776,9 @@ impl Browser {
                 ffi_client::borg_client_set_wall_ms(self.client, net_tunnel::wall_ms());
                 _ := ffi_client::borg_client_notify_wake(self.client, kind, bg_ms, now);
             }
+            if kind == ffi_client::BorgWakeKind::NetChange.u32() || kind == ffi_client::BorgWakeKind::LongResume.u32() {
+                self.link.network_changed(now);
+            }
             self.flush_tx(now);
         }
         self.dirty = true;
@@ -3979,6 +3982,9 @@ impl Browser {
             // Budget inbound transport work and event draining per frame so mobile input
             // loopers (Android ALooper / iOS) never hit ANR on large sync bursts.
             self.link.recv_budgeted(now, 32);
+            self.link.try_handover(now, self.online && !self.events_pending && !self.pending && !self.creating &&
+                self.upload.is_none() && self.token.len() == 0 && self.project.deadline == 0 && !self.account_waiting &&
+                !self.accounts.signin_active() && !self.images.fetching() && self.list_due == 0);
             ffi_client::borg_client_tick(c, now);
             mut e := ffi_client::BorgClientEvent {
                 link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0,

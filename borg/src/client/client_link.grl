@@ -312,9 +312,11 @@ pub struct Link {
     pub tls_error: []u8,
     pub has_conn: bool,
     pub conn: net_tunnel::Conn,
-    // A connect to the host's other direct address, raced to TLS completion.
+    // Before connection: a competing direct address. Once online: a provisional
+    // direct or relay stream, isolated from the active outbox through Welcome.
     rival: net_tunnel::Conn?,
     rival_target: u64,
+    rival_due_ms: u64 = 0,
     // Delayed relay candidate raced alongside silent direct candidates (never shares direct TLS ctx).
     relay_hedge: net_tunnel::Conn?,
     relay_hedge_target: u64,
@@ -323,6 +325,12 @@ pub struct Link {
     relay_hedge_auth_failed: bool,
     raced_route: u32,
     raced_at_ms: u64,
+    fast_retry: bool = false,
+    upgrade_due_ms: u64 = 0,
+    upgrade_deadline_ms: u64 = 0,
+    probe_again_ms: u64 = 0,
+    upgrade_next: u64 = 1,
+    probe_started: bool = false,
     ws_upgrading: bool,
     ws_upgrader: net_tunnel::WsUpgrader,
     ws_dec: net_http::WsDecoder,
@@ -382,7 +390,7 @@ impl Link {
             last_http_status: 0,
             last_error: "".to_string(),
             active_route_label: "".to_string(),
-            log: []string()
+            log: []string(), ..
         }
     }
 
@@ -437,6 +445,11 @@ impl Link {
     }
 
     pub fn clear_race(&mut self) {
+        // A newly learned address invalidates any probe of the old target index.
+        if self.transport_up && self.rival.is_some() {
+            self.close_rivals();
+            self.upgrade_next = 1;
+        }
         self.raced_route = 99;
         self.raced_at_ms = 0;
     }
@@ -512,15 +525,34 @@ impl Link {
     }
 
     fn close_rivals(&mut self) {
+        if self.probe_started {
+            unsafe {
+                if ffi_client::borg_client_ready(self.client) != 0 {
+                    _ := ffi_client::borg_client_handover_start(self.client, self.gen, ffi_client::BorgRoute::None.u32(), 0);
+                }
+            }
+            self.probe_started = false;
+        }
         if Some(rc) := self.rival.take() { mut c := rc; c.failed = true; c.close(); }
         if Some(hc) := self.relay_hedge.take() { mut c := hc; c.failed = true; c.close(); }
         self.rival_target = 0;
+        self.rival_due_ms = 0;
         self.relay_hedge_target = 0;
         self.relay_hedge_due_ms = 0;
     }
 
+    // CloseTransport may still be queued behind a budgeted batch of UI events.
+    // In backoff even the current generation has already retired.
+    fn current(&self) -> bool {
+        if !self.has_conn || self.gen != unsafe { ffi_client::borg_client_link_gen(self.client) } { return false; }
+        state := unsafe { ffi_client::borg_client_link_state(self.client) };
+        state == ffi_client::BorgLinkState::Dialing.u32() || state == ffi_client::BorgLinkState::Handshaking.u32() ||
+            state == ffi_client::BorgLinkState::Online.u32()
+    }
+
     // Sends what the engine has queued, then flushes the socket.
     pub fn transmit(&mut self, now: u64) {
+        if !self.current() { return; }
         if self.transport_up {
             mut buf := []u8[0; ffi_client::BORG_CLIENT_MAX_UNIT];
             loop {
@@ -534,12 +566,8 @@ impl Link {
                 }
             }
         }
-        if self.has_conn {
-            self.conn.flush_tx();
-            if self.conn.failed {
-                if !self.promote_rival(now) { self.fail_best(now); }
-            }
-        }
+        self.conn.flush_tx();
+        if self.conn.failed && !self.promote_rival() { self.fail_best(now); }
     }
 
     fn dial_conn_for(&mut self, idx: u64) -> net_tunnel::Conn? {
@@ -600,7 +628,21 @@ impl Link {
         ffi_client::BorgTransportError::Io.u32()
     }
 
-    fn start_relay_hedge(&mut self, now: u64) {
+    fn start_rival(&mut self, i: u64, now: u64) {
+        if self.targets[0].kind == .Direct {
+            self.raced_route = Link::route_id(&self.targets[i]);
+            self.raced_at_ms = now;
+        }
+        Some(mut c) := self.dial_conn_for(i) else { return; };
+        c.flush_tx();
+        if c.failed { c.close(); return; }
+        race_msg := f"Race {Link::route_label(&self.targets[i])}";
+        self.note(&race_msg);
+        self.rival = Some(c);
+        self.rival_target = i;
+    }
+
+    fn start_relay_hedge(&mut self) {
         if self.transport_up || self.relay_hedge.is_some() || (self.relay_hedge_target == 0) || (self.relay_hedge_target >= self.targets.len()) {
             self.relay_hedge_due_ms = 0;
             return;
@@ -619,7 +661,6 @@ impl Link {
         self.note(&hedge_msg);
         self.relay_hedge_upgrader = net_tunnel::WsUpgrader::new(key);
         self.relay_hedge = Some(hc);
-        _ := now;
     }
 
     fn commit_connected(&mut self, now: u64) {
@@ -631,9 +672,12 @@ impl Link {
         conn_msg := f"Connected {self.active_route_label}";
         self.note(&conn_msg);
         self.transport_up = true;
+        self.relay_hedge_auth_failed = false;
         actual_route := Link::route_id(&self.targets[0]);
-        unsafe {
-            _ := ffi_client::borg_client_transport_connected_on(self.client, self.gen, actual_route, now);
+        if unsafe { ffi_client::borg_client_transport_connected_on(self.client, self.gen, actual_route, now) } != 0 {
+            self.close();
+        } else if self.targets[0].kind == .Relay && self.targets.len() > 1 {
+            self.upgrade_due_ms = now + 1500;
         }
     }
 
@@ -713,27 +757,17 @@ impl Link {
             self.clear_race();
             for i in 1..self.targets.len() {
                 if self.targets[i].kind == .Direct && self.rival.is_none() {
-                    self.raced_route = Link::route_id(&self.targets[i]);
-                    self.raced_at_ms = now;
-                    if Some(mut rc) := self.dial_conn_for(i) {
-                        rc.flush_tx();
-                        if !rc.failed {
-                            race_msg := f"Race {Link::route_label(&self.targets[i])}";
-                            self.note(&race_msg);
-                            self.rival = Some(rc);
-                            self.rival_target = i;
-                        } else {
-                            rc.close();
-                        }
-                    }
+                    self.start_rival(i, now);
                 } else if self.targets[i].kind == .Relay && (self.relay_hedge_target == 0) {
                     self.relay_hedge_target = i;
                     self.relay_hedge_due_ms = now + RELAY_HEDGE_DELAY_MS;
                 }
             }
+            if self.fast_retry && self.relay_hedge_due_ms != 0 { self.start_relay_hedge(); }
+            self.fast_retry = false;
             self.conn.flush_tx();
             if self.conn.failed {
-                if !self.promote_rival(now) {
+                if !self.promote_rival() {
                     self.last_error = f"{self.active_route_label}: connection failed";
                     err_msg := self.last_error.clone();
                     self.note(&err_msg);
@@ -757,6 +791,9 @@ impl Link {
         self.has_conn = true;
         self.ws_upgrading = true;
         self.ws_upgrader = net_tunnel::WsUpgrader::new(key);
+        // A remembered relay may itself be blackholed on the new network.
+        if self.targets.len() > 1 { self.rival_due_ms = if self.fast_retry { now } else { now + RELAY_HEDGE_DELAY_MS }; }
+        self.fast_retry = false;
         self.ws_dec = net_http::WsDecoder::client();
         self.conn.flush_tx();
         if self.conn.failed {
@@ -765,7 +802,7 @@ impl Link {
     }
 
     // Promotes a still-connecting rival direct TLS connection or hedged relay if primary died first.
-    fn promote_rival(&mut self, now: u64) -> bool {
+    fn promote_rival(&mut self) -> bool {
         if self.transport_up { return false; }
         if Some(rc) := self.rival.take() {
             mut c := rc;
@@ -790,7 +827,7 @@ impl Link {
         }
         // If a delayed relay hedge was scheduled and direct routes already died, start it immediately!
         if self.relay_hedge.is_none() && (self.relay_hedge_due_ms != 0) {
-            self.start_relay_hedge(now);
+            self.start_relay_hedge();
         }
         if Some(hc) := self.relay_hedge.take() {
             mut c := hc;
@@ -821,6 +858,14 @@ impl Link {
     fn race(&mut self, now: u64, budget_ms: u64) {
         if self.transport_up { return; }
         // 1. Direct rival
+        if self.rival_due_ms != 0 && now >= self.rival_due_ms {
+            self.rival_due_ms = 0;
+            for i in 1..self.targets.len() {
+                if self.targets[i].kind != .Direct { continue; }
+                self.start_rival(i, now);
+                if self.rival.is_some() { break; }
+            }
+        }
         if Some(rc) := self.rival.take() {
             mut c := rc;
             c.pump();
@@ -843,7 +888,7 @@ impl Link {
         }
         // 2. Start delayed relay hedge once direct head-start elapses
         if self.relay_hedge.is_none() && (self.relay_hedge_due_ms != 0) && (now >= self.relay_hedge_due_ms) {
-            self.start_relay_hedge(now);
+            self.start_relay_hedge();
         }
         // 3. Pump hedged relay candidate through TLS + WS upgrade
         if Some(hc) := self.relay_hedge.take() {
@@ -894,7 +939,156 @@ impl Link {
         }
     }
 
+    // A real network change can leave TCP silently bound to the old interface.
+    // Race immediately on the next dial, or bring the existing hedge forward.
+    pub fn network_changed(&mut self, now: u64) {
+        self.fast_retry = true;
+        if !self.transport_up {
+            self.clear_race();
+            if self.rival_due_ms != 0 { self.rival_due_ms = now; }
+            if self.relay_hedge_due_ms != 0 { self.start_relay_hedge(); }
+        } else if self.rival.is_none() && self.targets.len() > 1 && self.targets[0].kind != .Local {
+            self.upgrade_due_ms = now.max(self.probe_again_ms);
+            self.upgrade_next = 1;
+        }
+    }
+
+    // Only the staged handshake and Hello can write here, never the active outbox.
+    fn probe_io(&mut self, c: &mut net_tunnel::Conn, now: u64, data: &[u8], relay: bool) -> i32 {
+        mut buf := []u8[0; ffi_client::BORG_CLIENT_MAX_UNIT];
+        mut n := ffi_client::SizeOut { val: 0 };
+        mut off: u64 = 0;
+        loop {
+            end := (off + ffi_client::BORG_CLIENT_MAX_UNIT).min(data.len());
+            rc := unsafe { ffi_client::borg_client_handover_step(self.client, self.gen, now, data[off..end], &mut buf, &mut n) };
+            if rc == ffi_client::BORG_CLIENT_OK {
+                if end < data.len() { c.rx.append(data[end..]); }
+                return rc;
+            }
+            if rc != ffi_client::BORG_CLIENT_IDLE { return rc; }
+            if n.val != 0 {
+                if relay { c.send(&net_tunnel::ws_message(true, .Binary, buf[..n.val])); }
+                else { c.send(buf[..n.val]); }
+            }
+            off = end;
+            if off == data.len() && n.val == 0 { break; }
+        }
+        c.flush_tx();
+        if c.failed { -1 } else { ffi_client::BORG_CLIENT_IDLE }
+    }
+
+    fn advance_upgrade(&mut self, c: &mut net_tunnel::Conn, now: u64, relay: bool) -> i32 {
+        c.pump();
+        if c.failed || c.eof { return -1; }
+        if !c.established() { return ffi_client::BORG_CLIENT_IDLE; }
+        data := c.take_rx();
+        if relay {
+            // ws_dec is unused by a live direct stream. Keep any frames after Welcome.
+            if !self.relay_hedge_upgrader.done {
+                rest := self.relay_hedge_upgrader.feed(&data);
+                if !self.relay_hedge_upgrader.done { return ffi_client::BORG_CLIENT_IDLE; }
+                if !self.relay_hedge_upgrader.ok { return -1; }
+                self.ws_dec.feed(&rest) ?? return -1;
+            } else { self.ws_dec.feed(&data) ?? return -1; }
+            if self.ws_dec.is_closed() { return -1; }
+            // Give the old route its head start to answer the wake Pong, in
+            // parallel with DNS, TLS and the authenticated WebSocket upgrade.
+            if now < self.upgrade_due_ms + RELAY_HEDGE_DELAY_MS { return ffi_client::BORG_CLIENT_IDLE; }
+        }
+        if !self.probe_started {
+            route := Link::route_id(&self.targets[self.rival_target]);
+            if unsafe { ffi_client::borg_client_handover_start(self.client, self.gen, route, now) } != 0 { return -1; }
+            self.probe_started = true;
+            rc := self.probe_io(c, now, b"", relay);
+            if rc != ffi_client::BORG_CLIENT_IDLE { return rc; }
+        }
+        if !relay {
+            if data.len() == 0 { return ffi_client::BORG_CLIENT_IDLE; }
+            return self.probe_io(c, now, &data, false);
+        }
+        while Some(m) := self.ws_dec.next() {
+            if m.opcode == .Ping { c.send(&net_tunnel::ws_message(true, .Pong, &m.data)); }
+            if m.opcode != .Binary { continue; }
+            if m.data.len() > ffi_client::BORG_CLIENT_MAX_UNIT { return -1; }
+            rc := self.probe_io(c, now, &m.data, true);
+            if rc != ffi_client::BORG_CLIENT_IDLE { return rc; }
+        }
+        ffi_client::BORG_CLIENT_IDLE
+    }
+
+    pub fn try_handover(&mut self, now: u64, idle: bool) {
+        if !self.transport_up || self.upgrade_due_ms == 0 || now < self.upgrade_due_ms { return; }
+        if !idle || self.ws_pending || self.conn.backlog() != 0 || self.conn.has_pending() {
+            self.close_rivals();
+            self.upgrade_next = 1;
+            self.upgrade_due_ms = now + 500;
+            return;
+        }
+        relay := self.targets[0].kind == .Direct;
+        if self.rival.is_none() {
+            if unsafe { ffi_client::borg_client_ready(self.client) } == 0 { return; }
+            mut pending := ffi_client::U32Out { val: 0 };
+            rc := unsafe { ffi_client::borg_client_outbox_count(self.client, &mut pending) };
+            if rc != 0 || pending.val != 0 {
+                self.upgrade_due_ms = now + 500;
+                return;
+            }
+            self.probe_again_ms = now + 1000;
+            kind := if relay { TransportKind::Relay } else { TransportKind::Direct };
+            for i in self.upgrade_next..self.targets.len() {
+                t := &self.targets[i];
+                if !t.tls || t.kind != kind { continue; }
+                ctx := self.tls_ctx_for(i);
+                if ctx == 0 { continue; }
+                mut c := net_tunnel::Conn::open_async(&self.targets[i].addr, ctx, &self.targets[i].sni) ?? continue;
+                if relay {
+                    Some((key, req)) := self.build_ws_upgrade(i, true) else { c.close(); continue; };
+                    self.relay_hedge_upgrader = net_tunnel::WsUpgrader::new(key);
+                    self.ws_dec = net_http::WsDecoder::client();
+                    c.send(&req);
+                }
+                self.rival = Some(c);
+                self.rival_target = i;
+                self.upgrade_next = i + 1;
+                self.upgrade_deadline_ms = now + 3000;
+                break;
+            }
+        }
+        Some(mut c) := self.rival.take() else {
+            self.upgrade_due_ms = 0;
+            return;
+        };
+        rc := if now < self.upgrade_deadline_ms { self.advance_upgrade(&mut c, now, relay) } else { -1 };
+        if rc == ffi_client::BORG_CLIENT_IDLE {
+            self.rival = Some(c);
+        } else if rc == ffi_client::BORG_CLIENT_OK {
+            idx := self.rival_target;
+            self.probe_started = false;
+            self.close();
+            self.gen = unsafe { ffi_client::borg_client_link_gen(self.client) };
+            self.targets.swap(0, idx);
+            self.conn = c;
+            self.has_conn = true;
+            self.transport_up = true;
+            self.ws_pending = relay;
+            self.active_route_label = Link::route_label(&self.targets[0]);
+            self.note(if relay { "Verified relay handover" } else { "Verified direct handover" });
+        } else {
+            c.failed = true;
+            c.close();
+            self.close_rivals();
+            if rc == ffi_client::BORG_CLIENT_ERR_BUSY {
+                self.upgrade_next = 1;
+                self.upgrade_due_ms = now + 500;
+            }
+        }
+    }
+
     pub fn close(&mut self) {
+        if self.transport_up { self.fast_retry = true; }
+        self.upgrade_due_ms = 0;
+        self.probe_again_ms = 0;
+        self.upgrade_next = 1;
         self.close_rivals();
         if self.has_conn {
             // A retired generation must not flush stale bytes or wait for the peer.
@@ -980,9 +1174,7 @@ impl Link {
     }
 
     pub fn recv_budgeted(&mut self, now: u64, budget_ms: u64) {
-        if !self.has_conn {
-            return;
-        }
+        if !self.current() { return; }
         self.race(now, budget_ms);
         if !self.has_conn { return; }
         self.conn.pump();
@@ -1051,7 +1243,7 @@ impl Link {
             }
         }
         if self.has_conn && self.conn.is_dead() {
-            if !self.promote_rival(now) {
+            if !self.promote_rival() {
                 self.last_error = f"{self.active_route_label}: connection closed";
                 err_msg := self.last_error.clone();
                 self.note(&err_msg);
@@ -1078,6 +1270,8 @@ impl Link {
             h_dl := h.resolve_next_ms();
             if (h_dl != 0) && (h_dl < at) { at = h_dl; }
         }
+        if self.rival_due_ms != 0 { at = at.min(self.rival_due_ms); }
+        if self.transport_up && self.rival.is_some() { at = at.min(now + 15); }
         if !self.transport_up && (self.relay_hedge_due_ms != 0) && (self.relay_hedge_due_ms < at) {
             at = self.relay_hedge_due_ms;
         }

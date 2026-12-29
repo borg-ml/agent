@@ -46,6 +46,8 @@ const BORG_LINK_ONLINE: u32 = 3;
 const BORG_LINK_BACKOFF: u32 = 4;
 const BORG_LINK_AUTH_BLOCKED: u32 = 5;
 
+const BORG_ROUTE_DIRECT_LAN: u32 = 1;
+const BORG_ROUTE_TAILSCALE: u32 = 2;
 const BORG_ROUTE_THIN_RELAY: u32 = 4;
 const BORG_ROUTE_COUNT: u32 = 5;
 const BORG_ROUTE_NONE: u32 = 255;
@@ -331,6 +333,9 @@ struct Client {
     attempt: u32,
     routes: u8,
     tried: u8,
+    candidate: u64,
+    provisional: bool,
+    candidate_seq: u64,
     gen_live: bool,
     gen: u64,
     now: u64,
@@ -1161,7 +1166,7 @@ fn queue_hello(c: &mut Client) -> i32 {
         h.set_device_name(&mut b, c.device_name[..]).ignore();
     }
     if c.resume_token.len() > 0 {
-        mut last: u64 = 0;
+        mut last := c.candidate_seq;
         for i in c.sess.len() {
             if c.sess[i].last_seq > last {
                 last = c.sess[i].last_seq;
@@ -1369,6 +1374,11 @@ fn teardown(c: &mut Client) {
             c.route_cooldown_until[c.route.u64()] = c.now + ROUTE_FLAP_COOLDOWN_MS;
         }
     }
+    reset_transport(c);
+}
+
+fn reset_transport(c: &mut Client) {
+    drop_candidate(c);
     c.gen_live = false;
     c.welcomed = false;
     c.welcomed_at = 0;
@@ -2308,6 +2318,13 @@ fn on_welcome<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i3
     if win > CREDIT_WINDOW_MAX {
         return BORG_CLIENT_ERR_PROTOCOL;
     }
+    // A provisional transport stops here. Only the live client may persist the
+    // resume token, issue subscriptions or replay the outbox.
+    if c.provisional {
+        c.welcomed = true;
+        c.pending = capnp.to_vec();
+        return BORG_CLIENT_OK;
+    }
     c.heartbeat = if hb < HEARTBEAT_MIN_MS { HEARTBEAT_MIN_MS } else { hb };
     c.window = if win != 0 { win } else { c.initial_credit };
     for i in 3 {
@@ -2622,7 +2639,7 @@ fn on_server_hello(c: &mut Client, msg: &[u8]) -> i32 {
     crc := unsafe { ffi_crypto::borg_handshake_client_finish(c.hs, msg, &mut out_buf[..], &mut n_out, &mut ch_out) };
     c.ch = ch_out.val;
     mut rc: i32 = BORG_CLIENT_OK;
-    if (crc == ffi_crypto::BORG_CRYPTO_OK) && (c.server_id == 0) {
+    if (crc == ffi_crypto::BORG_CRYPTO_OK) && (c.server_id == 0) && !c.provisional {
         rc = adopt_pairing(c);
     }
     unsafe { ffi_crypto::borg_handshake_free(c.hs); }
@@ -2661,7 +2678,7 @@ fn rx_process(c: &mut Client) -> i32 {
                 break;
             }
             mlen := get_le16(c.rx[..], off);
-            max_len := if c.server_id != 0 {
+            max_len := if c.server_id != 0 || c.provisional {
                 ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN
             } else {
                 ffi_crypto::BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN
@@ -2712,6 +2729,7 @@ fn rx_process(c: &mut Client) -> i32 {
             mut body := []u8();
             body.append(c.pt[0..plen.val]);
             rc = handle_frame(c, hdr.lane, hdr.kind, hdr.flags, body[..]);
+            if c.provisional && c.welcomed { break; }
             if rc != BORG_CLIENT_OK {
                 if (rc == BORG_CLIENT_ERR_PROTOCOL) && !c.peer_fatal {
                     local_violation(c, rc, hdr.kind, hdr.lane);
@@ -3124,6 +3142,7 @@ fn load_paired(c: &mut Client) -> i32 {
 }
 
 fn client_destroy(c: &mut Client) {
+    drop_candidate(c);
     if c.hs != 0 {
         unsafe { ffi_crypto::borg_handshake_free(c.hs); }
         c.hs = 0;
@@ -3164,6 +3183,7 @@ fn client_destroy(c: &mut Client) {
     }
     wipe_vec(&mut c.psk);
     wipe_vec(&mut c.token);
+    wipe_vec(&mut c.hedged_token);
     wipe_vec(&mut c.pt);
     wipe_vec(&mut c.resume_token);
 }
@@ -3275,6 +3295,35 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
     }
     owner_id: i64 = ((pid << 32) | owner_nonce).i64();
 
+    addr := initial_state(cfg);
+    anchor: u64 = 0;
+    mut client := client_mut(&anchor, addr);
+    client.self_id = self_out.val;
+    client.server_id = srv_out.val;
+    client.psk = psk;
+    client.relay_host = relay_host;
+    client.has_relay_host = has_relay;
+    client.has_expected_pair = has_pair;
+    client.expected_host_id = exp_host;
+    client.expected_root_sha256 = exp_sha;
+    client.suite = suite;
+    client.client_version = version;
+    client.device_name = dev_name;
+    client.owner_id = owner_id;
+    client.rng = rng;
+    mut rc := db_open(client, cfg.db_path);
+    if (rc == BORG_CLIENT_OK) && (host_id_addr != 0) {
+        rc = load_paired(client);
+    }
+    if rc != BORG_CLIENT_OK {
+        borg_client_free(addr);
+        return rc;
+    }
+    c_write_u64(out_addr, addr);
+    BORG_CLIENT_OK
+}
+
+fn initial_state(cfg: &BorgClientConfig) -> u64 {
     mut pt := []u8();
     for _ in ffi_crypto::BORG_FRAME_MAX_PAYLOAD + 1 { pt.push(0); }
     sbound := unsafe { ffi_crypto::borg_zstd_compress_bound(ffi_crypto::BORG_FRAME_MAX_PAYLOAD) };
@@ -3293,20 +3342,20 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         def_u32(cfg.lane_queue_cap[3], 16777216)
     ];
 
-    mut client := Client {
-        self_id: self_out.val,
-        server_id: srv_out.val,
-        psk,
-        relay_host,
-        has_relay_host: has_relay,
-        has_expected_pair: has_pair,
-        expected_host_id: exp_host,
-        expected_root_sha256: exp_sha,
-        suite,
+    state := Client {
+        self_id: 0,
+        server_id: 0,
+        psk: []u8(),
+        relay_host: []u8(),
+        has_relay_host: false,
+        has_expected_pair: false,
+        expected_host_id: []u8(),
+        expected_root_sha256: []u8(),
+        suite: 0,
         platform: cfg.platform,
         render_caps: cfg.render_caps,
-        client_version: version,
-        device_name: dev_name,
+        client_version: []u8(),
+        device_name: []u8(),
         rekey_frames: cfg.rekey_max_frames,
         rekey_bytes: cfg.rekey_max_bytes,
         rekey_interval: def_u32(cfg.rekey_interval_ms, 3600000),
@@ -3322,7 +3371,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         st: [0; client_sqlite::S_COUNT],
         in_batch: false,
         memory_only: false,
-        owner_id,
+        owner_id: 0,
         ob_cursor: [0; 4],
         ob_has_owned: false,
         link: BORG_LINK_DISCONNECTED,
@@ -3331,10 +3380,13 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         attempt: 0,
         routes: 0,
         tried: 0,
+        candidate: 0,
+        provisional: false,
+        candidate_seq: 0,
         gen_live: false,
         gen: 0,
         now: 0,
-        rng,
+        rng: 0,
         deadline: 0,
         retry_at: 0,
         last_rx: 0,
@@ -3392,23 +3444,12 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         view_blocks_data: []u8(),
         stats: zero_stats()
     };
-
-    mut rc := db_open(&mut client, cfg.db_path);
-    if (rc == BORG_CLIENT_OK) && (host_id_addr != 0) {
-        rc = load_paired(&mut client);
-    }
-    if rc != BORG_CLIENT_OK {
-        client_destroy(&mut client);
-        return rc;
-    }
     cell := unsafe { alloc(Client, 1) };
-    unsafe { cell.write(client); }
-    c_write_u64(out_addr, unsafe { cell.addr() });
-    BORG_CLIENT_OK
+    unsafe { cell.write(state); return cell.addr(); }
 }
 
 // ============================================================================
-// C11 ABI Exports (all 48 BORG_CLIENT_API symbols from borg_client.h)
+// C11 ABI Exports (borg_client.h)
 // ============================================================================
 
 pub extern "C" as "borg_client_strerror" fn borg_client_strerror(code: i32) -> CStr {
@@ -3750,6 +3791,116 @@ pub extern "C" as "borg_client_mint_relay_token" fn borg_client_mint_relay_token
     BORG_CLIENT_OK
 }
 
+fn activate_relay(c: &mut Client, now: u64) {
+    if c.hedged_token.len() > 0 {
+        wipe_vec(&mut c.token);
+        c.token = mem::replace(&mut c.hedged_token, []u8());
+    }
+    ttl := c.dpop_ttl.u64();
+    lead := if ttl > DPOP_REFRESH_EARLY_MS { ttl - DPOP_REFRESH_EARLY_MS } else { 0 };
+    c.token_refresh_at = now + lead;
+}
+
+fn drop_candidate(c: &mut Client) {
+    if c.candidate == 0 { return; }
+    borg_client_free(c.candidate);
+    c.candidate = 0;
+}
+
+// A fresh authenticated channel, not a second cache or command sender. The
+// crypto handshake retains the paired identities; no key export or re-pairing.
+pub extern "C" as "borg_client_handover_start" fn borg_client_handover_start(c_addr: u64, gen: u64, route: u32, now: u64) -> i32 {
+    if c_addr == 0 { return BORG_CLIENT_ERR_ARG; }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    if check_gen(c, gen) != BORG_CLIENT_OK { return BORG_CLIENT_ERR_STALE_GEN; }
+    drop_candidate(c);
+    if route == BORG_ROUTE_NONE { return BORG_CLIENT_OK; }
+    direct := route == BORG_ROUTE_DIRECT_LAN || route == BORG_ROUTE_TAILSCALE;
+    fallback := route == BORG_ROUTE_THIN_RELAY && (c.route == BORG_ROUTE_DIRECT_LAN || c.route == BORG_ROUTE_TAILSCALE)
+        && c.probe_deadline != 0 && c.hedged_token.len() != 0;
+    if !c.welcomed || c.server_id == 0 || !(fallback || (direct && c.route == BORG_ROUTE_THIN_RELAY))
+        || (c.routes & (1 << route.u64()).wrap_u8()) == 0 || c.route_cooldown_until[route.u64()] > now {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    mut hs := ffi_crypto::PtrOut { val: 0 };
+    rc := unsafe { ffi_crypto::borg_handshake_new_client(c.suite, c.self_id, c.server_id, c.psk.cptr(), &mut hs) };
+    if rc != 0 { return BORG_CLIENT_ERR_CRYPTO; }
+    addr := initial_state(&BorgClientConfig {
+        platform: c.platform, render_caps: c.render_caps, rekey_max_frames: c.rekey_frames, rekey_max_bytes: c.rekey_bytes, ..
+    });
+    mut p := client_mut(&anchor, addr);
+    p.provisional = true;
+    p.client_version = c.client_version.clone();
+    p.device_name = c.device_name.clone();
+    p.resume_token = c.resume_token.clone();
+    for s in &c.sess { p.candidate_seq = p.candidate_seq.max(s.last_seq); }
+    p.now = now;
+    p.route = route;
+    p.link = BORG_LINK_DIALING;
+    p.gen = gen;
+    p.gen_live = true;
+    if begin_handshake(p, hs.val, rc) != BORG_CLIENT_OK {
+        borg_client_free(addr);
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    c.candidate = addr;
+    BORG_CLIENT_OK
+}
+
+pub extern "C" as "borg_client_handover_step" fn borg_client_handover_step(c_addr: u64, gen: u64, now: u64, data: u64, len: u64, out: u64, cap: u64, n: u64) -> i32 {
+    if c_addr == 0 || n == 0 || (len != 0 && data == 0) || len > RX_CAP { return BORG_CLIENT_ERR_ARG; }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    if check_gen(c, gen) != BORG_CLIENT_OK { return BORG_CLIENT_ERR_STALE_GEN; }
+    if c.candidate == 0 || !c.welcomed { return BORG_CLIENT_ERR_STATE; }
+    mut p := client_mut(&anchor, c.candidate);
+    if !p.gen_live || p.welcomed { return BORG_CLIENT_ERR_STATE; }
+    // A matching wake Pong beats a speculative relay, even mid-handshake.
+    if p.route == BORG_ROUTE_THIN_RELAY && c.probe_deadline == 0 { return BORG_CLIENT_ERR_STATE; }
+    p.now = now;
+    if len != 0 {
+        p.rx.append(&c_read_bytes(data, len));
+        rc := rx_process(p);
+        if rc != BORG_CLIENT_OK { return rc; }
+    }
+    c_write_u64(n, 0);
+    if !p.welcomed {
+        rc := borg_client_poll_transmit(c.candidate, now, out, cap, n);
+        if rc < 0 { return rc; }
+        return BORG_CLIENT_IDLE;
+    }
+    // Never replay an outstanding command just to change route. Make the
+    // generation switch in-place, without a CloseTransport/disconnect event.
+    if (c.routes & (1 << p.route.u64()).wrap_u8()) == 0 { return BORG_CLIENT_ERR_STATE; }
+    mut pending: u32 = 0;
+    if outbox_count(c, &mut pending) != BORG_CLIENT_OK || pending != 0 { return BORG_CLIENT_ERR_BUSY; }
+    for l in &c.lanes { if !lane_empty(l) { return BORG_CLIENT_ERR_BUSY; } }
+    welcome := mem::replace(&mut p.pending, []u8());
+    ch := p.ch;
+    p.ch = 0;
+    route := p.route;
+    tail := mem::replace(&mut p.rx, []u8());
+    token := if route == BORG_ROUTE_THIN_RELAY { mem::replace(&mut c.hedged_token, []u8()) } else { []u8() };
+    reset_transport(c);
+    c.hedged_token = token;
+    if route == BORG_ROUTE_THIN_RELAY { activate_relay(c, now); }
+    c.now = now;
+    c.gen += 1;
+    c.gen_live = true;
+    c.ch = ch;
+    c.route = route;
+    c.last_rx = now;
+    c.last_tx = now;
+    c.epoch_started = now;
+    c.srtt = 0;
+    c.rx = tail;
+    rc := dispatch_frame(c, 0, borg_proto::Kind::Welcome.u8(), &welcome);
+    if rc != BORG_CLIENT_OK { _ := link_fail(c, rc); }
+    else if c.rx.len() != 0 { _ := rx_process(c); _ := batch_commit(c); }
+    BORG_CLIENT_OK
+}
+
 pub extern "C" as "borg_client_transport_connected_on" fn borg_client_transport_connected_on(c_addr: u64, link_gen: u64, actual_route: u32, now_ms: u64) -> i32 {
     if (c_addr == 0) || (actual_route >= BORG_ROUTE_COUNT) {
         return BORG_CLIENT_ERR_ARG;
@@ -3765,17 +3916,7 @@ pub extern "C" as "borg_client_transport_connected_on" fn borg_client_transport_
     }
     c.route = actual_route;
     c.tried = c.tried | (1 << actual_route.u64()).wrap_u8();
-    if actual_route == BORG_ROUTE_THIN_RELAY {
-        if c.hedged_token.len() > 0 {
-            wipe_vec(&mut c.token);
-            c.token = c.hedged_token.clone();
-            wipe_vec(&mut c.hedged_token);
-            c.hedged_token = []u8();
-        }
-        ttl := c.dpop_ttl.u64();
-        lead := if ttl > DPOP_REFRESH_EARLY_MS { ttl - DPOP_REFRESH_EARLY_MS } else { 0 };
-        c.token_refresh_at = now_ms + lead;
-    }
+    if actual_route == BORG_ROUTE_THIN_RELAY { activate_relay(c, now_ms); }
     borg_client_transport_connected(c_addr, link_gen, now_ms)
 }
 
@@ -3809,7 +3950,11 @@ pub extern "C" as "borg_client_transport_connected" fn borg_client_transport_con
             )
         }
     };
-    c.hs = hs_out.val;
+    begin_handshake(c, hs_out.val, hrc)
+}
+
+fn begin_handshake(c: &mut Client, hs: u64, hrc: i32) -> i32 {
+    c.hs = hs;
     mut hello_buf := []u8();
     for _ in ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN { hello_buf.push(0); }
     mut n_out := ffi_crypto::SizeOut { val: 0 };
@@ -4280,7 +4425,13 @@ pub extern "C" as "borg_client_outbox_count" fn borg_client_outbox_count(c_addr:
         return BORG_CLIENT_ERR_ARG;
     }
     anchor: u64 = 0;
-    c := client_ref(&anchor, c_addr);
+    mut n: u32 = 0;
+    rc := outbox_count(client_ref(&anchor, c_addr), &mut n);
+    if rc == BORG_CLIENT_OK { c_write_u32(count_addr, n); }
+    rc
+}
+
+fn outbox_count(c: &Client, count: &mut u32) -> i32 {
     s := stmt_reset(c, client_sqlite::S_OB_COUNT);
     mut n: u32 = 0;
     mut rc: i32 = client_sqlite::SQLITE_OK;
@@ -4298,7 +4449,7 @@ pub extern "C" as "borg_client_outbox_count" fn borg_client_outbox_count(c_addr:
     if rc != client_sqlite::SQLITE_DONE {
         return BORG_CLIENT_ERR_DB;
     }
-    c_write_u32(count_addr, n);
+    count.* = n;
     BORG_CLIENT_OK
 }
 

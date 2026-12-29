@@ -3655,7 +3655,7 @@ fn test_remote_reliability_e2e(t: &mut Tally, mock: &str) {
     addr := f"127.0.0.1:{relay.port()}";
     relay_url := f"wss://{addr}";
     mut cfg := daemon_cfg(&root, mock);
-    cfg.listen = "127.0.0.1:0".to_string();
+    cfg.listen = "localhost:0".to_string();
     cfg.ephemeral_tls = true;
     cfg.relay_url = relay_url.bytes().to_text_lossy();
     cfg.relay_ca = ca.bytes().to_text_lossy();
@@ -3709,12 +3709,15 @@ fn test_remote_reliability_e2e(t: &mut Tally, mock: &str) {
     // Lose the preferred direct path without getting a TCP error. With no relay, a
     // reachable Tailscale address must beat the stalled LAN just as a relay beats
     // stalled Tailscale. Both use a paired Android client and real TLS on loopback.
+    // Trust both loopback certificates (distinct subjects: localhost, 127.0.0.1).
     direct_ca := f"{root}/direct-ca.pem";
-    fs::write(direct_ca.bytes(), &d.tls_cert_pem) ?? ();
-    direct := f"tls://127.0.0.1:{d.direct_port()}";
+    mut bundle := d.tls_cert_pem.clone();
+    bundle.append(&relay.cert_pem);
+    fs::write(direct_ca.bytes(), &bundle) ?? ();
+    direct := f"tls://localhost:{d.direct_port()}";
     for via_relay in [true, false] {
         fallback := if via_relay { relay_url.bytes() } else { direct.bytes() };
-        trusted := if via_relay { ca.bytes() } else { direct_ca.bytes() };
+        trusted := direct_ca.bytes();
         mut hole := net_tunnel::TcpListener::bind(b"127.0.0.1:0").expect("blackhole bind");
         mut hole_accepted: net_tunnel::TcpStream? = None;
         host_hex := net_tunnel::hex(&host_id);
@@ -3794,6 +3797,44 @@ fn test_remote_reliability_e2e(t: &mut Tally, mock: &str) {
         check(t, won_route == expected && hole_accepted.is_some(), f"remote_rel: stalled direct lost to route {expected} (got {won_route})");
         check(t, won_ms < 5000, f"remote_rel: hedge won faster than 8s direct timeout ({won_ms}ms)");
 
+        if via_relay && ready {
+            // Return to a working direct address with a prompt still owed an ACK.
+            // Keep the original relay live until the paired daemon proves itself.
+            sid := net_tunnel::uuid_v7();
+            _ := d.create_session(&sid, f"{root}/ws".bytes(), b"handover", b"claude", b"mock-model").expect("session");
+            gen := link.gen;
+            mut cmd := []u8[0; 16];
+            mut restored := client_link::parse_connect_target(direct.bytes(), b"", &host_hex).expect("direct");
+            restored.tailscale = true;
+            link.targets[1] = restored;
+            unsafe {
+                _ := ffi_client::borg_client_send_prompt(c, sid.cptr(), ffi_client::cstring(b"handover").cstr(), CPtr::null(), 0, now(), cmd.cptr_mut());
+                _ := ffi_client::borg_client_notify_network_change(c, now());
+            }
+            link.network_changed(now());
+            mut acks: u64 = 0;
+            mut closes: u64 = 0;
+            until := now() + 5000;
+            while link.gen == gen && now() < until {
+                ts := now();
+                link.recv(ts);
+                link.try_handover(ts, true);
+                unsafe {
+                    _ := ffi_client::borg_client_tick(c, ts);
+                    while ffi_client::borg_client_poll_event(c, &mut ev) == 0 {
+                        if ev.type == ffi_client::BorgEventType::CloseTransport.u32() { closes += 1; }
+                        if ev.type == ffi_client::BorgEventType::CommandAck.u32() && ev.cmd_id[..] == cmd[..] &&
+                            ev.ack_status == borg_proto::ACK_STATUS_ACCEPTED.u32() && ev.link_gen == gen { acks += 1; }
+                    }
+                }
+                link.transmit(ts);
+                d.step(5);
+                relay.step(5);
+            }
+            check(t, acks == 1 && closes == 0, "remote_rel: original relay delivered the pending prompt without disconnecting");
+            check(t, link.gen == gen + 1 && unsafe { ffi_client::borg_client_ready(c) == 1 && ffi_client::borg_client_route(c) == primary },
+                "remote_rel: verified direct handover on the same client");
+        }
         link.destroy();
         unsafe { ffi_client::borg_client_free(c); }
         if Some(mut ha) := hole_accepted { ha.close(); }
