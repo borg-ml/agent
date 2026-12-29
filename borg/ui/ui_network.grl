@@ -182,6 +182,8 @@ impl Network {
         @if target.env != .host { if !client_host::switch_host(id) { return false; } }
         app.unfocus();
         mut next := self.others.remove(i);
+        next.set_foreground(app.foreground);
+        app.set_foreground(false);
         next.machines = mem::replace(&mut app.machines, []ui_sessions::Machine());
         next.directory = mem::replace(&mut app.directory, []ui_sessions::Row());
         next.directory_archived = mem::replace(&mut app.directory_archived, []ui_sessions::Row());

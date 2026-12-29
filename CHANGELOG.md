@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Going back to Sessions or backgrounding the phone stops streaming the chat and polling its details. Approvals and unread counts keep updating, and reopening shows cached messages while catching up.
 - Larger text and tool updates and history pages now use less bandwidth. Smaller send batches keep approvals and pings responsive.
 - Reduce streamed tool traffic without shortening approval details or completed results.
 - On slow connections, Borg no longer throws away and re-downloads a session list that is still arriving.

@@ -1045,6 +1045,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         if !editing && cell.runtime.len() != 0 { cell = ui_composer::new(borg_types::Uuid::nil()); }
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
         @if target.env != .host {
+            app.set_foreground(w.foreground());
             if ui_window::take_resumed() {
                 bg_ms := ui_window::take_bg_ms();
                 kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
@@ -1182,7 +1183,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             if closing && delivered && drafts[draft].text().len() == 0 && !drafts[draft].has_image() { return true; }
             closing = false;
         }
-        if reading && !app.pending { drafts[draft].follow_up(app); }
+        if reading && !app.pending && app.live { drafts[draft].follow_up(app); }
         if Some(raw_paths) := w.chosen() {
             for_open := pick_for_open;
             pick_for_open = false;
@@ -1259,6 +1260,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             }
             if !app.select_row(requested) {
                 app.toast("Session no longer available on this machine");
+                app.unfocus();
                 reading = false;
                 continue;
             }
@@ -1271,6 +1273,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             bg_pop.close();
             team_pop.close();
             if !app.resume() {
+                app.unfocus();
                 reading = false;
                 app.toast("Could not open thread");
                 app.dirty = true;
@@ -2478,7 +2481,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 opening_owner = row.machine_id.to_string();
                 opening = row.id;
                 search = ui_switch::new();
-                reading = false;
                 continue;
             }
             action = search.actions[index].action;
@@ -2649,7 +2651,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     plan_pop.close();
                     reading = false;
                     app.unfocus();
-                    app.refresh_sessions_list_now();
                     drafts[draft].cancel();
                     w.typing(false);
                 }

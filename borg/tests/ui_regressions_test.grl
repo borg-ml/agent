@@ -1342,6 +1342,16 @@ fn test_utf8_ellipsis_floor_and_termination() {
     println("  ok test_utf8_ellipsis_floor_and_termination");
 }
 
+fn detail_subscribed(client: u64) -> bool {
+    mut p := CPtr::null();
+    mut n := ffi_client::SizeOut { val: 0 };
+    unsafe {
+        rc := ffi_client::borg_client_cached_sessions(client, &mut p, &mut n);
+        assert_true(rc == 0 && n.val == 1, "one cached session");
+        p.to_vec<ffi_client::BorgCachedSession>(n.val)[0].subscribed != 0
+    }
+}
+
 fn test_remote_ui_sync_reconciliation_and_diagnostics() {
     // 1) Privacy-safe route label redaction: hide raw LAN/Tailscale IPs, preserve public relay host.
     host_hex := b"00112233445566778899aabbccddeeff";
@@ -1419,6 +1429,19 @@ fn test_remote_ui_sync_reconciliation_and_diagnostics() {
     // Reconcile on a detached engine session cleanly updates `live = false` (no stale UI mismatch).
     assert_true(b.reconcile_active_session(1000), "reconcile_active_session returns ok");
     assert_true(!b.live, "reconcile_active_session aligns UI live with engine Detached/SnapshotSync state");
+
+    // Detached alone does not mean unsubscribed: the next Welcome replays durable intent.
+    b.rows.push(ui_sessions::Row { id: b.active, title: "Chat", cwd: "", model: "", updated_ms: 10, .. });
+    assert_true(detail_subscribed(out.val), "open chat follows the session across reconnect");
+    b.set_foreground(false);
+    assert_true(!detail_subscribed(out.val) && !b.is_locally_read(b.active, 11), "background chat stops following and reading");
+    b.set_foreground(true);
+    assert_true(detail_subscribed(out.val), "foreground returns to the open chat");
+    b.unfocus();
+    b.set_foreground(false);
+    b.set_foreground(true);
+    assert_true(b.reconcile_active_session(2000) && !detail_subscribed(out.val), "Back stays unsubscribed across wake and reconcile");
+    assert_true(b.resume() && detail_subscribed(out.val), "reopen follows the retained chat again");
 
     // Diagnostics output is structured and never leaks raw LAN/Tailscale IPs.
     b.link.active_route_label = client_link::Link::route_label(&b.link.targets[0]);
