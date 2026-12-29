@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.32.4)
+## Unreleased (since 0.32.5)
+
+## 0.32.5 (2026-12-29)
 
 - Short, single-line code blocks fit their text and center it vertically. Wrapped commands and multiline examples keep the full width.
 - The floating chat title refracts the conversation as you scroll instead of blurring it behind the label.
