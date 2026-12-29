@@ -46,3 +46,43 @@ pub fn paint(pixels: &mut []u8, t: f64, energy: f64) {
         }
     }
 }
+
+// One twisted loop for the main running indicator. Two samples per logical
+// pixel so the bilinear filter resolves the thin, back-facing edge of a fold.
+pub const RIBBON: u64 = 40;
+
+pub fn ribbon(pixels: &mut []u8, phase: f64, agent: bool) {
+    for j in RIBBON {
+        y := (j.f64() + 0.5) * 2.0 / RIBBON.f64() - 1.0;
+        for i in RIBBON {
+            x := (i.f64() + 0.5) * 2.0 / RIBBON.f64() - 1.0;
+            r := (x * x + y * y).sqrt();
+            angle := y.atan2(x);
+            spin := angle - phase;
+            wave := 2.0 * angle + phase;
+            fold := 3.0 * spin + 0.76 * wave.sin();
+            center := 0.623 + 0.071 * fold.cos() + 0.032 * wave.cos();
+            width := 0.126 + 0.062 * fold.sin() + 0.034 * (wave + 0.4).cos();
+            across := (r - center) / width;
+            cover := (0.5 + (width - (r - center).abs()) * 20.0).clamp(0.0, 1.0);
+
+            // Rim lighting, a broad travelling reflection, then a smaller glint
+            // across the face. The light moves independently of the silhouette.
+            key := 0.5 + 0.5 * (spin - 0.84).cos();
+            face := bell(across * 0.86);
+            rim := bell((across.abs() - 0.9) * 4.0);
+            sheen := bell(across * 1.63 + 0.5 * fold.cos());
+            pearl := 0.5 + 0.5 * (4.0 * angle - 2.0 * phase + across * 1.6).sin();
+            glint := 0.54 * (sheen * key * key + rim) + 0.35 * pearl * pearl * pearl * face;
+            tone := 0.19 * (1.0 + fold.sin()) + 0.62 * key;
+            red := 111.0 + 181.0 * tone + 86.0 * glint;
+            green := 29.0 + 113.0 * tone + 153.0 * glint + 50.0 * face * key;
+            blue := 60.0 + 102.0 * (1.0 - tone) + 139.0 * glint + 19.5 * (1.0 + (spin * 2.0 + 2.6).cos());
+            at := (j * RIBBON + i) * 4;
+            pixels[at] = (if agent { 0.68 * red + 0.32 * blue } else { red }).min(255.0).u8();
+            pixels[at + 1] = green.min(255.0).u8();
+            pixels[at + 2] = (if agent { red } else { blue }).min(255.0).u8();
+            pixels[at + 3] = (255.0 * cover).u8();
+        }
+    }
+}

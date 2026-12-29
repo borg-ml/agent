@@ -208,7 +208,8 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     st_wt := if is_run || has_app { 580.0 } else { 500.0 };
     waiting := st_txt == "waiting";
     st_spin := app.online && (is_run || stopping || (app.viewing && !app.active.is_nil() && !app.live));
-    icon_w: i64 = if st_spin { ICON_SLOT_SPINNER } else if app.online && waiting { ICON_SLOT_HOURGLASS } else { ICON_SLOT_DOT };
+    hero := is_run && app.online && app.live;
+    icon_w: i64 = if hero { 23 } else if st_spin { ICON_SLOT_SPINNER } else if app.online && waiting { ICON_SLOT_HOURGLASS } else { ICON_SLOT_DOT };
     // Reserve stable bucketed width with tabular numerals so ticking digits NEVER shift the rest of the UI!
     sw_raw := if is_run {
         bucket := if is_compact {
@@ -251,7 +252,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             if !app.online {
                 w.pill(rect(cx, sy - 8, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
             } else if st_spin {
-                w.spinner(cx, sy - 9, disp_col, 0.96);
+                if !hero || !w.running(cx - 1, sy - 14, app.focused_subagent) {
+                    w.spinner(cx, sy - 9, disp_col, 0.96);
+                }
             } else if waiting {
                 w.hourglass_icon(cx, sy - 9, disp_col, 0.96);
             } else {
