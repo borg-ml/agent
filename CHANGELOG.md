@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.32.5)
+## Unreleased (since 0.32.6)
+
+## 0.32.6 (2026-12-29)
 
 - The main running timer now has a folded ribbon spinner. Sidebar, tool and subagent indicators stay compact.
 - A soft aurora behind the composer moves while Borg works and settles at idle. It’s visible on both solid and translucent backgrounds. Reduced motion keeps it still.
