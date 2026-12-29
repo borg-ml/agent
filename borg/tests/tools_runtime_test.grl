@@ -827,6 +827,7 @@ fn gtools_shim_tests(t: &mut Tally, root: &str) {
         check(t, run_shim("rg --files src") == "UPSTREAM:rg:--files src", "gtools rg: --files falls back to upstream rg");
         check(t, run_shim("fd -E '*.bak' foo src") == "UPSTREAM:fd:-E *.bak foo src", "gtools fd: -E exclude falls back to upstream fd");
         check(t, run_shim("jq 'reduce .[] as $x (0; . + $x)' a.json") == "UPSTREAM:jq:reduce .[] as $x (0; . + $x) a.json", "gtools jq: complex filter falls back to upstream jq");
+        check(t, run_shim("jq -e 'all(.species[]; .passed)'") == "UPSTREAM:jq:-e all(.species[]; .passed)", "gtools jq: generator predicates fall back to upstream jq");
         check(t, run_shim("jq 'if .online then . else null end'") == "UPSTREAM:jq:if .online then . else null end", "gtools jq: conditional identity branch passes intact to jq");
         check(t, run_shim("fzf") == "UPSTREAM:fzf:", "gtools fzf: interactive invocation falls back to upstream fzf");
         check(t, run_shim("diff -r dir1 dir2") == "UPSTREAM:diff:-r dir1 dir2", "gtools diff: -r falls back to upstream diff");

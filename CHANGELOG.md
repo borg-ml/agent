@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.5)
 
+- The `jq` shim now passes two-argument `all` and `any` filters to upstream jq instead of treating the input as an array.
+
 ## 0.33.5 (2026-12-29)
 
 - **Voice-reactive dictation aurora (desktop & phone):** fixed the daemon meter drop race when audio arrives between ticks, switched Linux PipeWire capture to unbuffered 20 ms chunks (`stdbuf -o0 pw-record --latency 20ms`), added adaptive noise-floor tracking, three-band motion, smooth gap decay, and a partial-result fallback on Android, and calibrated listening colors and lift above the composer dock for the linear HDR compositor.
