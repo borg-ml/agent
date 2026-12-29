@@ -5,7 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.33.4)
 
-- The waiting aurora now gently drifts in deep blue and violet while focused, with no aurora green.
+- Idle sessions now show no aurora colour at all, while sessions parked in `waiting` (e.g. waiting on subagents or watchers) gently drift in deep blue and violet with no aurora green.
 
 ## 0.33.4 (2026-12-29)
 

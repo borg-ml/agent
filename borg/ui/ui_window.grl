@@ -568,6 +568,7 @@ pub struct Window {
     light_time: f64 = 0.0,
     light_at: u64 = 0,
     light_energy: f64 = -1.0,
+    wait_fade: f64 = 0.0,
     sweep_mode: i32 = 0,
     sweep_center_x: f32 = 0.0,
     sweep_half_px: f32 = 0.0,
@@ -1264,17 +1265,32 @@ impl Window {
         }
     }
 
-    pub fn atmosphere(&mut self, r: ui_geometry::Rect, state: ui_glass::GlowState, listening: bool = false, bands: u32 = 0) {
+    pub fn atmosphere(&mut self, r: ui_geometry::Rect, state: ui_glass::GlowState, listening: bool = false, bands: u32 = 0, waiting: bool = false) {
         if self.contrast || self.reduced_transparency || r.w <= 0 || r.h <= 0 { return; }
         energy := if listening { 1.0 } else { (state.intensity / 0.42).clamp(0.0, 1.0) };
         now := ticks();
         elapsed := now.saturating_sub(self.light_at);
-        drift := self.animate_activity && self.foreground();
-        self.aurora_drifting = drift;
+        dt := (elapsed.f64() * 1.0e-9).min(0.1);
+        wait_target := if waiting && !listening { 1.0 } else { 0.0 };
+        if !self.animate_activity {
+            self.wait_fade = wait_target;
+        } else if (wait_target - self.wait_fade).abs() > 0.004 {
+            step_dt := if elapsed > 0 && elapsed < 250_000_000 { dt } else { 0.016 };
+            self.wait_fade += (wait_target - self.wait_fade) * step_dt / (0.16 + step_dt);
+            if (wait_target - self.wait_fade).abs() <= 0.004 { self.wait_fade = wait_target; }
+        }
+        // Idle has no aurora colour or animation cost at all.
+        if !listening && energy <= 0.005 && self.wait_fade <= 0.005 {
+            self.wait_fade = 0.0;
+            self.listening = false;
+            self.voice = ui_aurora::Voice::quiet();
+            return;
+        }
+        drift := self.animate_activity && self.foreground() && (listening || energy > 0.01 || waiting || self.wait_fade > 0.005);
+        self.aurora_drifting = drift && (waiting || self.wait_fade > 0.005);
         cadence: u64 = if listening { 20_000_000 } else if energy > 0.01 { 32_000_000 } else { 36_000_000 };
         if self.aurora.texture == 0 || self.light_energy != energy || self.listening != listening || (drift && elapsed >= cadence) {
             if self.light_pixels.len() == 0 { self.light_pixels = []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4]; }
-            dt := (elapsed.f64() * 1.0e-9).min(0.1);
             if !listening || !drift || elapsed > 400_000_000 { self.voice = ui_aurora::Voice::quiet(); }
             if listening {
                 if drift {
@@ -1302,7 +1318,8 @@ impl Window {
         left := r.x + (r.w - width) / 2;
         s_v := self.voice.strength();
         lifted := 0.5 * (s_v + s_v.sqrt());
-        intensity := if listening { 0.19 + 0.43 * lifted } else { 0.11 + 0.139 * energy };
+        intensity := if listening { 0.19 + 0.43 * lifted } else { (0.249 * energy).max(0.13 * self.wait_fade) };
+        if intensity <= 0.002 { return; }
         alpha := intensity * (if self.transparent_window { if listening { 0.88 } else { 0.85 } } else { 1.0 });
         unsafe {
             gui_vk_push_glyph(self.vk, 0, left.f32() * s, (r.y + r.h - height).f32() * s,

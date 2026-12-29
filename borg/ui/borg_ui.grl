@@ -1419,7 +1419,11 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if chat > 0 {
                     bottom := if editing { cell.prepare(w, app, chat) } else { drafts[draft].prepare(w, app, chat) };
                     app.html_previews.begin(w, visible, reduced || !app.cfg.animations);
-                    w.atmosphere(rect(sb_w, 0, chat, height), glow_state, app.dict_state == 1, app.voice_bands());
+                    waiting_aurora := app.running && !app.pending && app.error.len() == 0 &&
+                        consent.serial == 0 && app.first_approval(&app.active).is_none() &&
+                        app.transcript.running_cell() == 0 && !app.compacting && !app.transcript.has_active_compaction() &&
+                        app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT;
+                    w.atmosphere(rect(sb_w, 0, chat, height), glow_state, app.dict_state == 1, app.voice_bands(), waiting_aurora);
                     reader.paint(w, app, bottom, chat);
                     app.html_previews.finish();
                     app.previews.finish(showing_chat);
