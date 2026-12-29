@@ -108,7 +108,8 @@ pub extern "C" lib "borg_crypto" fn borg_crypto_strerror(code: i32) -> CStr;
 pub extern "C" lib "borg_crypto" fn borg_crypto_version() -> CStr;
 pub extern "C" lib "borg_crypto" fn borg_suite_is_supported(suite: u16) -> i32;
 
-// ---- Random
+// ---- Caller-owned secrets and randomness
+pub extern "C" lib "borg_crypto" fn borg_crypto_cleanse(data: &mut [u8]);
 pub extern "C" lib "borg_crypto" fn borg_random_bytes(out: &mut [u8]) -> i32;
 pub extern "C" lib "borg_crypto" fn borg_psk_generate(out: CMutPtr) -> i32;
 

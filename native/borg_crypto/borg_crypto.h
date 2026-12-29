@@ -71,6 +71,9 @@ BORG_CRYPTO_API int borg_suite_is_supported(uint16_t suite);
 #define BORG_HS_FLAG_PAIRING 0x0001u
 #define BORG_PAIR_RELAY_TICKET_LEN 32u
 
+/* Wipe caller-owned memory using the OpenSSL already linked into Borg. */
+BORG_CRYPTO_API void borg_crypto_cleanse(uint8_t *data, size_t len);
+
 /* ---------------------------------------------------------------- random */
 /* CSPRNG output (OpenSSL RAND_bytes). */
 BORG_CRYPTO_API int borg_random_bytes(uint8_t *out, size_t len);

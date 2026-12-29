@@ -111,6 +111,10 @@ static uint64_t get_le64(const uint8_t *p) {
 }
 static uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 
+void borg_crypto_cleanse(uint8_t *data, size_t len) {
+    if (len) OPENSSL_cleanse(data, len);
+}
+
 int borg_random_bytes(uint8_t *out, size_t len) {
     if (!out && len) return BORG_CRYPTO_ERR_ARG;
     while (len > 0) {

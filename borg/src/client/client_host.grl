@@ -83,10 +83,8 @@ pub struct HostEntry {
     pub label: string
 }
 
-extern "C" lib "crypto" fn OPENSSL_cleanse(data: &mut [u8]);
-
 pub fn wipe(data: &mut []u8) {
-    if data.len() > 0 { unsafe { OPENSSL_cleanse(data); } data.clear(); }
+    if data.len() > 0 { unsafe { ffi_crypto::borg_crypto_cleanse(data); } data.clear(); }
 }
 
 impl Drop for Pending {

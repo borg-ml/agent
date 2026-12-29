@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.33.0)
 
+- Fix Windows startup by using the bundled Borg library instead of looking for a separate `crypto.dll`. This patch includes all 0.33.0 features.
 ## 0.33.0 (2026-12-29)
 
 - Find the session ID for a browser invitation with `borg share --list` on the host.
