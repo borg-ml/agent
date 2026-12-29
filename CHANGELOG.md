@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.0)
+## Unreleased (since 0.33.1)
+
+## 0.33.1 (2026-12-29)
 
 This is the first packaged release of the 0.33 series. It fixes Windows startup by using Borg's bundled library instead of looking for a separate `crypto.dll`.
 
