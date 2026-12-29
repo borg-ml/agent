@@ -20,12 +20,19 @@ use ui_transcript;
 // Converted preview cards store up to 32 PNGs at 8 fps.
 pub const FRAME_MS: u64 = 125;
 const RANGE_LEN: u64 = 2097152;
+const AUTO_LIMIT: u64 = 64 * 1024;
 const STALL_MS: u64 = 12000;
 const RETRY_COOLDOWN_MS: u64 = 2000;
 
 pub const ZOOM_MIN: f64 = 1.0;
 pub const ZOOM_MAX: f64 = 16.0;
 pub const LOCAL_PREVIEW_ID: u64 = u64::MAX;
+
+pub fn load_label(size: u64) -> string {
+    action := if ui_window::phone() { "Tap to load" } else { "Click to load" };
+    if size == 0 { return action.to_string(); }
+    f"{action}  ·  {(size + 1023) / 1024} KiB"
+}
 
 fn request_range(id: &[u8], blob: &[u8], offset: u64, max_len: u64) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
@@ -230,7 +237,7 @@ impl Playback {
 struct Entry { blob: [32]u8, image: ui_window::Image, gif: Playback }
 struct RetryWait { blob: [32]u8, until_ms: u64 }
 
-// Ranged 256 KiB image fetcher with renderer-generation invalidation, progress-based
+// Ranged image fetcher with renderer-generation invalidation, progress-based
 // stall timeouts, retryable misses, a hash-keyed disk cache, and smooth Lens zoom/pan.
 pub struct Cache {
     entries: []Entry,
@@ -241,6 +248,8 @@ pub struct Cache {
     large: ui_window::Image? = None,
     playback: Playback = Playback { .. },
     wake_ms: u64 = u64::MAX,
+    pub visible: bool = false,
+    remote: bool = false,
     motion: bool = false,
     play: bool? = None,
     pub play_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -266,14 +275,13 @@ pub struct Cache {
     pub zoom_pct_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub zoom_in_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub zoom_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
-    client_handle: u64 = 0,
     id: []u8,
     blob: [32]u8 = [0; 32],
     data: []u8,
     total: u64 = 0,
     range_end: u64 = 0,
+    request_limit: u64 = ui_transcript::IMAGE_LIMIT,
     deadline: u64 = 0,
-    timed_out: bool = false,
     permanent_miss: bool = false,
     pub range_tx_needed: bool = false
 }
@@ -345,7 +353,6 @@ impl Cache {
         self.total = 0;
         self.range_end = 0;
         self.deadline = 0;
-        self.timed_out = false;
         self.permanent_miss = false;
         self.range_tx_needed = false;
     }
@@ -381,7 +388,6 @@ impl Cache {
         rc := unsafe { ffi_client::borg_client_enqueue_command(client, borg_proto::Kind::RequestBlob.u8().u32(),
             CPtr::null(), &wire, net_tunnel::now_ms()) };
         if rc != 0 { return false; }
-        self.client_handle = client;
         self.id = id;
         self.blob = blob;
         self.range_end = offset + len;
@@ -395,7 +401,7 @@ impl Cache {
     }
 
     pub fn has_pending_decode(&self) -> bool {
-        self.id.len() > 0 && self.deadline == 0
+        self.visible && self.id.len() > 0 && self.deadline == 0
     }
 
     pub fn fetching(&self) -> bool {
@@ -420,11 +426,14 @@ impl Cache {
             self.mark_retry(blob, now);
             return None;
         }
-        self.fetch(client, blob);
+        if client != 0 && self.id.len() == 0 {
+            limit := if self.remote { AUTO_LIMIT } else { ui_transcript::IMAGE_LIMIT };
+            self.start(client, blob, limit);
+        }
         None
     }
 
-    pub fn fetch(&mut self, client: u64, blob: [32]u8) {
+    pub fn fetch(&mut self, client: u64, blob: [32]u8, limit: u64 = ui_transcript::IMAGE_LIMIT) {
         if self.id.len() > 0 { return; }
         now := net_tunnel::now_ms();
         if self.preview == 0 && self.in_cooldown(blob, now) { return; }
@@ -435,15 +444,23 @@ impl Cache {
             self.total = cached.len();
             self.data = cached;
             self.deadline = 0;
-            self.timed_out = false;
             self.permanent_miss = false;
             return;
         }
-        self.data.clear();
-        self.total = 0;
-        self.timed_out = false;
+        if client != 0 { self.start(client, blob, limit); }
+        if self.preview != 0 && self.id.len() == 0 { self.large = Some(ui_window::Image::missing()); }
+    }
+
+    fn start(&mut self, client: u64, blob: [32]u8, limit: u64) {
+        // Keep one partial blob between ranges; another visible item may replace it.
+        if self.blob != blob || self.total > limit {
+            self.data.clear();
+            self.total = 0;
+        }
+        self.request_limit = limit.min(ui_transcript::IMAGE_LIMIT);
         self.permanent_miss = false;
-        _ := self.enqueue_range(client, blob, 0, RANGE_LEN);
+        end := if self.total == 0 { self.request_limit } else { self.total };
+        _ := self.enqueue_range(client, blob, self.data.len(), RANGE_LEN.min(end - self.data.len()));
     }
 
     pub fn receive<a>(&mut self, part: borg_proto::BlobChunkEvt<a>) -> bool {
@@ -451,32 +468,25 @@ impl Cache {
         n := part.total_len();
         // Progress-based deadline: every chunk extends the stall window.
         self.deadline = net_tunnel::now_ms() + STALL_MS;
-        if n == 0 {
+        if n == 0 || n > self.request_limit {
             self.data.clear();
             self.permanent_miss = true;
             self.deadline = 0;
             return true;
         }
-        if (self.preview_limit > 0 && n != self.preview_limit) || n > ui_transcript::IMAGE_LIMIT || (self.total != 0 && self.total != n) || part.offset() != self.data.len() ||
-            part.data().len() == 0 || self.data.len() + part.data().len() > n {
+        if (self.preview_limit > 0 && n != self.preview_limit) || (self.total != 0 && self.total != n) ||
+            part.offset() != self.data.len() || part.data().len() == 0 || self.data.len() + part.data().len() > n.min(self.range_end) {
             self.data.clear();
-            self.timed_out = true;
             self.deadline = 0;
             return true;
         }
         self.total = n;
         self.data.append(part.data());
         if self.data.len() < n {
-            if self.data.len() >= self.range_end {
-                next_len := (n - self.data.len()).min(RANGE_LEN);
-                if !self.enqueue_range(self.client_handle, self.blob, self.data.len(), next_len) {
-                    self.data.clear();
-                    self.timed_out = true;
-                    self.deadline = 0;
-                    return true;
-                }
-            }
-            return false;
+            if self.data.len() < self.range_end { return false; }
+            // Return to the reader instead of requesting the next range offscreen.
+            self.id.clear();
+            self.preview_limit = 0;
         }
         self.deadline = 0;
         true
@@ -486,7 +496,6 @@ impl Cache {
         if self.deadline == 0 || net_tunnel::now_ms() < self.deadline { return false; }
         self.deadline = 0;
         self.data.clear();
-        self.timed_out = true;
         true
     }
 
@@ -494,7 +503,7 @@ impl Cache {
     // as images, without ever offering a model, spreadsheet or movie to a codec.
     pub fn fetch_preview(&mut self, client: u64, blob: [32]u8, size: u64) {
         if self.id.len() != 0 { return; }
-        self.fetch(client, blob);
+        self.fetch(client, blob, size);
         if self.id.len() != 0 { self.preview_limit = size; }
     }
 
@@ -512,7 +521,7 @@ impl Cache {
 
     pub fn prepare(&mut self, w: &ui_window::Window) {
         self.sync_renderer(w);
-        if self.id.len() == 0 || self.deadline != 0 || self.preview_limit != 0 { return; }
+        if !self.has_pending_decode() || self.preview_limit != 0 { return; }
         mut image := ui_window::Image::missing();
         mut gif := Playback { .. };
         mut valid := false;
@@ -522,10 +531,8 @@ impl Cache {
             valid = true;
         }
         if self.preview != 0 {
-            if valid || self.permanent_miss || self.timed_out {
-                self.large = Some(image);
-                self.playback = gif;
-            }
+            self.large = Some(image);
+            self.playback = gif;
             self.clear_request();
             return;
         }
@@ -542,12 +549,19 @@ impl Cache {
     }
 
     // Only the selected, published ImageRef may use this larger texture.
-    pub fn open(&mut self, client: u64, m: &ui_transcript::Message) {
-        self.reset();
+    pub fn open(&mut self, m: &ui_transcript::Message) {
+        // Promote the inline transfer instead of downloading the first range twice.
+        if self.preview != 0 || self.preview_limit != 0 || self.blob != m.blob { self.reset(); }
         self.preview = m.block_id;
         self.blob = m.blob;
-        self.fetch(client, m.blob);
-        if self.id.len() == 0 { self.large = Some(ui_window::Image::missing()); }
+        self.request_limit = ui_transcript::IMAGE_LIMIT;
+    }
+
+    pub fn selected_request(&self) -> [32]u8? {
+        if self.visible && self.preview != 0 && self.preview != LOCAL_PREVIEW_ID && self.large.is_none() && self.id.len() == 0 {
+            return Some(self.blob);
+        }
+        None
     }
 
     // Opens in-memory image bytes (e.g. pending composer attachment) directly into the zoomable lightbox.
@@ -593,7 +607,13 @@ impl Cache {
         self.play = Some(!paused);
     }
 
-    pub fn begin_frame(&mut self, visible: bool, autoplay: bool) {
+    pub fn auto_load(&self, size: u64) -> bool {
+        !self.remote || (size > 0 && size <= AUTO_LIMIT)
+    }
+
+    pub fn begin_frame(&mut self, visible: bool, autoplay: bool, remote: bool) {
+        self.visible = visible;
+        self.remote = remote;
         self.wake_ms = u64::MAX;
         self.motion = visible && (self.play ?? autoplay);
     }
@@ -1097,6 +1117,11 @@ impl Cache {
         w.describe(.Status, hint, "", true, hx, w.height - 34, draw_hw + 8, 22);
         w.label(hx, w.height - 18, max_hw, hint, 0xc4b9be, 12.5, 440.0);
         w.present();
+    }
+
+    pub fn cached_frame(&self, blob: [32]u8) -> ui_window::Image? {
+        for entry in &self.entries { if entry.blob == blob { return Some(entry.image); } }
+        None
     }
 
     fn find(&mut self, w: &ui_window::Window, blob: [32]u8) -> ui_window::Image? {

@@ -156,7 +156,7 @@ fn chip(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, activ
 }
 
 impl Card {
-    fn paint(&mut self, w: &mut ui_window::Window, online: bool) {
+    fn paint(&mut self, w: &mut ui_window::Window, online: bool, auto: bool) {
         r := self.rect;
         x := r.x; y := r.y; width := r.w; h := r.h;
         btn := y + h - 46;
@@ -171,8 +171,12 @@ impl Card {
             return;
         }
         if !self.ready() {
-            text := if self.failed { "Preview unavailable  ·  Retry" } else if online { "Loading preview…" } else { "Preview unavailable offline" };
-            w.label(x + 14, y + h / 2, width - 28, text, DIM, 13.0, 500.0);
+            deferred := online && !self.failed && !auto && !self.requested;
+            text := if deferred { ui_images::load_label(self.size) }
+                else if self.failed { "Preview unavailable  ·  Retry".to_string() }
+                else if online { "Loading preview…".to_string() } else { "Preview unavailable offline".to_string() };
+            w.label(x + 14, y + h / 2, width - 28, &text, if deferred { TINT } else { DIM }, 13.0, 500.0);
+            if deferred { w.describe(.Button, &text, "", false, x, y, width, h); }
             return;
         }
         if document(&self.kind) {
@@ -276,30 +280,32 @@ impl Cards {
         for c in &mut self.cards { if c.animating() { c.advance(); } }
         true
     }
+    // None: no work. Some(false): check the verified disk cache only.
     pub fn paint(&mut self, w: &mut ui_window::Window, m: &ui_transcript::Message, left: i64, top: i64,
-                 width: i64, online: bool, reduced: bool) -> bool {
+                 width: i64, online: bool, shown: bool, auto: bool) -> bool? {
         h := m.image_rows.i64() * 24;
-        if top + h <= 0 || top >= self.bottom { return false; }
         mut idx := self.cards.len();
         for i in idx {
             if self.cards[i].block == m.block_id && self.cards[i].blob == m.blob && self.cards[i].kind == m.preview_kind { idx = i; break; }
         }
         if idx == self.cards.len() {
+            if !shown { return None; }
             if idx >= 6 {
                 mut at := idx;
                 for i in idx { if !self.cards[i].shown { at = i; break; } }
-                if at == idx { return false; }
+                if at == idx { return None; }
                 self.cards.remove(at).image.release();
                 idx -= 1;
             }
-            self.cards.push(Card { blob: m.blob, size: m.preview_bytes, kind: m.preview_kind.to_string(), title: m.text.to_string(),
-                block: m.block_id, paused: reduced, .. });
+            self.cards.push(Card { blob: m.blob, size: m.blob_bytes, kind: m.preview_kind.to_string(), title: m.text.to_string(),
+                block: m.block_id, paused: !w.animate_activity, .. });
         }
         c := &mut self.cards[idx];
-        c.shown = true;
+        c.shown = shown;
         c.rect = ui_geometry::Rect { x: left, y: top, w: width.min(640), h };
-        c.paint(w, online);
-        !c.failed && !c.ready() && (!media(&c.kind) || c.requested)
+        c.paint(w, online, auto);
+        if !shown || c.failed || c.ready() || (media(&c.kind) && !c.requested) { return None; }
+        Some(auto || c.requested)
     }
 }
 
@@ -308,8 +314,8 @@ impl Cards {
         for c in &mut self.cards {
             if c.shown && c.block == block {
                 if c.failed && !c.ready() { c.failed = false; }
-                if model(&c.kind) { c.view = View { .. }; c.redraw = true; return; }
                 c.requested = true;
+                if model(&c.kind) { c.view = View { .. }; c.redraw = true; return; }
                 self.selected = block;
                 return;
             }

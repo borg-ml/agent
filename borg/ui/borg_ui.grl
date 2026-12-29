@@ -1324,9 +1324,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         visible := reading && !search.open && !settings.open && !new_chat.open && !app.accounts.open &&
             !app.project.open && !file_view.open && !sheet_view.open && !terminal.visible && app.images.preview == 0 &&
             consent.serial == 0 && !app.reviewing() && !conn_sheet && !viewer.is_open();
-        if !visible { app.html_previews.stop(); app.previews.hide(); }
+        showing_chat := visible && w.foreground();
+        if !showing_chat { app.html_previews.stop(); app.previews.hide(); }
         if player.poll() { app.toast("Unable to play this file"); app.dirty = true; }
-        if visible {
+        if showing_chat {
             if Some(c) := app.previews.opening() {
                 mut err := "".to_string();
                 if ui_preview::media(&c.kind) { err = player.play(c); }
@@ -1342,8 +1343,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         }
 
         if app.dirty {
-            showing := (visible || app.images.preview != 0) && (ui_window::phone() || w.foreground());
-            app.images.begin_frame(showing, !reduced && app.cfg.animations);
+            showing := showing_chat || (app.images.preview != 0 && w.foreground());
+            app.images.begin_frame(showing, !reduced && app.cfg.animations, ui_window::phone() || app.machine_id != "local");
         }
         if app.dirty && new_chat.open && ui_window::phone() {
             w.begin("Borg new chat");
@@ -1356,6 +1357,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             w.present();
             app.dirty = false;
         } else if app.dirty && app.images.preview != 0 {
+            if Some(blob) := app.images.selected_request() { app.fetch_image(blob); }
             app.images.paint(w, &app.transcript);
             app.dirty = app.images.preview == 0;
         } else if app.dirty && file_view.open {
@@ -1419,7 +1421,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     w.atmosphere(rect(sb_w, 0, chat, height), glow_state);
                     reader.paint(w, app, bottom, chat);
                     app.html_previews.finish();
-                    app.previews.finish(visible && (ui_window::phone() || w.foreground()));
+                    app.previews.finish(showing_chat);
                     if app.live && app.transcript.len() == 0 {
                         empty_w := (chat - 64).max(240);
                         w.label(sb_w + (chat - empty_w) / 2, 102, empty_w, "No messages yet — ask Borg anything below.", MUTED, 15.0, 400.0);

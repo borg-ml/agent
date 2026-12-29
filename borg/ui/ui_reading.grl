@@ -853,7 +853,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image" } else { msg.text[..] };
         inspect := msg.image_rows > 1;
-        preview := msg.preview_bytes > 0;
+        preview := msg.language == "preview";
         cap_w := if preview { width.min(640) } else if inspect { width - (w.label_width("Inspect", 12.5, 550.0) ?? 44) - 16 } else { width };
         style := ui_type::Style { px: 12.5 * w.scale, weight: 600.0, tabular: false };
         lines := w.layout(false, caption.bytes(), style, cap_w.max(1).f64() * w.scale);
@@ -4273,6 +4273,36 @@ impl Reader {
         }
     }
 
+    fn draw_picture(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, row: &Row,
+                    left: i64, row_top: i64, width: i64, bottom: i64) {
+        top := row_top - (row.start.i64() - 1) * 24;
+        if top >= bottom { return; }
+        Some(m) := app.transcript.get(app.transcript.locate(row.block)) else { return; };
+        h := m.image_rows.i64() * 24;
+        // Header refraction and layout overscan are not visible transcript content.
+        shown := app.images.visible && bottom > TOP_Y && top + h > TOP_Y;
+        if m.language == "preview" {
+            app.draw_preview(w, &m, left, top, width, shown);
+            return;
+        }
+        auto := app.images.auto_load(m.blob_bytes);
+        image := if shown { app.fetch_or_decode_image(w, m.blob, auto) } else { app.images.cached_frame(m.blob) };
+        if Some(img) := image {
+            w.picture(img, left, top, width, h, 0, bottom);
+            return;
+        }
+        ph_y := top.max(TOP_Y);
+        ph_h := ((top + h).min(bottom) - ph_y).min(96);
+        if ph_h <= 20 { return; }
+        r := ui_geometry::Rect { x: left, y: ph_y, w: width.min(420), h: ph_h };
+        w.card(r, 10.0, 4.0, 1.0, 0x1d171b, 0.56, 0x161115, 0.56, 0xffffff, 0.07);
+        online := app.online && app.live;
+        label := if !online { "Image unavailable offline".to_string() }
+            else if auto { "Loading image…".to_string() } else { ui_images::load_label(m.blob_bytes) };
+        w.label(left + 16, ph_y + (ph_h / 2) + 5, r.w - 32, &label, if auto { 0x9b9095 } else { 0x9fe5df }, 13.5, 450.0);
+        if online && !auto { w.describe(.Button, &label, "", false, r.x, r.y, r.w, r.h); }
+    }
+
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64, span: i64) {
         width := (span - 64).max(240);
         left := self.origin_x + (span - width) / 2;
@@ -4527,13 +4557,7 @@ impl Reader {
                     if ar.block != drawn_pic_blk && count < 12 {
                         drawn_pic_blk = ar.block;
                         count += 1;
-                        if Some(m) := app.transcript.get(app.transcript.locate(ar.block)) {
-                            top := ay_top - (ar.start.i64() - 1) * 24;
-                            img_h := m.image_rows.i64() * 24;
-                            if m.preview_bytes > 0 { app.draw_preview(w, &m, left, top, width); } else if Some(img) := app.fetch_or_decode_image(w, m.blob) {
-                                w.picture(img, left, top, width, img_h, 0, self.bottom());
-                            }
-                        }
+                        Reader::draw_picture(w, app, ar, left, ay_top, width, bottom);
                     }
                     continue;
                 }
@@ -4608,10 +4632,11 @@ impl Reader {
             if row.spacer { Reader::draw_spacer(w, left, row_top, width, row); continue; }
             if row.html_preview {
                 if (i == 0 || row.start == 1) && count < 12 {
-                    count += 1;
-                    Some(m) := app.transcript.get(app.transcript.locate(row.block)) else { continue; };
                     top := row_top - (row.start.i64() - 1) * 24;
                     box_h: i64 = 16 * 24;
+                    if top >= bottom || top + box_h <= TOP_Y || bottom <= TOP_Y { continue; }
+                    count += 1;
+                    Some(m) := app.transcript.get(app.transcript.locate(row.block)) else { continue; };
                     key := ui_images::html_key(m.text.bytes());
                     img_opt := app.html_previews.request(key, m.text.bytes());
                     if Some(img) := img_opt {
@@ -4637,20 +4662,7 @@ impl Reader {
             if row.picture {
                 if (i == 0 || row.start == 1) && count < 12 {
                     count += 1;
-                    Some(m) := app.transcript.get(app.transcript.locate(row.block)) else { continue; };
-                    top := row_top - (row.start.i64() - 1) * 24;
-                    img_h := m.image_rows.i64() * 24;
-                    if m.preview_bytes > 0 { app.draw_preview(w, &m, left, top, width); } else if Some(img) := app.fetch_or_decode_image(w, m.blob) {
-                        w.picture(img, left, top, width, img_h, 0, self.bottom());
-                    } else {
-                        ph_y := top.max(0);
-                        ph_h := ((top + img_h.min(96)).min(self.bottom()) - ph_y).max(0);
-                        if ph_h > 20 {
-                            w.card(ui_geometry::Rect { x: left, y: ph_y, w: width.min(420), h: ph_h }, 10.0, 4.0, 1.0,
-                                0x1d171b, 0.56, 0x161115, 0.56, 0xffffff, 0.07);
-                            w.label(left + 16, ph_y + (ph_h / 2) + 5, width.min(388), "Loading image…", 0x9b9095, 13.5, 450.0);
-                        }
-                    }
+                    Reader::draw_picture(w, app, row, left, row_top, width, bottom);
                 }
                 continue;
             }

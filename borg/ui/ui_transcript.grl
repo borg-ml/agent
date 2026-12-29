@@ -39,7 +39,7 @@ pub struct Message {
     pub blob: [32]u8 = [0; 32],
     // Zero for text, one for caption-only, otherwise reserved image lines.
     pub image_rows: u64 = 0,
-    pub preview_bytes: u64 = 0,
+    pub blob_bytes: u64 = 0,
     pub preview_kind: string = "".to_string(),
     // Byte starts after the first fragment. Common short messages need none.
     pub cuts: []u64 = [],
@@ -1101,6 +1101,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             row.image_rows = 1;
             return Some(row);
         }
+        row.blob_bytes = im.byte_len();
         for i in 32 { row.blob[i] = im.blob_id()[i]; }
         row.image_rows = if im.height() == 0 { 12 } else { ((im.height().u64() + 23) / 24).min(12).max(2) };
         return Some(row);
@@ -1258,7 +1259,7 @@ fn preview_message(id: u64, raw: &[u8]) -> Message? {
     if hash.len() != 32 { return None; }
     caption := first_line_preview(&json_str_field(&v, "caption"), 180);
     mut row := Message { block_id: id, user: false, language: "preview", preview_kind: kind,
-        text: caption, streaming: false, image_rows: rows, preview_bytes: n.u64(), .. };
+        text: caption, streaming: false, image_rows: rows, blob_bytes: n.u64(), .. };
     for i in 32 { row.blob[i] = hash[i]; }
     Some(row)
 }
@@ -1342,7 +1343,7 @@ impl Transcript {
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
         m := &self.rows[index];
-        Some(Message { block_id: m.block_id, user: m.user, brief_from: m.brief_from.to_string(), language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, preview_kind: m.preview_kind.to_string(), preview_bytes: m.preview_bytes, .. })
+        Some(Message { block_id: m.block_id, user: m.user, brief_from: m.brief_from.to_string(), language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, preview_kind: m.preview_kind.to_string(), blob_bytes: m.blob_bytes, .. })
     }
 
     pub fn clear(&mut self) {

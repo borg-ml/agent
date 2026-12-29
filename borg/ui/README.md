@@ -275,9 +275,11 @@ Click a published HTML heading to open the document locally in the
 [optional isolated viewer](../../docs/image-delivery.md). It never opens
 on replay. Without this helper the source is still readable.
 
-Visible transcript images (including cell plots) load from verified session
-blobs up to 4 MiB. The client requests one blob at a time and retains up to
-12 fitted textures per window. Larger or missing images show the caption.
+Images and file previews load when visible in the foreground chat. On phones
+and remote connections, uncached items larger than 64 KiB or of unknown size
+wait for a tap or click. Audio and video always wait for **Play**. Verified
+cached images (including animated GIFs) remain available offline. The client
+requests one blob at a time and retains up to 12 fitted images per window.
 Click an image (or **Inspect**, or Tab then Enter) for the full-screen viewer:
 pinch or double-tap to zoom, drag to pan while zoomed, swipe sideways between
 images, or swipe down / press Esc to close. On desktop, Space also switches
