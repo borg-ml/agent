@@ -63,5 +63,14 @@ paid = [{ route = "anthropic/claude-opus-5-6@high", allow_api_billing = true }]
 
 Each retry and each switch is shown as a notice ("… retrying in 4s", "… failed
 (…); continuing this turn on …"), and the model shown in the status row
-follows the session. ACP routes (Gemini/Antigravity) are skipped as fallback
-targets because their agent does not carry Borg's conversation history.
+follows the session. A configured ACP route (such as Gemini/Antigravity) can
+also take over. Borg starts a fresh ACP session and replays the conversation
+history it maintains.
+
+Ordinary subagents use the same fallback chain. The parent gets a message
+when a child switches. Selecting a model and effort for a worker, even with
+`configure_agent`, sets its current route; it does not disable fallback.
+Interrupt the worker before changing it if you want to inspect the new
+settings without starting another turn. If only one model is acceptable,
+remove other fallback routes in Settings → Models before resuming. This
+changes the shared configuration, not just that worker.
