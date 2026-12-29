@@ -4294,10 +4294,12 @@ impl Reader {
             return;
         }
         auto := app.images.auto_load(m.blob_bytes);
-        image := if shown { app.fetch_or_decode_image(w, m.blob, auto) } else { app.images.cached_frame(m.blob) };
+        image := if shown { app.fetch_or_decode_image(w, m.blob, auto, m.blob_bytes) } else { app.images.cached_frame(m.blob) };
         if Some(img) := image {
-            w.picture(img, left, top, width, h, 0, bottom);
-            return;
+            if w.drawable(img) {
+                w.picture(img, left, top, width, h, 0, bottom);
+                return;
+            }
         }
         ph_y := top.max(TOP_Y);
         ph_h := ((top + h).min(bottom) - ph_y).min(96);
@@ -4306,7 +4308,7 @@ impl Reader {
         w.card(r, 10.0, 4.0, 1.0, 0x1d171b, 0.56, 0x161115, 0.56, 0xffffff, 0.07);
         online := app.online && app.live;
         label := if !online { "Image unavailable offline".to_string() }
-            else if auto { "Loading image…".to_string() } else { ui_images::load_label(m.blob_bytes) };
+            else if auto { app.images.progress_label(m.blob, "Loading image…") } else { ui_images::load_label(m.blob_bytes) };
         w.label(left + 16, ph_y + (ph_h / 2) + 5, r.w - 32, &label, if auto { 0x9b9095 } else { 0x9fe5df }, 13.5, 450.0);
         if online && !auto { w.describe(.Button, &label, "", false, r.x, r.y, r.w, r.h); }
     }

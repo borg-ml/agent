@@ -37,6 +37,8 @@ from pathlib import Path
 import threading
 import time
 import unittest
+import uuid
+import zlib
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
@@ -47,11 +49,15 @@ from tests.test_borg_multibin_e2e import (
     ANTHROPIC_REPLY,
     BIN_DIR,
     EV_RENDER_BLOCK_DELTA,
+    EV_WELCOME,
     LINK_ONLINE,
+    MAX_UNIT,
+    OK,
     PLATFORM_IOS,
     ROUTE_DIRECT_LAN,
     ROUTE_THIN_RELAY,
     TURN_COMPLETED,
+    Config,
     Engine,
     LiveCase,
     StreamTransport,
@@ -61,6 +67,7 @@ from tests.test_borg_multibin_e2e import (
     make_cert,
     metric,
     new_identity,
+    now_ms,
     open_tls,
     open_ws,
     relay_dialer,
@@ -624,6 +631,434 @@ class BadInternetChaosTest(LiveCase):
         self.assertEqual(e.count(11), 0)
         metric("128 kbit/s throttled + 100 ms RTT turn wall time (ms)", f"{wall_ms:.1f} (tx={px.bytes_c2s} B, rx={px.bytes_s2c} B)")
 
+
+    def test_wan_image_previews_cancel_l1_and_resume(self):
+        IMAGE_PREVIEWS = 0x10000000
+        PREVIEW_OFFSET_FLAG = 1 << 63
+        KIND_REQUEST_BLOB = 19
+        EV_BLOB_CHUNK = 16
+
+        self.lib.borg_client_enqueue_command.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64,
+        ]
+        self.lib.borg_client_enqueue_command.restype = ctypes.c_int
+        self.lib.borg_client_server_identity.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.lib.borg_client_server_identity.restype = ctypes.c_int
+
+        def pack_request_blob(tid: bytes, blob_id: bytes, offset: int, max_len: int) -> bytes:
+            buf = bytearray()
+            buf += struct.pack("<II", 0, 12)
+            buf += struct.pack("<IHH", 0, 3, 2)
+            buf += struct.pack("<QQQ", offset, 1, max_len)
+            buf += struct.pack("<II", (1 << 2) | 1, (16 << 3) | 2)
+            buf += struct.pack("<II", (2 << 2) | 1, (32 << 3) | 2)
+            buf += tid + blob_id
+            return bytes(buf)
+
+        def parse_blob_chunk(capnp: bytes):
+            off, total = struct.unpack_from("<QQ", capnp, 16)
+            p0_lo, p0_hi = struct.unpack_from("<II", capnp, 32)
+            p1_lo, p1_hi = struct.unpack_from("<II", capnp, 40)
+            def rd(pw, lo, hi):
+                rel = lo >> 2
+                if rel >= (1 << 29):
+                    rel -= (1 << 30)
+                n = hi >> 3
+                start = 8 + (pw + 1 + rel) * 8
+                return capnp[start:start + n]
+            return rd(3, p0_lo, p0_hi), off, total, rd(4, p1_lo, p1_hi)
+
+        def make_png(w, h, rgba_fn):
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+            rows = bytearray()
+            for y in range(h):
+                rows.append(0)
+                rows.extend(rgba_fn(y, w, h))
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 1)) + chunk(b"IEND", b"")
+
+        def send_all_nb(sock, data, stop_ev):
+            view = memoryview(data)
+            off = 0
+            while off < len(view) and not stop_ev.is_set():
+                try:
+                    n = sock.send(view[off:])
+                    if n == 0:
+                        raise ConnectionError("eof")
+                    off += n
+                except BlockingIOError:
+                    select.select([], [sock], [], 0.02)
+
+        class WanPipe:
+            def __init__(self, host, port, one_way_delay_s, rate_bps, q_cap=16384, rcvbuf=16384):
+                self.host, self.port = host, port
+                self.delay, self.rate, self.q_cap, self.rcvbuf = one_way_delay_s, rate_bps, q_cap, rcvbuf
+                self._stop = threading.Event()
+                self._lock = threading.Lock()
+                self._socks = set()
+                self._threads = []
+                self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self._srv.bind(("127.0.0.1", 0))
+                self._srv.listen(16)
+                self._srv.settimeout(0.05)
+                self.listen_port = self._srv.getsockname()[1]
+                t = threading.Thread(target=self._accept, daemon=True)
+                t.start()
+                self._threads.append(t)
+
+            def _accept(self):
+                while not self._stop.is_set():
+                    try:
+                        cli, _ = self._srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    up = socket.create_connection((self.host, self.port), timeout=5.0)
+                    for s in (cli, up):
+                        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
+                        s.setblocking(False)
+                        with self._lock:
+                            self._socks.add(s)
+                    for a, b in ((cli, up), (up, cli)):
+                        t = threading.Thread(target=self._pipe, args=(a, b), daemon=True)
+                        t.start()
+                        self._threads.append(t)
+
+            def _pipe(self, src, dst):
+                q, seq, next_slot = [], 0, time.monotonic()
+                try:
+                    while not self._stop.is_set():
+                        now = time.monotonic()
+                        wait = min(0.01, max(0.0, q[0][0] - now)) if q else 0.01
+                        rlist = [src] if sum(len(x[2]) for x in q) < self.q_cap else []
+                        try:
+                            rl, _, _ = select.select(rlist, [], [], wait)
+                        except (OSError, ValueError):
+                            break
+                        now = time.monotonic()
+                        if rl:
+                            try:
+                                data = src.recv(8192)
+                            except BlockingIOError:
+                                data = None
+                            except OSError:
+                                break
+                            if data == b"":
+                                while q and not self._stop.is_set():
+                                    rem = q[0][0] - time.monotonic()
+                                    if rem > 0:
+                                        time.sleep(min(rem, 0.01))
+                                        continue
+                                    send_all_nb(dst, heapq.heappop(q)[2], self._stop)
+                                break
+                            if data:
+                                slot = max(next_slot, now)
+                                deliver = max(now + self.delay, slot + self.delay)
+                                next_slot = slot + len(data) / self.rate
+                                seq += 1
+                                heapq.heappush(q, (deliver, seq, data))
+                        now = time.monotonic()
+                        while q and q[0][0] <= now:
+                            send_all_nb(dst, heapq.heappop(q)[2], self._stop)
+                except OSError:
+                    pass
+                finally:
+                    for s in (src, dst):
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+
+            def drop_all(self):
+                with self._lock:
+                    socks = list(self._socks)
+                    self._socks.clear()
+                for s in socks:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+            def close(self):
+                self._stop.set()
+                try:
+                    self._srv.close()
+                except OSError:
+                    pass
+                self.drop_all()
+                for t in self._threads:
+                    t.join(timeout=1.0)
+
+        class CapEngine(Engine):
+            def __init__(self, lib, db, identity_private, psk, *, server_public=None, pairing=None, route, dial, render_caps=0):
+                self.lib, self.dial_route, self.route = lib, dial, route
+                self.transport, self.gen, self.events = None, 0, []
+                ident, key = ctypes.create_string_buffer(identity_private), ctypes.create_string_buffer(psk)
+                self._keep = [db.encode(), ident, key, b"borg-e2e/1"]
+                cfg = Config()
+                cfg.db_path = self._keep[0]
+                cfg.identity_private = ctypes.cast(ident, ctypes.c_char_p)
+                cfg.identity_private_len = len(identity_private)
+                cfg.psk = ctypes.cast(key, ctypes.c_char_p)
+                cfg.client_version = self._keep[3]
+                cfg.platform = PLATFORM_IOS
+                cfg.render_caps = render_caps
+                cfg.backoff_base_ms, cfg.backoff_max_ms, cfg.connect_timeout_ms = 200, 600, 5000
+                if server_public is not None:
+                    self._keep.append(server_public)
+                    cfg.server_identity_public, cfg.server_identity_public_len = server_public, len(server_public)
+                handle = ctypes.c_void_p()
+                rc = (
+                    lib.borg_client_new(ctypes.byref(cfg), ctypes.byref(handle))
+                    if pairing is None
+                    else lib.borg_client_new_pairing(ctypes.byref(cfg), pairing[0], pairing[1], ctypes.byref(handle))
+                )
+                if rc != OK:
+                    raise RuntimeError(lib.borg_client_strerror(rc).decode())
+                self.c = handle
+                self.txbuf = ctypes.create_string_buffer(MAX_UNIT)
+                self.dial_started = None
+                self.ready_ms = None
+
+        def put_blob(raw: bytes) -> bytes:
+            sha = hashlib.sha256(raw).digest()
+            bp = self.root / "data" / "blobs" / sha.hex()[:2] / (sha.hex() + ".raw")
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            bp.write_bytes(raw)
+            return sha
+
+        def fetch_ranged(eng, sha: bytes, flag: int = 0, rlen: int = 262144, timeout: float = 20.0) -> bytes:
+            t0, out, total, ev_idx = time.perf_counter(), bytearray(), None, len(eng.events)
+            while True:
+                tid = uuid.uuid4().bytes
+                off = len(out)
+                step = rlen if total is None else min(rlen, total - off)
+                w = pack_request_blob(tid, sha, flag | off, step)
+                self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, w, len(w), now_ms()), OK)
+                rend, done = off + step, False
+                while time.perf_counter() - t0 < timeout:
+                    eng.pump()
+                    while ev_idx < len(eng.events):
+                        ev = eng.events[ev_idx]
+                        ev_idx += 1
+                        if ev.type == EV_BLOB_CHUNK:
+                            rtid, roff, rtot, rdata = parse_blob_chunk(ev.capnp)
+                            if rtid != tid:
+                                continue
+                            total = rtot
+                            self.assertEqual(roff, len(out))
+                            out.extend(rdata)
+                            if len(out) >= total or len(out) >= rend or len(rdata) == 0:
+                                done = True
+                                break
+                    if done:
+                        break
+                    time.sleep(0.005)
+                self.assertTrue(done, f"timed out fetching blob at {len(out)}/{total}")
+                if total == 0 or len(out) >= total:
+                    return bytes(out)
+
+        mock = self.start_mock()
+        relay_cert, relay_key = make_cert(self.root)
+        self.spawn("relay", [str(BIN_DIR / "borg-relay"), "--listen", "127.0.0.1:0", "--tls-cert", str(relay_cert), "--tls-key", str(relay_key)])
+        rport = log_port(self.wait_log("relay", "listening on port"), "listening on port")
+        self.start_borgd(
+            mock, "--listen", "127.0.0.1:0", "--ephemeral-tls",
+            "--relay", f"wss://127.0.0.1:{rport}", "--relay-ca", str(relay_cert),
+        )
+        dport = log_port(self.wait_log("borgd", "listener on port"), "listener on port")
+        dl = time.monotonic() + 15.0
+        while not self.status().get("relay_connected") and time.monotonic() < dl:
+            time.sleep(0.05)
+        self.assertTrue(self.status().get("relay_connected"))
+
+        rng_img = random.Random(1337)
+        def _opaque_row(y, w, h):
+            raw = bytearray(rng_img.randbytes(w * 4))
+            raw[3::4] = b"\xff" * w
+            return raw
+        def _alpha_row(y, w, h):
+            raw = bytearray(rng_img.randbytes(w * 4))
+            raw[3::4] = bytes(128 if (x + y) % 3 == 0 else 255 for x in range(w))
+            return raw
+        opaque_png = make_png(1024, 768, _opaque_row)
+        alpha_png = make_png(900, 675, _alpha_row)
+        self.assertGreater(len(opaque_png), 200_000)
+        self.assertGreater(len(alpha_png), 200_000)
+        small_png = make_png(80, 60, lambda y, w, h: bytes([180, 90, 40, 255] * w))
+        sha_opaque = put_blob(opaque_png)
+        sha_alpha = put_blob(alpha_png)
+        sha_small = put_blob(small_png)
+        sha_big1 = put_blob(os.urandom(2_200_000))
+        sha_big2 = put_blob(os.urandom(520_000))
+
+        pair = json.loads(self.borgd_cli("pair", "--json").stdout)
+        info = decode_pair_uri(pair["uri"])
+        pk = new_identity(self.lib)
+
+        # 1. Verify legacy vs IMAGE_PREVIEWS Welcome negotiation + preview formats
+        e_leg = CapEngine(self.lib, str(self.root / "leg.db"), pk, info["psk"], pairing=(info["host_id"], info["root_sha"]),
+                          route=ROUTE_DIRECT_LAN, dial=direct_dialer(dport), render_caps=0)
+        self.engines.append(e_leg)
+        e_leg.start()
+        self.assertTrue(e_leg.wait(lambda: e_leg.ready() and e_leg.count(EV_WELCOME) >= 1, 15))
+        w_leg = [ev for ev in e_leg.events if ev.type == EV_WELCOME][-1]
+        self.assertEqual(struct.unpack_from("<I", w_leg.capnp, 36)[0] & IMAGE_PREVIEWS, 0)
+        buf = ctypes.create_string_buffer(4096)
+        blen = ctypes.c_size_t(0)
+        self.assertEqual(self.lib.borg_client_server_identity(e_leg.c, buf, 4096, ctypes.byref(blen)), OK)
+        srv_pub = buf.raw[:blen.value]
+        self.release(e_leg)
+
+        e_cap = CapEngine(self.lib, str(self.root / "cap.db"), pk, info["psk"], server_public=srv_pub,
+                          route=ROUTE_DIRECT_LAN, dial=direct_dialer(dport), render_caps=IMAGE_PREVIEWS)
+        self.engines.append(e_cap)
+        e_cap.start()
+        self.assertTrue(e_cap.wait(lambda: e_cap.ready() and e_cap.count(EV_WELCOME) >= 1, 15))
+        w_cap = [ev for ev in e_cap.events if ev.type == EV_WELCOME][-1]
+        self.assertNotEqual(struct.unpack_from("<I", w_cap.capnp, 36)[0] & IMAGE_PREVIEWS, 0)
+
+        p_op = fetch_ranged(e_cap, sha_opaque, PREVIEW_OFFSET_FLAG)
+        self.assertTrue(p_op[:2] == b"\xff\xd8", "opaque preview must encode as JPEG")
+        self.assertLess(len(p_op), len(opaque_png) // 4)
+        p_al = fetch_ranged(e_cap, sha_alpha, PREVIEW_OFFSET_FLAG)
+        self.assertTrue(p_al[:8] == b"\x89PNG\r\n\x1a\n", "transparent preview must fall back to PNG")
+        self.assertLess(len(p_al), len(alpha_png))
+        self.assertEqual(fetch_ranged(e_cap, sha_small, PREVIEW_OFFSET_FLAG), small_png)
+        self.release(e_cap)
+
+        # 2. Direct TLS + Relay at 1 Mbps / 120 ms RTT: cancel drain, L1 ACK responsiveness, and mid-transfer resume
+        for mode in ("direct", "relay"):
+            px = WanPipe("127.0.0.1", dport if mode == "direct" else rport, one_way_delay_s=0.06, rate_bps=125_000.0)
+            try:
+                if mode == "direct":
+                    eng = CapEngine(self.lib, str(self.root / "wan_d.db"), pk, info["psk"], server_public=srv_pub,
+                                    route=ROUTE_DIRECT_LAN, dial=direct_dialer(px.listen_port), render_caps=IMAGE_PREVIEWS)
+                else:
+                    pr = json.loads(self.borgd_cli("pair", "--json").stdout)
+                    ir = decode_pair_uri(pr["uri"])
+                    pkr = new_identity(self.lib)
+                    eng = CapEngine(self.lib, str(self.root / "wan_r.db"), pkr, ir["psk"], pairing=(ir["host_id"], ir["root_sha"]),
+                                    route=ROUTE_THIN_RELAY, dial=relay_dialer(px.listen_port, ir["host_id"].hex(), str(relay_cert)),
+                                    render_caps=IMAGE_PREVIEWS)
+                self.engines.append(eng)
+                eng.start()
+                self.assertTrue(eng.wait(eng.ready, 15), f"{mode} connect")
+
+                # Cancel 2 MiB Image 1 after 0.6s and switch to Image 2
+                tid1 = uuid.uuid4().bytes
+                w1 = pack_request_blob(tid1, sha_big1, 0, 2097152)
+                self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, w1, len(w1), now_ms()), OK)
+                t0, ev_idx = time.perf_counter(), len(eng.events)
+                while time.perf_counter() - t0 < 0.6:
+                    eng.pump()
+                    time.sleep(0.01)
+                wc = pack_request_blob(tid1, sha_big1, 0, 0)
+                self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, wc, len(wc), now_ms()), OK)
+                tid2 = uuid.uuid4().bytes
+                w2 = pack_request_blob(tid2, sha_big2, 0, 262144)
+                t_tap = time.perf_counter()
+                self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, w2, len(w2), now_ms()), OK)
+                stale, first2 = 0, None
+                while time.perf_counter() - t_tap < 6.0:
+                    eng.pump()
+                    while ev_idx < len(eng.events):
+                        ev = eng.events[ev_idx]
+                        ev_idx += 1
+                        if ev.type == EV_BLOB_CHUNK:
+                            rtid, _, _, rdata = parse_blob_chunk(ev.capnp)
+                            if rtid == tid1:
+                                stale += len(rdata)
+                            elif rtid == tid2 and first2 is None:
+                                first2 = time.perf_counter() - t_tap
+                    if first2 is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(first2, f"{mode}: Image 2 stalled after cancel")
+                self.assertLess(first2, 3.5, f"{mode}: Image 2 switch too slow ({first2:.2f}s, stale={stale}B)")
+                self.assertLess(stale, 262144, f"{mode}: excessive stale drain after cancel ({stale}B)")
+                wc2 = pack_request_blob(tid2, sha_big2, 0, 0)
+                self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, wc2, len(wc2), now_ms()), OK)
+                td = time.perf_counter()
+                while time.perf_counter() - td < 1.2:
+                    eng.pump()
+                    time.sleep(0.01)
+
+                # L1 CreateSession responsiveness during 2 MiB RequestBlob
+                tid3 = uuid.uuid4().bytes
+                w3 = pack_request_blob(tid3, sha_big1, 0, 2097152)
+                self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, w3, len(w3), now_ms()), OK)
+                t_w = time.perf_counter()
+                while time.perf_counter() - t_w < 0.3:
+                    eng.pump()
+                    time.sleep(0.01)
+                t_l1 = time.perf_counter()
+                eng.create_session(str(self.root / "ws"), "claude", "mock-model", timeout=15)
+                l1_s = time.perf_counter() - t_l1
+                self.assertLess(l1_s, 2.5, f"{mode}: L1 CreateSession blocked behind L3 blob ({l1_s:.2f}s)")
+                wc3 = pack_request_blob(tid3, sha_big1, 0, 0)
+                self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, wc3, len(wc3), now_ms()), OK)
+
+                # Mid-transfer drop & reconnect byte-offset resume on direct TLS
+                if mode == "direct":
+                    td2 = time.perf_counter()
+                    while time.perf_counter() - td2 < 1.0:
+                        eng.pump()
+                        time.sleep(0.01)
+                    partial = bytearray()
+                    tid_res = uuid.uuid4().bytes
+                    wr = pack_request_blob(tid_res, sha_big2, 0, 262144)
+                    self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, wr, len(wr), now_ms()), OK)
+                    ev_idx = len(eng.events)
+                    t_p = time.perf_counter()
+                    while len(partial) < 65536 and time.perf_counter() - t_p < 5.0:
+                        eng.pump()
+                        while ev_idx < len(eng.events):
+                            ev = eng.events[ev_idx]
+                            ev_idx += 1
+                            if ev.type == EV_BLOB_CHUNK:
+                                rtid, roff, _, rdata = parse_blob_chunk(ev.capnp)
+                                if rtid == tid_res and roff == len(partial):
+                                    partial.extend(rdata)
+                        time.sleep(0.01)
+                    self.assertGreaterEqual(len(partial), 65536)
+                    prev_welcomes = eng.count(EV_WELCOME)
+                    px.drop_all()
+                    self.assertTrue(eng.wait(lambda: eng.count(EV_WELCOME) > prev_welcomes and eng.ready(), 15), "reconnect after drop")
+                    # Resume cleanly from len(partial) in 256 KB ranges
+                    ev_idx = len(eng.events)
+                    while len(partial) < 520_000:
+                        tid_n = uuid.uuid4().bytes
+                        off = len(partial)
+                        step = min(262144, 520_000 - off)
+                        wn = pack_request_blob(tid_n, sha_big2, off, step)
+                        self.assertEqual(self.lib.borg_client_enqueue_command(eng.c, KIND_REQUEST_BLOB, None, wn, len(wn), now_ms()), OK)
+                        rend = off + step
+                        t_r = time.perf_counter()
+                        while len(partial) < rend and time.perf_counter() - t_r < 10.0:
+                            eng.pump()
+                            while ev_idx < len(eng.events):
+                                ev = eng.events[ev_idx]
+                                ev_idx += 1
+                                if ev.type == EV_BLOB_CHUNK:
+                                    rtid, roff, _, rdata = parse_blob_chunk(ev.capnp)
+                                    if rtid == tid_n:
+                                        self.assertEqual(roff, len(partial))
+                                        partial.extend(rdata)
+                            time.sleep(0.005)
+                        self.assertEqual(len(partial), rend)
+                    self.assertEqual(hashlib.sha256(bytes(partial)).digest(), sha_big2)
+
+                metric(f"WAN {mode} 1Mbps cancel->img2 (s) / stale (B) / L1 ACK (s)", f"{first2:.2f} / {stale} / {l1_s:.2f}")
+                self.release(eng)
+            finally:
+                px.close()
 
 if __name__ == "__main__":
     unittest.main()

@@ -464,6 +464,37 @@ fn test_image_cache_generation_and_retry() {
     b[0] = 0xab;
     assert_true(!c.has_cached(b), "uncached blob reports false");
     assert_true(!c.expire(), "idle cache does not expire");
+
+    // Remote inline auto-load gates large images unless the server negotiates IMAGE_PREVIEWS.
+    c.begin_frame(true, true, true, false, true);
+    assert_true(c.auto_load(1024), "small remote image auto-loads without preview support");
+    assert_true(!c.auto_load(512 * 1024), "large remote image waits without preview support");
+    c.begin_frame(true, true, true, true, true);
+    assert_true(c.auto_load(4 * 1024 * 1024), "large remote image auto-loads compact preview when supported");
+
+    // Opening the lightbox, surviving a mobile disconnect, and retrying without false offline failures.
+    msg := ui_transcript::Message { block_id: 77, user: false, language: "image", text: "photo.png".to_string(), streaming: false, blob: b, blob_bytes: 2 * 1024 * 1024, image_rows: 10, .. };
+    c.open(&msg);
+    assert_true(c.preview == 77 && !c.lightbox_failed, "lightbox opens cleanly");
+    assert_true(c.selected_request().is_some(), "open lightbox requests full resolution");
+
+    // Transient disconnect while offline must keep the lightbox open and avoid permanent failure.
+    c.on_disconnect();
+    assert_true(c.preview == 77 && !c.lightbox_failed, "disconnect preserves open lightbox");
+    c.begin_frame(true, true, true, true, false);
+    c.fetch(0, b);
+    assert_true(!c.lightbox_failed, "offline fetch does not mark lightbox permanently failed");
+    assert_true(c.selected_request().is_some(), "lightbox stays ready to resume once online");
+
+    // Manual retry clears failed state and re-enables requests.
+    c.lightbox_failed = true;
+    assert_true(c.selected_request().is_none(), "failed lightbox pauses automatic requests");
+    c.retry_lightbox();
+    assert_true(!c.lightbox_failed && c.selected_request().is_some(), "retry_lightbox resumes immediately");
+    assert_true(c.progress_label(b, "Loading…") == "Loading…", "idle progress label stays clean");
+
+    c.reset();
+    assert_true(c.preview == 0 && !c.lightbox_failed, "reset clears lightbox state");
     println("  ok test_image_cache_generation_and_retry");
 }
 

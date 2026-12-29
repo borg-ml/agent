@@ -56,6 +56,15 @@ const ADDR_FALLBACK_STAGGER_MS: u64 = 1500;
 @if target.env != .android { const AI_ADDR: u64 = 24; }
 const IPPROTO_TCP: i32 = 6;
 const TCP_NODELAY: i32 = 1;
+@if target.os == .linux {
+    const TCP_NOTSENT_LOWAT: i32 = 25;
+}
+@if target.os == .macos {
+    const TCP_NOTSENT_LOWAT: i32 = 0x201;
+}
+@if target.os == .windows {
+    const TCP_NOTSENT_LOWAT: i32 = 0;
+}
 const AI_PASSIVE: u8 = 1;
 const SIGPIPE: i32 = 13;
 
@@ -503,6 +512,14 @@ pub fn tune_local_ipc(fd: i32) {
         set_int_opt(fd, SOL_SOCKET, SO_SNDBUF, 2097152);
         set_int_opt(fd, SOL_SOCKET, SO_RCVBUF, 2097152);
     }
+}
+
+// Bounds unsent kernel TCP bytes behind cwnd so interactive L0/L1 frames overtake bulk L3 transfers.
+pub fn tune_lowat(fd: i32, bytes: u64) -> bool {
+    if (fd < 0) || (TCP_NOTSENT_LOWAT == 0) {
+        return false;
+    }
+    set_int_opt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, bytes)
 }
 
 fn set_int_opt(fd: i32, level: i32, name: i32, v: u64) -> bool {
@@ -1003,6 +1020,7 @@ pub struct Conn {
     pub connecting: bool,
     pub eof: bool,
     pub failed: bool,
+    pub lowat_armed: bool,
     blocked_on: u64,
     pub last_rx_ms: u64,
     resolve_handle: u64,
@@ -1017,7 +1035,7 @@ impl Conn {
     pub fn new(s: TlsStream) -> Conn {
         Conn {
             s, rx: []u8(), tx: []u8(), tx_off: 0,
-            connecting: false, eof: false, failed: false, blocked_on: 0,
+            connecting: false, eof: false, failed: false, lowat_armed: false, blocked_on: 0,
             last_rx_ms: now_ms(),
             resolve_handle: 0, resolve_addrs: []SockAddr(), resolve_idx: 0,
             resolve_ctx: 0, resolve_sni: []u8(), resolve_next_at_ms: 0
@@ -1107,6 +1125,16 @@ impl Conn {
 
     pub fn fd(&self) -> i32 {
         self.s.tcp.fd
+    }
+
+    pub fn arm_lowat(&mut self, bytes: u64) {
+        if tune_lowat(self.s.tcp.fd, bytes) {
+            self.lowat_armed = true;
+        }
+    }
+
+    pub fn tx_ready(&self) -> bool {
+        !self.lowat_armed || ((self.s.tcp.fd >= 0) && wait_fd(self.s.tcp.fd, POLLOUT, 0))
     }
 
     pub fn send(&mut self, data: &[u8]) {

@@ -541,7 +541,9 @@ impl RelayServer {
             }
             id := self.next_id;
             self.next_id += 1;
-            self.conns.push(RConn { id, conn: net_tunnel::Conn::new(s), role: .Http, http: net_http::HttpParser::request(), ws: net_http::WsDecoder::server(), host_id: []u8(), chan: 0, device_id: []u8(), closing: false, waiting_push: false, last_rx_ms: self.now, last_ping_ms: self.now });
+            mut conn := net_tunnel::Conn::new(s);
+            conn.arm_lowat(32768);
+            self.conns.push(RConn { id, conn, role: .Http, http: net_http::HttpParser::request(), ws: net_http::WsDecoder::server(), host_id: []u8(), chan: 0, device_id: []u8(), closing: false, waiting_push: false, last_rx_ms: self.now, last_ping_ms: self.now });
         }
     }
 

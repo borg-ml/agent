@@ -2,6 +2,7 @@ module ui_images;
 use mem;
 use borg_paths;
 use borg_artifact;
+use borg_catalog;
 use ui_html;
 use borg_proto;
 use ffi_client;
@@ -19,10 +20,13 @@ use ui_transcript;
 
 // Converted preview cards store up to 32 PNGs at 8 fps.
 pub const FRAME_MS: u64 = 125;
-const RANGE_LEN: u64 = 2097152;
+const LOCAL_RANGE_LEN: u64 = 2097152;
+const REMOTE_RANGE_LEN: u64 = 262144;
 const AUTO_LIMIT: u64 = 64 * 1024;
+const PREVIEW_MAX_BYTES: u64 = 1024 * 1024;
 const STALL_MS: u64 = 12000;
 const RETRY_COOLDOWN_MS: u64 = 2000;
+const MAX_LIGHTBOX_RETRIES: u32 = 3;
 
 pub const ZOOM_MIN: f64 = 1.0;
 pub const ZOOM_MAX: f64 = 16.0;
@@ -72,6 +76,27 @@ fn save_disk(blob: [32]u8, data: &[u8]) {
     if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return; }
     dir := cache_dir();
     p := disk_path(blob);
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
+        _ := ffi_sys::borg_fs_write_atomic(cstring(&p).cstr(), data, 0o600);
+    }
+}
+
+fn preview_disk_path(blob: [32]u8) -> []u8 {
+    name := f"{net_tunnel::hex(blob[..]).to_text_lossy()}.preview.bin";
+    fs::join(&cache_dir(), name.bytes()).bytes
+}
+
+pub fn load_preview_disk(blob: [32]u8) -> ([]u8)? {
+    data := fs::read(&preview_disk_path(blob)) ?? return None;
+    if data.len() == 0 || data.len() > PREVIEW_MAX_BYTES { return None; }
+    Some(data)
+}
+
+fn save_preview_disk(blob: [32]u8, data: &[u8]) {
+    if data.len() == 0 || data.len() > PREVIEW_MAX_BYTES { return; }
+    dir := cache_dir();
+    p := preview_disk_path(blob);
     unsafe {
         ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
         _ := ffi_sys::borg_fs_write_atomic(cstring(&p).cstr(), data, 0o600);
@@ -234,7 +259,7 @@ impl Playback {
     }
 }
 
-struct Entry { blob: [32]u8, image: ui_window::Image, gif: Playback }
+struct Entry { blob: [32]u8, image: ui_window::Image, gif: Playback, is_preview: bool }
 struct RetryWait { blob: [32]u8, until_ms: u64 }
 
 // Ranged image fetcher with renderer-generation invalidation, progress-based
@@ -250,6 +275,8 @@ pub struct Cache {
     wake_ms: u64 = u64::MAX,
     pub visible: bool = false,
     remote: bool = false,
+    previews_supported: bool = false,
+    online: bool = true,
     motion: bool = false,
     play: bool? = None,
     pub play_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -282,12 +309,18 @@ pub struct Cache {
     range_end: u64 = 0,
     request_limit: u64 = ui_transcript::IMAGE_LIMIT,
     deadline: u64 = 0,
+    progress_ms: u64 = 0,
+    fetching_preview: bool = false,
+    lightbox_retries: u32 = 0,
+    pub lightbox_failed: bool = false,
+    cancel_id: []u8,
+    cancel_blob: [32]u8 = [0; 32],
     permanent_miss: bool = false,
     pub range_tx_needed: bool = false
 }
 
 impl Cache {
-    pub fn new() -> Cache { Cache { entries: [], retries: [], id: [], data: [], .. } }
+    pub fn new() -> Cache { Cache { entries: [], retries: [], id: [], data: [], cancel_id: [], .. } }
 
     // Drops Vulkan texture handles without releasing into a destroyed renderer when
     // Android/iOS recreates the surface and GPU context.
@@ -329,8 +362,40 @@ impl Cache {
         self.zoom_pct_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_in_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.lightbox_retries = 0;
+        self.lightbox_failed = false;
         self.retries.clear();
+        self.queue_cancel();
         self.clear_request();
+    }
+
+    // Preserve an open lightbox and any already-downloaded bytes across brief mobile drops.
+    pub fn on_disconnect(&mut self) {
+        self.cancel_id.clear();
+        if self.preview != 0 && self.preview != LOCAL_PREVIEW_ID && !self.fetching_preview && self.preview_limit == 0 {
+            self.id.clear();
+            self.deadline = 0;
+            self.range_end = 0;
+            self.range_tx_needed = false;
+            return;
+        }
+        self.clear_request();
+    }
+
+    fn queue_cancel(&mut self) {
+        if self.id.len() == 16 && self.deadline != 0 {
+            self.cancel_id = self.id.clone();
+            self.cancel_blob = self.blob;
+        }
+    }
+
+    pub fn flush_cancel(&mut self, client: u64) -> bool {
+        if client == 0 || self.cancel_id.len() != 16 { return false; }
+        cid := mem::replace(&mut self.cancel_id, []u8());
+        wire := request_range(&cid, self.cancel_blob[..], 0, 0) ?? return false;
+        rc := unsafe { ffi_client::borg_client_enqueue_command(client, borg_proto::Kind::RequestBlob.u8().u32(),
+            CPtr::null(), &wire, net_tunnel::now_ms()) };
+        rc == 0
     }
 
     pub fn is_dragging(&self) -> bool { self.ptr_down }
@@ -353,6 +418,8 @@ impl Cache {
         self.total = 0;
         self.range_end = 0;
         self.deadline = 0;
+        self.progress_ms = 0;
+        self.fetching_preview = false;
         self.permanent_miss = false;
         self.range_tx_needed = false;
     }
@@ -381,8 +448,13 @@ impl Cache {
         self.retries.push(RetryWait { blob, until_ms: now + RETRY_COOLDOWN_MS });
     }
 
+    fn range_len(&self) -> u64 {
+        if self.remote { REMOTE_RANGE_LEN } else { LOCAL_RANGE_LEN }
+    }
+
     fn enqueue_range(&mut self, client: u64, blob: [32]u8, offset: u64, len: u64) -> bool {
         if client == 0 { return false; }
+        _ := self.flush_cancel(client);
         id := net_tunnel::uuid_v7();
         wire := request_range(&id, blob[..], offset, len) ?? return false;
         rc := unsafe { ffi_client::borg_client_enqueue_command(client, borg_proto::Kind::RequestBlob.u8().u32(),
@@ -390,8 +462,11 @@ impl Cache {
         if rc != 0 { return false; }
         self.id = id;
         self.blob = blob;
-        self.range_end = offset + len;
-        self.deadline = net_tunnel::now_ms() + STALL_MS;
+        raw_off := offset & ~borg_catalog::PREVIEW_OFFSET_FLAG;
+        self.range_end = raw_off + len;
+        now := net_tunnel::now_ms();
+        self.deadline = now + STALL_MS;
+        self.progress_ms = now;
         self.range_tx_needed = true;
         true
     }
@@ -408,10 +483,20 @@ impl Cache {
         self.id.len() > 0 && self.deadline != 0
     }
 
+    pub fn progress_label(&self, blob: [32]u8, prefix: &str) -> string {
+        if self.fetching() && self.blob == blob && self.total > 0 && self.data.len() > 0 {
+            pct := ((self.data.len() * 100) / self.total).min(99);
+            return f"{prefix} {pct}%";
+        }
+        prefix.to_string()
+    }
+
     // Fast path: returns cached/disk-cached image on the same frame with zero extra round-trip.
-    pub fn fetch_or_decode(&mut self, w: &ui_window::Window, client: u64, blob: [32]u8) -> ui_window::Image? {
+    pub fn fetch_or_decode(&mut self, w: &ui_window::Window, client: u64, blob: [32]u8, size: u64 = 0) -> ui_window::Image? {
         self.sync_renderer(w);
-        if Some(img) := self.find(w, blob) { return Some(img); }
+        if Some(img) := self.find(w, blob) {
+            if w.drawable(img) { return Some(img); }
+        }
         now := net_tunnel::now_ms();
         if self.in_cooldown(blob, now) { return None; }
         if Some(cached) := load_disk(blob) {
@@ -420,10 +505,25 @@ impl Cache {
             if w.drawable(img) {
                 if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
                 if self.motion { gif.paint(w, &mut img, &mut self.wake_ms); }
-                self.entries.push(Entry { blob, image: img, gif });
+                self.entries.push(Entry { blob, image: img, gif, is_preview: false });
                 return Some(img);
             }
             self.mark_retry(blob, now);
+            return None;
+        }
+        want_preview := self.remote && self.previews_supported && (size == 0 || size > AUTO_LIMIT);
+        if want_preview {
+            if Some(pcached) := load_preview_disk(blob) {
+                img := w.decode(&pcached, false);
+                if w.drawable(img) {
+                    if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
+                    self.entries.push(Entry { blob, image: img, gif: Playback { .. }, is_preview: true });
+                    return Some(img);
+                }
+            }
+            if client != 0 && self.id.len() == 0 {
+                self.start_preview(client, blob);
+            }
             return None;
         }
         if client != 0 && self.id.len() == 0 {
@@ -436,7 +536,7 @@ impl Cache {
     pub fn fetch(&mut self, client: u64, blob: [32]u8, limit: u64 = ui_transcript::IMAGE_LIMIT) {
         if self.id.len() > 0 { return; }
         now := net_tunnel::now_ms();
-        if self.preview == 0 && self.in_cooldown(blob, now) { return; }
+        if self.in_cooldown(blob, now) { return; }
         // Fast path: hash-verified disk cache hits in 0 ms, even offline.
         if Some(cached) := load_disk(blob) {
             self.id = b"disk".to_vec();
@@ -444,30 +544,46 @@ impl Cache {
             self.total = cached.len();
             self.data = cached;
             self.deadline = 0;
+            self.fetching_preview = false;
             self.permanent_miss = false;
             return;
         }
         if client != 0 { self.start(client, blob, limit); }
-        if self.preview != 0 && self.id.len() == 0 { self.large = Some(ui_window::Image::missing()); }
+    }
+
+    fn start_preview(&mut self, client: u64, blob: [32]u8) {
+        if self.blob != blob || !self.fetching_preview || self.total > PREVIEW_MAX_BYTES {
+            self.data.clear();
+            self.total = 0;
+        }
+        self.fetching_preview = true;
+        self.request_limit = PREVIEW_MAX_BYTES;
+        self.permanent_miss = false;
+        end := if self.total == 0 { PREVIEW_MAX_BYTES } else { self.total };
+        step := self.range_len().min(end - self.data.len());
+        _ := self.enqueue_range(client, blob, borg_catalog::PREVIEW_OFFSET_FLAG | self.data.len(), step);
     }
 
     fn start(&mut self, client: u64, blob: [32]u8, limit: u64) {
         // Keep one partial blob between ranges; another visible item may replace it.
-        if self.blob != blob || self.total > limit {
+        if self.blob != blob || self.fetching_preview || self.total > limit {
             self.data.clear();
             self.total = 0;
         }
+        self.fetching_preview = false;
         self.request_limit = limit.min(ui_transcript::IMAGE_LIMIT);
         self.permanent_miss = false;
         end := if self.total == 0 { self.request_limit } else { self.total };
-        _ := self.enqueue_range(client, blob, self.data.len(), RANGE_LEN.min(end - self.data.len()));
+        step := self.range_len().min(end - self.data.len());
+        _ := self.enqueue_range(client, blob, self.data.len(), step);
     }
 
     pub fn receive<a>(&mut self, part: borg_proto::BlobChunkEvt<a>) -> bool {
         if self.deadline == 0 || self.id != part.transfer_id() { return false; }
         n := part.total_len();
+        now := net_tunnel::now_ms();
         // Progress-based deadline: every chunk extends the stall window.
-        self.deadline = net_tunnel::now_ms() + STALL_MS;
+        self.deadline = now + STALL_MS;
         if n == 0 || n > self.request_limit {
             self.data.clear();
             self.permanent_miss = true;
@@ -483,7 +599,13 @@ impl Cache {
         self.total = n;
         self.data.append(part.data());
         if self.data.len() < n {
-            if self.data.len() < self.range_end { return false; }
+            if self.data.len() < self.range_end {
+                if now >= self.progress_ms + 120 {
+                    self.progress_ms = now;
+                    return true;
+                }
+                return false;
+            }
             // Return to the reader instead of requesting the next range offscreen.
             self.id.clear();
             self.preview_limit = 0;
@@ -493,7 +615,32 @@ impl Cache {
     }
 
     pub fn expire(&mut self) -> bool {
-        if self.deadline == 0 || net_tunnel::now_ms() < self.deadline { return false; }
+        now := net_tunnel::now_ms();
+        mut changed := false;
+        mut ri: u64 = 0;
+        while ri < self.retries.len() {
+            if now >= self.retries[ri].until_ms {
+                _ := self.retries.remove(ri);
+                changed = true;
+            } else {
+                ri += 1;
+            }
+        }
+        if self.deadline == 0 || now < self.deadline { return changed; }
+        self.queue_cancel();
+        if self.preview != 0 && !self.fetching_preview && self.preview_limit == 0 {
+            // Keep partial full-res bytes and resume from self.data.len() after a short backoff.
+            self.id.clear();
+            self.deadline = 0;
+            self.range_end = 0;
+            self.lightbox_retries += 1;
+            if self.lightbox_retries <= MAX_LIGHTBOX_RETRIES {
+                self.mark_retry(self.blob, now);
+            } else {
+                self.lightbox_failed = true;
+            }
+            return true;
+        }
         self.deadline = 0;
         self.data.clear();
         true
@@ -519,46 +666,102 @@ impl Cache {
         Some((blob, data))
     }
 
+    fn drop_preview_entry(&mut self, blob: [32]u8) {
+        mut i: u64 = 0;
+        while i < self.entries.len() {
+            if self.entries[i].blob == blob && self.entries[i].is_preview {
+                self.entries.remove(i).image.release();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn prepare(&mut self, w: &ui_window::Window) {
         self.sync_renderer(w);
         if !self.has_pending_decode() || self.preview_limit != 0 { return; }
+        if self.fetching_preview {
+            mut img := ui_window::Image::missing();
+            if self.total > 0 && self.total == self.data.len() {
+                img = w.decode(&self.data, false);
+            }
+            if w.drawable(img) {
+                save_preview_disk(self.blob, &self.data);
+                if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
+                self.entries.push(Entry { blob: self.blob, image: img, gif: Playback { .. }, is_preview: true });
+            } else {
+                b := self.blob;
+                self.clear_request();
+                self.mark_retry(b, net_tunnel::now_ms());
+                return;
+            }
+            self.clear_request();
+            return;
+        }
         mut image := ui_window::Image::missing();
         mut gif := Playback { .. };
         mut valid := false;
         if self.total > 0 && self.total == self.data.len() && self.data.sha256_digest() == self.blob[..] {
             if self.id != b"disk" { save_disk(self.blob, &self.data); }
             image = gif.decode(w, &self.data, self.preview != 0);
-            valid = true;
+            valid = w.drawable(image);
         }
         if self.preview != 0 {
-            self.large = Some(image);
-            self.playback = gif;
+            if valid {
+                self.large = Some(image);
+                self.playback = gif;
+                self.lightbox_failed = false;
+                self.lightbox_retries = 0;
+                self.drop_preview_entry(self.blob);
+                self.clear_request();
+                return;
+            }
+            b := self.blob;
+            perm := self.permanent_miss;
             self.clear_request();
+            if !perm && self.lightbox_retries < MAX_LIGHTBOX_RETRIES {
+                self.lightbox_retries += 1;
+                self.mark_retry(b, net_tunnel::now_ms());
+            } else {
+                self.lightbox_failed = true;
+            }
             return;
         }
-        // Never permanently cache a transient timeout/disconnect as missing: back off briefly and retry.
-        if !valid && !self.permanent_miss {
+        // Never cache an undrawable entry as a blank void: back off and retry.
+        if !valid {
             b := self.blob;
             self.clear_request();
             self.mark_retry(b, net_tunnel::now_ms());
             return;
         }
         if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
-        self.entries.push(Entry { blob: self.blob, image, gif });
+        self.entries.push(Entry { blob: self.blob, image, gif, is_preview: false });
         self.clear_request();
     }
 
     // Only the selected, published ImageRef may use this larger texture.
     pub fn open(&mut self, m: &ui_transcript::Message) {
-        // Promote the inline transfer instead of downloading the first range twice.
-        if self.preview != 0 || self.preview_limit != 0 || self.blob != m.blob { self.reset(); }
+        // Promote an in-flight full-res inline transfer instead of downloading the first range twice.
+        if self.preview != 0 || self.preview_limit != 0 || self.fetching_preview || self.blob != m.blob {
+            self.reset();
+        }
         self.preview = m.block_id;
         self.blob = m.blob;
         self.request_limit = ui_transcript::IMAGE_LIMIT;
+        self.lightbox_retries = 0;
+        self.lightbox_failed = false;
     }
 
-    pub fn selected_request(&self) -> [32]u8? {
-        if self.visible && self.preview != 0 && self.preview != LOCAL_PREVIEW_ID && self.large.is_none() && self.id.len() == 0 {
+    pub fn retry_lightbox(&mut self) {
+        if self.preview == 0 || self.preview == LOCAL_PREVIEW_ID { return; }
+        self.lightbox_failed = false;
+        self.lightbox_retries = 0;
+        self.retries.clear();
+    }
+
+    pub fn selected_request(&mut self) -> [32]u8? {
+        if self.visible && self.preview != 0 && self.preview != LOCAL_PREVIEW_ID && self.large.is_none()
+            && !self.lightbox_failed && self.id.len() == 0 && !self.in_cooldown(self.blob, net_tunnel::now_ms()) {
             return Some(self.blob);
         }
         None
@@ -608,19 +811,27 @@ impl Cache {
     }
 
     pub fn auto_load(&self, size: u64) -> bool {
-        !self.remote || (size > 0 && size <= AUTO_LIMIT)
+        !self.remote || self.previews_supported || (size > 0 && size <= AUTO_LIMIT)
     }
 
-    pub fn begin_frame(&mut self, visible: bool, autoplay: bool, remote: bool) {
+    pub fn begin_frame(&mut self, visible: bool, autoplay: bool, remote: bool, previews_supported: bool = false, online: bool = true) {
         self.visible = visible;
         self.remote = remote;
+        self.previews_supported = previews_supported;
+        self.online = online;
         self.wake_ms = u64::MAX;
         self.motion = visible && (self.play ?? autoplay);
     }
 
     pub fn toggle_play(&mut self) { self.play = Some(!self.motion); }
 
-    pub fn delay(&self, now: u64) -> i32 { self.wake_ms.saturating_sub(now).min(2000).i32() }
+    pub fn delay(&self, now: u64) -> i32 {
+        mut wake := self.wake_ms;
+        for r in &self.retries {
+            if r.until_ms < wake { wake = r.until_ms; }
+        }
+        wake.saturating_sub(now).min(2000).i32()
+    }
 
     pub fn gliding(&self) -> bool { self.lens.gliding }
 
@@ -938,20 +1149,54 @@ impl Cache {
         w.set_layer(0);
         w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, if ui_window::phone() { 1.0 } else { 0.84 });
 
-        mut hint := if total > 1 { "Loading image…   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Loading image…   ·   Esc Back" };
+        loading_lbl := self.progress_label(self.blob, "Loading image…");
+        full_lbl := self.progress_label(self.blob, "Loading full resolution…");
+        mut hint := if self.lightbox_failed {
+            if total > 1 { "Image unavailable   ·   Click to retry   ·   ←/→ Prev/Next   ·   Esc Back".to_string() }
+            else { "Image unavailable   ·   Click to retry   ·   Esc Back".to_string() }
+        } else if !self.online && self.large.is_none() {
+            if total > 1 { "Offline   ·   waiting to reconnect…   ·   ←/→ Prev/Next   ·   Esc Back".to_string() }
+            else { "Offline   ·   waiting to reconnect…   ·   Esc Back".to_string() }
+        } else if total > 1 {
+            f"{loading_lbl}   ·   ←/→ Prev/Next   ·   Esc Back"
+        } else {
+            f"{loading_lbl}   ·   Esc Back"
+        };
         if self.motion {
             if Some(img) := &mut self.large { self.playback.paint(w, img, &mut self.wake_ms); }
         }
-        shown := if self.large.is_some() { self.large } else { self.find(w, self.blob) };
+        mut shown := if self.large.is_some() { self.large } else { self.find(w, self.blob) };
+        if shown.is_none() && !is_local {
+            if Some(pcached) := load_preview_disk(self.blob) {
+                pimg := w.decode(&pcached, false);
+                if w.drawable(pimg) {
+                    if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
+                    self.entries.push(Entry { blob: self.blob, image: pimg, gif: Playback { .. }, is_preview: true });
+                    shown = Some(pimg);
+                }
+            }
+        }
         if ui_window::phone() {
-            hint = if self.large.is_none() { "Loading image…" } else { "" };
+            mut has_preview := false;
             if Some(image) := shown {
                 if w.drawable(image) {
+                    has_preview = true;
                     self.size = w.fitted(image);
                     self.img_px = (image.width, image.height);
                     w.zoomed(image, self.lens.zoom, self.lens.x, self.lens.y);
-                } else { hint = "Image unavailable"; }
+                }
             }
+            hint = if self.large.is_some() {
+                "".to_string()
+            } else if self.lightbox_failed {
+                if has_preview { "Tap to retry full resolution".to_string() } else { "Image unavailable · Tap to retry".to_string() }
+            } else if !self.online {
+                if has_preview { "Preview · waiting to reconnect…".to_string() } else { "Offline · waiting to reconnect…".to_string() }
+            } else if has_preview {
+                full_lbl.to_string()
+            } else {
+                loading_lbl.to_string()
+            };
         } else if Some(image) := shown {
             if w.drawable(image) {
                 self.size = w.fitted(image);
@@ -964,19 +1209,28 @@ impl Cache {
                 }
                 w.zoomed(image, self.lens.zoom, self.lens.x, self.lens.y);
                 hint = if self.large.is_none() {
-                    if total > 1 { "Loading full resolution…   ·   ←/→ Prev/Next   ·   Esc Back" }
-                    else { "Loading full resolution…   ·   Esc Back" }
+                    if self.lightbox_failed {
+                        if total > 1 { "Click to retry full resolution   ·   ←/→ Prev/Next   ·   Esc Back".to_string() }
+                        else { "Click to retry full resolution   ·   Esc Back".to_string() }
+                    } else if !self.online {
+                        if total > 1 { "Preview   ·   waiting to reconnect…   ·   ←/→ Prev/Next   ·   Esc Back".to_string() }
+                        else { "Preview   ·   waiting to reconnect…   ·   Esc Back".to_string() }
+                    } else if total > 1 {
+                        f"{full_lbl}   ·   ←/→ Prev/Next   ·   Esc Back"
+                    } else {
+                        f"{full_lbl}   ·   Esc Back"
+                    }
                 } else if self.is_zoomed() {
-                    "Drag or Arrows Pan   ·   Scroll / +/- Zoom   ·   0 Fit   ·   1 1:1   ·   Esc Back"
+                    "Drag or Arrows Pan   ·   Scroll / +/- Zoom   ·   0 Fit   ·   1 1:1   ·   Esc Back".to_string()
                 } else if total > 1 {
-                    "Scroll / +/- Zoom   ·   Double-click Zoom   ·   ←/→ Prev/Next   ·   Esc Back"
+                    "Scroll / +/- Zoom   ·   Double-click Zoom   ·   ←/→ Prev/Next   ·   Esc Back".to_string()
                 } else {
-                    "Scroll / +/- Zoom   ·   Double-click Zoom   ·   1 1:1   ·   Esc Back"
+                    "Scroll / +/- Zoom   ·   Double-click Zoom   ·   1 1:1   ·   Esc Back".to_string()
                 };
             } else {
                 self.size = (0.0, 0.0);
                 self.img_px = (0, 0);
-                hint = if total > 1 { "Image unavailable   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Image unavailable   ·   Esc Back" };
+                hint = if total > 1 { "Image unavailable   ·   ←/→ Prev/Next   ·   Esc Back".to_string() } else { "Image unavailable   ·   Esc Back".to_string() };
             }
         }
 
@@ -1106,16 +1360,14 @@ impl Cache {
         w.describe(.Heading, &caption, "", false, cap_x, 18, cap_w, 28);
 
         if hint.len() == 0 { w.present(); return; }
-        hw := w.label_width(hint, 12.5, 440.0) ?? 260;
+        hw := w.label_width(&hint, 12.5, 440.0) ?? 260;
         max_hw := (w.width - 64).max(80);
         draw_hw := hw.min(max_hw);
         hx := ((w.width - draw_hw) / 2).max(32);
-        if !ui_window::phone() {
-            scrim := ui_geometry::Rect { x: hx - 14, y: w.height - 34, w: draw_hw + 28, h: 24 };
-            w.pill(scrim, 0x0b090b, 0.76, 0x0b090b, 0.76, 0xffffff, 0.14);
-        }
-        w.describe(.Status, hint, "", true, hx, w.height - 34, draw_hw + 8, 22);
-        w.label(hx, w.height - 18, max_hw, hint, 0xc4b9be, 12.5, 440.0);
+        scrim := ui_geometry::Rect { x: hx - 14, y: w.height - 34, w: draw_hw + 28, h: 24 };
+        w.pill(scrim, 0x0b090b, 0.76, 0x0b090b, 0.76, 0xffffff, 0.14);
+        w.describe(.Status, &hint, "", true, hx, w.height - 34, draw_hw + 8, 22);
+        w.label(hx, w.height - 18, max_hw, &hint, 0xc4b9be, 12.5, 440.0);
         w.present();
     }
 

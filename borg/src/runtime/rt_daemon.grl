@@ -88,6 +88,16 @@ const PREVIEW_CHARS: u64 = 500;
 const REPLY_CHARS: u64 = 1600;
 const HEARTBEAT_MS: u64 = 15000;
 const INITIAL_CREDIT: u64 = 4194304;
+const DIRECT_INITIAL_CREDIT: u64 = 262144;
+const RELAY_INITIAL_CREDIT: u64 = 131072;
+const BLOB_LOWAT_BYTES: u64 = 32768;
+const BLOB_FEED_CAP: u64 = 16384;
+const PREVIEW_MAX_DIM: u32 = 800;
+const PREVIEW_JPEG_QUALITY: i32 = 78;
+const PREVIEW_MIN_SOURCE: u64 = 65536;
+const PREVIEW_MAX_SOURCE: u64 = 16777216;
+const PREVIEW_CACHE_MAX_ENTRIES: u64 = 64;
+const PREVIEW_CACHE_MAX_BYTES: u64 = 8388608;
 const APPROVAL_TTL_MS: u64 = 120000;
 // Re-opens of one step after transient provider failures, beyond the stream's own connect retries.
 const MAX_STEP_RETRIES: u64 = 6;
@@ -976,7 +986,15 @@ fn ts(v: u16) -> borg_proto::TurnState {
     borg_proto::TurnState(v)
 }
 
-fn enc_welcome(host_id: &[u8], epoch: u64, caps: u32) -> borg_proto::Status![]u8 {
+fn initial_credit_for(wire: Wire) -> u64 {
+    match wire {
+        Wire::Local => INITIAL_CREDIT,
+        Wire::Direct => DIRECT_INITIAL_CREDIT,
+        Wire::Relay => RELAY_INITIAL_CREDIT
+    }
+}
+
+fn enc_welcome(host_id: &[u8], epoch: u64, caps: u32, credit: u64) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::WelcomeBuilder::init_root(&mut b)?;
     m.set_proto_version(&mut b, 2)?;
@@ -984,7 +1002,7 @@ fn enc_welcome(host_id: &[u8], epoch: u64, caps: u32) -> borg_proto::Status![]u8
     m.set_host_id(&mut b, host_id)?;
     m.set_daemon_epoch(&mut b, epoch)?;
     m.set_heartbeat_ms(&mut b, HEARTBEAT_MS.u32())?;
-    m.set_initial_credit_bytes(&mut b, INITIAL_CREDIT.u32())?;
+    m.set_initial_credit_bytes(&mut b, credit.u32())?;
     m.set_render_caps(&mut b, caps)?;
     b.finish(kind_u(.Welcome))?;
     own(b.bytes())
@@ -1352,9 +1370,23 @@ struct Peer {
     focus: []u8,
     credit: []u64,
     outq: []Out,
+    blob_streams: []BlobStream,
     accepted_ms: u64 = 0,
     last_rx_ms: u64 = 0,
     closed: bool
+}
+
+struct BlobStream {
+    transfer: []u8,
+    data: []u8,
+    off: u64,
+    end: u64,
+    total: u64
+}
+
+struct PreviewEntry {
+    sha: string,
+    data: []u8
 }
 
 fn blank_tunnel() -> net_tunnel::Tunnel {
@@ -1390,6 +1422,7 @@ fn new_peer(id: u64, wire: Wire, conn: net_tunnel::Conn, chan: u64) -> Peer {
         focus: []u8(),
         credit: []u64[0, INITIAL_CREDIT, INITIAL_CREDIT, INITIAL_CREDIT],
         outq: []Out(),
+        blob_streams: []BlobStream(),
         accepted_ms: mono_ms(),
         last_rx_ms: mono_ms(),
         closed: false
@@ -3020,6 +3053,8 @@ pub struct Daemon {
     pub wakes: []WakeRecord,
     pub recovered: []RecoveryRecord,
     uploads: []Upload,
+    preview_cache: []PreviewEntry,
+    preview_cache_bytes: u64,
     next_peer: u64,
     next_snap: u64,
     next_wait: u64,
@@ -3797,6 +3832,8 @@ impl Daemon {
             wakes: []WakeRecord(),
             recovered: []RecoveryRecord(),
             uploads: []Upload(),
+            preview_cache: []PreviewEntry(),
+            preview_cache_bytes: 0,
             next_peer: 1,
             next_snap: 1,
             next_wait: 0,
@@ -5571,6 +5608,7 @@ impl Daemon {
     }
 
     fn relay_on_online(&mut self) {
+        self.relay.conn.arm_lowat(BLOB_LOWAT_BYTES);
         now := mono_ms();
         self.relay.online = true;
         self.relay.online_since_ms = now;
@@ -5759,46 +5797,90 @@ impl Daemon {
         }
     }
 
-    // Sealing fixes wire order. Bound even L1 snapshots so a later control frame can
-    // jump the unsent tail. Poll and flush must agree when a slow socket is full.
-    fn peer_can_seal(&self, i: u64) -> bool {
+    // Sealing fixes wire order. Bound even L1 snapshots and unsent TCP bytes (via
+    // TCP_NOTSENT_LOWAT) so a later control frame jumps the unsent tail instead of
+    // sitting behind megabytes of bulk L3 traffic in the kernel send buffer.
+    fn peer_tx_state(&self, i: u64) -> (bool, u64, bool) {
         p := &self.conns[i];
-        backlog := if p.wire == Wire::Relay {
-            if self.relay.live && self.relay.online { self.relay.conn.backlog() } else { return false; }
-        } else {
-            p.conn.backlog()
-        };
-        // Reserve one more batch for L0, including control from another relay channel.
-        limit := net_tunnel::DEFAULT_TX_BACKLOG;
-        (backlog < limit) || ((backlog < 2 * limit) && (p.tunnel.sched.queued_frames(net_mux::L0_CONTROL) > 0))
+        if p.wire == Wire::Relay {
+            if self.relay.live && self.relay.online {
+                return (true, self.relay.conn.backlog(), self.relay.conn.tx_ready());
+            }
+            return (false, 0, false);
+        }
+        (true, p.conn.backlog(), p.conn.tx_ready())
     }
 
-    fn peer_has_runnable_output(&self, i: u64) -> bool {
+    fn peer_has_l0_queued(&self, i: u64) -> bool {
         p := &self.conns[i];
-        if p.closed || !p.has_tunnel || !p.tunnel.established() || !self.peer_can_seal(i) {
+        if p.tunnel.sched.queued_frames(net_mux::L0_CONTROL) > 0 {
+            return true;
+        }
+        for o in &p.outq {
+            if o.lane == 0 { return true; }
+        }
+        false
+    }
+
+    fn peer_can_seal(&self, i: u64) -> bool {
+        (ok, backlog, tx_ready) := self.peer_tx_state(i);
+        if !ok { return false; }
+        limit := net_tunnel::DEFAULT_TX_BACKLOG;
+        if (backlog < limit) && tx_ready {
+            return true;
+        }
+        (backlog < 2 * limit) && (self.conns[i].tunnel.sched.queued_frames(net_mux::L0_CONTROL) > 0)
+    }
+
+    fn peer_has_pending_non_l0(&self, i: u64) -> bool {
+        p := &self.conns[i];
+        if p.closed || !p.has_tunnel || !p.tunnel.established() {
             return false;
         }
         if p.tunnel.sched.has_runnable() {
             return true;
         }
-        // Check whether drain_outq() could enqueue at least one head frame right now.
+        if (p.blob_streams.len() > 0) && (p.credit[net_mux::L3_BULK] >= 64) {
+            return true;
+        }
         mut seen := [false; 4];
         for o in &p.outq {
             lane := o.lane;
-            if seen[lane] { continue; }
+            if (lane == 0) || seen[lane] { continue; }
             seen[lane] = true;
             n := o.payload.len();
-            if (lane > 0) && (p.credit[lane] < n) { continue; }
-            full := if lane == 0 {
-                p.tunnel.sched.queued_frames(0) >= net_mux::MAX_CONTROL_FRAMES
-            } else {
-                p.tunnel.sched.queued_bytes(lane) + n > p.tunnel.sched.lane_cap
-            };
-            if !full {
+            if p.credit[lane] < n { continue; }
+            if p.tunnel.sched.queued_bytes(lane) + n <= p.tunnel.sched.lane_cap {
                 return true;
             }
         }
         false
+    }
+
+    fn peer_has_runnable_output(&self, i: u64) -> bool {
+        p := &self.conns[i];
+        if p.closed || !p.has_tunnel || !p.tunnel.established() {
+            return false;
+        }
+        (ok, backlog, tx_ready) := self.peer_tx_state(i);
+        if !ok { return false; }
+        limit := net_tunnel::DEFAULT_TX_BACKLOG;
+        if (backlog < 2 * limit) && self.peer_has_l0_queued(i) {
+            return true;
+        }
+        if (backlog >= limit) || !tx_ready {
+            return false;
+        }
+        self.peer_has_pending_non_l0(i)
+    }
+
+    fn peer_wants_lowat_pollout(&self, i: u64) -> bool {
+        p := &self.conns[i];
+        if p.closed || !p.has_tunnel || !p.tunnel.established() {
+            return false;
+        }
+        (ok, backlog, tx_ready) := self.peer_tx_state(i);
+        ok && (backlog < net_tunnel::DEFAULT_TX_BACKLOG) && !tx_ready && self.peer_has_pending_non_l0(i)
     }
 
     // ---- the poll(2) loop ----------------------------------------------------------------------
@@ -5827,8 +5909,17 @@ impl Daemon {
         if self.relay.live {
             rfd := self.relay.conn.fd();
             if rfd >= 0 {
+                mut rev := self.relay.conn.events();
+                if self.relay.online && self.relay.conn.lowat_armed && !self.relay.conn.tx_ready() {
+                    for ci in self.conns.len() {
+                        if (self.conns[ci].wire == Wire::Relay) && self.peer_wants_lowat_pollout(ci) {
+                            rev = rev | net_tunnel::POLLOUT;
+                            break;
+                        }
+                    }
+                }
                 fds.push(rfd);
-                ev.push(self.relay.conn.events());
+                ev.push(rev);
             }
             if self.relay.conn.has_pending() {
                 timeout = 0;
@@ -5844,8 +5935,12 @@ impl Daemon {
             p := &self.conns[i];
             if !p.closed {
                 if p.wire != Wire::Relay {
+                    mut pev := p.conn.events();
+                    if self.peer_wants_lowat_pollout(i) {
+                        pev = pev | net_tunnel::POLLOUT;
+                    }
                     fds.push(p.conn.fd());
-                    ev.push(p.conn.events());
+                    ev.push(pev);
                     if p.conn.has_pending() {
                         timeout = 0;
                     }
@@ -6591,7 +6686,9 @@ impl Daemon {
             s := net_tunnel::TlsStream::server(tcp, self.tls_ctx) ?? continue;
             id := self.next_peer;
             self.next_peer += 1;
-            self.conns.push(new_peer(id, Wire::Direct, net_tunnel::Conn::new(s), 0));
+            mut dconn := net_tunnel::Conn::new(s);
+            dconn.arm_lowat(BLOB_LOWAT_BYTES);
+            self.conns.push(new_peer(id, Wire::Direct, dconn, 0));
         }
     }
 
@@ -6845,6 +6942,93 @@ impl Daemon {
         }
     }
 
+    fn feed_blob_streams(&mut self, i: u64) {
+        if self.conns[i].blob_streams.len() == 0 {
+            return;
+        }
+        mut l3_queued := self.conns[i].tunnel.sched.queued_bytes(net_mux::L3_BULK);
+        for o in &self.conns[i].outq {
+            if o.lane == net_mux::L3_BULK {
+                l3_queued += o.payload.len();
+            }
+        }
+        while (self.conns[i].blob_streams.len() > 0) && (l3_queued < BLOB_FEED_CAP) {
+            n := (self.conns[i].blob_streams[0].end - self.conns[i].blob_streams[0].off).min(net_tunnel::BLOB_CHUNK_DATA);
+            off := self.conns[i].blob_streams[0].off;
+            total := self.conns[i].blob_streams[0].total;
+            chunk := enc_blob_chunk(
+                &self.conns[i].blob_streams[0].transfer,
+                off,
+                total,
+                &self.conns[i].blob_streams[0].data[off..off + n]
+            ) ?? []u8();
+            if chunk.len() == 0 {
+                _ := self.conns[i].blob_streams.remove(0);
+                continue;
+            }
+            if self.conns[i].credit[net_mux::L3_BULK] < chunk.len() {
+                break;
+            }
+            self.conns[i].blob_streams[0].off = off + n;
+            if self.conns[i].blob_streams[0].off >= self.conns[i].blob_streams[0].end {
+                _ := self.conns[i].blob_streams.remove(0);
+            }
+            l3_queued += chunk.len();
+            self.send(i, .BlobChunkEvt, chunk);
+        }
+    }
+
+    fn image_preview_blob(&mut self, bh: &str) -> []u8 {
+        for ci in self.preview_cache.len() {
+            if self.preview_cache[ci].sha == bh {
+                entry := self.preview_cache.remove(ci);
+                out := entry.data.clone();
+                self.preview_cache.push(entry);
+                return out;
+            }
+        }
+        raw := self.store_get_blob(bh) ?? return []u8();
+        if (raw.len() <= PREVIEW_MIN_SOURCE) || (raw.len() > PREVIEW_MAX_SOURCE) {
+            return raw;
+        }
+        mut chosen := raw.clone();
+        mut src := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+        if unsafe { ffi_media::borg_img_decode(&raw, &mut src) } == 0 {
+            mut fit := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+            mut cols := ffi_media::U32Out { val: 0 };
+            mut rows := ffi_media::U32Out { val: 0 };
+            frc := unsafe {
+                ffi_media::borg_img_fit(src, PREVIEW_MAX_DIM, PREVIEW_MAX_DIM, 1, 1, .Box, &mut fit, &mut cols, &mut rows)
+            };
+            unsafe { ffi_media::borg_img_free(&mut src); }
+            if frc == 0 {
+                mut buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
+                mut erc := unsafe { ffi_media::borg_img_encode_jpeg(fit, PREVIEW_JPEG_QUALITY, &mut buf) };
+                if erc != 0 {
+                    erc = unsafe { ffi_media::borg_img_encode_png(fit, &mut buf) };
+                }
+                if (erc == 0) && (buf.len > 0) && (buf.len < raw.len()) {
+                    chosen = unsafe { buf.data.to_vec<u8>(buf.len) };
+                }
+                if erc == 0 {
+                    unsafe { ffi_media::borg_buf_free(&mut buf); }
+                }
+                unsafe { ffi_media::borg_img_free(&mut fit); }
+            }
+        }
+        if chosen.len() <= PREVIEW_CACHE_MAX_BYTES {
+            while (self.preview_cache.len() >= PREVIEW_CACHE_MAX_ENTRIES)
+                || ((self.preview_cache.len() > 0) && (self.preview_cache_bytes + chosen.len() > PREVIEW_CACHE_MAX_BYTES))
+            {
+                old := self.preview_cache.remove(0);
+                self.preview_cache_bytes = self.preview_cache_bytes.saturating_sub(old.data.len());
+            }
+            self.preview_cache_bytes += chosen.len();
+            self.preview_cache.push(PreviewEntry { sha: bh.bytes().to_text_lossy(), data: chosen.clone() });
+        }
+        chosen
+    }
+
     fn flush_peer(&mut self, i: u64) {
         if self.conns[i].guest != 0 && self.guest_scope(i).is_none() {
             self.conns[i].closed = true;
@@ -6853,8 +7037,9 @@ impl Daemon {
             return;
         }
         relay := self.conns[i].wire == Wire::Relay;
-        if self.conns[i].has_tunnel && self.peer_can_seal(i) {
+        if self.conns[i].has_tunnel {
             if self.conns[i].tunnel.established() {
+                self.feed_blob_streams(i);
                 drain_outq(&mut self.conns[i]);
             }
             while self.peer_can_seal(i) {
@@ -7828,7 +8013,7 @@ impl Daemon {
                 }
             }
             self.conns[i].welcomed = true;
-            self.guest_send(i, si, .Welcome, enc_welcome(&self.keys.host_id, self.epoch, 0) ?? []u8());
+            self.guest_send(i, si, .Welcome, enc_welcome(&self.keys.host_id, self.epoch, 0, INITIAL_CREDIT) ?? []u8());
             summary := rt_guests::summary(&self.sessions[si].raw, self.sessions[si].state, self.sessions[si].updated_ms) ?? []u8();
             self.guest_send(i, si, .SessionSummary, summary);
         } else if k == kind_u(.Ping) {
@@ -7871,10 +8056,16 @@ impl Daemon {
                 return;
             }
             self.conns[i].welcomed = true;
-            caps := h.render_caps() & (borg_catalog::CONDITIONAL | borg_catalog::TOOL_DETAILS);
+            caps := h.render_caps() & (borg_catalog::CONDITIONAL | borg_catalog::TOOL_DETAILS | borg_catalog::IMAGE_PREVIEWS);
             self.conns[i].compact_catalog = (caps & borg_catalog::CONDITIONAL) != 0;
             self.conns[i].defer_tools = (caps & borg_catalog::TOOL_DETAILS) != 0;
-            welcome := enc_welcome(&self.keys.host_id, self.epoch, caps) ?? []u8();
+            ic := if (caps & (borg_catalog::CONDITIONAL | borg_catalog::IMAGE_PREVIEWS)) != 0 {
+                initial_credit_for(self.conns[i].wire)
+            } else {
+                INITIAL_CREDIT
+            };
+            self.conns[i].credit = []u64[0, ic, ic, ic];
+            welcome := enc_welcome(&self.keys.host_id, self.epoch, caps, ic) ?? []u8();
             self.send(i, .Welcome, welcome);
             if !self.conns[i].compact_catalog {
                 for si in self.sessions.len() {
@@ -8132,21 +8323,34 @@ impl Daemon {
         } else if k == kind_u(.RequestBlob) {
             m := borg_proto::RequestBlob::decode(lane, p) ?? return;
             transfer := own(m.transfer_id());
+            if m.has_max_len() && (m.max_len() == 0) {
+                mut bi: u64 = 0;
+                while bi < self.conns[i].blob_streams.len() {
+                    if self.conns[i].blob_streams[bi].transfer == transfer {
+                        _ := self.conns[i].blob_streams.remove(bi);
+                    } else {
+                        bi += 1;
+                    }
+                }
+                return;
+            }
             bh := net_tunnel::hex(m.blob_id()).to_text_lossy();
-            blob := self.store_get_blob(&bh) ?? []u8();
+            want_preview := (m.offset() & borg_catalog::PREVIEW_OFFSET_FLAG) != 0;
+            raw_off := m.offset() & ~borg_catalog::PREVIEW_OFFSET_FLAG;
+            blob := if want_preview { self.image_preview_blob(&bh) } else { self.store_get_blob(&bh) ?? []u8() };
             total := blob.len();
-            mut off := m.offset().min(total);
+            off := raw_off.min(total);
             mut end := total;
             if m.has_max_len() {
                 end = (off + m.max_len()).min(total);
             }
             if off == end {
                 self.send(i, .BlobChunkEvt, enc_blob_chunk(&transfer, off, total, b"") ?? []u8());
-            }
-            while off < end {
-                n := (end - off).min(net_tunnel::BLOB_CHUNK_DATA);
-                self.send(i, .BlobChunkEvt, enc_blob_chunk(&transfer, off, total, &blob[off..off + n]) ?? []u8());
-                off += n;
+            } else {
+                if self.conns[i].blob_streams.len() >= 16 {
+                    _ := self.conns[i].blob_streams.remove(0);
+                }
+                self.conns[i].blob_streams.push(BlobStream { transfer, data: blob, off, end, total });
             }
         } else if k == kind_u(.ListSessions) {
             for si in self.sessions.len() {

@@ -398,6 +398,7 @@ pub struct Browser {
     list_rpc_buf: []u8 = [],
     list_rpc_total: u64 = 0,
     compact_catalog: bool = false,
+    pub image_previews: bool = false,
     list_base: borg_catalog::Index = borg_catalog::Index { .. },
     list_due: u64 = 0,
     list_retries: u8 = 0,
@@ -1711,8 +1712,11 @@ impl Browser {
 
     pub fn inspect_image(&mut self, i: u64) {
         m := self.transcript.view(i);
-        if (self.online && self.live) || self.images.has_cached(m.blob) {
+        if (self.online && self.live) || self.images.has_cached(m.blob) || ui_images::load_preview_disk(m.blob).is_some() {
             self.images.open(m);
+            if self.online && self.live && self.images.flush_cancel(self.client) {
+                self.flush_tx(net_tunnel::now_ms());
+            }
             self.dirty = true;
         }
     }
@@ -1765,9 +1769,9 @@ impl Browser {
         } else if self.images.has_pending_decode() { self.dirty = true; }
     }
 
-    pub fn fetch_or_decode_image(&mut self, w: &ui_window::Window, blob: [32]u8, auto: bool) -> ui_window::Image? {
+    pub fn fetch_or_decode_image(&mut self, w: &ui_window::Window, blob: [32]u8, auto: bool, size: u64 = 0) -> ui_window::Image? {
         c := if auto && self.online && self.live { self.client } else { 0 };
-        if Some(img) := self.images.fetch_or_decode(w, c, blob) {
+        if Some(img) := self.images.fetch_or_decode(w, c, blob, size) {
             return Some(img);
         }
         if self.images.range_tx_needed {
@@ -4070,7 +4074,7 @@ impl Browser {
                         self.dict_rec_id = "".to_string();
                     }
                     self.abort_account_call("Connection lost. Waiting to reconnect…");
-                    self.images.reset();
+                    self.images.on_disconnect();
                     self.approvals.clear();
                     self.team.clear();
                     self.login_due = 0;
@@ -4109,10 +4113,12 @@ impl Browser {
                     // The engine replays subscription and focus itself; SyncState follows Welcome.
                     welcome := e.capnp.to_vec<u8>(e.capnp_len);
                     self.legacy_archive = needs_archive_restore(&welcome);
-                    self.compact_catalog = match borg_proto::Welcome::decode(0, &welcome) {
-                        Ok(msg) => (msg.render_caps() & borg_catalog::CONDITIONAL) != 0,
-                        Err(_) => false
+                    wcaps := match borg_proto::Welcome::decode(0, &welcome) {
+                        Ok(msg) => msg.render_caps(),
+                        Err(_) => 0.u32()
                     };
+                    self.compact_catalog = (wcaps & borg_catalog::CONDITIONAL) != 0;
+                    self.image_previews = (wcaps & borg_catalog::IMAGE_PREVIEWS) != 0;
                     wmsg := f"Welcome ({self.link.active_route_label})";
                     self.link.note(&wmsg);
                     if !client_host::save(c, &self.host, &mut self.pending_pair) { self.error = "Could not save this pairing".to_string(); }
@@ -4317,6 +4323,7 @@ impl Browser {
             if self.detach_after_send && !self.needs_send_sync() { self.detach(now); }
             self.request_status();
             if self.images.expire() { self.dirty = true; }
+            if self.online && self.live { _ := self.images.flush_cancel(self.client); }
             if self.pending && self.online && net_tunnel::now_ms() >= self.deadline {
                 if self.phone_prompt == .None { return self.uncertain(); }
                 // The ACK may still be in this frame's backlog. Otherwise reuse the same

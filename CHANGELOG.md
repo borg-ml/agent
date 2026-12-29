@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.1)
 
+- Faster, more reliable images on phones and off-LAN connections: `borgd` serves compact resized previews inline (preserving transparency for PNGs and exact originals when opening the lightbox), streams image chunks lazily with explicit cancellation when backing out or switching images, bounds remote TCP and relay queues so chat controls stay responsive during downloads, and keeps open image downloads resumable with live progress across brief drops.
+
 ## 0.33.1 (2026-12-29)
 
 This is the first packaged release of the 0.33 series. It fixes Windows startup by using Borg's bundled library instead of looking for a separate `crypto.dll`.
