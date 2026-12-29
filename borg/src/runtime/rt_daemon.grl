@@ -1824,7 +1824,8 @@ struct StreamingTool {
     block_id: u64,
     pre_block_id: u64,
     raw_args: string,
-    last_push_ms: u64
+    last_push_ms: u64,
+    last_push_bytes: u64
 }
 
 struct Turn {
@@ -6927,6 +6928,18 @@ impl Daemon {
         }
     }
 
+    // A commit carries the full block. Do not send an identical REPLACE just before it.
+    fn block_finish(&mut self, si: u64, block_id: u64, block: Block) {
+        bi := self.live_index(si, block_id) ?? return;
+        if !self.sessions[si].blocks[bi].open {
+            // Late updates to an already committed card still need their own delta.
+            self.block_replace(si, block_id, block);
+            return;
+        }
+        self.sessions[si].blocks[bi].block = block;
+        self.block_commit(si, block_id);
+    }
+
     // Commits a block to the journal and fans out its RenderBlockCommit. Returns the journal seq.
     fn block_commit(&mut self, si: u64, block_id: u64) -> u64 {
         bi := self.live_index(si, block_id) ?? return 0;
@@ -11685,7 +11698,7 @@ impl Daemon {
                 self.on_tool_call_start(si, ts.index, ts.id.bytes(), ts.name.bytes());
             },
             .ToolCallArgsDelta(ta) => {
-                self.on_tool_call_args_delta(si, ta.index, ta.delta.bytes());
+                self.on_tool_call_args_delta(si, ta.index, &ta.delta);
             },
             .ToolCallDone(done) => {
                 mut c := done;
@@ -11777,19 +11790,15 @@ impl Daemon {
             in_place = reasoning.trim().len() == 0;
             if !in_place {
                 bi := self.live_index(si, id) ?? return;
-                mut prev_tmeta := "".to_string();
-                match &self.sessions[si].blocks[bi].block {
-                    .Thinking(tb) => { prev_tmeta = tb.meta.bytes().to_text_lossy(); },
-                    _ => {}
+                if Block::Thinking(tb) := &mut self.sessions[si].blocks[bi].block {
+                    tb.text = reasoning.to_text_lossy();
                 }
-                self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: reasoning.to_text_lossy(), collapsed: false, duration_ms: None, meta: prev_tmeta });
             }
         }
         if in_place {
             self.sessions[si].turn.thinking_block = 0;
             self.sessions[si].turn.thinking_last_ms = 0;
-            self.block_replace(si, id, message);
-            self.block_commit(si, id);
+            self.block_finish(si, id, message);
         } else {
             self.close_thinking(si);
             self.commit_new(si, turn, message);
@@ -11811,23 +11820,14 @@ impl Daemon {
         mut end := self.sessions[si].turn.thinking_last_ms;
         self.sessions[si].turn.thinking_last_ms = 0;
         bi := self.live_index(si, id) ?? return;
-        mut text := "".to_string();
-        match &self.sessions[si].blocks[bi].block {
-            .Thinking(t) => {
-                text = t.text.bytes().to_text_lossy();
-            },
-            _ => {}
-        }
         if end < self.sessions[si].turn.thinking_ms {
             end = mono_ms();
         }
         dur := (end - self.sessions[si].turn.thinking_ms).min(u32::MAX.u64()).u32();
-        mut prev_meta := "".to_string();
-        match &self.sessions[si].blocks[bi].block {
-            .Thinking(tb) => { prev_meta = tb.meta.bytes().to_text_lossy(); },
-            _ => {}
+        if Block::Thinking(t) := &mut self.sessions[si].blocks[bi].block {
+            t.collapsed = true;
+            t.duration_ms = Some(dur);
         }
-        self.block_replace(si, id, Block::Thinking(borg_types::ThinkingBlock { text, collapsed: true, duration_ms: Some(dur), meta: prev_meta }));
         self.block_commit(si, id);
     }
 
@@ -12000,11 +12000,12 @@ impl Daemon {
             block_id: bid,
             pre_block_id: pre_bid,
             raw_args: "".to_string(),
-            last_push_ms: mono_ms()
+            last_push_ms: mono_ms(),
+            last_push_bytes: 0
         });
     }
 
-    fn on_tool_call_args_delta(&mut self, si: u64, index: u64, delta: &[u8]) {
+    fn on_tool_call_args_delta(&mut self, si: u64, index: u64, delta: &str) {
         if !self.sessions[si].turn.active || (delta.len() == 0) {
             return;
         }
@@ -12019,30 +12020,33 @@ impl Daemon {
             found = Some(self.sessions[si].turn.streaming_tools.len() - 1);
         }
         Some(ti) := found else { return; };
-        max_raw: u64 = 65536;
-        if self.sessions[si].turn.streaming_tools[ti].raw_args.len() < max_raw {
-            rem := max_raw - self.sessions[si].turn.streaming_tools[ti].raw_args.len();
-            mut take_len := rem.min(delta.len());
-            if take_len < delta.len() {
-                while (take_len > 0) && ((delta[take_len] & 192) == 128) { take_len -= 1; }
+        {
+            st := &mut self.sessions[si].turn.streaming_tools[ti];
+            max_raw: u64 = 65536;
+            if st.raw_args.len() >= max_raw { return; }
+            rem := max_raw - st.raw_args.len();
+            if delta.len() <= rem {
+                st.raw_args.append(delta);
+            } else {
+                st.raw_args.append(&trunc_text(delta.bytes(), rem).to_text_lossy());
             }
-            self.sessions[si].turn.streaming_tools[ti].raw_args.append(&delta[0..take_len].to_text_lossy());
+
+            // REPLACE resends the whole card. Sample at most four times a second and only
+            // as the input doubles. Keep raw_args for cancellation, not for the wire.
+            now := mono_ms();
+            if now < st.last_push_ms + 250 || st.raw_args.len() < st.last_push_bytes * 2 { return; }
+            st.last_push_ms = now;
+            st.last_push_bytes = st.raw_args.len();
         }
-        now := mono_ms();
-        has_nl := delta.find("\n").is_some() || delta.find("
-").is_some();
-        prev_ms := self.sessions[si].turn.streaming_tools[ti].last_push_ms;
-        if !has_nl && (now >= prev_ms) && ((now - prev_ms) < 40) {
-            return;
+        st := &self.sessions[si].turn.streaming_tools[ti];
+        bid := st.block_id;
+        (summary, preview) := partial_tool_view(self.sessions[si].cwd.bytes(), st.tool_name.bytes(), st.raw_args.bytes());
+        input := trunc_text(preview.bytes(), 512);
+        bi := self.live_index(si, bid) ?? return;
+        if Block::ToolCall(prev) := &self.sessions[si].blocks[bi].block {
+            if prev.call_id == st.call_id && prev.summary == summary && prev.input_preview.bytes() == input { return; }
         }
-        self.sessions[si].turn.streaming_tools[ti].last_push_ms = now;
-        bid := self.sessions[si].turn.streaming_tools[ti].block_id;
-        cid := self.sessions[si].turn.streaming_tools[ti].call_id.bytes().to_vec();
-        tname := self.sessions[si].turn.streaming_tools[ti].tool_name.bytes().to_vec();
-        raw := self.sessions[si].turn.streaming_tools[ti].raw_args.bytes().to_vec();
-        cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
-        (summary, preview) := partial_tool_view(&cwd_bytes, &tname, &raw);
-        card := make_tool_card(&cid, &tname, borg_proto::TOOL_STATUS_PENDING, summary.bytes(), preview.bytes(), b"", None, None);
+        card := make_tool_card(st.call_id.bytes(), st.tool_name.bytes(), borg_proto::TOOL_STATUS_PENDING, summary.bytes(), &input, b"", None, None);
         self.block_replace(si, bid, card);
     }
 
@@ -12119,8 +12123,7 @@ impl Daemon {
             cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
             (summary, preview) := partial_tool_view(&cwd_bytes, st.tool_name.bytes(), st.raw_args.bytes());
             done := make_tool_card(st.call_id.bytes(), st.tool_name.bytes(), status, summary.bytes(), preview.bytes(), b"", None, None);
-            self.block_replace(si, st.block_id, done);
-            self.block_commit(si, st.block_id);
+            self.block_finish(si, st.block_id, done);
         }
     }
 
@@ -13432,8 +13435,7 @@ impl Daemon {
             wbid := self.sessions[si].turn.wait_block_id;
             wdur := (mono_ms() - self.sessions[si].turn.wait_started_ms).min(u32::MAX.u64()).u32();
             done := make_tool_card(wcid.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_CANCELLED, b"waiting for subagents", b"", notice_why, None, Some(wdur));
-            self.block_replace(si, wbid, done);
-            self.block_commit(si, wbid);
+            self.block_finish(si, wbid, done);
             self.sessions[si].turn.wait_block_id = 0;
         }
         self.cancel_running_search(si, notice_why);
@@ -13446,8 +13448,7 @@ impl Daemon {
                 rt_durable::effect_settle(&self.store, &mut sh.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
             }
             done := make_tool_card(sh.call_id.bytes(), b"exec", borg_proto::TOOL_STATUS_CANCELLED, unwrap_shell_cmd(sh.cmd.bytes()).bytes(), sh.cmd.bytes(), format_shell_output_preview(&sh.stdout, &sh.stderr, None, false).bytes(), None, Some((mono_ms() - sh.started_ms).min(u32::MAX.u64()).u32()));
-            self.block_replace(si, sh.block_id, done);
-            self.block_commit(si, sh.block_id);
+            self.block_finish(si, sh.block_id, done);
         }
         while self.sessions[si].turn.running_cell.len() > 0 {
             mut cell := self.sessions[si].turn.running_cell.remove(0);
@@ -13461,8 +13462,7 @@ impl Daemon {
             }
             py_lbl := if cell.summary.len() > 0 { cell.summary.bytes() } else { b"python" };
             done := make_tool_card(cell.call_id.bytes(), b"python", borg_proto::TOOL_STATUS_CANCELLED, py_lbl, cell.code.bytes(), b"", None, Some((mono_ms() - cell.started_ms).min(u32::MAX.u64()).u32()));
-            self.block_replace(si, cell.block_id, done);
-            self.block_commit(si, cell.block_id);
+            self.block_finish(si, cell.block_id, done);
             // Keep the killed worker so the session's next call reports `namespace_reset`.
             fam := cell.family.bytes().to_vec();
             self.return_code_worker(si, &fam, cell.temporary, cell.worker);
@@ -13803,8 +13803,7 @@ impl Daemon {
                 wbid := self.sessions[si].turn.wait_block_id;
                 wdur := (mono_ms() - self.sessions[si].turn.wait_started_ms).min(u32::MAX.u64()).u32();
                 done := make_tool_card(wcid.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_SUCCEEDED, b"waiting for subagents", b"", b"interrupted: the user sent a new message", None, Some(wdur));
-                self.block_replace(si, wbid, done);
-                self.block_commit(si, wbid);
+                self.block_finish(si, wbid, done);
                 self.sessions[si].turn.wait_block_id = 0;
             }
             wcid2 := self.sessions[si].turn.wait_call_id.bytes().to_text_lossy();
@@ -13948,8 +13947,7 @@ impl Daemon {
             .Deny(why) => {
                 if Some(bid) := self.take_streaming_tool_block(si, c.id.bytes()) {
                     done := make_tool_card(c.id.bytes(), c.name.bytes(), borg_proto::TOOL_STATUS_FAILED, b"", b"", f"denied: {why}".bytes(), None, Some(0));
-                    self.block_replace(si, bid, done);
-                    self.block_commit(si, bid);
+                    self.block_finish(si, bid, done);
                 }
                 self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().to_text_lossy(), content: f"denied: {why}", is_error: true });
                 self.sessions[si].turn.call_index += 1;
@@ -14202,8 +14200,7 @@ impl Daemon {
             s := self.sessions[si].turn.running_search.remove(0);
             dur := (mono_ms() - s.open.started).min(u32::MAX.u64()).u32();
             done := make_tool_card(s.call.id.bytes(), b"search_files", borg_proto::TOOL_STATUS_CANCELLED, s.open.summary.bytes(), s.open.input.bytes(), why, None, Some(dur));
-            self.block_replace(si, s.open.block, done);
-            self.block_commit(si, s.open.block);
+            self.block_finish(si, s.open.block, done);
         }
     }
 
@@ -14285,8 +14282,7 @@ impl Daemon {
             rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
         }
         done := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_FAILED, summary, inp, err.bytes(), None, Some(0));
-        self.block_replace(si, block, done);
-        self.block_commit(si, block);
+        self.block_finish(si, block, done);
         self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().to_text_lossy(), content: err, is_error: true });
         self.sessions[si].turn.call_index += 1;
     }
@@ -14304,8 +14300,7 @@ impl Daemon {
         done_sum := with_outcome(sh_detail.bytes(), sh_out.bytes());
         out_prev := format_shell_output_preview(&sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out);
         done := make_tool_card(sh.call_id.bytes(), b"exec", status, done_sum.bytes(), sh.cmd.bytes(), out_prev.bytes(), opt_i32(&ec), Some(dur.wrap_u32()));
-        self.block_replace(si, sh.block_id, done);
-        self.block_commit(si, sh.block_id);
+        self.block_finish(si, sh.block_id, done);
     }
 
     fn poll_shell(sh: &mut BgShell, reaping: &mut []ReapingProc) -> bool {
@@ -14763,8 +14758,7 @@ impl Daemon {
             py_out.append(&out.error);
         }
         done := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), status, py_sum.bytes(), cell.code.bytes(), py_out.bytes(), None, Some(dur));
-        self.block_replace(si, cell.block_id, done);
-        self.block_commit(si, cell.block_id);
+        self.block_finish(si, cell.block_id, done);
         fam := cell.family.bytes().to_vec();
         self.return_code_worker(si, &fam, cell.temporary, cell.worker);
         self.sessions[si].turn.results.push(ToolResult { id: cell.call_id, content: rt_context::truncate_tool_output(&content, 1048576).content, is_error: !ok });
@@ -14802,8 +14796,7 @@ impl Daemon {
                     py_out.append(&cell.run.outcome.error);
                 }
                 done := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), status, py_sum.bytes(), cell.code.bytes(), py_out.bytes(), None, Some(dur));
-                self.block_replace(si, cell.block_id, done);
-                self.block_commit(si, cell.block_id);
+                self.block_finish(si, cell.block_id, done);
                 self.record_bg_finished(si, cell.id.bytes(), jobj([]json::Member[
                     jm("watch_id", jstr(cell.id.bytes())),
                     jm("kind", jstr(cell.family.bytes())),
@@ -15441,8 +15434,7 @@ impl Daemon {
             }
             lbl := if cell.summary.len() > 0 { cell.summary.bytes().to_text_lossy() } else { cell.runtime.bytes().to_text_lossy() };
             done := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), borg_proto::TOOL_STATUS_CANCELLED, lbl.bytes(), cell.code.bytes(), b"stopped with stop_watcher", None, Some((mono_ms() - cell.started_ms).min(u32::MAX.u64()).u32()));
-            self.block_replace(si, cell.block_id, done);
-            self.block_commit(si, cell.block_id);
+            self.block_finish(si, cell.block_id, done);
             self.record_bg_finished(si, id, jobj([]json::Member[jm("watch_id", jstr(id)), jm("kind", jstr(cell.family.bytes())), jm("running", jbool(false)), jm("ok", jbool(false)), jm("stopped", jbool(true))]));
             fam := cell.family.bytes().to_vec();
             self.return_code_worker(si, &fam, cell.temporary, cell.worker);
@@ -15461,8 +15453,7 @@ impl Daemon {
                 rt_durable::effect_settle(&self.store, &mut sh.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
             }
             done := make_tool_card(sh.call_id.bytes(), b"exec", borg_proto::TOOL_STATUS_CANCELLED, unwrap_shell_cmd(sh.cmd.bytes()).bytes(), sh.cmd.bytes(), format_shell_output_preview(&sh.stdout, &sh.stderr, None, false).bytes(), None, Some((mono_ms() - sh.started_ms).min(u32::MAX.u64()).u32()));
-            self.block_replace(si, sh.block_id, done);
-            self.block_commit(si, sh.block_id);
+            self.block_finish(si, sh.block_id, done);
             self.record_bg_finished(si, id, jobj([]json::Member[jm("watch_id", jstr(id)), jm("kind", jstr(b"shell")), jm("running", jbool(false)), jm("ok", jbool(false)), jm("stopped", jbool(true)), jm("stdout", jstr(&trunc_text(&sh.stdout, 4000))), jm("stderr", jstr(&trunc_text(&sh.stderr, 2000)))]));
             self.save_session_prefs(si);
             return true;
@@ -15914,8 +15905,7 @@ impl Daemon {
         if before_hook.blocked {
             blocked = if before_hook.reason.len() > 0 { before_hook.reason } else { f"blocked by tool_execute_before hook for `{name}`" };
             done_b := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_FAILED, card_summary.bytes(), card_input.bytes(), blocked.bytes(), None, Some(0));
-            self.block_replace(si, block, done_b);
-            self.block_commit(si, block);
+            self.block_finish(si, block, done_b);
         }
         (args, OpenTool { turn, block, started, summary: card_summary, input: card_input, blocked })
     }
@@ -15950,8 +15940,7 @@ impl Daemon {
         cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
         (done_summary, done_input, done_output) := tool_done_view(&cwd_bytes, name.bytes(), args, open.summary.bytes(), open.input.bytes(), ok, content.bytes(), opt_i32(&exit));
         done := make_tool_card(c.id.bytes(), name.bytes(), status, done_summary.bytes(), done_input.bytes(), done_output.bytes(), opt_i32(&exit), Some(dur));
-        self.block_replace(si, open.block, done);
-        self.block_commit(si, open.block);
+        self.block_finish(si, open.block, done);
         content
     }
 
@@ -18953,8 +18942,7 @@ impl Daemon {
         (ok, err) := self.open_pending_question(si, &args, QuestionWaitKind::DirectTool, c.id.bytes(), bid, 0, 0, json::Value::Null, 0);
         if !ok {
             done := make_tool_card(c.id.bytes(), ASK_USER_TOOL.bytes(), borg_proto::TOOL_STATUS_FAILED, b"ask_user", b"", err.bytes(), None, Some(0));
-            self.block_replace(si, bid, done);
-            self.block_commit(si, bid);
+            self.block_finish(si, bid, done);
             self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().to_text_lossy(), content: err, is_error: true });
             self.sessions[si].turn.call_index += 1;
             return;
@@ -19043,8 +19031,7 @@ impl Daemon {
             wdur := (mono_ms() - pq.started_ms).min(u32::MAX.u64()).u32();
             if pq.block_id != 0 {
                 done := make_tool_card(pq.call_id.bytes(), ASK_USER_TOOL.bytes(), borg_proto::TOOL_STATUS_CANCELLED, pq.summary.bytes(), b"", why, None, Some(wdur));
-                self.block_replace(si, pq.block_id, done);
-                self.block_commit(si, pq.block_id);
+                self.block_finish(si, pq.block_id, done);
             }
             if push_tool_result && (pq.call_id.len() > 0) {
                 doc := jobj([]json::Member[
@@ -19107,8 +19094,7 @@ impl Daemon {
             if pq.block_id != 0 {
                 st := if cancelled { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_SUCCEEDED };
                 done := make_tool_card(pq.call_id.bytes(), ASK_USER_TOOL.bytes(), st, pq.summary.bytes(), b"", summary.bytes(), None, Some(wdur));
-                self.block_replace(si, pq.block_id, done);
-                self.block_commit(si, pq.block_id);
+                self.block_finish(si, pq.block_id, done);
             }
             self.sessions[si].turn.results.push(ToolResult { id: pq.call_id, content: result_text, is_error: false });
             self.sessions[si].turn.call_index += 1;
@@ -19145,8 +19131,7 @@ impl Daemon {
         wdur := (mono_ms() - self.sessions[si].turn.wait_started_ms).min(u32::MAX.u64()).u32();
         if wbid != 0 {
             done := make_tool_card(wcid.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_SUCCEEDED, b"waiting for subagents", b"", report.bytes(), None, Some(wdur));
-            self.block_replace(si, wbid, done);
-            self.block_commit(si, wbid);
+            self.block_finish(si, wbid, done);
             self.sessions[si].turn.wait_block_id = 0;
         }
         self.sessions[si].turn.wait_call_id = "".to_string();
@@ -22851,13 +22836,14 @@ impl Daemon {
             self.sessions[si].turn.acp_tools[idx].output_preview = outp.bytes().to_text_lossy();
             dur: u32? = if terminal { Some((mono_ms() - self.sessions[si].turn.acp_tools[idx].started_ms).min(u32::MAX.u64()).u32()) } else { None };
             card := make_tool_card(cid.bytes(), eff_name.bytes(), status, summ.bytes(), inp.bytes(), outp.bytes(), ec, dur);
-            self.block_replace(si, bid, card);
             if terminal {
-                self.block_commit(si, bid);
+                self.block_finish(si, bid, card);
                 if !was_terminal {
                     snap := acp_tool_clone(&self.sessions[si].turn.acp_tools[idx]);
                     self.record_acp_tool(si, &snap, status);
                 }
+            } else {
+                self.block_replace(si, bid, card);
             }
             self.sync_wait_state(si);
             if terminal && (low_nm != b"runtime_exec") && (low_nm != b"python") && !Daemon::is_blocking_wait_tool_name(&low_nm) {
@@ -22953,8 +22939,7 @@ impl Daemon {
                 (eff_name, summ, inp, outp, ec) := format_acp_tool_block(&cwd_bytes, &self.sessions[si].turn.acp_tools[k], st);
                 dur := (mono_ms() - self.sessions[si].turn.acp_tools[k].started_ms).min(u32::MAX.u64()).u32();
                 card := make_tool_card(cid.bytes(), eff_name.bytes(), st, summ.bytes(), inp.bytes(), outp.bytes(), ec, Some(dur));
-                self.block_replace(si, bid, card);
-                self.block_commit(si, bid);
+                self.block_finish(si, bid, card);
             }
             k += 1;
         }
@@ -26281,8 +26266,7 @@ impl Daemon {
             status := if cancel { borg_proto::TOOL_STATUS_CANCELLED } else if r.ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
             dur := (mono_ms() - wait.started).min(u32::MAX.u64()).u32();
             card := make_tool_card(wait.call_id.bytes(), name, status, title.bytes(), view.bytes(), output.bytes(), None, Some(dur));
-            self.block_replace(si, wait.block, card);
-            self.block_commit(si, wait.block);
+            self.block_finish(si, wait.block, card);
             text := rt_context::truncate_tool_output(&r.content, 65536).content;
             if !r.ok { return Some(tool_codemode::HostReply::Err(text)); }
             return Some(tool_codemode::HostReply::Ok(prov_types::parse_json(text.bytes()) ?? jstr(text.bytes())));

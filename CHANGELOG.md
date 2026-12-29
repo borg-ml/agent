@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Reduce streamed tool traffic without shortening approval details or completed results.
 - On slow connections, Borg no longer throws away and re-downloads a session list that is still arriving.
 - Animated GIFs shared in chat now play inline and in the full-screen viewer. Play or pause them in the viewer. Reduced motion keeps them still until you press Play.
 - Centered the Back arrow and label in the image viewer and lifted the button slightly to balance the glass header.
