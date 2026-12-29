@@ -884,7 +884,7 @@ impl Browser {
     }
 
     pub fn voice_bands(&self) -> u32 {
-        if self.dict_state == 1 && net_tunnel::now_ms().saturating_sub(self.dict_at) < 160 { self.dict_bands } else { 0 }
+        if self.dict_state == 1 && net_tunnel::now_ms().saturating_sub(self.dict_at) < 350 { self.dict_bands } else { 0 }
     }
 
     pub fn toggle_dictation(&mut self, meter: bool = true) {
@@ -915,6 +915,7 @@ impl Browser {
         self.dict_rec_id = "".to_string();
         self.dict_meter = borg_types::Uuid::nil();
         self.dict_bands = 0;
+        self.dict_at = 0;
         payload := if meter && self.machine_id == "local" { "{\"bands\":true}" } else { "{}" };
         if self.invoke_control("dictation.start", payload, "dictation.start") {
             self.dict_state = 1;
@@ -3102,6 +3103,9 @@ impl Browser {
             if kind == "pending.recall" { self.recall = Recall { .. }; }
             if kind == "dictation.start" || kind == "dictation.stop" || kind == "dictation.cancel" {
                 self.dict_state = 0;
+                self.dict_meter = borg_types::Uuid::nil();
+                self.dict_bands = 0;
+                self.dict_at = 0;
                 self.dict_rec_id = "".to_string();
                 self.dict_since_ms = 0;
             }
@@ -3182,6 +3186,9 @@ impl Browser {
         } else if kind == "dictation.stop" {
             self.dict_state = 0;
             self.dict_rec_id = "".to_string();
+            self.dict_meter = borg_types::Uuid::nil();
+            self.dict_bands = 0;
+            self.dict_at = 0;
             self.dict_since_ms = 0;
             if Some(res) := doc.get("result") {
                 if Some(tv) := res.get("text") {
@@ -3200,6 +3207,9 @@ impl Browser {
         } else if kind == "dictation.cancel" {
             self.dict_state = 0;
             self.dict_rec_id = "".to_string();
+            self.dict_meter = borg_types::Uuid::nil();
+            self.dict_bands = 0;
+            self.dict_at = 0;
             self.dict_since_ms = 0;
             self.dirty = true;
         } else if kind == "goal.control" {
@@ -3272,6 +3282,7 @@ impl Browser {
             if self.dict_state == 1 && part.offset() == 0 && part.total_len() == 3 && data.len() == 3 {
                 self.dict_bands = data[0].u32() | (data[1].u32() << 8) | (data[2].u32() << 16);
                 self.dict_at = net_tunnel::now_ms();
+                self.dirty = true;
             }
             return true;
         }

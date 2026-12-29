@@ -881,8 +881,13 @@ int borg_audio_capture_start(borg_audio_backend backend, borg_audio_capture **ou
     borg_audio_backend b = borg_audio_backend_detect(backend);
     if (b == BORG_AUDIO_BACKEND_AUTO)
         return BORG_E_UNAVAILABLE;
-    static const char *const pw[] = {"pw-record", "--raw", "--rate", "16000", "--channels", "1",
-                                     "--format", "s16", "-", NULL};
+    /* pw-record defaults to 100 ms latency and 4 KiB stdio pipe buffering (128 ms at 16 kHz);
+     * stdbuf -o0 + --latency 20ms streams ~10 ms chunks so the live voice meter stays fluid. */
+    static const char *const pw_unbuf[] = {"stdbuf", "-o0", "pw-record", "--raw", "--rate", "16000",
+                                           "--channels", "1", "--format", "s16", "--latency", "20ms",
+                                           "-", NULL};
+    static const char *const pw_raw[] = {"pw-record", "--raw", "--rate", "16000", "--channels", "1",
+                                         "--format", "s16", "--latency", "20ms", "-", NULL};
     static const char *const pa[] = {"parec", "--rate=16000", "--channels=1",
                                      "--format=s16le", "--raw", "--latency-msec=20", NULL};
     static const char *const ar[] = {"arecord", "-q", "-t", "raw", "-f", "S16_LE",
@@ -897,7 +902,8 @@ int borg_audio_capture_start(borg_audio_backend backend, borg_audio_capture **ou
 #endif
                                      "-ac", "1", "-ar", "16000", "-f", "s16le",
                                      "-flush_packets", "1", "-", NULL};
-    const char *const *argv = b == BORG_AUDIO_BACKEND_PW_RECORD ? pw
+    const char *const *argv = b == BORG_AUDIO_BACKEND_PW_RECORD
+                                  ? (on_path("stdbuf", NULL, 0) ? pw_unbuf : pw_raw)
                               : b == BORG_AUDIO_BACKEND_PAREC   ? pa
                               : b == BORG_AUDIO_BACKEND_ARECORD ? ar
                                                                 : ff;

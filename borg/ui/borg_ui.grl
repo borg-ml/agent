@@ -1379,7 +1379,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         } else if app.dirty && !batching {
             w.begin(if new_chat.open { "Borg new chat" } else if search.open { "Borg search" } else if !reading { "Borg sessions" }
                 else if consent.serial != 0 { "Borg approval review" } else if app.reviewing() { "Borg code review" } else { "Borg conversation" });
-            w.animate_activity = app.online && app.cfg.animations && !reduced;
+            w.animate_activity = (app.online || (ui_window::phone() && app.dict_state == 1)) && app.cfg.animations && !reduced;
             if !reading || search.open {
                 app.set_row_order_frozen(true);
             }
@@ -1714,7 +1714,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
             else if anim_active { app.wait_ms().min(14) }
-            else if pulse_anim { app.wait_ms().min(33) }
+            else if pulse_anim { app.wait_ms().min(24) }
             else if w.activity_visible { app.wait_ms().min(16) }
             else if !update_ready { app.wait_ms().min(2000) } // keep looking for an installed update
             else { app.wait_ms() };

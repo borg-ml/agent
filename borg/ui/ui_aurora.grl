@@ -53,7 +53,7 @@ pub fn paint(pixels: &mut []u8, t: f64, energy: f64) {
 // Speech drives a separate, warmer curtain. Attack is fast enough for consonants;
 // a longer release lets a word settle instead of flickering between samples.
 fn follow(old: f64, target: f64, dt: f64) -> f64 {
-    tau := if target > old { 0.023 } else { 0.112 };
+    tau := if target > old { 0.024 } else { 0.145 };
     old + (target - old) * dt / (tau + dt)
 }
 
@@ -81,30 +81,36 @@ pub fn listen(pixels: &mut []u8, t: f64, v: &Voice) {
     strength := v.strength();
     for i in WIDTH {
         x := (i.f64() + 0.5) * 2.0 / WIDTH.f64() - 1.0;
-        turn := x + 0.116 * (4.2 * x + 1.12 * t + 0.82 * v.mid).sin();
-        wave := (5.4 * turn - 0.92 * t).sin();
-        curve := 0.264 + 0.062 * wave + (0.023 + 0.052 * v.mid) * (9.0 * x + t + 1.7 * v.mid).sin();
-        bloom := bell((x + 0.16 - 0.12 * (0.70 * t).cos()) * (1.34 - 0.36 * v.low));
-        ember := bell((x - 0.17 * (1.1 * t).sin() - 0.15 * v.mid) * (3.45 - 0.93 * v.mid));
-        flare := bell((x + 0.22 + 0.21 * (0.8 * t).cos() - 0.09 * v.low) * 3.65);
-        tips := bell((x - 0.31 + 0.13 * (1.17 * t).cos() - 0.10 * v.high) * 4.0);
-        silk := 0.44 + 0.56 * (21.0 * turn + 1.4 * t + 2.1 * v.high).cos();
+        turn := x + (0.11 + 0.13 * v.mid) * (4.0 * x + 1.12 * t + 1.35 * v.mid).sin();
+        wave := (5.0 * turn - 0.92 * t - 0.85 * v.low).sin();
+        ripple := (8.8 * x + 1.05 * t + 2.3 * v.mid).sin();
+        curve := 0.21 + 0.048 * wave + (0.02 + 0.072 * v.mid) * ripple + 0.13 * v.low + 0.12 * v.mid + 0.055 * v.high;
+        bloom := bell((x + 0.14 - 0.14 * (0.70 * t).cos()) * (1.32 - 0.42 * v.low));
+        ember := bell((x - 0.18 * (1.05 * t).sin() - 0.17 * v.mid) * (3.00 - 1.15 * v.mid));
+        flare := bell((x + 0.23 + 0.20 * (0.80 * t).cos() - 0.11 * v.low) * (3.30 - 0.95 * v.low));
+        tips := bell((x - 0.22 + 0.16 * (1.17 * t).cos() - 0.12 * v.high) * (2.65 - 0.85 * v.high));
+        crest := 0.055 + 0.042 * (4.4 * turn - 1.15 * t + 1.1 * v.high).sin();
+        silk := 0.52 + 0.48 * (11.5 * turn + 1.3 * t + 1.9 * v.high).cos();
         edge := (1.0 - x * x).max(0.0);
         for j in HEIGHT {
             y := 1.0 - (j.f64() + 0.5) / HEIGHT.f64();
-            wash := bloom * bell((y - 0.217 - 0.12 * v.low) * (1.64 - 0.35 * v.low));
-            dy := y - curve - 0.088 * v.low - 0.055 * v.mid;
-            violet := flare * bell((dy + 0.027 * wave) * (if dy < 0.0 { 7.0 } else { 3.6 - 1.6 * v.low }));
-            rose := ember * (0.42 * bell(dy * 10.3) + 0.58 * bell(dy * (if dy < 0.0 { 6.6 } else { 3.7 - 1.5 * v.mid })));
-            thread := tips * bell((dy - 0.062 - 0.13 * silk * v.high) * (7.2 - 3.1 * v.high)) * (0.16 + 0.84 * v.high);
-            r := (53.0 + 34.0 * v.low) * wash + (80.0 + 62.0 * v.low) * violet + (123.0 + 132.0 * v.mid) * rose + 238.0 * thread;
-            g := 16.0 * wash + 27.0 * violet + 40.0 * rose + 128.0 * thread;
-            b := (104.0 + 53.0 * v.low) * wash + 144.0 * violet + (76.0 + 24.0 * strength) * rose + 98.0 * thread;
+            wash := bloom * bell((y - 0.19 - 0.17 * v.low) * (1.72 - 0.45 * v.low));
+            dy := y - curve;
+            violet := flare * bell((dy + 0.024 * wave) * (if dy < 0.0 { 6.8 } else { 3.6 - 1.55 * v.low }));
+            rose := ember * (0.40 * bell(dy * 9.8) + 0.60 * bell(dy * (if dy < 0.0 { 6.2 } else { 3.6 - 1.60 * v.mid })));
+            dy_t := dy - crest * (0.65 + 0.55 * v.high);
+            thread := tips * bell(dy_t * (if dy_t < 0.0 { 6.4 } else { 3.3 - 1.15 * v.high })) * silk * (0.10 + 0.90 * v.high);
+            r := (82.0 + 70.0 * v.low) * wash + (116.0 + 96.0 * v.low) * violet + (175.0 + 80.0 * v.mid) * rose + 255.0 * thread;
+            g := (20.0 + 14.0 * v.low) * wash + (32.0 + 22.0 * v.low) * violet + (38.0 + 38.0 * v.mid) * rose + (132.0 + 48.0 * v.high) * thread;
+            b := (158.0 + 90.0 * v.low) * wash + (205.0 + 50.0 * v.low) * violet + (120.0 + 55.0 * strength) * rose + (92.0 + 28.0 * v.high) * thread;
+            top_fade := 1.0 - bell((1.0 - y) * 5.0);
+            bot_fade := 1.0 - bell(y * 7.5);
+            dens := ((0.85 + 0.50 * strength) * (wash + violet + rose + thread)).min(1.0);
             at := (j * WIDTH + i) * 4;
             pixels[at] = r.min(255.0).u8();
             pixels[at + 1] = g.min(255.0).u8();
             pixels[at + 2] = b.min(255.0).u8();
-            pixels[at + 3] = (255.0 * edge * (wash + violet + rose + thread).min(1.0) * (1.0 - bell(y * 6.0))).u8();
+            pixels[at + 3] = (255.0 * edge * dens * bot_fade * top_fade).u8();
         }
     }
 }

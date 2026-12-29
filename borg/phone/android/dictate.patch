@@ -1,29 +1,33 @@
 --- GrailActivity.java
 +++ GrailActivity.java
-@@ -125 +125,2 @@
--    private static native void dictateState(int state);
-+    private static native void dictateState(int state);
+@@ -101,0 +102 @@
++    private long lastRmsNs;
+@@ -125,0 +127 @@
 +    private static native void dictateRms(float db);
-@@ -816,2 +817,3 @@
-             stoppingDictate = true;
-+            dictateRms(0);
-             dictateState(2);
-@@ -866,2 +868,3 @@
-         dictating = false;
-+        dictateRms(0);
-         stoppingDictate = false;
-@@ -901,2 +904,3 @@
-         }
+@@ -816,0 +819 @@
++            dictateRms(Float.NaN);
+@@ -866,0 +870,2 @@
++        lastRmsNs = 0L;
++        dictateRms(Float.NaN);
+@@ -901,0 +907 @@
 +        SpeechRecognizer source = recognizer;
-         recognizer.setRecognitionListener(new RecognitionListener() {
-@@ -906,3 +910,5 @@
-             @Override public void onBeginningOfSpeech() {}
+@@ -907 +913,6 @@
 -            @Override public void onRmsChanged(float rmsdB) {}
 +            @Override public void onRmsChanged(float rmsdB) {
-+                if (recognizer == source && dictating && !stoppingDictate) dictateRms(rmsdB);
++                if (recognizer == source && dictating && !stoppingDictate) {
++                    lastRmsNs = System.nanoTime();
++                    dictateRms(rmsdB);
++                }
 +            }
-             @Override public void onBufferReceived(byte[] buffer) {}
-@@ -911,2 +917,3 @@
-                     stoppingDictate = true;
-+                    dictateRms(0);
-                     dictateState(2);
+@@ -911,0 +923 @@
++                    dictateRms(Float.NaN);
+@@ -917 +929,8 @@
+-                if (!s.isEmpty()) lastPartial = s;
++                if (!s.isEmpty()) {
++                    boolean grew = !s.equals(lastPartial);
++                    lastPartial = s;
++                    if (grew && recognizer == source && dictating && !stoppingDictate
++                            && (lastRmsNs == 0L || System.nanoTime() - lastRmsNs > 400_000_000L)) {
++                        dictateRms(3.5f);
++                    }
++                }

@@ -1,6 +1,7 @@
 module ui_regressions_test;
 use ui_type;
 use ui_window;
+use ui_aurora;
 use ui_palette;
 use ui_reading;
 use ui_sessions;
@@ -574,6 +575,7 @@ fn main() {
     test_composer_inline_image_tokens();
     test_question_card_state_and_transcript_filtering();
     test_palette_and_collapsed_group_scrollbar();
+    test_aurora_voice_reactivity();
     println("ui_regressions_test: all passed");
 }
 
@@ -1797,4 +1799,76 @@ fn test_palette_and_collapsed_group_scrollbar() {
     assert_true(comp.over_strip(80, 112) && comp.over_strip(65, 158), "over_strip includes chip body and inline token");
 
     println("  ok test_palette_and_collapsed_group_scrollbar");
+}
+
+fn aurora_stats(pixels: &[u8]) -> (u64, u64, f64, u8) {
+    mut sum_a: u64 = 0;
+    mut upper_r: u64 = 0;
+    mut weighted_y: f64 = 0.0;
+    mut top_edge_a: u8 = 0;
+    for j in ui_aurora::HEIGHT {
+        y := 1.0 - (j.f64() + 0.5) / ui_aurora::HEIGHT.f64();
+        for i in ui_aurora::WIDTH {
+            at := (j * ui_aurora::WIDTH + i) * 4;
+            a := pixels[at + 3];
+            sum_a += a.u64();
+            if y > 0.30 { upper_r += pixels[at].u64() * a.u64(); }
+            weighted_y += y * a.f64();
+            if j == 0 && a > top_edge_a { top_edge_a = a; }
+        }
+    }
+    cy := if sum_a > 0 { weighted_y / sum_a.f64() } else { 0.0 };
+    (sum_a, upper_r, cy, top_edge_a)
+}
+
+fn test_aurora_voice_reactivity() {
+    mut buf := []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4];
+    mut quiet := ui_aurora::Voice::quiet();
+    ui_aurora::listen(&mut buf, 1.2, &quiet);
+    (qa, qu, qy, qt) := aurora_stats(&buf);
+
+    // Normal speech lifts above the composer dock and increases alpha/luma substantially.
+    mut speech := ui_aurora::Voice::quiet();
+    for _ in 12 { speech.advance((150 | (200 << 8) | (135 << 16)).u32(), 0.032); }
+    assert_true(speech.strength() > 0.70, "voice envelope reaches speech level quickly");
+    ui_aurora::listen(&mut buf, 1.2, &speech);
+    (sa, su, sy, st) := aurora_stats(&buf);
+    assert_true(sa > qa * 2, "speech significantly expands listening aurora coverage");
+    assert_true(su > qu * 3, "speech lifts visible color clearly above the composer dock");
+    assert_true(sy > qy + 0.08, "speech raises aurora vertical centroid noticeably");
+    assert_true(qt < 4 && st < 4, "listening aurora fades cleanly before top texture edge");
+
+    // Silence decays smoothly back toward quiet.
+    for _ in 40 { speech.advance(0.u32(), 0.032); }
+    assert_true(speech.strength() < 0.02, "voice envelope settles back to quiet on silence");
+
+    // Low, mid, and high bands produce distinct pixel signatures.
+    mut low_v := ui_aurora::Voice::quiet();
+    mut high_v := ui_aurora::Voice::quiet();
+    for _ in 12 {
+        low_v.advance(220.u32(), 0.032);
+        high_v.advance((220 << 16).u32(), 0.032);
+    }
+    mut lo_buf := []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4];
+    mut hi_buf := []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4];
+    ui_aurora::listen(&mut lo_buf, 1.2, &low_v);
+    ui_aurora::listen(&mut hi_buf, 1.2, &high_v);
+    mut lo_b: u64 = 0;
+    mut hi_b: u64 = 0;
+    mut hi_g: u64 = 0;
+    mut lo_g: u64 = 0;
+    mut hi_max_g: u8 = 0;
+    mut lo_max_g: u8 = 0;
+    for k in ui_aurora::WIDTH * ui_aurora::HEIGHT {
+        at := k * 4;
+        lo_b += lo_buf[at + 2].u64() * lo_buf[at + 3].u64();
+        hi_b += hi_buf[at + 2].u64() * hi_buf[at + 3].u64();
+        lo_g += lo_buf[at + 1].u64() * lo_buf[at + 3].u64();
+        hi_g += hi_buf[at + 1].u64() * hi_buf[at + 3].u64();
+        if hi_buf[at + 3] > 64 && hi_buf[at + 1] > hi_max_g { hi_max_g = hi_buf[at + 1]; }
+        if lo_buf[at + 3] > 64 && lo_buf[at + 1] > lo_max_g { lo_max_g = lo_buf[at + 1]; }
+    }
+    assert_true(lo_b > lo_g * 4, "low band stays rich violet-blue");
+    assert_true(hi_max_g > lo_max_g * 2 && hi_g * lo_b > lo_g * hi_b, "high band introduces warm peach-gold filaments");
+    println("  ok test_aurora_voice_reactivity");
 }

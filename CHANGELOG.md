@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.3)
 
+- Voice-reactive dictation aurora now moves reliably and unmistakably on both desktop and phone: fixed the daemon meter drop race when audio arrives between ticks, switched Linux PipeWire capture to unbuffered 20 ms chunks (`stdbuf -o0 pw-record --latency 20ms`), added adaptive noise-floor tracking, three-band motion, smooth gap decay, and a partial-result fallback on Android, calibrated listening colors and lift above the composer dock for the linear HDR compositor, and slowed aurora drift by 50%.
+
 ## 0.33.3 (2026-12-29)
 
 - Unused empty `New session` drafts no longer flash in the Sessions list while connecting or reconnecting before disappearing once synced.

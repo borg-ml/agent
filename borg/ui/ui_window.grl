@@ -1269,7 +1269,8 @@ impl Window {
         now := ticks();
         elapsed := now.saturating_sub(self.light_at);
         drift := self.animate_activity && energy > 0.01 && self.foreground();
-        if self.aurora.texture == 0 || self.light_energy != energy || self.listening != listening || (drift && elapsed >= 32_000_000) {
+        cadence: u64 = if listening { 24_000_000 } else { 32_000_000 };
+        if self.aurora.texture == 0 || self.light_energy != energy || self.listening != listening || (drift && elapsed >= cadence) {
             if self.light_pixels.len() == 0 { self.light_pixels = []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4]; }
             dt := (elapsed.f64() * 1.0e-9).min(0.1);
             if !listening || !drift || elapsed > 400_000_000 { self.voice = ui_aurora::Voice::quiet(); }
@@ -1278,11 +1279,11 @@ impl Window {
                     mut input := bands;
                     @if target.env != .host { input = unsafe { borg_dictate_bands() }; }
                     self.voice.advance(input, dt);
-                    self.light_time += dt * (0.50 + 1.49 * self.voice.strength());
+                    self.light_time += dt * (0.25 + 0.745 * self.voice.strength());
                 }
                 ui_aurora::listen(&mut self.light_pixels, self.light_time, &self.voice);
             } else {
-                if drift { self.light_time += dt * energy; }
+                if drift { self.light_time += dt * 0.5 * energy; }
                 ui_aurora::paint(&mut self.light_pixels, self.light_time, energy);
             }
             mut image := self.aurora;
@@ -1297,8 +1298,10 @@ impl Window {
         width := (r.w + r.h / 3).min(1800);
         height := (r.h * 2 / 3).min(560).min(r.w * 3 / 2);
         left := r.x + (r.w - width) / 2;
-        intensity := if listening { 0.216 + 0.176 * self.voice.strength() } else { 0.11 + 0.139 * energy };
-        alpha := intensity * (if self.transparent_window { 0.85 } else { 1.0 });
+        s_v := self.voice.strength();
+        lifted := 0.5 * (s_v + s_v.sqrt());
+        intensity := if listening { 0.19 + 0.43 * lifted } else { 0.11 + 0.139 * energy };
+        alpha := intensity * (if self.transparent_window { if listening { 0.88 } else { 0.85 } } else { 1.0 });
         unsafe {
             gui_vk_push_glyph(self.vk, 0, left.f32() * s, (r.y + r.h - height).f32() * s,
                 width.f32() * s, height.f32() * s, r.x.f32() * s, r.y.f32() * s, r.w.f32() * s, r.h.f32() * s,
