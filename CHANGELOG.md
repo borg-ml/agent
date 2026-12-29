@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.5)
+## Unreleased (since 0.33.6)
+
+## 0.33.6 (2026-12-29)
 
 - **Non-blocking image send & cleaner Answered card:** moved disposable `blob-cache` image/preview writes and composer prompt-history writes off the main GUI thread onto `tui_select::FileWriter` (removing synchronous `fsync()` stalls under heavy disk I/O), added a bounded in-memory upload cache for instant zero-disk-read echo rendering and recall, fixed a hover-preview GPU texture leak, and removed the vertical left accent bar from inline Answered/dismissed question cards.
 - **Unified Settings & Accounts menu:** embedded `Accounts & usage` natively inside Settings as the first section (`Ctrl+,` / `Ctrl+1–7` / `Ctrl+Tab`), removed the separate fullscreen Accounts screen and redundant Sessions header button, and redesigned all seven Settings sections around grouped warm-obsidian cards, a grouped navigation rail with live connected-provider count badge, recessed segmented controls (semantic colors on Access mode), frosted action buttons, accurate status indicator dots, and clean provider wrap-around navigation with zero shortcut-key text leakage.
