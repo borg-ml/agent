@@ -709,6 +709,7 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     if i >= app.transcript.len() || app.transcript.view(i).block_id != block { return false; }
     inspectable := app.transcript.view(i).is_inspectable();
     // Settings -> Clicking a tool picks inline expansion or the fullscreen inspector.
+    if inspectable && (!app.cfg.tool_click_inline || !app.transcript.view(i).expanded) { app.load_tool_detail(block); }
     if inspectable && !app.cfg.tool_click_inline {
         reader.open_tool(block, app.transcript.view(i).is_running_tool());
         return false;
@@ -2409,6 +2410,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if cmd.kind == ui_bg::CMD_INSPECT_SHELL {
                     i := app.transcript.locate(cmd.block_id);
                     running := i < app.transcript.len() && app.transcript.view(i).is_running_tool();
+                    app.load_tool_detail(cmd.block_id);
                     reader.open_tool(cmd.block_id, running);
                 } else if cmd.kind == ui_bg::CMD_STOP_WATCHER {
                     _ := app.stop_watcher(&cmd.watch_id);

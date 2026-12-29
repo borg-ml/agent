@@ -4,6 +4,7 @@ use sha256;
 // Hello/Welcome capability: the client requests its catalog via sessions.list
 // rather than receiving an unconditional summary stream *and* a JSON list.
 pub const CONDITIONAL: u32 = 0x40000000;
+pub const TOOL_DETAILS: u32 = 0x20000000;
 
 pub struct Entry {
     pub id: [16]u8,

@@ -50,6 +50,7 @@ pub struct Message {
     pub tool_meta: string = "".to_string(),
     pub tool_input: string = "".to_string(),
     pub tool_output: string = "".to_string(),
+    pub detail_seq: u64 = 0,
     pub has_exit: bool = false,
     pub exit_code: i32 = 0,
     pub duration_ms: u64 = 0,
@@ -1081,11 +1082,18 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         t_in := clean_inp;
         t_out := unwrap_tool_output(c.output_preview());
         rt_name := raw_tool.to_string();
-        turn_m := c.meta().to_string();
-        if raw_inp.starts_with("--- ") {
-            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
+        mut turn_m := c.meta().to_string();
+        mut detail_seq: u64 = 0;
+        if turn_m.starts_with("@detail:") && c.output_preview() == "Expand to load details" {
+            if Some(sep) := turn_m.bytes()[8..].find(":") {
+                detail_seq = net_tunnel::parse_dec(turn_m.bytes()[8..8+sep]) ?? 0;
+                turn_m = turn_m.bytes()[9+sep..].to_text_lossy();
+            }
         }
-        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
+        if raw_inp.starts_with("--- ") {
+            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, detail_seq, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
+        }
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, detail_seq, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
     }
     if block.has_diff_hunk() {
         d := block.diff_hunk();
@@ -1420,6 +1428,17 @@ impl Transcript {
         if i >= self.rows.len() || self.rows[i].block_id != id || self.rows[i].detail.len() == 0 { return false; }
         self.rows[i].expanded = !self.rows[i].expanded;
         self.revision += 1;
+        true
+    }
+
+    // A detail reply replaces a folded card, never the live sequence cursor.
+    pub fn unfold(&mut self, session: &[u8], seq: u64, frame: &[u8]) -> bool {
+        c := borg_proto::RenderBlockCommit::decode(borg_proto::Lane::L1Focused.u8().u64(), frame) ?? return false;
+        if c.session_id() != session || seq == 0 || !c.block().has_tool_call_card() { return false; }
+        id := c.block_id();
+        i := self.locate(id);
+        if i >= self.rows.len() || self.rows[i].block_id != id || self.rows[i].detail_seq != seq { return false; }
+        self.apply(id, true, frame);
         true
     }
 

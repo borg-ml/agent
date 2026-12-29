@@ -496,7 +496,7 @@ pub fn open_host(id: &str) -> Attached? {
         }
     }
     mut out := ffi_client::PtrOut { val: 0 };
-    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL, .. };
+    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL | if id == "local" { 0.u32() } else { borg_catalog::TOOL_DETAILS }, .. };
     cfg.identity_private_len = device.len();
     cfg.server_identity_public_len = host.len();
     db := cstring(&cache_for(hex));
@@ -574,7 +574,7 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     pending.device = pairing_key() ?? return "Device key unavailable. Unlock your device and try again.".to_string();
     if pending.device.len() == 0 { return "Could not create this device's key".to_string(); }
     mut out := ffi_client::PtrOut { val: 0 };
-    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL, .. };
+    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL | borg_catalog::TOOL_DETAILS, .. };
     cfg.identity_private_len = pending.device.len();
     // Stage pairing in memory so failed/cancelled re-pairing never destroys existing
     // credentials, cache.db, or durable mobile outbox; save() commits atomically on Welcome.

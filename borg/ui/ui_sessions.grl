@@ -1735,6 +1735,17 @@ impl Browser {
         false
     }
 
+    pub fn load_tool_detail(&mut self, block: u64) {
+        i := self.transcript.locate(block);
+        if i >= self.transcript.len() || self.transcript.view(i).block_id != block { return; }
+        seq := self.transcript.view(i).detail_seq;
+        if seq == 0 { return; }
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"block_id\":{block},\"journal_seq\":{seq}}}";
+        if !self.invoke_control("session.tool", &payload, "session.tool") {
+            self.toast("Reconnect and reopen the card to load details");
+        }
+    }
+
     pub fn fetch_image(&mut self, blob: [32]u8) {
         c := if self.online && self.live { self.client } else { 0 };
         self.images.fetch(c, blob);
@@ -3083,6 +3094,14 @@ impl Browser {
             _ := self.set_archived(id, false);
             return;
         }
+        if kind == "session.tool" {
+            if !self.detail_visible() { return; }
+            r := doc.get("result") ?? return;
+            seq := (r.get("journal_seq") ?? return).as_i64() ?? return;
+            frame := net_tunnel::unb64url(&text(r, "frame")) ?? return;
+            if seq > 0 && self.transcript.unfold(self.active.as_slice(), seq.u64(), &frame) { self.dirty = true; }
+            return;
+        }
         if kind == "draft.offers" {
             res := doc.get("result") ?? return;
             if !self.active.is_nil() || !self.draft_model || text(res, "draft_model") != self.model.bytes() { return; }
@@ -4232,6 +4251,10 @@ impl Browser {
                     }
                     before := self.transcript.revision;
                     self.transcript.update(&e);
+                    if e.type == ffi_client::BorgEventType::RenderBlockCommit.u32() {
+                        row := self.transcript.locate(e.block_id);
+                        if row < self.transcript.len() && self.transcript.view(row).expanded { self.load_tool_detail(e.block_id); }
+                    }
                     if self.echo.is_some() && self.transcript.user_after(self.echo_after) { self.echo = None; self.show_waiting(); }
                     if before != self.transcript.revision {
                         self.dirty = true;

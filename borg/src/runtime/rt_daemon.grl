@@ -1042,11 +1042,44 @@ fn enc_delta(sid: &[u8], block_id: u64, seq: u64, replace: bool, text: &[u8], bl
 const PAGE_BLOCKS: u64 = 120;
 const PAGE_BYTES: u64 = 393216;
 
+// Only a successful, journaled card can be deferred. Running, failed and
+// approval cards always keep their original content, as do non-opt-in peers.
+fn folded(block: &Block, seq: u64) -> Block? {
+    if seq == 0 { return None; }
+    match block {
+        .ToolCall(t) => {
+            if t.status.u16() != borg_proto::TOOL_STATUS_SUCCEEDED || t.input_preview.len() + t.output_preview.len() < 2048 { return None; }
+            // Preserve a useful title and the diff discriminator, not a partial patch.
+            partial := if t.input_preview.starts_with("--- ") { "--- " } else { "" };
+            return Some(Block::ToolCall(borg_types::ToolCallBlock {
+                call_id: t.call_id.to_string(), tool_name: t.tool_name.to_string(), status: t.status,
+                input_preview: partial.to_string(), output_preview: "Expand to load details".to_string(),
+                summary: t.summary.to_string(), exit_code: t.exit_code, duration_ms: t.duration_ms,
+                meta: f"@detail:{seq}:{t.meta}"
+            }));
+        },
+        _ => None
+    }
+}
+
 // Snapshot chunks for journaled blocks; `ids` receives the block of each.
-fn snap_chunks(blocks: []rt_durable::RawJournalBlock, raw: &[u8], snap: u64, ids: &mut []u64) -> [][]u8 {
+fn snap_chunks(blocks: []rt_durable::RawJournalBlock, raw: &[u8], snap: u64, ids: &mut []u64, defer_tools: bool) -> [][]u8 {
     mut chunks := [][]u8();
     for rjb in blocks {
         idx := chunks.len();
+        if defer_tools && rjb.frame.len() > 2048 {
+            if Ok(m) := borg_proto::RenderBlockCommit::decode(lane_of(kind_u(.RenderBlockCommit)), &rjb.frame) {
+                if m.block().has_tool_call_card() {
+                    if Some(small) := folded(&Block::read(&m.block()), rjb.seq.u64()) {
+                        if Ok(chunk) := enc_snap_chunk(raw, snap, idx, m.block_id(), rjb.seq.u64(), rjb.created_ms, &small) {
+                            ids.push(m.block_id());
+                            chunks.push(chunk);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         mut frame := rjb.frame;
         (fast_ok, bid) := commit_frame_to_snap_chunk(&mut frame, raw, snap, idx, rjb.seq.u64(), rjb.created_ms);
         if fast_ok {
@@ -1312,6 +1345,7 @@ struct Peer {
     announced: bool,
     welcomed: bool,
     compact_catalog: bool,
+    defer_tools: bool,
     catalog_rows: []u64,
     subs: [][]u8,
     has_focus: bool,
@@ -1349,7 +1383,7 @@ fn new_peer(id: u64, wire: Wire, conn: net_tunnel::Conn, chan: u64) -> Peer {
         device_id: []u8(),
         announced: false,
         welcomed: false,
-        compact_catalog: false,
+        compact_catalog: false, defer_tools: false,
         catalog_rows: []u64(),
         subs: [][]u8(),
         has_focus: false,
@@ -1382,6 +1416,7 @@ struct LiveBlock {
     created_ms: u64,
     open: bool,
     mem_only: bool,
+    journal_seq: u64,
     // True while this Markdown block is the step's streamed preamble (set from TextDelta);
     // a `say`/`send_user_message` re-delivery for the same step replaces it in place.
     from_stream: bool
@@ -6942,10 +6977,21 @@ impl Daemon {
 
     fn to_subscribers(&mut self, si: u64, bi: u64, kind: borg_proto::Kind, payload: &[u8], append: &[u8]) {
         mut projected := []u8();
+        mut brief := []u8();
         for i in self.conns.len() {
             if self.conns[i].closed || !self.conns[i].welcomed { continue; }
             if self.conns[i].guest == 0 {
-                if self.conns[i].subscribed(&self.sessions[si].raw) { self.send(i, kind, payload.to_vec()); }
+                if !self.conns[i].subscribed(&self.sessions[si].raw) { continue; }
+                if self.conns[i].defer_tools && !self.settings.prefs.auto_expand_tools && kind == .RenderBlockCommit && payload.len() >= 2048 {
+                    if brief.len() == 0 {
+                        b := &self.sessions[si].blocks[bi];
+                        if Some(small) := folded(&b.block, b.journal_seq) {
+                            brief = borg_types::encode_commit_at(&self.sessions[si].sid, BlockId(b.block_id), Seq(b.last_seq), TurnId(b.turn), &small, b.created_ms) ?? []u8();
+                        }
+                    }
+                    if brief.len() != 0 { self.send(i, kind, brief.clone()); continue; }
+                }
+                self.send(i, kind, payload.to_vec());
                 continue;
             }
             if self.conns[i].guest_snapshot_after == 0 { continue; }
@@ -7014,7 +7060,7 @@ impl Daemon {
         now := wall_ms();
         raw := self.sessions[si].raw.clone();
         payload := enc_delta(&raw, id, seq, true, b"", &block) ?? []u8();
-        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: seq, created_ms: now, open: true, mem_only: false, from_stream: false });
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: seq, created_ms: now, open: true, mem_only: false, journal_seq: 0, from_stream: false });
         self.to_subscribers(si, self.sessions[si].blocks.len() - 1, .RenderBlockDelta, &payload, b"");
         id
     }
@@ -7080,6 +7126,7 @@ impl Daemon {
         raw := self.sessions[si].raw.clone();
         payload := enc_delta(&raw, block_id, seq, true, b"", &block) ?? []u8();
         self.sessions[si].blocks[bi].block = block;
+        self.sessions[si].blocks[bi].journal_seq = 0;
         self.sessions[si].blocks[bi].last_seq = seq;
         self.to_subscribers(si, bi, .RenderBlockDelta, &payload, b"");
     }
@@ -7188,7 +7235,7 @@ impl Daemon {
         now := wall_ms();
         sid := self.sessions[idx].sid;
         payload := borg_types::encode_commit_at(&sid, BlockId(id), Seq(seq), TurnId(turn), &blk, now) ?? []u8();
-        self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn, block: blk, last_seq: seq, created_ms: now, open: false, mem_only: true, from_stream: false });
+        self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn, block: blk, last_seq: seq, created_ms: now, open: false, mem_only: true, journal_seq: 0, from_stream: false });
         self.to_subscribers(idx, self.sessions[idx].blocks.len() - 1, .RenderBlockCommit, &payload, b"");
     }
 
@@ -7267,6 +7314,7 @@ impl Daemon {
         };
         seq := self.next_seq(si);
         self.sessions[si].blocks[bi].open = false;
+        self.sessions[si].blocks[bi].journal_seq = jseq.u64();
         self.sessions[si].blocks[bi].last_seq = seq;
         if failed {
             self.sessions[si].blocks[bi].mem_only = true;
@@ -7290,7 +7338,7 @@ impl Daemon {
         id := if explicit_id != 0 { explicit_id } else { self.new_block_id() };
         now := wall_ms();
         created_ms := if (created_ms_cap != 0) && (created_ms_cap < now) { created_ms_cap } else { now };
-        lb := LiveBlock { block_id: id, turn, block, last_seq: 0, created_ms, open: true, mem_only: false, from_stream: false };
+        lb := LiveBlock { block_id: id, turn, block, last_seq: 0, created_ms, open: true, mem_only: false, journal_seq: 0, from_stream: false };
         mut ins := self.sessions[si].blocks.len();
         if explicit_id != 0 {
             while (ins > 0) && (self.sessions[si].blocks[ins - 1].block_id > id) {
@@ -7556,7 +7604,7 @@ impl Daemon {
             rt_durable::BlockPage { blocks: []rt_durable::RawJournalBlock(), older: Seq(0) };
         older := page.older.u64();
         mut ids := []u64();
-        chunks := snap_chunks(page.blocks, raw, snap, &mut ids);
+        chunks := snap_chunks(page.blocks, raw, snap, &mut ids, self.conns[i].defer_tools && !self.settings.prefs.auto_expand_tools);
         self.send(i, .SnapshotBegin, enc_snap_begin(raw, snap, chunks.len(), 0, older, true) ?? []u8());
         for chunk in chunks { self.send(i, .SnapshotChunk, chunk); }
         self.send(i, .SnapshotEnd, enc_snap_end(raw, snap, before) ?? []u8());
@@ -7601,7 +7649,9 @@ impl Daemon {
             mut idx: u64 = 0;
             for b in &self.sessions[si].blocks {
                 if b.last_seq > from {
-                    chunk := enc_snap_chunk(raw, snap, idx, b.block_id, b.last_seq, b.created_ms, &b.block) ?? []u8();
+                    small := if self.conns[i].defer_tools && !self.settings.prefs.auto_expand_tools { folded(&b.block, b.journal_seq) } else { None };
+                    body := match &small { Some(card) => card, None => &b.block };
+                    chunk := enc_snap_chunk(raw, snap, idx, b.block_id, b.last_seq, b.created_ms, body) ?? []u8();
                     if chunk.len() > 0 {
                         chunks.push(chunk);
                         idx += 1;
@@ -7625,7 +7675,7 @@ impl Daemon {
                 }
             }
             mut ids := []u64();
-            chunks = snap_chunks(raw_journal, raw, snap, &mut ids);
+            chunks = snap_chunks(raw_journal, raw, snap, &mut ids, self.conns[i].defer_tools && !self.settings.prefs.auto_expand_tools);
             mut idx := chunks.len();
             if has_live {
                 for b in &self.sessions[si].blocks {
@@ -7819,11 +7869,12 @@ impl Daemon {
                 return;
             }
             self.conns[i].welcomed = true;
-            caps := h.render_caps() & borg_catalog::CONDITIONAL;
-            self.conns[i].compact_catalog = caps != 0;
+            caps := h.render_caps() & (borg_catalog::CONDITIONAL | borg_catalog::TOOL_DETAILS);
+            self.conns[i].compact_catalog = (caps & borg_catalog::CONDITIONAL) != 0;
+            self.conns[i].defer_tools = (caps & borg_catalog::TOOL_DETAILS) != 0;
             welcome := enc_welcome(&self.keys.host_id, self.epoch, caps) ?? []u8();
             self.send(i, .Welcome, welcome);
-            if caps == 0 {
+            if !self.conns[i].compact_catalog {
                 for si in self.sessions.len() {
                     if self.sessions[si].parent.len() > 0 { continue; }
                     self.load_preview(si);
@@ -24715,7 +24766,7 @@ impl Daemon {
         // Device administration, host configuration and peer delegation are owner operations.
         rank := self.peer_role_rank(i);
         if rank < 4 {
-            read := method == b"sessions.list" || method == b"settings.get" || method == b"models.list" ||
+            read := method == b"sessions.list" || method == b"session.tool" || method == b"settings.get" || method == b"models.list" ||
                 method == b"session.mark_read" || method == b"session.mark_unread" || method == b"session.clear_attention" ||
                 method == b"goal.get" || method == b"plan.get" || method == b"question.get" || method == b"team.roster" ||
                 method == b"shells.list" || method == b"watchers.list" || method == b"project.work";
@@ -24724,6 +24775,21 @@ impl Daemon {
                 method == b"team.broadcast" || method == b"team.promote" || method == b"shells.background" ||
                 method == b"watchers.stop" || method == b"pending.recall";
             if rank < 1 || (!read && (!operate || rank < 3)) { return derr(b"device role does not permit this action"); }
+        }
+        if method == b"session.tool" {
+            si := self.param_session(params) ?? return derr(b"unknown session");
+            id := jget_u64(params, b"block_id", 0);
+            journal := jget_u64(params, b"journal_seq", 0);
+            if journal == 0 || journal >= 0x7fffffffffffffff { return derr(b"missing journal position"); }
+            sid := self.sessions[si].sid;
+            page := rt_durable::read_block_page(&self.store, &sid, Seq(journal + 1), 1, PAGE_BYTES) ?? return derr(b"could not read tool details");
+            if page.blocks.len() != 1 || page.blocks[0].seq.u64() != journal { return derr(b"tool details unavailable"); }
+            frame := &page.blocks[0].frame;
+            block := borg_proto::RenderBlockCommit::decode(lane_of(kind_u(.RenderBlockCommit)), frame) ?? return derr(b"invalid tool details");
+            if block.session_id() != self.sessions[si].raw || block.block_id() != id || !block.block().has_tool_call_card() {
+                return derr(b"tool details unavailable");
+            }
+            return jobj([]json::Member[jm("journal_seq", jint(journal)), jm("frame", jstr(&net_tunnel::b64url(frame)))]);
         }
         if method == b"share.create" || method == b"share.stop" {
             if self.conns[i].wire != Wire::Local || !self.conns[i].json { return derr(b"local CLI socket required"); }
