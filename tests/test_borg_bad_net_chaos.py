@@ -390,13 +390,16 @@ class BadInternetChaosTest(LiveCase):
             result = subprocess.run([BIN_DIR / 'borg', 'connect', uri, '--name', label], env=guest,
                                     capture_output=True, timeout=22)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            # Interrupt the primary path while both windows are open. The second
-            # endpoint is also loopback: exercise route selection without a VPN.
-            proxy = self.make_proxy(daemon(host, 'status')['direct_port'])
+            # The client races both routes. Keep the spare offline until the
+            # windows share a session so the blackout always cuts the live path.
+            port = daemon(host, 'status')['direct_port']
+            proxy = self.make_proxy(port)
+            spare = self.make_proxy(port)
+            spare.set_blackout(True)
             registry = Path(guest['XDG_DATA_HOME']) / 'borg/v2/borgd/peers.db'
             with sqlite3.connect(registry) as db:
-                db.execute('UPDATE peers SET tailscale_addr=direct_addr, direct_addr=?',
-                           (f'127.0.0.1:{proxy.port}',))
+                db.execute('UPDATE peers SET direct_addr=?, tailscale_addr=?',
+                           (f'127.0.0.1:{proxy.port}', f'127.0.0.1:{spare.port}'))
             owner = window(host, 'originalprompt')
             expect(owner, b'deterministic.')
             viewer = window(guest)
@@ -411,6 +414,7 @@ class BadInternetChaosTest(LiveCase):
             expect(owner, b'guestprompt')
             completed(host, 2)
             self.assertGreater(proxy.bytes_s2c, 0)
+            spare.set_blackout(False)
             proxy.set_blackout(True)
             os.write(owner, b'ownerreply\r')
             expect(viewer, b'ownerreply')
@@ -418,6 +422,7 @@ class BadInternetChaosTest(LiveCase):
             os.write(viewer, b'afterreconnect\r')
             expect(owner, b'afterreconnect')
             completed(host, 4)
+            self.assertGreater(spare.bytes_s2c, 0)
             self.assertEqual(daemon(host, 'status')['sessions'], 1)
 
     def _start_relay_and_borgd(self):
