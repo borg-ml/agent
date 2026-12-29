@@ -2106,11 +2106,7 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     check(t, !d.update_ready, "invalid header does not trigger update");
 
     // 3. Valid replacement while busy (active pairing window) must defer until idle.
-    d.pairings.push(rt_daemon::PairWindow {
-        psk: b"0123456789abcdef0123456789abcdef".to_vec(),
-        ticket: b"pair-1".to_vec(),
-        expires_ms: rt_daemon::wall_ms() + 60000
-    });
+    _ := d.create_pairing_uri(b"", 60).expect("create pairing window for deferred update");
     check(t, !d.is_idle_for_update(), "active pairing window blocks idle self-update");
     write_text(&fake_exe, "#!/bin/sh\necho borgd-v2-updated\n");
     chmod_exec(&fake_exe);
