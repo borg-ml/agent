@@ -70,17 +70,12 @@ fn new_button(width: i64) -> ui_geometry::Rect {
     rect(width - 16 - bw, 12, bw, 36)
 }
 
-fn accounts_button(width: i64) -> ui_geometry::Rect {
-    if width < 640 { return rect(0, 0, 0, 0); }
-    nb := new_button(width);
-    rect(nb.x - 92 - 8, 12, 92, 36)
-}
-
 fn settings_button(width: i64) -> ui_geometry::Rect {
-    if ui_window::phone() { return rect(new_button(width).x - 36 - 8, 12, 36, 36); }
-    if width < 700 { return rect(0, 0, 0, 0); }
-    ab := accounts_button(width);
-    rect(ab.x - 36 - 8, 12, 36, 36)
+    nb := new_button(width);
+    if ui_window::phone() { return rect(nb.x - 36 - 8, 12, 36, 36); }
+    if width < 620 { return rect(0, 0, 0, 0); }
+    bw: i64 = if width >= 760 { 104 } else { 36 };
+    rect(nb.x - bw - 8, 12, bw, 36)
 }
 
 // Clean vector Settings gear/cog icon (no font glyph dependency, razor-sharp at any DPI)
@@ -637,15 +632,13 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         set_b := settings_button(width);
         if set_b.w > 0 {
             hov_set := w.glass_pill(set_b, 0xffffff, 1.0);
-            w.cog_icon((set_b.x + set_b.w / 2).f64(), (set_b.y + set_b.h / 2).f64(), 8.4, if hov_set { 0xfaf4f1 } else { 0xb5aab0 }, if hov_set { 0.98 } else { 0.86 });
-            w.describe(.Button, "Settings (Ctrl+,)", "", false, set_b.x, set_b.y, set_b.w, set_b.h);
-        }
-        acc_b := accounts_button(width);
-        if acc_b.w > 0 && app.online {
-            hov_acc := w.glass_pill(acc_b, 0xffffff, 1.0);
-            acw := w.label_width("Accounts", 12.5, 520.0) ?? 56;
-            w.label(acc_b.x + (acc_b.w - acw) / 2, 35, acc_b.w - 8, "Accounts", if hov_acc { 0xfaf4f1 } else { 0xcac0c4 }, 12.5, 520.0);
-            w.describe(.Button, "Accounts", "", false, acc_b.x, acc_b.y, acc_b.w, acc_b.h);
+            if set_b.w >= 96 {
+                w.cog_icon((set_b.x + 21).f64(), (set_b.y + set_b.h / 2).f64(), 7.8, if hov_set { 0xfaf4f1 } else { 0xb5aab0 }, if hov_set { 0.98 } else { 0.86 });
+                w.label(set_b.x + 35, 35, set_b.w - 42, "Settings", if hov_set { 0xfaf4f1 } else { 0xcac0c4 }, 12.5, 520.0);
+            } else {
+                w.cog_icon((set_b.x + set_b.w / 2).f64(), (set_b.y + set_b.h / 2).f64(), 8.4, if hov_set { 0xfaf4f1 } else { 0xb5aab0 }, if hov_set { 0.98 } else { 0.86 });
+            }
+            w.describe(.Button, "Settings & accounts (Ctrl+,)", "", false, set_b.x, set_b.y, set_b.w, set_b.h);
         }
         button := new_button(width);
         ready := app.can_launch() && !app.creating;
@@ -983,6 +976,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     mut plan_pop := ui_plan::new();
     mut bg_pop := ui_bg::new();
     mut settings := ui_settings::new();
+    mut swallow_acc_text: bool = false;
     mut sidebar := ui_sidebar::new();
     mut file_view := ui_file::new();
     mut sheet_view := ui_sheet::new();
@@ -1145,20 +1139,20 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if reading && !editing && drafts.len() > draft && dmsg.len() > 0 {
                     drafts[draft].insert_text(&dmsg);
                 }
-                if reading && !editing && !search.open && !app.accounts.open && !file_view.open && !sheet_view.open && !w.is_typing() {
+                if reading && !editing && !search.open && !settings.open && !file_view.open && !sheet_view.open && !w.is_typing() {
                     w.typing(true);
                 }
                 app.dirty = true;
             } else if dst == -1 {
                 app.dict_state = 0;
                 if dmsg.len() > 0 { app.toast(&dmsg); }
-                if reading && !editing && !search.open && !app.accounts.open && !file_view.open && !sheet_view.open && !w.is_typing() {
+                if reading && !editing && !search.open && !settings.open && !file_view.open && !sheet_view.open && !w.is_typing() {
                     w.typing(true);
                 }
                 app.dirty = true;
             } else if dst >= 0 && dst <= 2 && dst.u8() != app.dict_state {
                 app.dict_state = dst.u8();
-                if dst == 0 && reading && !editing && !search.open && !app.accounts.open && !file_view.open && !sheet_view.open && !w.is_typing() {
+                if dst == 0 && reading && !editing && !search.open && !settings.open && !file_view.open && !sheet_view.open && !w.is_typing() {
                     w.typing(true);
                 }
                 app.dirty = true;
@@ -1312,8 +1306,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         if !batching { burst = 0; }
         if app.project.open {
             if w.is_typing() { w.typing(false); }
-        } else if app.accounts.open {
-            want_typing := app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code();
+        } else if settings.open {
+            want_typing := settings.section == ui_settings::SEC_ACCOUNTS && app.accounts.accepts_text();
             if w.is_typing() != want_typing { w.typing(want_typing); }
         } else if file_view.open {
             want_typing := file_view.typing_active();
@@ -1352,11 +1346,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             new_chat.paint(w);
             w.present();
             app.dirty = false;
-        } else if app.dirty && app.accounts.open {
-            w.begin("Borg accounts");
-            app.accounts.paint(w, net_tunnel::wall_ms());
-            w.present();
-            app.dirty = false;
         } else if app.dirty && app.images.preview != 0 {
             if Some(blob) := app.images.selected_request() { app.fetch_image(blob); }
             app.images.paint(w, &app.transcript);
@@ -1373,7 +1362,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         } else if app.dirty && settings.open && !batching {
             w.begin("Borg settings");
             hc := w.is_contrast();
-            settings.paint(w, app, hc);
+            settings.paint(w, app, hc, net_tunnel::wall_ms());
             w.present();
             app.dirty = false;
         } else if app.dirty && !batching {
@@ -1877,12 +1866,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             if app.project.open {
                 hit := app.project.hit(x, y);
                 if hit != 0 { shape = .Hand; hkey = 60000 + hit; }
-            } else if app.accounts.open {
-                shape = app.accounts.pointer(x, y, w.width, w.height);
-                hkey = 900000 + ((y / 8).max(0).u64() * 32) + (x / 40).max(0).u64();
             } else if settings.open {
-                shape = settings.pointer(x, y);
-                sk := settings.hover_key(x, y);
+                shape = settings.pointer(app, x, y, w.height);
+                sk := settings.hover_key(app, x, y);
                 if sk != 0 { hkey = 4000 + sk; }
             } else if app.images.preview != 0 {
                 (ish, ik) := app.images.hover(x, y);
@@ -1906,7 +1892,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if btn != ui_review::BTN_NONE { shape = .Hand; hkey = 200 + btn.u64(); }
             } else if !reading || search.open {
                 st_r := search_trigger(w.width);
-                acc_r := accounts_button(w.width);
                 set_r := settings_button(w.width);
                 sc_r := search_close_button(w.width);
                 if !app.creating {
@@ -1921,7 +1906,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     if search.open && ui_geometry::contains(sc_r, x, y) { shape = .Hand; hkey = 301; }
                     else if !search.open && st_r.w > 0 && ui_geometry::contains(st_r, x, y) { shape = .Hand; hkey = 302; }
                     else if !search.open && set_r.w > 0 && ui_geometry::contains(set_r, x, y) { shape = .Hand; hkey = 303; }
-                    else if !search.open && app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, x, y) { shape = .Hand; hkey = 304; }
                     else if !search.open && app.can_launch() && ui_geometry::contains(new_button(w.width), x, y) { shape = .Hand; hkey = 305; }
                     else if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, x, y) { shape = .Hand; hkey = 8002; }
                     else if y > 62 {
@@ -2057,23 +2041,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 ui_window::reexec(&rpath);
             }
         }
-        if app.accounts.open {
-            if e.kind == 0x300 {
-                app.accounts_key(e.code, e.y.to_bits(), e.repeat);
-                if !app.accounts.open { w.typing(reading && !search.open); }
-                else { w.typing(app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code()); }
-            }
-            else if e.kind == 0x303 && (app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code()) {
-                app.accounts.input(e);
-                app.dirty = true;
-            }
-            else if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
-                app.accounts_click(e.x.i64(), e.y.i64(), w.width, w.height);
-                if !app.accounts.open { w.typing(reading && !search.open); }
-                else { w.typing(app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code()); }
-            }
-            continue;
-        }
+
         if app.images.preview != 0 {
             if e.kind == 0x404 { app.images.pinch(w, &e); app.dirty = true; continue; }
             if e.kind == 0x403 && e.finger != 0 {
@@ -2281,19 +2249,70 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         }
         if settings.open {
             mut act: u8 = ui_settings::ACT_NONE;
-            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
-                act = settings.click(e.x.i64(), e.y.i64(), app);
+            in_acc := settings.section == ui_settings::SEC_ACCOUNTS;
+            if e.kind == 0x303 && in_acc && app.accounts.accepts_text() {
+                if swallow_acc_text {
+                    swallow_acc_text = false;
+                    continue;
+                }
+                app.accounts.input(e);
+                app.dirty = true;
+                continue;
+            } else if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                swallow_acc_text = false;
+                (handled, a) := settings.click(e.x.i64(), e.y.i64(), app);
+                act = a;
+                if !handled && in_acc {
+                    if app.accounts_click_embedded(e.x.i64(), e.y.i64(), w.height) {
+                        settings.close(app);
+                        act = ui_settings::ACT_CLOSE;
+                    }
+                }
                 app.dirty = true;
             } else if e.kind == 0x403 {
                 delta := w.scrolled(&e, 36.0, false);
-                if settings.wheel(delta) { app.dirty = true; }
+                if settings.wheel(app, delta) { app.dirty = true; }
             } else if e.kind == 0x300 {
-                act = settings.key(e.code);
+                swallow_acc_text = false;
+                mods := e.y.to_bits();
+                ctrl := (mods & 0xc0) != 0;
+                shift := (mods & 3) != 0;
+                alt_super := (mods & 0xf00) != 0;
+                in_form := in_acc && app.accounts.form_open();
+                is_ctrl_comma := e.code == 54 && ctrl && !shift && !alt_super;
+                is_ctrl_tab := e.code == 43 && ctrl && !alt_super;
+                is_ctrl_num := e.code >= 30 && e.code <= 36 && ctrl && !shift && !alt_super;
+                if is_ctrl_comma && !(in_acc && app.accounts.accepts_text()) {
+                    settings.close(app);
+                    act = ui_settings::ACT_CLOSE;
+                } else if is_ctrl_tab && !in_form {
+                    settings.step_section(if shift { -1 } else { 1 }, app);
+                } else if is_ctrl_num && !in_form {
+                    settings.select_section((e.code - 30).u64(), app);
+                } else if in_acc {
+                    if app.accounts.form_open() || e.code != 41 {
+                        was_text := app.accounts.accepts_text();
+                        if app.accounts_key_embedded(e.code, mods, e.repeat) {
+                            settings.close(app);
+                            act = ui_settings::ACT_CLOSE;
+                        } else if !was_text && app.accounts.accepts_text() && e.code >= 4 && e.code <= 39 && (mods & 0xfc0) == 0 {
+                            swallow_acc_text = true;
+                        }
+                    } else {
+                        settings.close(app);
+                        act = ui_settings::ACT_CLOSE;
+                    }
+                } else {
+                    act = settings.key(e.code, app);
+                }
                 app.dirty = true;
             }
-            if act == ui_settings::ACT_OPEN_ACCOUNTS {
-                app.open_accounts();
-                w.typing(false);
+            if act == ui_settings::ACT_ACCOUNTS_ADD_PROVIDER {
+                app.start_add_provider();
+                w.typing(true);
+                app.dirty = true;
+            } else if act == ui_settings::ACT_ACCOUNTS_REFRESH {
+                app.refresh_accounts_now();
                 app.dirty = true;
             } else if act == ui_settings::ACT_OPEN_MODELS {
                 if reading {
@@ -2301,6 +2320,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 } else {
                     app.toast("Open a session to pick its model");
                 }
+                w.typing(reading && !search.open);
                 app.dirty = true;
             } else if act == ui_settings::ACT_OPEN_PALETTE {
                 search.palette(reading, reading && reader.target != 0, app.online, keys);
@@ -2311,12 +2331,13 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
             } else if act == ui_settings::ACT_CLOSE {
                 last_hover_key = 0;
+                w.typing(reading && !search.open);
                 app.dirty = true;
             }
             continue;
         }
         // Ctrl+O opens a local file in the built-in viewer/sheet/image viewer (desktop only)
-        if e.kind == 0x300 && e.repeat == 0 && e.code == 18 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0x303) == 0 && !ui_window::phone() && !app.accounts.open && !terminal.visible && !editing && consent.serial == 0 {
+        if e.kind == 0x300 && e.repeat == 0 && e.code == 18 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0x303) == 0 && !ui_window::phone() && !settings.open && !terminal.visible && !editing && consent.serial == 0 {
             picker.close();
             goal_pop.close();
             plan_pop.close();
@@ -2327,7 +2348,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             continue;
         }
         // Ctrl+, opens Settings from anywhere (Resume menu or Chat)
-        if e.kind == 0x300 && e.code == 54 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0x303) == 0 && !app.accounts.open && !terminal.visible && !editing && consent.serial == 0 {
+        if e.kind == 0x300 && e.code == 54 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0x303) == 0 && !terminal.visible && !editing && consent.serial == 0 {
             picker.close();
             goal_pop.close();
             plan_pop.close();
@@ -2591,7 +2612,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
                 continue;
             }
-            if action == Action::Accounts { app.open_accounts(); w.typing(false); continue; }
+            if action == Action::Accounts { settings.show_section(app, ui_settings::SEC_ACCOUNTS); w.typing(false); last_hover_key = 0; app.dirty = true; continue; }
             if action == Action::Team {
                 goal_pop.close();
                 plan_pop.close();
@@ -3267,7 +3288,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         goal_pop.close();
                         plan_pop.close();
                         bg_pop.close();
-                        app.open_accounts();
+                        settings.show_section(app, ui_settings::SEC_ACCOUNTS);
+                        w.typing(false);
+                        last_hover_key = 0;
                         app.dirty = true;
                         continue;
                     }
@@ -3483,7 +3506,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             cy := e.y.i64();
             st_r := search_trigger(w.width);
             set_r := settings_button(w.width);
-            acc_r := accounts_button(w.width);
             if !ui_window::phone() {
                 mut restored := false;
                 for ah in &sessions_arch_hits {
@@ -3503,11 +3525,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
             } else if set_r.w > 0 && ui_geometry::contains(set_r, cx, cy) {
                 settings.show(app);
-                last_hover_key = 0;
-                app.dirty = true;
-            } else if app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, cx, cy) {
-                app.open_accounts();
                 w.typing(false);
+                last_hover_key = 0;
                 app.dirty = true;
             } else if ui_geometry::contains(new_button(w.width), cx, cy) {
                 if app.can_launch() { new_chat.quick(w, app); }

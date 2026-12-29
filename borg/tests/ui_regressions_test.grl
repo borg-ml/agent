@@ -19,6 +19,7 @@ use ui_goal;
 use ui_question;
 use ui_team;
 use ui_accounts;
+use ui_settings;
 use ui_file;
 use ui_sheet;
 use ui_sidebar;
@@ -576,6 +577,7 @@ fn main() {
     test_question_card_state_and_transcript_filtering();
     test_palette_and_collapsed_group_scrollbar();
     test_aurora_voice_reactivity();
+    test_unified_settings_and_accounts();
     println("ui_regressions_test: all passed");
 }
 
@@ -1922,4 +1924,48 @@ fn test_aurora_voice_reactivity() {
     assert_true(green_px == 0, "waiting aurora adds zero green pixels");
     assert_true(moved_px > 2000, "waiting aurora drifts visibly over time");
     println("  ok test_aurora_voice_reactivity");
+}
+
+fn test_unified_settings_and_accounts() {
+    // 1. Honest status-dot detection on System readouts
+    assert_true(!ui_settings::summary_is_active(""), "empty summary is inactive");
+    assert_true(!ui_settings::summary_is_active("Not configured"), "Not configured is inactive");
+    assert_true(!ui_settings::summary_is_active("No language servers running"), "No LSP running is inactive");
+    assert_true(!ui_settings::summary_is_active("No MCP servers configured"), "No MCP configured is inactive");
+    assert_true(!ui_settings::summary_is_active("off: run 'borg up' to enable remote access"), "off remote summary is inactive");
+    assert_true(!ui_settings::summary_is_active("Local only"), "Local only is inactive");
+    assert_true(ui_settings::summary_is_active("2 language servers running"), "running LSPs are active");
+    assert_true(ui_settings::summary_is_active("on · Tailscale · 2 paired devices"), "enabled remote access is active");
+
+    // 2. Unified Settings sections include Accounts & usage as section 0 with wrap-around stepping
+    st := ui_settings::new();
+    assert_true(!st.open && st.section == ui_settings::SEC_ACCOUNTS, "Settings starts closed on Accounts & usage");
+    assert_true(ui_settings::SEC_ACCOUNTS == 0, "Accounts & usage is first section");
+    assert_true(ui_settings::SEC_COUNT == 7, "Unified Settings has 7 sections");
+    assert_true(ui_settings::next_section(ui_settings::SEC_ACCOUNTS, 1) == ui_settings::SEC_AGENT, "next_section(+1) moves to Agent & models");
+    assert_true(ui_settings::next_section(ui_settings::SEC_ACCOUNTS, -1) == ui_settings::SEC_SYSTEM, "next_section(-1) wraps backwards to System");
+    assert_true(ui_settings::next_section(ui_settings::SEC_SYSTEM, 1) == ui_settings::SEC_ACCOUNTS, "next_section(+1) wraps from System to Accounts & usage");
+
+    // 3. Embedded Accounts connected count, lane wrap-around, and form state
+    mut acc := ui_accounts::new();
+    payload := json::parse(
+        "{\"lanes\":[{\"id\":\"claude\",\"label\":\"Claude\",\"strategy\":\"manual\",\"accounts\":[{\"name\":\"work\",\"kind\":\"api_key\",\"active\":true}]},{\"id\":\"codex\",\"label\":\"ChatGPT\",\"strategy\":\"manual\",\"accounts\":[]},{\"id\":\"local\",\"label\":\"Local vLLM\",\"custom\":true,\"provider_id\":\"local\",\"accounts\":[{\"name\":\"default\",\"kind\":\"api_key\",\"active\":true}]}]}"
+    ) ?? json::Value::Null;
+    acc.apply(&payload);
+    assert_true(acc.lanes.len() == 3, "three lanes hydrated");
+    assert_true(acc.connected_lane_count() == 2, "connected_lane_count counts only populated lanes");
+    assert_true(!acc.form_open() && !acc.accepts_text(), "no form open initially");
+
+    // Left from lane 0 wraps to last lane (2); Right from 2 wraps back to 0
+    _ := acc.key(80, 0, 0);
+    assert_true(acc.lane == 2, "Left arrow wraps from first to last provider");
+    _ := acc.key(79, 0, 0);
+    assert_true(acc.lane == 0, "Right arrow wraps from last to first provider");
+
+    // Opening Add custom provider sets form_open & accepts_text cleanly
+    acc.open_provider_add();
+    assert_true(acc.form_open() && acc.accepts_text(), "open_provider_add activates text form");
+    _ := acc.key(41, 0, 0);
+    assert_true(!acc.form_open() && !acc.accepts_text(), "Esc cancels custom provider draft");
+    println("  ok test_unified_settings_and_accounts");
 }

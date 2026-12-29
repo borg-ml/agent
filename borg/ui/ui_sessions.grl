@@ -1946,15 +1946,29 @@ impl Browser {
         if self.account_waiting { self.flush_tx(net_tunnel::now_ms()); }
     }
 
-    pub fn accounts_key(&mut self, code: u32, mods: u32, repeat: u8) {
+    pub fn accounts_key_embedded(&mut self, code: u32, mods: u32, repeat: u8) -> bool {
         req := self.accounts.key(code, mods, repeat);
+        closing := match &req { .Close => true, _ => false };
         self.account_request(req);
+        self.dirty = true;
+        closing
+    }
+
+    pub fn accounts_click_embedded(&mut self, x: i64, y: i64, height: i64) -> bool {
+        req := self.accounts.click_embedded(x, y, height);
+        closing := match &req { .Close => true, _ => false };
+        self.account_request(req);
+        self.dirty = true;
+        closing
+    }
+
+    pub fn refresh_accounts_now(&mut self) {
+        self.refresh_accounts(true);
         self.dirty = true;
     }
 
-    pub fn accounts_click(&mut self, x: i64, y: i64, width: i64, height: i64) {
-        req := self.accounts.click(x, y, width, height);
-        self.account_request(req);
+    pub fn start_add_provider(&mut self) {
+        self.accounts.open_provider_add();
         self.dirty = true;
     }
 

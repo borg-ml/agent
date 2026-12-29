@@ -1,28 +1,30 @@
 module ui_settings;
 use ui_geometry;
+use ui_palette;
 use ui_window;
 use ui_type;
 use ui_sessions;
 
 pub const ACT_NONE: u8 = 0;
 pub const ACT_CLOSE: u8 = 1;
-pub const ACT_OPEN_ACCOUNTS: u8 = 2;
 pub const ACT_OPEN_MODELS: u8 = 3;
 pub const ACT_OPEN_PALETTE: u8 = 4;
 pub const ACT_TOGGLE_CONTRAST: u8 = 5;
+pub const ACT_ACCOUNTS_ADD_PROVIDER: u8 = 6;
+pub const ACT_ACCOUNTS_REFRESH: u8 = 7;
 
-const SEC_AGENT: u64 = 0;
-const SEC_PROVIDERS: u64 = 1;
-const SEC_TRANSCRIPT: u64 = 2;
-const SEC_APPEARANCE: u64 = 3;
-const SEC_NOTIFICATIONS: u64 = 4;
-const SEC_CAPTURE: u64 = 5;
-const SEC_SYSTEM: u64 = 6;
-const SEC_COUNT: u64 = 7;
+pub const SEC_ACCOUNTS: u64 = 0;
+pub const SEC_AGENT: u64 = 1;
+pub const SEC_TRANSCRIPT: u64 = 2;
+pub const SEC_APPEARANCE: u64 = 3;
+pub const SEC_NOTIFICATIONS: u64 = 4;
+pub const SEC_CAPTURE: u64 = 5;
+pub const SEC_SYSTEM: u64 = 6;
+pub const SEC_COUNT: u64 = 7;
 
 fn section_name(i: u64) -> &static str {
-    if i == SEC_AGENT { "Agent" }
-    else if i == SEC_PROVIDERS { "Providers" }
+    if i == SEC_ACCOUNTS { "Accounts & usage" }
+    else if i == SEC_AGENT { "Agent & models" }
     else if i == SEC_TRANSCRIPT { "Transcript" }
     else if i == SEC_APPEARANCE { "Appearance" }
     else if i == SEC_NOTIFICATIONS { "Notifications" }
@@ -30,8 +32,32 @@ fn section_name(i: u64) -> &static str {
     else { "System" }
 }
 
-// Kind: 0 = toggle, 1 = segmented choice, 2 = action button, 3 = info/summary row
+fn section_short_name(i: u64) -> &static str {
+    if i == SEC_ACCOUNTS { "Accounts" }
+    else if i == SEC_AGENT { "Agent" }
+    else { section_name(i) }
+}
+
+fn section_subtitle(i: u64) -> &static str {
+    if i == SEC_ACCOUNTS { "Manage logins, API keys, usage limits, and custom providers" }
+    else if i == SEC_AGENT { "Default model, thinking depth, autonomy, and message handling" }
+    else if i == SEC_TRANSCRIPT { "How replies, file diffs, thinking, and tool actions appear" }
+    else if i == SEC_APPEARANCE { "Motion, layout chrome, shortcut hints, and text contrast" }
+    else if i == SEC_NOTIFICATIONS { "Desktop and sound alerts on completion or approval" }
+    else if i == SEC_CAPTURE { "Screenshot, burst recording, and voice capture options" }
+    else { "Power management, clipboard, and connected services" }
+}
+
+fn section_group_label(i: u64) -> &static str {
+    if i == SEC_ACCOUNTS { "WORKSPACE" }
+    else if i == SEC_TRANSCRIPT { "EXPERIENCE" }
+    else if i == SEC_CAPTURE { "SYSTEM" }
+    else { "" }
+}
+
+// Kind: 0 = toggle, 1 = segmented choice, 2 = action button, 3 = status chip
 struct SettingItem {
+    group: string = "".to_string(),
     id: string,
     title: string,
     desc: string,
@@ -41,45 +67,80 @@ struct SettingItem {
     opts: []string = [],
     action_label: string = "".to_string(),
     value_text: string = "".to_string(),
+    status_ok: bool = false,
     controls: []ui_geometry::Rect = [],
+    track_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     lines: []ui_type::Line = [],
     text_width: i64 = 0,
     height: i64 = 0
 }
 
 impl SettingItem {
-    // Measure in row coordinates before scrolling so painting and hit testing use the same boxes.
     fn layout(&mut self, w: &mut ui_window::Window, width: i64, narrow: bool) {
-        inner := (width - 32).max(1);
+        inner := (width - 36).max(1);
         mut used: i64 = 0;
         if self.kind == 1 {
+            mut seg_sum: i64 = 0;
             for opt in &self.opts {
-                cw := ((w.label_width(opt, 12.0, 580.0) ?? 48) + 22).min(inner);
-                if used > 0 { used += 6; }
-                self.controls.push(rect(0, 0, cw, if narrow { 34 } else { 28 }));
-                used += cw;
+                cw := ((w.label_width(opt, 12.0, 560.0) ?? 46) + 22).min(inner - 8);
+                if seg_sum > 0 { seg_sum += 2; }
+                self.controls.push(rect(0, 0, cw, if narrow { 30 } else { 26 }));
+                seg_sum += cw;
+            }
+            used = seg_sum + 6;
+        } else if self.kind == 0 {
+            used = 42;
+            self.controls.push(rect(0, 0, used, 24));
+        } else if self.kind == 2 {
+            used = ((w.label_width(&self.action_label, 12.5, 560.0) ?? 80) + 34).min(inner);
+            self.controls.push(rect(0, 0, used, 30));
+        } else {
+            used = ((w.label_width(&self.value_text, 12.0, 500.0) ?? 90) + 30).min(inner);
+            self.controls.push(rect(0, 0, used, 26));
+        }
+        title_w := w.label_width(&self.title, 13.8, 560.0) ?? 150;
+        beside := inner - used - 24;
+        stacked := beside < title_w.max(if self.kind == 0 { 130 } else { 240 });
+        self.text_width = if stacked { inner } else { beside };
+        style := ui_type::Style { px: 12.2 * w.scale, weight: 420.0, tabular: false };
+        self.lines = w.layout(false, self.desc.bytes(), style, self.text_width.f64() * w.scale);
+        self.height = 46 + self.lines.len().i64() * 17;
+        if self.kind == 1 {
+            seg_h: i64 = if narrow { 30 } else { 26 };
+            track_h := seg_h + 6;
+            if stacked && used > inner {
+                // Multi-line wrapping fallback for very narrow phones
+                mut x: i64 = 18;
+                mut y := self.height - 2;
+                for c in &mut self.controls {
+                    if x > 18 && x + c.w > width - 18 { x = 18; y += c.h + 6; }
+                    c.x = x;
+                    c.y = y;
+                    x += c.w + 6;
+                    self.height = y + c.h + 14;
+                }
+                self.track_rect = rect(0, 0, 0, 0);
+            } else {
+                tx := if stacked { 18.i64() } else { width - 18 - used };
+                ty := if stacked { self.height - 2 } else { (self.height - track_h) / 2 };
+                self.track_rect = rect(tx, ty, used, track_h);
+                mut cx := tx + 3;
+                for c in &mut self.controls {
+                    c.x = cx;
+                    c.y = ty + 3;
+                    cx += c.w + 2;
+                }
+                if stacked { self.height = ty + track_h + 14; }
             }
         } else {
-            used = if self.kind == 0 { 42.i64() } else if self.kind == 2 {
-                ((w.label_width(&self.action_label, 12.5, 560.0) ?? 80) + 26).min(inner)
-            } else { (w.label_width(&self.value_text, 12.5, 500.0) ?? 90).min(inner) };
-            self.controls.push(rect(0, 0, used, if self.kind == 0 { 24 } else { 32 }));
-        }
-        title_w := w.label_width(&self.title, 14.0, 560.0) ?? 160;
-        beside := inner - used - 24;
-        stacked := beside < title_w.max(if self.kind == 0 { 120 } else { 280 });
-        self.text_width = if stacked { inner } else { beside };
-        style := ui_type::Style { px: 12.5 * w.scale, weight: 420.0, tabular: false };
-        self.lines = w.layout(false, self.desc.bytes(), style, self.text_width.f64() * w.scale);
-        self.height = 52 + self.lines.len().i64() * 18;
-        mut x := if stacked { 16.i64() } else { width - 16 - used };
-        mut y := self.height - 2;
-        for c in &mut self.controls {
-            if stacked && x + c.w > width - 16 { x = 16; y += c.h + 6; }
-            c.x = x;
-            c.y = if stacked { y } else { (self.height - c.h) / 2 };
-            x += c.w + 6;
-            if stacked { self.height = y + c.h + 14; }
+            mut x := if stacked { 18.i64() } else { width - 18 - used };
+            y := self.height - 2;
+            for c in &mut self.controls {
+                c.x = x;
+                c.y = if stacked { y } else { (self.height - c.h) / 2 };
+                x += c.w + 6;
+                if stacked { self.height = y + c.h + 14; }
+            }
         }
     }
 }
@@ -90,6 +151,19 @@ struct HitOpt {
     rect: ui_geometry::Rect
 }
 
+pub fn next_section(cur: u64, delta: i64) -> u64 {
+    n := SEC_COUNT.i64();
+    (((cur.i64() + delta) % n + n) % n).u64()
+}
+
+pub fn summary_is_active(text: &str) -> bool {
+    t := text.trim();
+    if t.len() == 0 { return false; }
+    !(t.starts_with("No ") || t.starts_with("None") || t.starts_with("Not ") ||
+      t.starts_with("Off") || t.starts_with("off") || t.starts_with("Local only") ||
+      t.starts_with("Disabled") || t.starts_with("Unavailable"))
+}
+
 pub struct Settings {
     pub open: bool = false,
     pub section: u64 = 0,
@@ -97,6 +171,8 @@ pub struct Settings {
     max_scroll: i64 = 0,
     opened_ns: u64 = 0,
     close_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    add_prov_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    refresh_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     nav_rects: []ui_geometry::Rect = [],
     row_rects: []ui_geometry::Rect = [],
     opt_hits: []HitOpt = [],
@@ -118,11 +194,18 @@ impl Settings {
         self.opened_ns = ui_window::ticks();
         app.refresh_catalog();
         app.refresh_status_now();
+        app.open_accounts();
     }
 
-    pub fn close(&mut self) {
+    pub fn show_section(&mut self, app: &mut ui_sessions::Browser, sec: u64) {
+        self.section = sec.min(SEC_COUNT - 1);
+        self.show(app);
+    }
+
+    pub fn close(&mut self, app: &mut ui_sessions::Browser) {
         self.open = false;
         self.scroll = 0;
+        app.accounts.close();
     }
 
     pub fn animating(&self) -> bool {
@@ -132,12 +215,14 @@ impl Settings {
 
     fn build_items(&mut self, app: &ui_sessions::Browser, contrast: bool) {
         self.items.clear();
+        if self.section == SEC_ACCOUNTS { return; }
         st := &app.cfg;
         if self.section == SEC_AGENT {
             mdl := if app.model.len() > 0 { app.model.to_string() } else { s("default") };
             self.items.push(SettingItem {
+                group: s("SESSION DEFAULTS"),
                 id: s("model"), title: s("Model"),
-                desc: s("Active model for this session. Click to pick or filter models."),
+                desc: s("Active model for this session. Click to browse or filter across connected providers."),
                 kind: 2, action_label: mdl, ..
             });
             mut eff_opts := []string();
@@ -155,14 +240,8 @@ impl Settings {
             }
             self.items.push(SettingItem {
                 id: s("effort"), title: s("Reasoning effort"),
-                desc: s("Thinking depth before replying (higher is more thorough)."),
+                desc: s("Thinking depth before replying — higher effort is more thorough."),
                 kind: 1, selected: eff_sel, opts: eff_opts, ..
-            });
-            self.items.push(SettingItem {
-                id: s("access"), title: s("Access mode"),
-                desc: s("How much Borg may execute before asking for approval."),
-                kind: 1, selected: app.access.clamp(0, 2).u64(),
-                opts: []string[s("Full access"), s("Auto"), s("Manual")], ..
             });
             sp_sel: u64 = if app.ultrafast { 2 } else if app.fast { 1 } else { 0 };
             self.items.push(SettingItem {
@@ -172,31 +251,21 @@ impl Settings {
                 opts: []string[s("Standard"), s("Fast"), s("Ultrafast")], ..
             });
             self.items.push(SettingItem {
+                group: s("AUTONOMY & INPUT"),
+                id: s("access"), title: s("Access mode"),
+                desc: s("How much Borg may execute before asking for approval."),
+                kind: 1, selected: app.access.clamp(0, 2).u64(),
+                opts: []string[s("Full access"), s("Auto"), s("Manual")], ..
+            });
+            self.items.push(SettingItem {
                 id: s("steer_active"), title: s("Messages while working"),
-                desc: s("Send new messages immediately while Borg works, or queue them until the turn ends."),
+                desc: s("Deliver new messages immediately while Borg works, or queue them until the turn ends."),
                 kind: 1, selected: if st.steer_active { 0 } else { 1 },
                 opts: []string[s("Send now"), s("Queue")], ..
             });
-        } else if self.section == SEC_PROVIDERS {
-            prov := if app.provider.len() > 0 { app.provider.to_string() } else { s("Not set") };
-            self.items.push(SettingItem {
-                id: s("accounts"), title: s("Accounts & providers"),
-                desc: s("Manage OAuth subscriptions, API keys, usage windows, custom providers, and routing."),
-                kind: 2, action_label: s("Open Accounts…"), ..
-            });
-            self.items.push(SettingItem {
-                id: s("active_prov"), title: s("Active provider"),
-                desc: s("Current upstream provider serving this session."),
-                kind: 3, value_text: prov, ..
-            });
-            mdl := if app.model.len() > 0 { app.model.to_string() } else { s("—") };
-            self.items.push(SettingItem {
-                id: s("active_mdl"), title: s("Active model"),
-                desc: s("Click Change to browse all available models across connected providers."),
-                kind: 2, action_label: mdl, ..
-            });
         } else if self.section == SEC_TRANSCRIPT {
             self.items.push(SettingItem {
+                group: s("STREAMING & EXPANSION"),
                 id: s("response_streaming"), title: s("Replies appear"),
                 desc: s("Stream replies word by word as tokens arrive, or by paragraph."),
                 kind: 1, selected: if st.streaming_word { 1 } else { 0 },
@@ -210,7 +279,7 @@ impl Settings {
             });
             self.items.push(SettingItem {
                 id: s("auto_expand_tools"), title: s("Open tool details"),
-                desc: s("Automatically expand details of every tool call, not just edits."),
+                desc: s("Automatically expand details of every tool call, not just file edits."),
                 kind: 0, on: st.auto_expand_tools, ..
             });
             self.items.push(SettingItem {
@@ -219,6 +288,7 @@ impl Settings {
                 kind: 0, on: st.auto_expand_thinking, ..
             });
             self.items.push(SettingItem {
+                group: s("ACTIONS & TIMING"),
                 id: s("tool_click"), title: s("Clicking a tool"),
                 desc: s("Expand tool output inline in the thread or open fullscreen."),
                 kind: 1, selected: if st.tool_click_inline { 1 } else { 0 },
@@ -231,7 +301,7 @@ impl Settings {
             });
             self.items.push(SettingItem {
                 id: s("stream_tool_calls"), title: s("Stream tool generation"),
-                desc: s("Stream tool call code and arguments live as the model generates them (Pi style)."),
+                desc: s("Stream tool call code and arguments live as the model generates them."),
                 kind: 0, on: st.stream_tool_calls, ..
             });
             self.items.push(SettingItem {
@@ -241,11 +311,18 @@ impl Settings {
             });
         } else if self.section == SEC_APPEARANCE {
             self.items.push(SettingItem {
+                group: s("VISUALS & MOTION"),
                 id: s("running_sweeps"), title: s("Animations"),
-                desc: s("Subtle motion cues for running rows, popovers, and selection glides."),
+                desc: s("Subtle motion cues for running rows, aurora, popovers, and selection glides."),
                 kind: 0, on: st.animations, ..
             });
             self.items.push(SettingItem {
+                id: s("contrast"), title: s("High-contrast text"),
+                desc: s("Boost glyph alpha contrast across Borg UI (live toggle)."),
+                kind: 0, on: contrast, ..
+            });
+            self.items.push(SettingItem {
+                group: s("CHROME & INPUT"),
                 id: s("show_footer"), title: s("Status footer"),
                 desc: s("Show bottom shortcut hints and status controls."),
                 kind: 0, on: st.show_footer, ..
@@ -261,13 +338,9 @@ impl Settings {
                 kind: 1, selected: st.cursor.min(2),
                 opts: []string[s("Underline"), s("Bar"), s("Block")], ..
             });
-            self.items.push(SettingItem {
-                id: s("contrast"), title: s("High-contrast text"),
-                desc: s("Boost glyph alpha contrast in Borg UI (live toggle)."),
-                kind: 0, on: contrast, ..
-            });
         } else if self.section == SEC_NOTIFICATIONS {
             self.items.push(SettingItem {
+                group: s("ALERTS"),
                 id: s("completion_notifications"), title: s(if ui_window::phone() { "Local alerts" } else { "Desktop notification" }),
                 desc: s(if ui_window::phone() { "Alert on completion or approval. Closed-app alerts require a push relay." }
                     else { "Show a desktop notification when Borg finishes a turn or needs approval." }),
@@ -282,6 +355,7 @@ impl Settings {
             });
         } else if self.section == SEC_CAPTURE {
             self.items.push(SettingItem {
+                group: s("SCREENSHOT & BURST"),
                 id: s("capture.mode"), title: s("Capture mode"),
                 desc: s("Auto uses tap for still screenshot and hold for multi-frame burst."),
                 kind: 1, selected: st.capture_mode.min(2),
@@ -305,6 +379,7 @@ impl Settings {
                 opts: []string[s("Display"), s("Window")], ..
             });
             self.items.push(SettingItem {
+                group: s("VOICE & FEEDBACK"),
                 id: s("capture.dictation"), title: s("Capture voice dictation"),
                 desc: s("Start local GPU dictation right after capturing a screenshot."),
                 kind: 0, on: st.capture_dictation, ..
@@ -327,6 +402,7 @@ impl Settings {
         } else {
             // SEC_SYSTEM
             self.items.push(SettingItem {
+                group: s("BEHAVIOR"),
                 id: s("prevent_sleep"), title: s("Keep computer awake"),
                 desc: s("Prevent sleep while Borg is working or remote access is enabled."),
                 kind: 1, selected: st.keep_awake.min(2),
@@ -337,29 +413,30 @@ impl Settings {
                 desc: s("Copy selected text to clipboard automatically on mouse release."),
                 kind: 0, on: st.auto_copy, ..
             });
-            d_st := if app.dict_ready { s("Ready (local parakeet)") } else if app.dict_enabled { s("Enabled · installing/not ready") } else { s("Not configured") };
+            d_st := if app.dict_ready { s("Ready (local parakeet)") } else if app.dict_enabled { s("Installing / not ready") } else { s("Not configured") };
             self.items.push(SettingItem {
+                group: s("INTEGRATIONS & SERVICES"),
                 id: s("dict_info"), title: s("Voice dictation"),
                 desc: s("Click the Mic button in the composer to dictate; run `borg dictation install` to configure."),
-                kind: 3, value_text: d_st, ..
+                kind: 3, value_text: d_st, status_ok: app.dict_ready, ..
             });
             lsp_t := if st.lsp_summary.len() > 0 { st.lsp_summary.to_string() } else { s("None active") };
             self.items.push(SettingItem {
                 id: s("lsp_info"), title: s("Language servers"),
                 desc: s("LSP servers available to Borg for code navigation and diagnostics."),
-                kind: 3, value_text: lsp_t, ..
+                kind: 3, value_text: lsp_t.to_string(), status_ok: summary_is_active(&lsp_t), ..
             });
             mcp_t := if st.mcp_summary.len() > 0 { st.mcp_summary.to_string() } else { s("None configured") };
             self.items.push(SettingItem {
                 id: s("mcp_info"), title: s("MCP servers"),
                 desc: s("Connected MCP servers and exposed external tools."),
-                kind: 3, value_text: mcp_t, ..
+                kind: 3, value_text: mcp_t.to_string(), status_ok: summary_is_active(&mcp_t), ..
             });
             rem_t := if st.remote_summary.len() > 0 { st.remote_summary.to_string() } else { s("Local only") };
             self.items.push(SettingItem {
                 id: s("remote_info"), title: s("Remote & pairing"),
                 desc: s("Cross-device pairing and remote daemon reachability."),
-                kind: 3, value_text: rem_t, ..
+                kind: 3, value_text: rem_t.to_string(), status_ok: summary_is_active(&rem_t), ..
             });
             self.items.push(SettingItem {
                 id: s("palette"), title: s("Command palette"),
@@ -369,11 +446,16 @@ impl Settings {
         }
     }
 
-    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+    pub fn hover_key(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> u64 {
         if !self.open { return 0; }
         if ui_geometry::contains(self.close_r, x, y) { return 1; }
+        if self.add_prov_r.w > 0 && ui_geometry::contains(self.add_prov_r, x, y) { return 2; }
+        if self.refresh_r.w > 0 && ui_geometry::contains(self.refresh_r, x, y) { return 3; }
         for i in self.nav_rects.len() {
             if ui_geometry::contains(self.nav_rects[i], x, y) { return 10 + i; }
+        }
+        if self.section == SEC_ACCOUNTS {
+            return app.accounts.hover_key_embedded(x, y);
         }
         for i in self.opt_hits.len() {
             if ui_geometry::contains(self.opt_hits[i].rect, x, y) { return 1000 + i; }
@@ -384,11 +466,16 @@ impl Settings {
         0
     }
 
-    pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
+    pub fn pointer(&self, app: &ui_sessions::Browser, x: i64, y: i64, height: i64) -> ui_window::Pointer {
         if !self.open { return .Default; }
         if ui_geometry::contains(self.close_r, x, y) { return .Hand; }
+        if self.add_prov_r.w > 0 && ui_geometry::contains(self.add_prov_r, x, y) { return .Hand; }
+        if self.refresh_r.w > 0 && ui_geometry::contains(self.refresh_r, x, y) { return .Hand; }
         for r in &self.nav_rects {
             if ui_geometry::contains(r.*, x, y) { return .Hand; }
+        }
+        if self.section == SEC_ACCOUNTS {
+            return app.accounts.pointer_embedded(x, y, height);
         }
         for o in &self.opt_hits {
             if ui_geometry::contains(o.rect, x, y) { return .Hand; }
@@ -396,19 +483,36 @@ impl Settings {
         .Default
     }
 
-    pub fn wheel(&mut self, delta: f64) -> bool {
-        if !self.open || self.max_scroll <= 0 { return false; }
+    pub fn wheel(&mut self, app: &mut ui_sessions::Browser, delta: f64) -> bool {
+        if !self.open { return false; }
+        if self.section == SEC_ACCOUNTS {
+            return app.accounts.wheel_embedded(delta);
+        }
+        if self.max_scroll <= 0 { return false; }
         next := (self.scroll + (delta * 36.0).round().i64()).clamp(0, self.max_scroll);
         if next == self.scroll { return false; }
         self.scroll = next;
         true
     }
 
-    pub fn key(&mut self, code: u32) -> u8 {
+    pub fn step_section(&mut self, delta: i64, app: &mut ui_sessions::Browser) {
+        self.select_section(next_section(self.section, delta), app);
+    }
+
+    pub fn select_section(&mut self, sec: u64, app: &mut ui_sessions::Browser) {
+        if sec >= SEC_COUNT || sec == self.section { return; }
+        self.section = sec;
+        self.scroll = 0;
+        if sec == SEC_ACCOUNTS && !app.accounts.loaded {
+            app.open_accounts();
+        }
+    }
+
+    pub fn key(&mut self, code: u32, app: &mut ui_sessions::Browser) -> u8 {
         if !self.open { return ACT_NONE; }
-        if code == 41 { self.close(); return ACT_CLOSE; }
-        if code == 82 && self.section > 0 { self.section -= 1; self.scroll = 0; }
-        if code == 81 && self.section + 1 < SEC_COUNT { self.section += 1; self.scroll = 0; }
+        if code == 41 { self.close(app); return ACT_CLOSE; }
+        if code == 82 && self.section > 0 { self.select_section(self.section - 1, app); }
+        if code == 81 && self.section + 1 < SEC_COUNT { self.select_section(self.section + 1, app); }
         ACT_NONE
     }
 
@@ -416,9 +520,8 @@ impl Settings {
         if item_idx >= self.items.len() { return ACT_NONE; }
         id := self.items[item_idx].id.to_string();
         kind := self.items[item_idx].kind;
-        if id == "accounts" { self.close(); return ACT_OPEN_ACCOUNTS; }
-        if id == "model" || id == "active_mdl" { self.close(); return ACT_OPEN_MODELS; }
-        if id == "palette" { self.close(); return ACT_OPEN_PALETTE; }
+        if id == "model" { self.close(app); return ACT_OPEN_MODELS; }
+        if id == "palette" { self.close(app); return ACT_OPEN_PALETTE; }
         if id == "contrast" { return ACT_TOGGLE_CONTRAST; }
         if id == "effort" && opt_idx < self.items[item_idx].opts.len() {
             v := self.items[item_idx].opts[opt_idx].to_string();
@@ -436,7 +539,6 @@ impl Settings {
         }
         if kind == 0 {
             next := !self.items[item_idx].on;
-            // Optimistic local state update
             if id == "auto_expand_tools" { app.cfg.auto_expand_tools = next; }
             else if id == "auto_expand_thinking" { app.cfg.auto_expand_thinking = next; }
             else if id == "action_descriptors" { app.cfg.action_descriptors = next; }
@@ -460,64 +562,80 @@ impl Settings {
                 app.set_config_key("steer_active", if opt_idx == 0 { "true" } else { "false" });
             } else if id == "response_streaming" {
                 app.cfg.streaming_word = opt_idx == 1;
-                app.set_config_key("response_streaming", if opt_idx == 1 { "token" } else { "paragraph" });
+                app.set_config_key("response_streaming", if opt_idx == 1 { "word" } else { "paragraph" });
             } else if id == "diff_expansion" {
                 app.cfg.diff_expansion = opt_idx;
-                app.set_config_key("diff_expansion", if opt_idx == 0 { "expanded" } else if opt_idx == 1 { "collapsed" } else { "until_next_action" });
+                v := if opt_idx == 0 { "expanded" } else if opt_idx == 1 { "collapsed" } else { "until_next_message" };
+                app.set_config_key("diff_expansion", v);
             } else if id == "tool_click" {
                 app.cfg.tool_click_inline = opt_idx == 1;
-                app.set_config_key("tool_click", if opt_idx == 1 { "inline" } else { "fullscreen" });
+                app.set_config_key("tool_click", if opt_idx == 1 { "in_place" } else { "fullscreen" });
             } else if id == "composer_cursor" {
                 app.cfg.cursor = opt_idx;
-                app.set_config_key("composer_cursor", if opt_idx == 0 { "underline" } else if opt_idx == 1 { "bar" } else { "block" });
+                v := if opt_idx == 1 { "bar" } else if opt_idx == 2 { "block" } else { "underline" };
+                app.set_config_key("composer_cursor", v);
             } else if id == "completion_notifications" {
                 app.cfg.notifications = opt_idx;
-                app.set_config_key("completion_notifications", if opt_idx == 0 { "off" } else if opt_idx == 1 { "unfocused" } else { "always" });
+                v := if opt_idx == 2 { "always" } else if opt_idx == 1 { "unfocused" } else { "off" };
+                app.set_config_key("completion_notifications", v);
             } else if id == "completion_sound" {
                 app.cfg.sound = opt_idx;
-                app.set_config_key("completion_sound", if opt_idx == 0 { "off" } else if opt_idx == 1 { "unfocused" } else { "always" });
-            } else if id == "prevent_sleep" {
-                app.cfg.keep_awake = opt_idx;
-                app.set_config_key("prevent_sleep", if opt_idx == 0 { "off" } else if opt_idx == 1 { "on" } else { "lid" });
+                v := if opt_idx == 2 { "always" } else if opt_idx == 1 { "unfocused" } else { "off" };
+                app.set_config_key("completion_sound", v);
             } else if id == "capture.mode" {
                 app.cfg.capture_mode = opt_idx;
-                app.set_config_key("capture.mode", if opt_idx == 1 { "still" } else if opt_idx == 2 { "multiframe" } else { "auto" });
+                v := if opt_idx == 1 { "still" } else if opt_idx == 2 { "multiframe" } else { "auto" };
+                app.set_config_key("capture.mode", v);
             } else if id == "capture.hold_button" {
                 app.cfg.capture_hold_button = opt_idx;
-                app.set_config_key("capture.hold_button", if opt_idx == 1 { "back" } else if opt_idx == 2 { "none" } else { "forward" });
+                v := if opt_idx == 1 { "back" } else if opt_idx == 2 { "off" } else { "forward" };
+                app.set_config_key("capture.hold_button", v);
             } else if id == "capture.multiframe_target" {
                 app.cfg.capture_multiframe_window = opt_idx == 1;
-                app.set_config_key("capture.multiframe_target", if opt_idx == 1 { "window" } else { "full" });
+                app.set_config_key("capture.multiframe_target", if opt_idx == 1 { "window" } else { "display" });
+            } else if id == "prevent_sleep" {
+                app.cfg.keep_awake = opt_idx;
+                v := if opt_idx == 1 { "on" } else if opt_idx == 2 { "lid_closed" } else { "off" };
+                app.set_config_key("prevent_sleep", v);
             }
         }
         ACT_NONE
     }
 
-    pub fn click(&mut self, x: i64, y: i64, app: &mut ui_sessions::Browser) -> u8 {
-        if !self.open { return ACT_NONE; }
+    // Handles chrome (close, contextual header buttons, left nav) and non-Accounts settings rows.
+    // Returns (handled, action). When handled == false and section == SEC_ACCOUNTS, caller delegates to app.accounts.
+    pub fn click(&mut self, x: i64, y: i64, app: &mut ui_sessions::Browser) -> (bool, u8) {
+        if !self.open { return (false, ACT_NONE); }
         if ui_geometry::contains(self.close_r, x, y) {
-            self.close();
-            return ACT_CLOSE;
+            self.close(app);
+            return (true, ACT_CLOSE);
+        }
+        if self.add_prov_r.w > 0 && ui_geometry::contains(self.add_prov_r, x, y) {
+            return (true, ACT_ACCOUNTS_ADD_PROVIDER);
+        }
+        if self.refresh_r.w > 0 && ui_geometry::contains(self.refresh_r, x, y) {
+            return (true, ACT_ACCOUNTS_REFRESH);
         }
         for i in self.nav_rects.len() {
             if ui_geometry::contains(self.nav_rects[i], x, y) {
-                if i == SEC_PROVIDERS { self.close(); return ACT_OPEN_ACCOUNTS; }
-                self.section = i;
-                self.scroll = 0;
-                return ACT_NONE;
+                self.select_section(i, app);
+                return (true, ACT_NONE);
             }
         }
-        for k in self.opt_hits.len() {
-            if ui_geometry::contains(self.opt_hits[k].rect, x, y) {
-                ii := self.opt_hits[k].item_idx;
-                oi := self.opt_hits[k].opt_idx;
-                return self.apply_item(ii, oi, app);
+        if self.section == SEC_ACCOUNTS {
+            return (false, ACT_NONE);
+        }
+        for i in self.opt_hits.len() {
+            if ui_geometry::contains(self.opt_hits[i].rect, x, y) {
+                ii := self.opt_hits[i].item_idx;
+                oi := self.opt_hits[i].opt_idx;
+                return (true, self.apply_item(ii, oi, app));
             }
         }
-        ACT_NONE
+        (true, ACT_NONE)
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, contrast: bool) {
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, contrast: bool, now_ms: u64) {
         if !self.open { return; }
         self.build_items(app, contrast);
         sw := w.width;
@@ -525,132 +643,299 @@ impl Settings {
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
 
-        // Settings owns the frame; no transcript or composer is drawn underneath.
-        w.fill(rect(0, 0, sw, sh), 0x131014);
-        narrow := sw < 680 || sh < 330;
-        side_w: i64 = if narrow { 0 } else { (sw / 5).clamp(170, 224) };
-        hdr_h: i64 = 58;
-        gap: i64 = if narrow { 12 } else { (sw / 45).clamp(18, 30) };
-        cw := (sw - side_w - 2 * gap).min(1050).max(1);
+        // Unified warm obsidian fullscreen workspace
+        w.fill(rect(0, 0, sw, sh), 0x110e12);
+        narrow := sw < 720 || sh < 340;
+        side_w: i64 = if narrow { 0 } else { (sw / 5).clamp(216, 248) };
+        hdr_h: i64 = 62;
+        gap: i64 = if narrow { 14 } else { (sw / 40).clamp(24, 36) };
+        cw := (sw - side_w - 2 * gap).min(880).max(1);
         cx := side_w + (sw - side_w - cw) / 2;
+
+        ease := if app.cfg.animations && !w.prefs.reduced && self.opened_ns > 0 {
+            t := ((ui_window::ticks().saturating_sub(self.opened_ns)).f64() / 120_000_000.0).clamp(0.0, 1.0);
+            inv := 1.0 - t;
+            1.0 - inv * inv * inv
+        } else { 1.0 };
+
         if !narrow {
-            w.fill(rect(0, 0, side_w, sh), 0x181418);
+            w.fill(rect(0, 0, side_w, sh), 0x161217);
             w.fill_alpha(rect(side_w, 0, 1, sh), 0xffffff, 0.06);
         }
         w.fill_alpha(rect(0, hdr_h, sw, 1), 0xffffff, 0.06);
-        ease := if app.cfg.animations && self.opened_ns > 0 {
-            ((ui_window::ticks().saturating_sub(self.opened_ns)).f64() / 120_000_000.0).clamp(0.0, 1.0)
-        } else { 1.0 };
         w.set_text_alpha(ease);
-        w.label(22, 36, 144, "Settings", 0xf7f1ee, 17.0, 620.0);
-        if !narrow { w.label(cx + 2, 36, cw - 58, section_name(self.section), 0xe9e0e4, 15.0, 560.0); }
-        cr := rect(sw - 52, 12, 34, 34);
+
+        // ---- Unified Top Header Bar ----
+        if !narrow {
+            w.label(22, 37, side_w - 36, "Settings", ui_palette::TEXT_BRIGHT, 17.5, 640.0);
+        } else {
+            w.label(gap, 37, 130, "Settings", ui_palette::TEXT_BRIGHT, 17.5, 640.0);
+        }
+
+        // Right-aligned header controls (Close × + contextual Accounts actions)
+        cr := rect(sw - 48, 15, 32, 32);
         self.close_r = cr;
         chov := has_ptr && ui_geometry::contains(cr, px.i64(), py.i64());
-        w.pill(cr, 0xffffff, (if chov { 0.14 } else { 0.05 }) * ease, 0xffffff, (if chov { 0.09 } else { 0.03 }) * ease, 0xffffff, (if chov { 0.28 } else { 0.10 }) * ease);
-        xw := w.label_width("×", 17.0, 550.0) ?? 12;
-        w.label(cr.x + (cr.w - xw) / 2, cr.y + 23, xw + 4, "×", if chov { 0xffffff } else { 0xc6bac0 }, 17.0, 550.0);
+        w.pill(cr, 0xffffff, (if chov { 0.14 } else { 0.05 }) * ease,
+            0xffffff, (if chov { 0.09 } else { 0.03 }) * ease,
+            0xffffff, (if chov { 0.26 } else { 0.10 }) * ease);
+        xw := w.label_width("×", 16.5, 550.0) ?? 11;
+        w.label(cr.x + (cr.w - xw) / 2, cr.y + 22, xw + 4, "×",
+            if chov { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_SECONDARY }, 16.5, 550.0);
         w.describe(.Button, "Close settings", "", false, cr.x, cr.y, cr.w, cr.h);
 
+        self.add_prov_r = rect(0, 0, 0, 0);
+        self.refresh_r = rect(0, 0, 0, 0);
+        mut hdr_right := cr.x - 10;
+        if self.section == SEC_ACCOUNTS && !app.accounts.form_open() {
+            if sw >= 520 {
+                rlbl := "Refresh";
+                rw := (w.label_width(rlbl, 12.5, 520.0) ?? 48) + 20;
+                rr := rect(hdr_right - rw, 17, rw, 28);
+                self.refresh_r = rr;
+                rh := has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
+                w.card(rr, 8.0, 4.0, 1.0,
+                    0xffffff, (if rh { 0.095 } else { 0.035 }) * ease,
+                    0xffffff, (if rh { 0.06 } else { 0.02 }) * ease,
+                    0xffffff, (if rh { 0.20 } else { 0.09 }) * ease);
+                w.label(rr.x + 10, rr.y + 19, rw - 12, rlbl,
+                    if rh { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_SECONDARY }, 12.5, 520.0);
+                w.describe(.Button, "Refresh accounts and usage", "", false, rr.x, rr.y, rr.w, rr.h);
+                hdr_right = rr.x - 8;
+            }
+            if sw >= 660 {
+                albl := "+ Add provider";
+                aw := (w.label_width(albl, 12.5, 540.0) ?? 92) + 22;
+                ar := rect(hdr_right - aw, 17, aw, 28);
+                self.add_prov_r = ar;
+                ah := has_ptr && ui_geometry::contains(ar, px.i64(), py.i64());
+                w.card(ar, 8.0, 4.0, 1.0,
+                    0xffffff, (if ah { 0.11 } else { 0.055 }) * ease,
+                    0xffffff, (if ah { 0.07 } else { 0.035 }) * ease,
+                    0xffffff, (if ah { 0.22 } else { 0.11 }) * ease);
+                w.label(ar.x + 11, ar.y + 19, aw - 14, albl,
+                    if ah { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_PRIMARY }, 12.5, 540.0);
+                w.describe(.Button, "Add custom provider", "", false, ar.x, ar.y, ar.w, ar.h);
+                hdr_right = ar.x - 12;
+            }
+        }
+
+        if !narrow {
+            title_room := (hdr_right - cx - 8).max(80);
+            w.label(cx + 2, 29, title_room, section_name(self.section), ui_palette::TEXT_BRIGHT, 16.0, 620.0);
+            sub := ui_window::ellipsis(w, section_subtitle(self.section), title_room, 12.0, 420.0);
+            w.label(cx + 2, 48, title_room, &sub, ui_palette::TEXT_MUTED, 12.0, 420.0);
+        }
+
+        // ---- Left Navigation Rail (or wrapping narrow chips) ----
         self.nav_rects.clear();
+        conn_cnt := app.accounts.connected_lane_count();
         mut chip_x := gap;
         mut chip_y := hdr_h + 12;
+        mut nav_y := hdr_h + 16;
         for i in SEC_COUNT {
-            mut nr := rect(10, hdr_h + 12 + i.i64() * 38, side_w - 20, 34);
+            mut nr := rect(0, 0, 0, 0);
             if narrow {
-                nw := (w.label_width(section_name(i), 13.5, 580.0) ?? 70) + 26;
-                if chip_x + nw > sw - gap { chip_x = gap; chip_y += 40; }
-                nr = rect(chip_x, chip_y, nw, 36);
+                lbl_s := section_short_name(i);
+                nw := (w.label_width(lbl_s, 13.0, 560.0) ?? 64) + 24;
+                if chip_x > gap && chip_x + nw > sw - gap { chip_x = gap; chip_y += 38; }
+                nr = rect(chip_x, chip_y, nw, 32);
                 chip_x += nw + 6;
+            } else {
+                grp := section_group_label(i);
+                if grp.len() > 0 {
+                    if i > 0 { nav_y += 12; }
+                    w.label(20, nav_y + 11, side_w - 32, grp, ui_palette::TEXT_DIM, 10.5, 640.0);
+                    nav_y += 20;
+                }
+                nr = rect(10, nav_y, side_w - 20, 34);
+                nav_y += 37;
             }
             self.nav_rects.push(nr);
             sel := i == self.section;
             nhov := has_ptr && ui_geometry::contains(nr, px.i64(), py.i64());
             if sel {
-                w.card(nr, 9.0, 4.0, 1.0, 0xf27d24, 0.18 * ease, 0xdc6418, 0.11 * ease, 0xffb570, 0.34 * ease);
+                w.card(nr, 9.0, 4.0, 1.0, 0xf27d24, 0.16 * ease, 0xdc6418, 0.10 * ease, 0xffb570, 0.34 * ease);
+                if !narrow {
+                    w.card(rect(nr.x + 2, nr.y + 7, 3, nr.h - 14), 1.5, 2.0, 0.0, ui_palette::BORG_ORANGE, 0.92 * ease, ui_palette::BORG_ORANGE, 0.92 * ease, 0, 0.0);
+                }
             } else if nhov {
-                w.card(nr, 9.0, 4.0, 0.0, 0xffffff, 0.036 * ease, 0xffffff, 0.022 * ease, 0, 0.0);
+                w.card(nr, 9.0, 4.0, 0.0, 0xffffff, 0.048 * ease, 0xffffff, 0.028 * ease, 0, 0.0);
             }
-            lbl := section_name(i);
+            lbl := if narrow { section_short_name(i) } else { section_name(i) };
             w.describe(.Button, lbl, "", sel, nr.x, nr.y, nr.w, nr.h);
-            col: u32 = if sel { 0xfaf4f1 } else if nhov { 0xe6dce0 } else { 0xa89ea3 };
-            w.label(nr.x + 12, nr.y + nr.h / 2 + 5, nr.w - 12, lbl, col, 13.5, if sel { 580.0 } else { 480.0 });
+            col: u32 = if sel { ui_palette::TEXT_BRIGHT } else if nhov { ui_palette::TEXT_PRIMARY } else { ui_palette::TEXT_SECONDARY };
+            w.label(nr.x + (if narrow { 12.i64() } else { 14.i64() }), nr.y + nr.h / 2 + 5, nr.w - 24, lbl, col, 13.0, if sel { 580.0 } else { 480.0 });
+            if !narrow && i == SEC_ACCOUNTS && conn_cnt > 0 {
+                cs := f"{conn_cnt}";
+                csw := w.label_width_tabular(&cs, 11.0, 560.0) ?? 10;
+                bw := csw + 18;
+                br := rect(nr.x + nr.w - bw - 8, nr.y + 7, bw, 20);
+                w.pill(br, ui_palette::OK_GREEN, 0.12 * ease, ui_palette::OK_GREEN, 0.07 * ease, ui_palette::OK_GREEN, 0.26 * ease);
+                w.pill(rect(br.x + 6, br.y + 7, 5, 5), ui_palette::OK_GREEN, 0.95 * ease, ui_palette::OK_GREEN, 0.95 * ease, 0, 0.0);
+                w.label_tabular(br.x + 14, br.y + 14, csw + 4, &cs, ui_palette::OK_GREEN, 11.0, 580.0);
+            }
         }
-        if !narrow && sh >= 392 { w.label(22, sh - 20, side_w - 32, "Ctrl+,  ·  Esc", 0x867c81, 11.5, 450.0); }
+        if !narrow && sh >= 420 {
+            w.label(20, sh - 18, side_w - 28, "Ctrl+,  ·  Ctrl+1–7  ·  Esc", ui_palette::TEXT_MUTED, 11.0, 440.0);
+        }
 
-        cy0 := if narrow { chip_y + 50 } else { hdr_h + 18 };
-        ch := (sh - 12 - cy0).max(1);
-        mut total_h: i64 = 0;
-        for it in &mut self.items {
-            it.layout(w, cw, narrow);
-            total_h += it.height + 8;
+        cy0 := if narrow { chip_y + 46 } else { hdr_h + 20 };
+
+        // ---- Section 0: Embedded Accounts & usage ----
+        if self.section == SEC_ACCOUNTS {
+            self.row_rects.clear();
+            self.opt_hits.clear();
+            self.max_scroll = 0;
+            app.accounts.paint_embedded(w, cx, cy0, cw, sh, now_ms, ease);
+            w.set_text_alpha(1.0);
+            return;
         }
+
+        // ---- Sections 1..6: Grouped Elevated Obsidian Cards ----
+        ch := (sh - 16 - cy0).max(1);
+        mut total_h: i64 = 0;
+        for i in self.items.len() {
+            if self.items[i].group.len() > 0 {
+                if i > 0 { total_h += 18; }
+                total_h += 24;
+            }
+            self.items[i].layout(w, cw, narrow);
+            total_h += self.items[i].height;
+        }
+        total_h += 12;
         self.max_scroll = (total_h - ch).max(0);
         self.scroll = self.scroll.clamp(0, self.max_scroll);
         self.row_rects.clear();
         self.opt_hits.clear();
+
         w.clip_rows(cy0, ch);
         mut ry := cy0 - self.scroll;
-        for i in self.items.len() {
-            it := &self.items[i];
-            rr := rect(cx, ry, cw, it.height);
-            ry += it.height + 8;
-            if rr.y + rr.h < cy0 || rr.y > cy0 + ch { continue; }
-            visible := rect(rr.x, rr.y.max(cy0), rr.w, (rr.y + rr.h).min(cy0 + ch) - rr.y.max(cy0));
-            self.row_rects.push(visible);
-            rhov := has_ptr && ui_geometry::contains(visible, px.i64(), py.i64());
-            w.card(rr, 12.0, 4.0, 1.0, 0xffffff, (if rhov { 0.026 } else { 0.014 }) * ease,
-                0xffffff, (if rhov { 0.018 } else { 0.009 }) * ease, 0xffffff, (if rhov { 0.055 } else { 0.024 }) * ease);
-
-            w.label(rr.x + 16, rr.y + 27, it.text_width, &it.title, 0xf4edea, 14.0, 560.0);
-            for k in it.lines.len() {
-                l := &it.lines[k];
-                desc := it.desc.bytes()[l.start..l.end].to_text_lossy();
-                w.label(rr.x + 16, rr.y + 48 + k.i64() * 18, it.text_width, &desc, 0xa89ea3, 12.5, 420.0);
+        mut i: u64 = 0;
+        while i < self.items.len() {
+            // Find contiguous group [i .. g_end)
+            mut g_end := i + 1;
+            while g_end < self.items.len() && self.items[g_end].group.len() == 0 {
+                g_end += 1;
             }
-            for oi in it.controls.len() {
-                c := it.controls[oi];
-                pr := rect(rr.x + c.x, rr.y + c.y, c.w, c.h);
-                top := pr.y.max(cy0);
-                bottom := (pr.y + pr.h).min(cy0 + ch);
-                if bottom <= top { continue; }
-                hit := rect(pr.x, top, pr.w, bottom - top);
-                if it.kind != 3 { self.opt_hits.push(HitOpt { item_idx: i, opt_idx: oi, rect: hit }); }
-                hov := has_ptr && ui_geometry::contains(hit, px.i64(), py.i64());
-                if it.kind == 0 {
-                    if it.on {
-                        w.pill(pr, 0xf27d24, (if hov { 0.92 } else { 0.80 }) * ease, 0xdc6418, (if hov { 0.88 } else { 0.76 }) * ease, 0xffb570, 0.55 * ease);
-                        w.pill(rect(pr.x + pr.w - 21, pr.y + 3, 18, 18), 0xffffff, 0.98 * ease, 0xf5ece8, 0.98 * ease, 0, 0.0);
+            if self.items[i].group.len() > 0 {
+                if i > 0 { ry += 18; }
+                if ry + 20 >= cy0 && ry <= cy0 + ch {
+                    w.label(cx + 2, ry + 13, cw - 8, &self.items[i].group, ui_palette::TEXT_DIM, 11.0, 620.0);
+                }
+                ry += 24;
+            }
+            mut card_h: i64 = 0;
+            for k in i..g_end { card_h += self.items[k].height; }
+            card_r := rect(cx, ry, cw, card_h);
+            if card_r.y + card_r.h >= cy0 && card_r.y <= cy0 + ch {
+                w.card(card_r, 12.0, 4.0, 1.0, 0x1a1519, 0.94 * ease, 0x151115, 0.96 * ease, 0xffffff, 0.075 * ease);
+            }
+
+            mut row_y := ry;
+            for k in i..g_end {
+                it := &self.items[k];
+                rr := rect(cx, row_y, cw, it.height);
+                row_y += it.height;
+                if k > i && rr.y >= cy0 && rr.y <= cy0 + ch {
+                    w.fill_alpha(rect(cx + 18, rr.y, (cw - 36).max(0), 1), 0xffffff, 0.05 * ease);
+                }
+                if rr.y + rr.h < cy0 || rr.y > cy0 + ch { continue; }
+                visible := rect(rr.x, rr.y.max(cy0), rr.w, (rr.y + rr.h).min(cy0 + ch) - rr.y.max(cy0));
+                self.row_rects.push(visible);
+                rhov := has_ptr && ui_geometry::contains(visible, px.i64(), py.i64());
+                if rhov && it.kind != 3 {
+                    w.card(rect(rr.x + 2, rr.y + 2, rr.w - 4, rr.h - 4), 10.0, 4.0, 0.0, 0xffffff, 0.024 * ease, 0xffffff, 0.014 * ease, 0, 0.0);
+                }
+
+                w.label(rr.x + 18, rr.y + 26, it.text_width, &it.title, ui_palette::TEXT_BRIGHT, 13.8, 560.0);
+                for li in it.lines.len() {
+                    l := &it.lines[li];
+                    desc := it.desc.bytes()[l.start..l.end].to_text_lossy();
+                    w.label(rr.x + 18, rr.y + 45 + li.i64() * 17, it.text_width, &desc, ui_palette::TEXT_MUTED, 12.2, 420.0);
+                }
+
+                // Recessed track backdrop for segmented controls
+                if it.kind == 1 && it.track_rect.w > 0 {
+                    tr := rect(rr.x + it.track_rect.x, rr.y + it.track_rect.y, it.track_rect.w, it.track_rect.h);
+                    w.card(tr, 9.0, 4.0, 1.0, 0x0e0b0f, 0.88 * ease, 0x0c0a0d, 0.90 * ease, 0xffffff, 0.075 * ease);
+                }
+
+                for oi in it.controls.len() {
+                    c := it.controls[oi];
+                    pr := rect(rr.x + c.x, rr.y + c.y, c.w, c.h);
+                    top := pr.y.max(cy0);
+                    bottom := (pr.y + pr.h).min(cy0 + ch);
+                    if bottom <= top { continue; }
+                    hit := rect(pr.x, top, pr.w, bottom - top);
+                    if it.kind != 3 { self.opt_hits.push(HitOpt { item_idx: k, opt_idx: oi, rect: hit }); }
+                    hov := has_ptr && ui_geometry::contains(hit, px.i64(), py.i64());
+
+                    if it.kind == 0 {
+                        // Crisp tactile toggle switch
+                        if it.on {
+                            w.pill(pr, 0xf27d24, (if hov { 0.95 } else { 0.84 }) * ease, 0xdc6418, (if hov { 0.90 } else { 0.78 }) * ease, 0xffb570, 0.52 * ease);
+                            w.pill(rect(pr.x + pr.w - 21, pr.y + 3, 18, 18), 0xffffff, 0.98 * ease, 0xf5ece8, 0.98 * ease, 0, 0.0);
+                        } else {
+                            w.pill(pr, 0x0e0b0f, 0.92 * ease, 0x0b090c, 0.94 * ease, 0xffffff, (if hov { 0.28 } else { 0.15 }) * ease);
+                            w.pill(rect(pr.x + 3, pr.y + 3, 18, 18), if hov { 0xe0d6da } else { 0xa89ea3 }, 0.94 * ease, 0x8f858a, 0.94 * ease, 0, 0.0);
+                        }
+                        w.describe(.Button, &it.title, if it.on { "On" } else { "Off" }, it.on, hit.x, hit.y, hit.w, hit.h);
+                    } else if it.kind == 3 {
+                        // Recessed status badge with live dot
+                        w.card(pr, 8.0, 4.0, 1.0, 0x0e0b0f, 0.80 * ease, 0x0c0a0d, 0.84 * ease, 0xffffff, 0.07 * ease);
+                        dcol: u32 = if it.status_ok { ui_palette::OK_GREEN } else { 0x62585d };
+                        w.pill(rect(pr.x + 10, pr.y + pr.h / 2 - 3, 6, 6), dcol, 0.94 * ease, dcol, 0.94 * ease, 0, 0.0);
+                        value := ui_window::ellipsis(w, &it.value_text, (pr.w - 26).max(20), 12.0, 500.0);
+                        w.label(pr.x + 21, pr.y + pr.h / 2 + 4, (pr.w - 26).max(20), &value,
+                            if it.status_ok { ui_palette::TEXT_PRIMARY } else { ui_palette::TEXT_MUTED }, 12.0, 500.0);
+                    } else if it.kind == 2 {
+                        // Distinct frosted neutral action button with trailing ›
+                        w.card(pr, 8.0, 4.0, 1.0,
+                            0xffffff, (if hov { 0.12 } else { 0.06 }) * ease,
+                            0xffffff, (if hov { 0.08 } else { 0.035 }) * ease,
+                            0xffffff, (if hov { 0.24 } else { 0.13 }) * ease);
+                        text := ui_window::ellipsis(w, &it.action_label, (pr.w - 28).max(20), 12.5, 560.0);
+                        tw := w.label_width(&text, 12.5, 560.0) ?? (pr.w - 28);
+                        w.label(pr.x + 12, pr.y + pr.h / 2 + 4, tw + 2, &text, ui_palette::TEXT_BRIGHT, 12.5, 560.0);
+                        w.label(pr.x + pr.w - 16, pr.y + pr.h / 2 + 4, 10, "›",
+                            if hov { ui_palette::BORG_ORANGE } else { ui_palette::TEXT_MUTED }, 14.0, 560.0);
+                        w.describe(.Button, &it.action_label, &it.title, false, hit.x, hit.y, hit.w, hit.h);
                     } else {
-                        w.pill(pr, 0xffffff, (if hov { 0.14 } else { 0.08 }) * ease, 0xffffff, (if hov { 0.10 } else { 0.05 }) * ease, 0xffffff, (if hov { 0.28 } else { 0.16 }) * ease);
-                        w.pill(rect(pr.x + 3, pr.y + 3, 18, 18), 0xc8bec2, 0.92 * ease, 0xafa5aa, 0.92 * ease, 0, 0.0);
+                        // Recessed segmented control item (semantic color on Access mode)
+                        sel := oi == it.selected;
+                        if sel {
+                            (bg_col, brd_col, fg_col) := if it.id == "access" {
+                                if oi == 0 { (ui_palette::ACCESS_FULL, ui_palette::ACCESS_FULL, 0xffe4e7.u32()) }
+                                else if oi == 1 { (ui_palette::ACCESS_AUTO, ui_palette::ACCESS_AUTO, 0xfff3d4.u32()) }
+                                else { (ui_palette::ACCESS_MANUAL, ui_palette::ACCESS_MANUAL, 0xdffae4.u32()) }
+                            } else {
+                                (0xf27d24.u32(), 0xffb570.u32(), ui_palette::TEXT_BRIGHT)
+                            };
+                            w.card(pr, 7.0, 3.0, 1.0, bg_col, (if hov { 0.28 } else { 0.21 }) * ease, bg_col, (if hov { 0.19 } else { 0.13 }) * ease, brd_col, (if hov { 0.56 } else { 0.42 }) * ease);
+                            text := ui_window::ellipsis(w, &it.opts[oi], pr.w - 12, 12.0, 580.0);
+                            tw := w.label_width(&text, 12.0, 580.0) ?? pr.w;
+                            w.label(pr.x + (pr.w - tw) / 2, pr.y + pr.h / 2 + 4, tw + 3, &text, fg_col, 12.0, 580.0);
+                        } else {
+                            if hov {
+                                w.card(pr, 7.0, 3.0, 0.0, 0xffffff, 0.06 * ease, 0xffffff, 0.04 * ease, 0, 0.0);
+                            }
+                            text := ui_window::ellipsis(w, &it.opts[oi], pr.w - 12, 12.0, 500.0);
+                            tw := w.label_width(&text, 12.0, 500.0) ?? pr.w;
+                            w.label(pr.x + (pr.w - tw) / 2, pr.y + pr.h / 2 + 4, tw + 3, &text,
+                                if hov { ui_palette::TEXT_PRIMARY } else { ui_palette::TEXT_MUTED }, 12.0, 500.0);
+                        }
+                        w.describe(.Button, &it.opts[oi], &it.title, sel, hit.x, hit.y, hit.w, hit.h);
                     }
-                    w.describe(.Button, &it.title, if it.on { "On" } else { "Off" }, it.on, hit.x, hit.y, hit.w, hit.h);
-                } else if it.kind == 3 {
-                    value := ui_window::ellipsis(w, &it.value_text, pr.w, 12.5, 500.0);
-                    w.label(pr.x, pr.y + pr.h / 2 + 4, pr.w, &value, 0xb5aaaf, 12.5, 500.0);
-                } else {
-                    sel := it.kind == 2 || oi == it.selected;
-                    if sel {
-                        w.pill(pr, 0xf27d24, (if hov { 0.34 } else { 0.24 }) * ease, 0xdc6418, (if hov { 0.22 } else { 0.15 }) * ease, 0xffb570, (if hov { 0.72 } else { 0.50 }) * ease);
-                    } else {
-                        w.pill(pr, 0xffffff, (if hov { 0.11 } else { 0.05 }) * ease, 0xffffff, (if hov { 0.07 } else { 0.03 }) * ease, 0xffffff, (if hov { 0.24 } else { 0.11 }) * ease);
-                    }
-                    label := if it.kind == 2 { &it.action_label } else { &it.opts[oi] };
-                    size := if it.kind == 2 { 12.5 } else { 12.0 };
-                    weight := if sel { 560.0 } else { 500.0 };
-                    text := ui_window::ellipsis(w, label, pr.w - 16, size, weight);
-                    tw := w.label_width(&text, size, weight) ?? pr.w;
-                    w.label(pr.x + (pr.w - tw) / 2, pr.y + pr.h / 2 + 4, tw + 3, &text, if sel || hov { 0xfaf4f1 } else { 0xbaafb4 }, size, weight);
-                    w.describe(.Button, label, &it.title, it.kind == 1 && sel, hit.x, hit.y, hit.w, hit.h);
                 }
             }
+            ry = row_y;
+            i = g_end;
         }
         w.unclip();
 
-        // Mini scrollbar on right pane if overflowing
         if self.max_scroll > 0 {
-            sb_x := cx + cw + 6;
+            sb_x := cx + cw + 8;
             sb_h := (ch - 8).max(32);
             th := ((sb_h.f64() * ch.f64() / total_h.max(1).f64()).round().i64()).max(28).min(sb_h);
             ty := cy0 + 4 + ((sb_h - th).f64() * self.scroll.f64() / self.max_scroll.f64()).round().i64();
