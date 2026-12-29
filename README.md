@@ -47,10 +47,15 @@ Use `--name my-laptop` on first connect to choose a friendly name.
    ```
    Enrolls the peer, completes and verifies the live Hybrid PQC handshake (racing Tailscale/LAN direct routes with Relay failover and zero CA cert setup for direct links), and lets you copy files/directories at wire speed (`borg remote cp <src> <host>:<dst>`), forward TCP ports over the E2E PQC tunnel (`borg remote forward <host> [local:]<remote>`), hand off an active thread with recent context and git state (`borg remote handoff <host>`), run remote agent tasks (`borg remote run <host> "<prompt>"` or `followup_task(target="host:<host>")`, even when the peer has zero open TUI windows), and—when the host opts in with `borg up --allow-peer-exec`—run remote shell commands (`borg remote exec <host> '<cmd>'` or `borg.exec(cmd, host="<host>")`). Pass `--tui` to attach a remote TUI directly. For phones, pair with the [native Android / iOS app](borg/phone/README.md) ([latest Android APK](https://github.com/borg-ml/agent/releases/download/android/borg-android.apk)).
 
+**Multiple computers or guest links:** [Borg Connect and browser guests](docs/borg-connect.md)
+explains how to use a self-hosted directory, approve your phone once, or invite
+someone into just one chat using `borg share --list` and `borg share SESSION_ID`.
+No account is needed for QR pairing or guest links. See [measurements on slow links](docs/remote-low-bandwidth.md).
+
 ### Start work from desktop or phone
 
 The graphical app lists chats from all computers **you paired directly**. On a
-phone, scan a separate pairing code for each one; on another computer use
+phone, choose computers from Connect or scan a separate pairing code for each one; on another computer use
 `borg connect` as above. Pairing A to B doesn't give a phone paired to A access to B.
 
 - Open a chat to read, reply, or approve work on the computer shown next to it.

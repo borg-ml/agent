@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Find the session ID for a browser invitation with `borg share --list` on the host.
 - Remote chats load large successful tool cards and diffs on expansion. Auto-expanded cards, failures, approval prompts and local sessions keep their full previews.
 - Reconnecting phones and desktop clients skip unchanged model menus and preferences without delaying questions, permissions or turn status.
 - Browser guests join without an install or account. The same-origin `/join/` page streams messages, attributes guest prompts, and reconnects in memory without saving invite secrets.

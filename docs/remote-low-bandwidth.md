@@ -1,9 +1,27 @@
 # Remote on slow links: measurements and choices
 
-Decision note, not a setup guide. [Current setup](remote-unattended-runbook.md)
+Performance report. [Current setup](remote-unattended-runbook.md)
 works with a self-hosted relay. No public service was provisioned for these tests.
 
-## What the phone pays for
+## Results with the 0.33 changes
+
+Measured on a disposable Linux host with a native phone-mode UI harness and real v2 TLS. Numbers below count sealed application frames by direction (not TLS handshake or IP bytes). They are synthetic, not a carrier benchmark. [Setup and access choices](borg-connect.md).
+
+| Scenario | Host → phone | Phone → host | Summary traffic |
+| --- | ---: | ---: | --- |
+| 500 saved sessions, unchanged, catalog change alone | 8,248 B | 648 B | zero summaries |
+| Add session 501 | 8,504 B | 648 B | one 256 B summary |
+| Paired phone, empty catalog, 500 rows | 138,064 B | 1,104 B | 129,000 B, paged |
+| Integrated build, 501 unchanged rows, 192 kbit/s | 5,952 B | 528 B | zero summaries |
+
+The 500-row baseline below used 463,840 B down. The catalog change alone cut unchanged downloads by **98.2%** and cold downloads by **70.2%**. The final row uses a different, restarted test host and the new settings path; it is not an exact A/B run. All cached rows were visible in 2 ms. Host confirmation took 2.26 s at 192 kbit/s and 1.96 s at 256 kbit/s. These timings use Linux `netem` inside an isolated network namespace with 100 ms delay per direction, 1,350-byte MTU, loopback and no packet loss. At 192 kbit/s with 5% random loss configured, all three further runs confirmed the catalog in 2.26–3.92 s (10 packets dropped in total). Test limits: no actual carrier radio, handoff, sleeping host or external push service.
+
+- The phone computes its catalog fingerprint from the exact locally stored summaries, not a high-water mark. The daemon keeps eight recent fingerprints and row hashes. A hit returns only changed rows and explicit removals; an unknown fingerprint can force a full check. Interrupted reload from 168 of 501 stored rows recovered all 501. Cold pages prioritize attention and recent sessions, with a 32 KiB summary budget. Old peers keep their original protocol.
+- In a separate settings fixture, repeated JSON replies measured 869 B rather than 5,236 B. Model and preference validators are independent, held in memory. Active state and pending questions stay unconditional.
+- A 7,830-byte synthetic `runtime_exec` argument stream fell from 87 deltas (364,080 B) to six (17,736 B) before selective zstd compression. Back stopped detail delivery: zero of 50 hidden render deltas and no detail polling for 16.4 seconds. Approval and unread updates continued. Unfolding a successful tool card restored the exact 7,697-byte input and output on both a live view and a fresh history request. Failed, running, unsaved and approval cards are not deferred.
+- Handover tests with real local sockets retained a healthy route and switched to a verified replacement on loss. A silent direct failure after wake moved to the relay in 943 ms; a stalled remembered relay yielded to direct in 665 ms. A dropped command acknowledgment did not duplicate the prompt.
+
+## Historical baseline (0.32)
 
 Measured on Borg `6a04741b` and `4abc4bf1` with a disposable daemon, synthetic
 sessions with short titles and no history, and a Linux harness driving the native
@@ -41,7 +59,7 @@ At **192 kbit/s** with the same RTT, counting TLS stream bytes in a fixed 33 s w
 | Same fix, fresh daemon for comparison | 482,158 | 7,065 | 20.9 s |
 | Simulated unchanged reply on that daemon | 23,956 | 7,063 | 2.1 s |
 
-Only the timeout fix landed (`4abc4bf1`). The old 15 s deadline discarded a
+At the time of this baseline only the timeout fix had landed (`4abc4bf1`). The old 15 s deadline discarded a
 partially received list, then queued another full request. The new deadline
 moves only when a valid chunk adds contiguous bytes. Size and retry limits remain.
 
@@ -64,62 +82,8 @@ and short tool calls differ.
   blocks. This was an isolated client experiment, not a shipping behavior change.
 - Estimating zstd level 3 per visible delta over 512 bytes, keeping only smaller
   results, would reduce those 364,856 bytes to **58,071**. Not transmitting hidden
-  updates wins outright. Do not just enable compression on bulk: the current
+  updates wins outright. Do not just enable compression on bulk: the v2
   protocol disallows it and flow control must account for the actual wire bytes.
-
-## Reaching a machine without installing a VPN
-
-1. **Recommended: opt-in Borg-hosted relay, no account required.** Enable Remote,
-   scan a one-use QR, approve the named device, and test the relay path even on
-   home Wi-Fi. Both devices connect outbound over WSS on 443. Keep Borg's
-   authenticated end-to-end sessions; the relay forwards opaque traffic but
-   still sees connection metadata and volumes. Provide device revocation, short
-   pairing windows, abuse limits, and minimal metadata retention. Requires
-   service uptime, regional capacity, egress funding and a privacy policy.
-2. **Optional signed-in fleet.** Sign in once per device to discover all linked
-   machines, then authorize each new device with an existing trusted device.
-   Reuse the same transport. Easier for many hosts, but adds account recovery,
-   device-directory privacy and availability dependencies. Account sign-in
-   alone should not grant filesystem access. Managed tunnels like T3's are an
-   alternative if browser access is essential, not a prerequisite for native apps.
-3. **Own relay.** Keep `borg up --relay wss://RELAY_HOST:PORT` for teams or
-   personal deployments with a reachable, trusted TLS endpoint. No VPN needed
-   on the phone, but someone runs the service. LAN-only remains a private option,
-   not a promise of cellular access. Direct peer-to-peer traversal could reduce
-   relay bills later; carrier NAT and restrictive networks still need a fallback.
-
-The existing [relay integration test](../tests/test_borg_multibin_e2e.py)
-(`RelayPairingTest`) passed with a local WSS relay, QR-only bootstrap, a live
-turn, SQLite reopen, ticketless reconnect and a second turn. This does **not**
-test public infrastructure or real cellular handover. Today a LAN-only pairing
-may need a fresh QR to learn a new relay. Don't silently publish a host.
-
-## Implementation order independent of hosting
-
-1. **Stop paying for hidden work.** Unsubscribe from detail when returning to the
-   list; keep summaries, urgent approvals, questions, turn state and push wakeups.
-   Reopen from the last durable cursor. Verify backgrounding, uploads, unread
-   counts, reconnect and multiple devices before changing the default. Coalesce
-   transient tool previews before numbering events, append only changed text,
-   and fetch output, diffs and full media on expansion. Never defer what a
-   user needs to make an informed approval.
-2. **Send one versioned list.** Atomically persist rows and cursor. Resume from
-   an epoch and revision, with changed fields and explicit removals. For a cold
-   open, prioritize recent rows and items needing attention, page older rows
-   by byte budget. Validate settings and model catalogs separately. Keep the
-   existing path for older peers. Reserve bandwidth for input, cancel and approvals.
-3. **Make network changes uneventful.** Extend the [last-good route and 600 ms
-   fallback](../borg/src/client/client_link.grl). On Wi-Fi loss, try the relay
-   immediately. When LAN returns, verify it before closing a working route;
-   resume the same cursor and never deliver an outbox item twice. Show cached
-   work immediately and distinguish queued, delivered, reconnecting and offline.
-   A sleeping laptop cannot execute work; offer an always-on host rather than
-   implying a relay fixes sleep. Confirm route updates through a trusted device.
-4. **Gate regressions on bytes, not just wall time.** Measure both directions
-   for cold and warm starts, a single edit, lost connections, hidden chats and
-   large tools. Include 192/256 kbit/s, high latency, loss and Wi-Fi-to-cellular
-   handover. Initial targets: under 16 KiB of application frames for an unchanged
-   500-row resume, zero hidden render deltas, no duplicate prompt or missed approval.
 
 ## References
 

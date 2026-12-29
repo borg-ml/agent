@@ -1805,7 +1805,8 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
 // ---- borg remote ----
 
 fn share_usage() {
-    println("usage: borg share SESSION_ID [--chat] [--ttl MINUTES] [--json]
+    println("usage: borg share --list
+       borg share SESSION_ID [--chat] [--ttl MINUTES] [--json]
        borg share SESSION_ID --stop [--json]
 
 Create a single-person browser invitation, read-only by default. Run again for
@@ -1816,6 +1817,18 @@ Only invite people you trust with this conversation. Default: 30 minutes.
 }
 
 fn share_cmd(rest: &[[]u8]) -> u64 {
+    if rest.len() == 1 && rest[0] == b"--list" {
+        params := json::Value::Object([]json::Member[jm("include_subagents", json::Value::Bool(false))]);
+        reply := call_borgd("borg share", b"sessions.list", params) ?? return 1;
+        sessions := (reply.get("result") ?? return 1).as_array() ?? return 1;
+        if sessions.len() == 0 { println("No active chats. Start a session first."); }
+        for s in sessions {
+            id := text(&field_text(s, "session_id"));
+            title := json::to_text(&js(&field_text(s, "title")));
+            println(f"{id}  {title}");
+        }
+        return 0;
+    }
     mut id := []u8();
     mut chat := false;
     mut stop := false;
