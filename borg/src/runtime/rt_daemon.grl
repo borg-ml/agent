@@ -3995,7 +3995,7 @@ impl Daemon {
                 self.devices[i].public = own(public);
                 self.devices[i].psk = own(psk);
                 self.devices[i].connect_id = connect_id.to_string();
-                self.devices[i].role = role.to_string();
+                self.devices[i].role = role.to_text_lossy();
                 self.devices[i].name = name.to_text_lossy();
             },
             None => {
