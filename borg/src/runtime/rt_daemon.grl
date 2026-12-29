@@ -260,6 +260,73 @@ fn trunc_text(s: &[u8], max: u64) -> []u8 {
     own(s[..end])
 }
 
+fn trunc_tail_text(s: &[u8], max: u64) -> []u8 {
+    if s.len() <= max {
+        return own(s);
+    }
+    mut start := s.len() - max;
+    while (start < s.len()) && ((s[start] & 192) == 128) {
+        start += 1;
+    }
+    own(s[start..])
+}
+
+pub fn extract_last_assistant_reply(history: &[rt_context::ContextMessage], max_bytes: u64) -> string {
+    if max_bytes == 0 {
+        return "".to_string();
+    }
+    mut idx := history.len();
+    while idx > 0 {
+        idx -= 1;
+        m := &history[idx];
+        if m.role == .CompactionSummary {
+            break;
+        }
+        if m.role != .Assistant {
+            continue;
+        }
+        mut text := "".to_string();
+        for part in &m.parts {
+            match part {
+                .Text(t) => {
+                    tr := t.trim();
+                    if tr.len() > 0 {
+                        if text.len() > 0 { text.append("\n\n"); }
+                        text.append(&tr);
+                    }
+                },
+                _ => {}
+            }
+        }
+        if text.len() == 0 {
+            continue;
+        }
+        raw := text.bytes();
+        if raw.len() <= max_bytes {
+            return text;
+        }
+        marker := "\n\n[... middle omitted; full reply available via query_history ...]\n\n";
+        if max_bytes <= marker.len() + 64 {
+            return trunc_tail_text(raw, max_bytes).to_text_lossy();
+        }
+        head_budget := ((max_bytes - marker.len()) / 4).min(1500);
+        tail_budget := max_bytes - marker.len() - head_budget;
+        mut out := trunc_text(raw, head_budget).to_text_lossy();
+        out.append(marker);
+        out.append(&trunc_tail_text(raw, tail_budget).to_text_lossy());
+        return out;
+    }
+    "".to_string()
+}
+
+pub fn prepend_post_compact_reply(reply: &str, prompt: &str) -> string {
+    tr := reply.trim();
+    if tr.len() == 0 {
+        return prompt.to_string();
+    }
+    f"<previous-assistant-reply-before-compaction>\n{tr}\n</previous-assistant-reply-before-compaction>\n\n{prompt}"
+}
+
 fn char_slice(text: &str, offset: u64, has_limit: bool, limit: u64) -> string {
     mut out := []u8();
     mut i: u64 = 0;
@@ -2251,6 +2318,7 @@ struct Session {
     acp_compaction_done: string,
     acp_summary: string = "".to_string(),
     acp_compact_failed: bool = false,
+    acp_post_compact_reply: string = "".to_string(),
     // Whether the ACP agent has reported a compaction of its own (`compaction_update`), and the
     // context peak a silent compactor's drop is measured from (`acp_silent_compactor`).
     acp_reports_compaction: bool,
@@ -11916,6 +11984,8 @@ impl Daemon {
         if mode == CompactMode::AcpNative {
             turn := self.sessions[si].turn.id;
             if ok {
+                self.ensure_history(si);
+                self.sessions[si].acp_post_compact_reply = extract_last_assistant_reply(&self.sessions[si].projector.history, 6000);
                 summary := mem::replace(&mut self.sessions[si].acp_summary, "".to_string());
                 // Agents like Antigravity report the `/compact` request's own usage (the full
                 // history plus the summary), not the compacted size. Trust only a real drop; the
@@ -22716,6 +22786,8 @@ impl Daemon {
         text := self.sessions[si].turn.acp_pending_text.bytes().to_vec();
         base_text := if fresh_acp && ((self.sessions[si].projector.history.len() > 1) || (include_last && (self.sessions[si].projector.history.len() > 0))) {
             self.build_acp_canonical_replay(si, &text, include_last)
+        } else if self.sessions[si].acp_post_compact_reply.len() > 0 {
+            prepend_post_compact_reply(&self.sessions[si].acp_post_compact_reply, &text.to_text_lossy())
         } else {
             text.to_text_lossy()
         };
@@ -22751,6 +22823,7 @@ impl Daemon {
                 return derr(err_msg.bytes());
             },
             Ok(()) => {
+                self.sessions[si].acp_post_compact_reply = "".to_string();
                 self.sessions[si].acp_media_bytes += added_media;
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].turn.acp_stage = AcpStage::Prompted;
@@ -22910,6 +22983,7 @@ impl Daemon {
         self.sessions[si].acp_reports_compaction = false;
         self.sessions[si].acp_peak_context = 0;
         self.sessions[si].acp_media_bytes = 0;
+        self.sessions[si].acp_post_compact_reply = "".to_string();
     }
 
     fn acp_media_recovery_prompt(&self, si: u64, media_budget: bool) -> string {

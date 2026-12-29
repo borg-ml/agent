@@ -20,6 +20,7 @@ use prov_types;
 use prov_auth;
 use prov_router;
 use rt_durable;
+use rt_context;
 use rt_daemon;
 
 extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
@@ -2753,6 +2754,66 @@ fn test_ask_user_bridge_and_goal_pause(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+
+fn test_acp_post_compact_reply_preservation(t: &mut Tally) {
+    mut hist := []rt_context::ContextMessage();
+    hist.push(rt_context::ContextMessage {
+        role: .Assistant,
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Text("Older answer before earlier compaction".to_string())],
+        seq: 1,
+    });
+    hist.push(rt_context::ContextMessage {
+        role: .CompactionSummary,
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Text("Prior summary".to_string())],
+        seq: 2,
+    });
+    // No assistant reply since compaction -> returns empty (never leaks pre-compaction reply)
+    check(t, rt_daemon::extract_last_assistant_reply(&hist, 6000).len() == 0, "post-compact extractor stops at prior CompactionSummary");
+
+    hist.push(rt_context::ContextMessage {
+        role: .User,
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Text("check again".to_string())],
+        seq: 3,
+    });
+    hist.push(rt_context::ContextMessage {
+        role: .Assistant,
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Text("Recommendation: sync 01:41 saves to suspect and update to 3.1.0.".to_string())],
+        seq: 4,
+    });
+    // Tool-only assistant turn and the newly recorded trailing user prompt ("ok") must be skipped
+    hist.push(rt_context::ContextMessage {
+        role: .Assistant,
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: "internal".to_string(), signature: "".to_string(), encrypted_content: "".to_string() })],
+        seq: 5,
+    });
+    hist.push(rt_context::ContextMessage {
+        role: .User,
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Text("ok".to_string())],
+        seq: 6,
+    });
+    got := rt_daemon::extract_last_assistant_reply(&hist, 6000);
+    check(t, got == "Recommendation: sync 01:41 saves to suspect and update to 3.1.0.", "extracts verbatim last visible assistant reply across trailing user prompt");
+
+    // Prepend wraps cleanly and leaves empty replies untouched
+    wrapped := rt_daemon::prepend_post_compact_reply(&got, "ok");
+    check(t, wrapped.starts_with("<previous-assistant-reply-before-compaction>\nRecommendation: sync 01:41") && wrapped.ends_with("</previous-assistant-reply-before-compaction>\n\nok"), "prepend_post_compact_reply frames reply above follow-up prompt");
+    check(t, rt_daemon::prepend_post_compact_reply("   ", "ok") == "ok", "prepend_post_compact_reply ignores blank replies");
+
+    // Long reply keeps both opening context and closing recommendation within budget
+    mut big := "OPENING_HEADER: ".to_string();
+    for _ in 400 { big.append("middle filler text "); }
+    big.append("FINAL_RECOMMENDATION: sync saves to suspect.");
+    mut hist2 := []rt_context::ContextMessage();
+    hist2.push(rt_context::ContextMessage {
+        role: .Assistant,
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Text(big)],
+        seq: 1,
+    });
+    bounded := rt_daemon::extract_last_assistant_reply(&hist2, 600);
+    check(t, bounded.bytes().len() <= 600, "long assistant reply stays within byte cap");
+    check(t, bounded.starts_with("OPENING_HEADER:") && bounded.ends_with("FINAL_RECOMMENDATION: sync saves to suspect."), "long assistant reply preserves both opening and closing recommendation");
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -2781,6 +2842,7 @@ fn main() -> u64 {
     test_usage_limit_auto_resume(&mut t, &mock);
     test_restart_cancelled_bg_work_notes(&mut t, &mock);
     test_acp_thinking_duration(&mut t, &mock);
+    test_acp_post_compact_reply_preservation(&mut t);
     mc.close(2000);
     rm_rf(scratch.bytes());
     println(f"daemon_parity_test: {t.passed} passed, {t.failed} failed");

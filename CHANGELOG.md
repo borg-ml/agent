@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.33.6)
 
+- **ACP/Gemini post-compaction continuity:** capture the immediately preceding visible assistant reply (up to 6 KB, preserving both opening context and closing recommendation/offer) before ACP `/compact` finishes and prepend it once to the next user prompt, so short follow-ups like `ok` no longer force history lookups.
 ## 0.33.6 (2026-12-29)
 
 - **Non-blocking image send & cleaner Answered card:** moved disposable `blob-cache` image/preview writes and composer prompt-history writes off the main GUI thread onto `tui_select::FileWriter` (removing synchronous `fsync()` stalls under heavy disk I/O), added a bounded in-memory upload cache for instant zero-disk-read echo rendering and recall, fixed a hover-preview GPU texture leak, and removed the vertical left accent bar from inline Answered/dismissed question cards.
