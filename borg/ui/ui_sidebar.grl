@@ -101,11 +101,11 @@ pub fn effective_width(enabled: bool, window_w: i64, touch: bool) -> i64 {
     if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { (window_w / 5).clamp(SIDEBAR_WIDTH, 288) } else { 0 }
 }
 
-pub fn row_meta(folder: &str, age: &str) -> string {
+pub fn row_meta(folder: &str, details: &str) -> string {
     if folder.len() > 0 && folder != "~" {
-        if age.len() > 0 { f"{folder} · {age}" } else { folder.to_string() }
+        if details.len() > 0 { f"{folder} · {details}" } else { folder.to_string() }
     } else {
-        age.to_string()
+        details.to_string()
     }
 }
 
@@ -424,14 +424,19 @@ impl Sidebar {
                 t_show := ui_window::ellipsis(w, &title, tw, 13.0, t_wt);
                 w.label(text_x, sy1 + 4, tw + 2, &t_show, t_col, 13.0, t_wt);
 
-                // Put the machine first so a long folder cannot hide it.
+                folder := folder_tag(&row.cwd);
+                machine := if row.machine_id == "local" { "This PC" } else { &row.machine_label };
                 age := short_age(now_ms, row.updated_ms);
-                mut meta := row_meta(&folder_tag(&row.cwd), &age);
-                if row.machine_label.len() > 0 { meta = f"{row.machine_label} · {meta}"; }
+                details := if machine.len() > 0 { f"{machine} · {age}" } else { age };
                 agents_w := agent_badge(w, row, right_limit, sy2);
-                if meta.len() > 0 {
-                    mw := (right_limit - text_x - agents_w).max(0);
-                    m_show := ui_window::ellipsis(w, &meta, mw, 11.5, 450.0);
+                mw := (right_limit - text_x - agents_w).max(0);
+                if mw > 0 {
+                    // Shorten a long project before it crowds out the computer and age.
+                    folder_w := if machine.len() > 0 {
+                        (mw - (w.label_width(&f" · {details}", 11.5, 450.0) ?? 0)).max(mw / 3)
+                    } else { mw };
+                    project := ui_window::ellipsis(w, &folder, folder_w, 11.5, 450.0);
+                    m_show := ui_window::ellipsis(w, &row_meta(&project, &details), mw, 11.5, 450.0);
                     m_col: u32 = if is_arch_row {
                         if is_active { 0x8f858a } else { 0x897e84 }
                     } else if is_active {
@@ -443,6 +448,7 @@ impl Sidebar {
                 }
 
                 if w.accessible {
+                    mut meta := row_meta(&folder, &details);
                     if row.offline { meta.append(", Offline"); }
                     w.describe(.Option, &title, &f"{meta}{agent_description(row)}", is_active, rr.x, rr.y, rr.w, rr.h);
                 }

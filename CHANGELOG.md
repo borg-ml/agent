@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.32.5)
 
+- Sidebar chats show the project first, followed by the computer and time. Local chats use “This PC”.
+
 ## 0.32.5 (2026-12-29)
 
 - Short, single-line code blocks fit their text and center it vertically. Wrapped commands and multiline examples keep the full width.
