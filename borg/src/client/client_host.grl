@@ -33,7 +33,7 @@ use client_peers;
             wl := gui_wl_active();
             if wl == 0 { return (-1, []); }
             n := gui_wl_secret_get(wl, cstring(key).cstr(), buf.cptr_mut(), 8192);
-            if n >= 0 { return (1, buf[..n.u64()].to_vec()); }
+            if n >= 0 { buf.truncate(n.u64()); return (1, buf); }
             if n == -1 { return (0, []); }
             (-1, [])
         }
@@ -42,12 +42,18 @@ use client_peers;
         (st, v) := secret_get_status(key);
         if st == 1 { Some(v) } else { None }
     }
-    fn secret_del(key: &[u8]) {
+    fn secret_del(key: &[u8]) -> bool {
         unsafe {
             wl := gui_wl_active();
-            if wl != 0 { _ := gui_wl_secret_del(wl, cstring(key).cstr()); }
+            wl != 0 && gui_wl_secret_del(wl, cstring(key).cstr()) == 0
         }
     }
+
+    // Connect enrollment is separate from the phone identity and every paired host.
+    // One keystore item, no plaintext fallback, and never confuse locked with absent.
+    pub fn connect_secret() -> (i32, []u8) { secret_get_status(b"connect.v1") }
+    pub fn save_connect(data: &[u8]) -> bool { secret_set(b"connect.v1", data) }
+    pub fn clear_connect() -> bool { secret_del(b"connect.v1") }
 }
 
 // Desktop attaches to the local daemon and authenticated entries in borgd/peers.db.
@@ -77,7 +83,18 @@ pub struct HostEntry {
     pub label: string
 }
 
-fn wipe(b: &mut []u8) { for i in b.len() { b[i] = 0; } }
+extern "C" lib "crypto" fn OPENSSL_cleanse(data: &mut [u8]);
+
+pub fn wipe(data: &mut []u8) {
+    if data.len() > 0 { unsafe { OPENSSL_cleanse(data); } data.clear(); }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        wipe(&mut self.device);
+        wipe(&mut self.psk);
+    }
+}
 
 fn root_file(name: &[u8]) -> []u8 { fs::join(&borg_paths::config_dir(), name).bytes }
 
@@ -363,9 +380,10 @@ fn new_device_key() -> []u8 {
         if made != 0 || id.val == 0 { return []; }
         rc := ffi_crypto::borg_identity_serialize_private(id.val, &mut raw, &mut n);
         ffi_crypto::borg_identity_free(id.val);
-        if rc != 0 { return []; }
+        if rc != 0 { wipe(&mut raw); return []; }
     }
-    raw[..n.val].to_vec()
+    raw.truncate(n.val);
+    raw
 }
 
 // Phone routes mark Tailscale explicitly. The desktop catalog returns LAN (if any), Tailscale, relay.
@@ -510,12 +528,26 @@ fn text(field: &[u8]) -> []u8 {
     field[..n].to_vec()
 }
 
-// First contact with the host in a scanned or pasted code.
+// Do not check availability and then read again: a second read could fail
+// and cause a replacement identity to be generated for an already paired phone.
+fn pairing_key() -> ([]u8)? {
+    @if target.env != .host {
+        (status, key) := secret_get_status(b"device.key");
+        if status != 0 { return if status == 1 && key.len() > 0 { Some(key) } else { None }; }
+    }
+    // A legacy key migrates via write_root only after the host proves itself.
+    match fs::read(&root_file(b"device.key")) {
+        Ok(key) => { if key.len() > 0 { Some(key) } else { None } },
+        Err(e) => { if e.is_not_found() { Some(new_device_key()) } else { None } }
+    }
+}
+
+// First contact with the host in a scanned, pasted or decrypted code.
 pub fn pair(uri: &[u8]) -> string!Attached {
-    mut code := uri.trim().to_vec();
-    if code.starts_with(b"borg://pair?uri=") { code = code[16..].to_vec(); }
+    raw := uri.trim();
+    code := if raw.starts_with(b"borg://pair?uri=") { raw[16..] } else { raw };
     mut info: ffi_push::BorgPairInfo;
-    if unsafe { ffi_push::borg_pair_decode_uri(&code, &mut info) } != ffi_push::BORG_PUSH_OK {
+    if unsafe { ffi_push::borg_pair_decode_uri(code, &mut info) } != ffi_push::BORG_PUSH_OK {
         return "That is not a Borg pairing code".to_string();
     }
     if info.expires_ms != 0 && info.expires_ms < net_tunnel::wall_ms() {
@@ -537,27 +569,21 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     }
     unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
     targets := targets_of(&routes, &host_hex, None);
+    mut pending := Pending { device: [], psk, routes, host_hex };
     if targets.len() == 0 { return "This code has no address a phone can reach. Run `borg up`, then `borg pair`".to_string(); }
-    @if target.env != .host {
-        (dst, _) := secret_get_status(b"device.key");
-        if dst == -1 {
-            return "Device keystore is temporarily unavailable. Unlock your device and try again.".to_string();
-        }
-    }
-    mut device := read_root(b"device.key");
-    if device.len() == 0 { device = new_device_key(); }
-    if device.len() == 0 { return "Could not create this device's key".to_string(); }
+    pending.device = pairing_key() ?? return "Device key unavailable. Unlock your device and try again.".to_string();
+    if pending.device.len() == 0 { return "Could not create this device's key".to_string(); }
     mut out := ffi_client::PtrOut { val: 0 };
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL, .. };
-    cfg.identity_private_len = device.len();
-    // Stage QR pairing in memory so failed/cancelled re-pairing never destroys existing
+    cfg.identity_private_len = pending.device.len();
+    // Stage pairing in memory so failed/cancelled re-pairing never destroys existing
     // credentials, cache.db, or durable mobile outbox; save() commits atomically on Welcome.
     db := cstring(b":memory:");
     rc := unsafe {
         cfg.db_path = db.cptr();
         cfg.client_version = b"borg-ui\0".cptr();
-        cfg.identity_private = device.cptr();
-        cfg.psk = psk.cptr();
+        cfg.identity_private = pending.device.cptr();
+        cfg.psk = pending.psk.cptr();
         cfg.relay_host_id = host_id.cptr();
         ffi_client::borg_client_new_pairing(cfg, host_id.cptr(), root.cptr(), &mut out)
     };
@@ -566,7 +592,7 @@ pub fn pair(uri: &[u8]) -> string!Attached {
         unsafe { ffi_client::borg_client_free(out.val); }
         return "Could not start pairing".to_string();
     }
-    Attached { id, client: out.val, targets, label, pending: Some(Pending { device, psk, routes, host_hex }) }
+    Attached { id, client: out.val, targets, label, pending: Some(pending) }
 }
 
 // Keeps a pairing once its host has proved itself. True when there is nothing left to save.

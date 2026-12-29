@@ -1,151 +1,348 @@
 module ui_pair;
+use ui_geometry;
+use ui_glass;
+use ui_palette;
+use ui_type;
+use ui_window;
+use ui_sessions;
+use net_tunnel;
 use client_host;
+use ui_connect;
 @if target.env != .host {
     use ffi_client;
 }
-use net_tunnel;
-use ui_geometry;
-use ui_sessions;
-use ui_window;
 
-// A phone's first screen: how to pair with a computer, then the first contact with it. The system's
-// camera opens the app with the code it scanned, so the app needs no camera of its own.
+$copy enum Action { Back, Cancel, Paste, Enter, Address, Start, Open, Check, Refresh, Choose, Retry, Store, SignOut, Confirm, Forget }
+$copy struct Hit { area: ui_geometry::Rect, action: Action, index: u64 = 0 }
+struct Panel { x: i64, y: i64, width: i64, hits: []Hit, limit: i64 = 0 }
 
-static STEPS: [3]string = ["On your computer, run  borg pair", "Scan the code with your phone\u{2019}s camera", "Or copy the code and tap Paste"];
+const TEXT: u32 = ui_palette::TEXT_BRIGHT;
+const MUTED: u32 = ui_palette::TEXT_SECONDARY;
+const ACCENT: u32 = ui_palette::BORG_ORANGE;
 
-fn paint(w: &mut ui_window::Window, status: &str, error: &str, busy: bool, can_back: bool) -> (ui_geometry::Rect, ui_geometry::Rect) {
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect { ui_geometry::Rect { x, y, w, h } }
+
+impl Panel {
+    fn title(&mut self, w: &mut ui_window::Window, text: &str) {
+        w.label(self.x, self.y + 30, self.width, text, TEXT, 29.0, 680.0);
+        w.describe(.Heading, text, "", false, self.x, self.y, self.width, 40);
+        self.y += 48;
+    }
+
+    fn body(&mut self, w: &mut ui_window::Window, text: &str, color: u32) {
+        style := ui_type::Style { px: 15.0 * w.scale, weight: 460.0, tabular: false };
+        top := self.y;
+        for line in w.layout(false, text.bytes(), style, self.width.f64() * w.scale) {
+            w.label(self.x, self.y + 16, self.width, text[line.start..line.end], color, 15.0, 460.0);
+            self.y += 22;
+        }
+        w.describe(.Label, text, "", false, self.x, top, self.width, self.y - top);
+        self.y += 14;
+    }
+
+    fn button(&mut self, w: &mut ui_window::Window, name: &str, action: Action, primary: bool) {
+        r := rect(self.x, self.y + 4, self.width, 50);
+        if primary { w.pill(r, ACCENT, 1.0, 0xf27d34, 1.0, 0xffc399, 0.4); }
+        else { w.pill(r, 0xffffff, 0.085, 0xffffff, 0.045, 0xffffff, 0.16); }
+        width := (w.label_width(name, 16.0, 590.0) ?? 100).min(r.w);
+        w.label(r.x + (r.w - width) / 2, r.y + 31, width + 4, name, if primary { 0x20130c } else { TEXT }, 16.0, 590.0);
+        w.describe(.Button, name, "", false, r.x, r.y, r.w, r.h);
+        self.hits.push(Hit { area: r, action, .. });
+        self.y += 62;
+    }
+
+    fn computers(&mut self, w: &mut ui_window::Window, flow: &ui_connect::Flow) {
+        for i, host in &flow.computers {
+            r := rect(self.x, self.y, self.width, 64);
+            self.y += 72;
+            if r.y > w.height || r.y + r.h < 0 { continue; }
+            w.card(r, 16.0, 3.5, 1.0, 0xffffff, 0.085, 0xffffff, 0.04, 0xffffff, 0.14);
+            name := ui_window::ellipsis(w, &host.label, r.w - 60, 16.0, 580.0);
+            w.label(r.x + 16, r.y + 26, r.w - 52, &name, TEXT, 16.0, 580.0);
+            suffix := host.host_id[24..];
+            w.label(r.x + 16, r.y + 47, r.w - 52, suffix, MUTED, 13.0, 470.0);
+            w.chevron(r.x + r.w - 28, r.y + 27, ACCENT, 1.0, 1.5708);
+            w.describe(.Button, &host.label, suffix, false, r.x, r.y, r.w, r.h);
+            self.hits.push(Hit { area: r, action: .Choose, index: i });
+        }
+    }
+}
+
+fn paint(w: &mut ui_window::Window, f: &ui_connect::Flow, status: &str, can_back: bool, scroll: i64) -> Panel {
     w.begin("Pair with a computer");
-    mut back_r := ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
-    if can_back {
-        back_r = ui_geometry::Rect { x: 20, y: 14, w: 84, h: 36 };
-        w.pill(back_r, 0xffffff, 0.08, 0xffffff, 0.04, 0xffffff, 0.16);
-        w.label(back_r.x + 14, back_r.y + 23, 60, "‹  Back", 0xe8e0df, 14.0, 540.0);
-        w.describe(.Button, "Back to paired host", "", false, back_r.x, back_r.y, back_r.w, back_r.h);
+    glow := ui_glass::GlowState { primary_rgb: 0xf27d24, secondary_rgb: 0xc84b24, intensity: 0.24, height_frac: 0.24, rim_strength: 0.0 };
+    canvas := rect(0, 0, w.width, w.height);
+    w.atmosphere(canvas, glow);
+    w.glow(canvas, glow, 0.5);
+    width := (w.width - 48).clamp(1, 430);
+    x := (w.width - width) / 2;
+    mut p := Panel { x, y: (w.height / 2 - 200).clamp(20, 164) - scroll, width, hits: [], .. };
+    if f.page != .Home || can_back {
+        r := rect(x, 10 - scroll, 84, 44);
+        w.pill(r, 0xffffff, 0.08, 0xffffff, 0.04, 0xffffff, 0.16);
+        w.label(r.x + 14, r.y + 27, 62, "‹  Back", TEXT, 15.0, 540.0);
+        w.describe(.Button, "Back", "", false, r.x, r.y, r.w, r.h);
+        p.hits.push(Hit { area: r, action: .Back, .. });
+        p.y = p.y.max(74 - scroll);
     }
-    x: i64 = 28;
-    width := w.width - 2 * x;
-    mut y := (w.height / 2 - 170).max(if can_back { 76 } else { 40 });
-    w.label(x, y, width, "Borg", 0xf2ecea, 34.0, 700.0);
-    y += 40;
-    w.label(x, y, width, "Pair with your computer", 0xb5a9ae, 18.0, 450.0);
-    y += 52;
-    for i in 3 {
-        w.label(x, y, 24, &f"{i + 1}", 0xe08a5a, 16.0, 650.0);
-        w.label(x + 24, y, width - 24, STEPS[i], 0xe8e0df, 16.0, 450.0);
-        y += 32;
+    if f.page == .Approval || f.page == .Computers {
+        r := rect(x + width - 88, 10 - scroll, 88, 44);
+        w.label(r.x + 13, r.y + 27, 76, "Sign out", MUTED, 15.0, 540.0);
+        w.describe(.Button, "Sign out", "", false, r.x, r.y, r.w, r.h);
+        p.hits.push(Hit { area: r, action: .SignOut, .. });
     }
-    button := ui_geometry::Rect { x, y: y + 12, w: width, h: 52 };
-    name := if busy { "Cancel" } else { "Paste code" };
-    w.pill(button, 0xe08a5a, if busy { 0.18 } else { 0.95 }, 0xd97e4e, if busy { 0.18 } else { 0.95 }, 0xffffff, 0.12);
-    tw := w.label_width(name, 17.0, 600.0) ?? 60;
-    w.label(button.x + (button.w - tw) / 2, button.y + 32, tw + 4, name, if busy { 0xe8e0df } else { 0x1a1210 }, 17.0, 600.0);
-    y = button.y + 92;
-    if error.len() != 0 { w.label(x, y, width, error, 0xf08a7a, 15.0, 500.0); }
-    else if status.len() != 0 { w.label(x, y, width, status, 0xb5a9ae, 15.0, 450.0); }
+    if status.len() > 0 {
+        p.title(w, "Connecting…");
+        p.body(w, status, TEXT);
+        p.button(w, "Cancel", .Cancel, false);
+    } else if f.page == .Home {
+        w.label(x, p.y + 38, width, "Borg", TEXT, 40.0, 710.0);
+        p.y += 52;
+        p.body(w, "Pick up your sessions on this phone.", MUTED);
+        p.y += 16;
+        p.body(w, if f.signed_in() { "Choose another computer with Borg Connect." } else { "Find your computers with Borg Connect." }, TEXT);
+        p.button(w, if f.signed_in() { "Computers" } else { "Sign in" }, .Enter, true);
+        p.y += 18;
+        w.fill_alpha(rect(x, p.y, width, 1), TEXT, 0.13);
+        p.y += 22;
+        p.body(w, "Pair without an account", ACCENT);
+        p.body(w, "Run borg pair on your computer. Scan the QR code with your phone’s camera or copy the pairing code.", MUTED);
+        p.button(w, "Paste code", .Paste, false);
+    } else if f.page == .Origin {
+        p.title(w, "Borg Connect");
+        p.body(w, "Paste the HTTPS address you used with borg up --connect on your computer. Only use a server you trust.", MUTED);
+        p.body(w, if f.origin.len() > 0 { &f.origin } else { "https://your-server" }, ACCENT);
+        if f.busy() { p.body(w, "Starting sign-in…", TEXT); }
+        else {
+            if f.origin.len() > 0 { p.button(w, "Continue", .Start, true); }
+            p.button(w, "Paste address", .Address, f.origin.len() == 0);
+        }
+    } else if f.page == .Browser || f.page == .Approval {
+        browser := f.page == .Browser;
+        p.title(w, if browser { "Sign in" } else { "Approve this phone" });
+        p.body(w, &f.origin, MUTED);
+        if browser {
+            p.body(w, "Continue in your browser. Confirm only if the codes match, then return to Borg.", TEXT);
+            w.label_tabular(x, p.y + 32, width, &f.user_code, ACCENT, 30.0, 670.0);
+            w.describe(.Label, "Device code", &f.user_code, false, x, p.y, width, 44);
+            p.y += 58;
+        } else {
+            p.body(w, "On any approved computer on this account, run:", TEXT);
+            p.body(w, &f"borg remote approve {f.user_code}", ACCENT);
+            p.body(w, "Approval gives this phone access to all trusted computers linked to this account.", MUTED);
+        }
+        if f.busy() { p.body(w, "Checking…", TEXT); }
+        else if browser {
+            p.button(w, "Open browser", .Open, true);
+            p.button(w, "Check sign-in", .Check, false);
+        } else { p.button(w, "Check approval", .Refresh, true); }
+    } else if f.page == .Computers {
+        p.title(w, "Computers");
+        p.body(w, &f.origin, MUTED);
+        if f.busy() { p.body(w, "Finding computers…", TEXT); }
+        else {
+            if f.computers.len() > 0 {
+                p.body(w, "Choose a computer to pair with this phone.", TEXT);
+                p.computers(w, f);
+            } else if f.error.len() == 0 {
+                p.body(w, "No approved computers yet. Link a computer with borg up --connect, then refresh.", TEXT);
+            }
+            p.button(w, if f.error.len() == 0 { "Refresh" } else { "Retry" }, .Refresh, false);
+        }
+    } else if f.page == .Waiting {
+        p.title(w, "Pair computer");
+        p.body(w, &f.computers[f.selected].label, ACCENT);
+        if f.error.len() == 0 {
+            p.body(w, "Waiting for an encrypted pairing code. Keep the computer awake and connected.", MUTED);
+            p.button(w, "Cancel", .Cancel, false);
+        } else { p.button(w, "Try again", .Retry, true); }
+    } else if f.page == .SignOut {
+        p.title(w, "Sign out?");
+        p.body(w, &f.origin, MUTED);
+        p.body(w, "Revoke this phone’s Borg Connect access. Saved computer keys and chats stay on this phone.", TEXT);
+        if f.busy() { p.body(w, "Signing out…", MUTED); }
+        else {
+            p.button(w, "Sign out", .Confirm, true);
+            if f.error.len() > 0 {
+                p.body(w, "Removing the sign-in here only won’t revoke access on the server.", MUTED);
+                p.button(w, "Remove here only", .Forget, false);
+            }
+        }
+    } else {
+        p.title(w, "Unlock this phone");
+        p.button(w, "Retry", .Store, true);
+    }
+    if f.error.len() > 0 { p.y += 10; p.body(w, &f.error, ui_palette::ERR_VERB); }
+    p.limit = (p.y + scroll + 28 - w.height).max(0);
+    if p.limit > 0 {
+        thumb := (w.height * w.height / (w.height + p.limit)).max(24);
+        w.pill(rect(w.width - 6, (w.height - thumb) * scroll / p.limit, 3, thumb), TEXT, 0.25, TEXT, 0.25, 0, 0.0);
+    }
     w.present();
-    (button, back_r)
+    p
 }
 
 @if target.env != .host {
-// Returns the paired computer's sessions, or None when cancelled/closed.
+fn saved() -> ui_connect::Flow? {
+    (status, data) := client_host::connect_secret();
+    if status < 0 || (status == 1 && data.len() == 0) { return None; }
+    ui_connect::restore(data)
+}
+
+fn store(f: &mut ui_connect::Flow) {
+    if f.page == .Save {
+        mut raw := f.snapshot();
+        ok := client_host::save_connect(&raw);
+        client_host::wipe(&mut raw);
+        if !ok { f.error = "Couldn’t save your sign-in. Unlock your phone and retry.".to_string(); return; }
+        f.error = "".to_string();
+        if f.needs_approval { f.page = .Approval; } else { f.refresh(); }
+    } else if f.page == .Erase {
+        if !client_host::clear_connect() { f.error = "Couldn’t remove the saved sign-in. Unlock your phone and retry.".to_string(); return; }
+        f.* = ui_connect::empty();
+    }
+}
+
+// QR/deep links and verified Connect grants share the in-memory staging client.
 pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str, can_back: bool) -> ui_sessions::Browser? {
+    mut f := saved() ?? ui_connect::empty();
+    f.error = why.to_string();
     mut code := link.to_vec();
-    mut error := why.to_string();
+    mut busy: ui_sessions::Browser? = None;
+    mut started: u64 = 0;
+    mut opened := false;
+    mut scroll: i64 = 0;
+    mut panel := Panel { x: 0, y: 0, width: 0, hits: [], .. };
+    mut dirty := true;
     w.typing(false);
+    net_tunnel::ignore_sigpipe();
     loop {
-        mut busy: ui_sessions::Browser? = None;
         if code.len() != 0 {
+            if Some(b) := &mut busy { b.close(); busy = None; }
+            f.cancel();
+            f.page = .Home;
             match client_host::pair(&code) {
-                Ok(host) => { busy = Some(ui_sessions::Browser::attached(host)); error = "".to_string(); },
-                Err(e) => { error = e; }
+                Ok(host) => { busy = Some(ui_sessions::Browser::attached(host)); started = net_tunnel::now_ms(); },
+                Err(e) => { f.error = e; }
             }
-            code = [];
-        }
-        started := net_tunnel::now_ms();
-        mut button := ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
-        mut back_r := ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
-        mut dirty := true;
-        loop {
-            if Some(b) := &mut busy {
-                alive := b.pump();
-                if b.online && b.pending_pair.is_none() {
-                    // Close the in-memory staging client and reopen the real per-host persisted cache.db.
-                    b.close();
-                    busy = None;
-                    if Some(real_b) := ui_sessions::Browser::open() { return Some(real_b); }
-                    error = "Saved pairing, but could not open host cache. Tap Back to retry.".to_string();
-                    dirty = true;
-                    continue;
-                }
-                late := net_tunnel::now_ms() > started + 30000;
-                if !alive || late {
-                    b.close();
-                    busy = None;
-                    error = if late { "Could not reach your computer. Is Tailscale on, or the same Wi-Fi?".to_string() }
-                        else { "Your computer refused this code. Run  borg pair  again".to_string() };
-                    dirty = true;
-                }
-            }
-            if dirty {
-                status := if Some(b) := &busy { f"Connecting to {b.host}\u{2026}" } else { "".to_string() };
-                rects := paint(w, &status, &error, busy.is_some(), can_back);
-                button = rects.0;
-                back_r = rects.1;
-                dirty = false;
-            }
-            Some(event) := ui_window::wait(if busy.is_some() { 30 } else { -1 }) else { continue; };
-            if ui_window::take_resumed() {
-                bg_ms := ui_window::take_bg_ms();
-                if Some(b) := &mut busy {
-                    kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
-                    b.woke_ex(kind, bg_ms, "App resumed");
-                }
-            }
-            if ui_window::take_net_changed() {
-                if Some(b) := &mut busy {
-                    b.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed");
-                }
-            }
-            mut e := event;
-            if e.kind == 0x100 { if Some(b) := &mut busy { b.close(); } return None; }
-            if can_back && e.kind == 0x300 && e.code == 41 && e.repeat == 0 {
-                if Some(b) := &mut busy { b.close(); busy = None; }
-                if Some(real_b) := ui_sessions::Browser::open() { return Some(real_b); }
-                error = if client_host::store_unavailable() {
-                    "Device keystore is still unavailable. Unlock your device and tap Back again.".to_string()
-                } else {
-                    "Could not open paired host.".to_string()
-                };
-                dirty = true;
-                continue;
-            }
-            if e.kind == 0x206 { w.resize(); }
+            client_host::wipe(&mut code);
+            scroll = 0;
             dirty = true;
-            if e.kind == 0x20e || e.kind == 0x206 { code = ui_window::take_link(); }
-            if e.kind == 0x401 && w.coordinates(&mut e) {
-                cx := e.x.i64();
-                cy := e.y.i64();
-                if can_back && back_r.w > 0 && ui_geometry::contains(back_r, cx, cy) {
-                    if Some(b) := &mut busy { b.close(); busy = None; }
+        } else if busy.is_none() && w.foreground() {
+            (changed, attached) := f.step();
+            if changed {
+                store(&mut f);
+                if Some(host) := attached {
+                    busy = Some(ui_sessions::Browser::attached(host));
+                    started = net_tunnel::now_ms();
+                }
+                scroll = 0;
+                dirty = true;
+            }
+        }
+        if Some(b) := &mut busy {
+            alive := b.pump();
+            late := net_tunnel::now_ms() > started + 30000;
+            if b.online && b.pending_pair.is_none() {
+                b.close();
+                busy = None;
+                if Some(real_b) := ui_sessions::Browser::open() { return Some(real_b); }
+                f.error = "Saved pairing, but could not open host cache. Tap Back to retry.".to_string();
+                dirty = true;
+            } else if !alive || late {
+                b.close();
+                busy = None;
+                f.error = if f.page == .Waiting { "Couldn’t connect. Check that your computer is online and try again.".to_string() }
+                    else if late { "Could not reach your computer. Is Tailscale on, or the same Wi-Fi?".to_string() }
+                    else { "Your computer refused this code. Run borg pair again.".to_string() };
+                dirty = true;
+            }
+        }
+        if dirty {
+            status := if Some(b) := &busy { b.host.to_string() } else { "".to_string() };
+            panel = paint(w, &f, &status, can_back, scroll);
+            if scroll > panel.limit { scroll = panel.limit; continue; }
+            dirty = false;
+        }
+        wait: i32 = if busy.is_some() { 30 } else if w.foreground() { f.wait_ms() } else { -1 };
+        Some(mut e) := ui_window::wait(wait) else { continue; };
+        if e.kind == 0x100 { if Some(b) := &mut busy { b.close(); } return None; }
+        resumed := ui_window::take_resumed();
+        if resumed {
+            bg_ms := ui_window::take_bg_ms();
+            if Some(b) := &mut busy {
+                kind := if bg_ms >= 10000 { ffi_client::BorgWakeKind::LongResume.u32() } else { ffi_client::BorgWakeKind::BriefResume.u32() };
+                b.woke_ex(kind, bg_ms, "App resumed");
+            }
+        }
+        if ui_window::take_net_changed() {
+            if Some(b) := &mut busy { b.woke_ex(ffi_client::BorgWakeKind::NetChange.u32(), 0, "Network changed"); }
+        }
+        if e.kind == 0x206 { w.resize(); }
+        if e.kind == 0x20e || e.kind == 0x206 {
+            code = ui_window::take_link();
+            if code.len() != 0 { opened = false; continue; }
+            dirty = true;
+        }
+        if opened && (resumed || e.kind == 0x20e) && w.foreground() { opened = false; f.check(); dirty = true; }
+        if e.kind == 0x403 {
+            scroll = (scroll + (w.scrolled(&e, 36.0, false) * 36.0).round().i64()).clamp(0, panel.limit);
+            dirty = true;
+            continue;
+        }
+        mut tapped: Hit? = None;
+        if e.kind == 0x300 && e.code == 41 && e.repeat == 0 {
+            tapped = Some(Hit { area: rect(0, 0, 0, 0), action: .Back, .. });
+        } else if e.kind == 0x401 && w.coordinates(&mut e) {
+            for h in &panel.hits {
+                if ui_geometry::contains(h.area, e.x.i64(), e.y.i64()) { tapped = Some(h.*); break; }
+            }
+        }
+        Some(hit) := tapped else { continue; };
+        scroll = 0;
+        dirty = true;
+        opened = false;
+        match hit.action {
+            .Back | .Cancel => {
+                if Some(b) := &mut busy { b.close(); busy = None; }
+                if f.page == .Home && can_back && hit.action == .Back {
                     if Some(real_b) := ui_sessions::Browser::open() { return Some(real_b); }
-                    error = if client_host::store_unavailable() {
+                    f.error = if client_host::store_unavailable() {
                         "Device keystore is still unavailable. Unlock your device and tap Back again.".to_string()
-                    } else {
-                        "Could not open paired host.".to_string()
-                    };
-                    dirty = true;
+                    } else { "Could not open paired host.".to_string() };
+                } else if f.page == .Save || f.page == .Erase { f = saved() ?? ui_connect::empty(); }
+                else { f.cancel(); }
+            },
+            .Paste => {
+                code = ui_window::copied();
+                if code.len() == 0 { f.error = "Nothing copied yet".to_string(); }
+            },
+            .Enter => {
+                Some(loaded) := saved() else {
+                    f.error = "Can’t read your saved sign-in. Unlock your phone and try again.".to_string();
                     continue;
-                }
-                if ui_geometry::contains(button, cx, cy) {
-                    if Some(b) := &mut busy { b.close(); busy = None; continue; }
-                    code = ui_window::copied();
-                    if code.len() == 0 { error = "Nothing copied yet".to_string(); }
-                }
-            }
-            if code.len() != 0 {
-                if Some(b) := &mut busy { b.close(); }
-                break;
-            }
+                };
+                f = loaded;
+                if f.signed_in() { f.refresh(); } else { f.page = .Origin; }
+            },
+            .Address => {
+                mut address := ui_window::copied();
+                f.paste(&address);
+                client_host::wipe(&mut address);
+            },
+            .Start => { f.start(); },
+            .Open => {
+                url := f.activation();
+                if url.len() > 0 { opened = true; ui_window::open_url(&url); }
+            },
+            .Check => { f.check(); },
+            .Refresh => { f.refresh(); },
+            .Choose => { f.choose(hit.index); },
+            .Retry => { f.cancel(); f.choose(f.selected); },
+            .Store => { store(&mut f); },
+            .SignOut => { f.cancel(); f.page = .SignOut; },
+            .Confirm => { f.logout(); },
+            .Forget => { f.page = .Erase; store(&mut f); }
         }
     }
 }

@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Sign in once on a phone, get approval from a trusted computer, then choose which linked computers to pair. QR pairing stays available without an account.
 - Link a host with `borg up --connect https://SERVER`; list, approve and revoke account devices with `borg remote`. Hosts apply revocations after reconnect without touching unrelated QR pairings.
 - Self-host the optional Borg Connect directory to link computers and approve devices through your identity provider. Account-wide trust requires explicit enrollment.
 - After network changes Borg tries alternate routes sooner, checks the paired host before switching, and keeps pending messages on their original connection when possible.

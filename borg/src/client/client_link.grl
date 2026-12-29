@@ -263,7 +263,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
 @if target.env == .android {
     // Android keeps one PEM file per root, under names OpenSSL's directory lookup does not use.
     // They are joined once into the app's own files, and again when the system's set may have changed.
-    fn system_roots() -> []u8 {
+    pub fn system_roots() -> []u8 {
         out := fs::join(&borg_paths::config_dir(), b"roots.pem").bytes;
         match fs::metadata(&out) {
             Ok(md) => { if md.size() != 0 && md.modified.seconds.u64() * 1000 + 7 * 24 * 3600 * 1000 > net_tunnel::wall_ms() { return out; } },
@@ -289,9 +289,9 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
 }
 @if target.env == .ios {
     // The app carries Mozilla's bundle: iOS has no file of its roots.
-    fn system_roots() -> []u8 { fs::join(&(process::var("GRAIL_APP_RESOURCES") ?? return []), b"cacert.pem").bytes }
+    pub fn system_roots() -> []u8 { fs::join(&(process::var("GRAIL_APP_RESOURCES") ?? return []), b"cacert.pem").bytes }
 }
-@if target.env == .host { fn system_roots() -> []u8 { [] } }
+@if target.env == .host { pub fn system_roots() -> []u8 { [] } }
 
 fn dummy_conn() -> net_tunnel::Conn {
     mut c := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 }));

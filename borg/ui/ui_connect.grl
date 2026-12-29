@@ -1,0 +1,344 @@
+module ui_connect;
+use client_host;
+use client_link;
+use ffi_push;
+use json;
+use net_connect;
+use net_connect_box;
+use net_push;
+use net_tunnel;
+
+// A single optional directory transaction at a time. No network activity on the
+// welcome screen, while waiting for approval, or while browsing computers.
+$copy pub enum Page { Home, Origin, Browser, Save, Approval, Computers, Waiting, SignOut, Erase }
+
+pub struct Computer {
+    id: string, // Directory enrollment, not the v2 identity in the pairing grant.
+    pub host_id: string,
+    pub label: string
+}
+
+pub struct Flow {
+    pub page: Page = .Home,
+    pub error: string = "",
+    pub origin: string = "",
+    pub user_code: string = "",
+    pub computers: []Computer,
+    pub selected: u64 = 0,
+    pub needs_approval: bool = false,
+    phone: string = "",
+    private: []u8,
+    token: []u8,
+    device_code: []u8,
+    request_id: string = "",
+    expires: u64 = 0,
+    next_ms: u64 = 0,
+    delay: u64 = 0,
+    job: net_push::HttpsJob? = None
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        self.cancel();
+        client_host::wipe(&mut self.token);
+        client_host::wipe(&mut self.private);
+    }
+}
+
+fn canonical(b: &[u8], n: u64) -> bool {
+    if b.len() != n { return false; }
+    for c in b {
+        if !(c >= b'0' && c <= b'9') && !(c >= b'a' && c <= b'f') { return false; }
+    }
+    true
+}
+
+fn field<a>(v: &a json::Value, key: &str) -> &a str {
+    (v.get(key) ?? return "").as_str() ?? ""
+}
+
+fn flag(v: &json::Value, key: &str) -> bool? { v.get(key)?.as_bool() }
+
+fn expiry(v: &json::Value) -> u64 {
+    n := (v.get("expires_ms") ?? return 0).as_i64() ?? return 0;
+    if n > 0 { n.u64() } else { 0 }
+}
+
+// The versioned keystore item holds the raw box key, bearer, enrollment id,
+// approval code (needed across restarts) and the only origin allowed that bearer.
+pub fn empty() -> Flow { Flow { computers: [], private: [], token: [], device_code: [], .. } }
+
+pub fn restore(mut raw: []u8) -> Flow? {
+    mut flow := empty();
+    if raw.len() == 0 { return Some(flow); }
+    if raw.len() > 136 && canonical(raw[32..96], 64) && canonical(raw[96..128], 32) {
+        origin := raw[136..].to_str() ?? "";
+        code := raw[128..136].to_str() ?? "";
+        if net_connect::activation(origin, code).len() != 0 {
+            flow.origin = origin.to_string();
+            flow.user_code = code.to_string();
+            flow.private = raw[..32].to_vec();
+            flow.token = raw[32..96].to_vec();
+            flow.phone = raw[96..128].to_text_lossy();
+        }
+    }
+    client_host::wipe(&mut raw);
+    if flow.signed_in() { Some(flow) } else { None }
+}
+
+// Validate the exact raw URI before giving it to the ordinary staged pairing
+// client. The host still has to prove its root and identity in the v2 handshake.
+fn matches_grant(uri: &[u8], host: &str, relay: &str, expires: u64) -> bool {
+    mut info: ffi_push::BorgPairInfo;
+    if unsafe { ffi_push::borg_pair_decode_uri(uri, &mut info) } != ffi_push::BORG_PUSH_OK { return false; }
+    valid := info.expires_ms > net_tunnel::wall_ms() && info.expires_ms <= expires &&
+        net_tunnel::hex(&info.host_id) == host.bytes() && relay.len() > 0 && relay.len() < info.relay_url.len() &&
+        info.relay_url[..relay.len()] == relay.bytes() && info.relay_url[relay.len()] == 0;
+    unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
+    valid
+}
+
+impl Flow {
+    pub fn signed_in(&self) -> bool { self.token.len() == 64 }
+    pub fn busy(&self) -> bool { self.job.is_some() }
+
+    pub fn snapshot(&self) -> []u8 {
+        mut raw := []u8[0; 136 + self.origin.len()];
+        raw.clear();
+        raw.append(&self.private);
+        raw.append(&self.token);
+        raw.append(self.phone.bytes());
+        raw.append(self.user_code.bytes());
+        raw.append(self.origin.bytes());
+        raw
+    }
+
+    pub fn cancel(&mut self) {
+        if Some(job) := &mut self.job { job.cancel(); client_host::wipe(&mut job.body); }
+        self.job = None;
+        self.next_ms = 0;
+        self.expires = 0;
+        self.request_id = "".to_string();
+        self.error = "".to_string();
+        client_host::wipe(&mut self.device_code);
+        if !self.signed_in() {
+            client_host::wipe(&mut self.private);
+            self.user_code = "".to_string();
+        }
+        self.page = if self.page == .Waiting { .Computers } else { .Home };
+    }
+
+    fn send(&mut self, action: &str, data: &str) {
+        self.error = "".to_string();
+        self.next_ms = 0;
+        match net_connect::start(&self.origin, &client_link::system_roots(), action, self.token.to_str() ?? "", data) {
+            Ok(job) => { self.job = Some(job); },
+            Err(_) => { self.error = "Can’t reach Borg Connect. Check the address and your connection.".to_string(); }
+        }
+    }
+
+    pub fn paste(&mut self, data: &[u8]) {
+        if self.page != .Origin || self.busy() || self.signed_in() { return; }
+        origin := data.trim().to_str() ?? "";
+        if !net_connect::valid_origin(origin) {
+            self.origin = "".to_string();
+            self.error = "Paste https://host or https://host:port, without a path or trailing slash.".to_string();
+            return;
+        }
+        self.error = "".to_string();
+        self.origin = origin.to_string();
+    }
+
+    pub fn start(&mut self) {
+        if self.page != .Origin || self.busy() || self.signed_in() || !net_connect::valid_origin(&self.origin) { return; }
+        client_host::wipe(&mut self.private);
+        Some((public, secret)) := net_connect_box::keypair() else {
+            self.error = "Could not create a sign-in key. Try again.".to_string();
+            return;
+        };
+        self.private = secret;
+        pk := net_tunnel::hex(&public).to_text_lossy();
+        self.send("start", &f"{{\"kind\":\"phone\",\"label\":\"Borg phone\",\"public_key\":\"{pk}\"}}");
+    }
+
+    pub fn activation(&self) -> string {
+        if self.page != .Browser || self.busy() || self.expires <= net_tunnel::wall_ms() { return "".to_string(); }
+        net_connect::activation(&self.origin, &self.user_code)
+    }
+
+    // Only check when the user returns from the browser or explicitly asks.
+    pub fn check(&mut self) {
+        if self.activation().len() == 0 { return; }
+        mut data := b"{\"device_code\":\"".to_vec();
+        data.append(&self.device_code);
+        data.append(b"\"}");
+        self.send("poll", data.to_str() ?? "");
+        client_host::wipe(&mut data);
+    }
+
+    pub fn refresh(&mut self) {
+        if self.busy() || !self.signed_in() { return; }
+        if self.page != .Approval { self.page = .Computers; }
+        self.computers.clear();
+        self.send("list", "{}");
+    }
+
+    pub fn choose(&mut self, index: u64) {
+        if self.page != .Computers || self.busy() || index >= self.computers.len() { return; }
+        self.selected = index;
+        self.page = .Waiting;
+        data := f"{{\"id\":\"{self.computers[index].id}\"}}";
+        self.send("request", &data);
+    }
+
+    pub fn logout(&mut self) {
+        if self.page == .SignOut && !self.busy() && self.signed_in() { self.send("logout", "{}"); }
+    }
+
+    fn directory(&mut self, v: &json::Value) -> ()? {
+        if field(v, "id") != self.phone { return None; }
+        if !flag(v, "approved")? { self.page = .Approval; return Some(()); }
+        mut hosts := []Computer();
+        devices := v.get("devices")?.as_array()?;
+        if devices.len() > 64 { return None; }
+        for d in devices {
+            if field(d, "kind") != "host" || !flag(d, "approved")? { continue; }
+            id := field(d, "id");
+            host := field(d, "host_id");
+            label := field(d, "label");
+            if !canonical(id.bytes(), 32) || !canonical(host.bytes(), 32) || id == self.phone { return None; }
+            if label.len() > 64 || label.bytes().trim().len() == 0 { return None; }
+            for b in label.bytes() { if b < 32 || b == 127 { return None; } }
+            for h in &hosts { if h.id == id || h.host_id == host { return None; } }
+            hosts.push(Computer { id: id.to_string(), host_id: host.to_string(), label: label.to_string() });
+        }
+        self.computers = hosts;
+        self.page = .Computers;
+        Some(())
+    }
+
+    fn grant(&mut self, v: &json::Value) -> client_host::Attached? {
+        text := field(v, "box").bytes();
+        if text.len() == 0 || text.len() > 16384 || !canonical(text, text.len()) { return None; }
+        ciphertext := net_tunnel::unhex(text)?;
+        host := &self.computers[self.selected].host_id;
+        context := net_connect::context(host, &self.phone, &self.request_id);
+        mut uri := net_connect_box::open(&self.private, &context, &ciphertext)?;
+        mut attached: client_host::Attached? = None;
+        if matches_grant(&uri, host, &net_connect::relay(&self.origin), self.expires) {
+            match client_host::pair(&uri) {
+                Ok(a) => { attached = Some(a); },
+                Err(e) => { self.error = e; }
+            }
+        }
+        client_host::wipe(&mut uri);
+        attached
+    }
+
+    fn accept(&mut self, v: &json::Value) -> ()? {
+        if self.page == .Origin {
+            code := field(v, "user_code");
+            device := field(v, "device_code");
+            if net_connect::activation(&self.origin, code).len() == 0 || !canonical(device.bytes(), 64) ||
+                expiry(v) <= net_tunnel::wall_ms() { return None; }
+            self.user_code = code.to_string();
+            self.device_code = device.bytes().to_vec();
+            self.expires = expiry(v);
+            self.page = .Browser;
+        } else if self.page == .Browser {
+            if flag(v, "pending") ?? false {
+                self.error = "Not confirmed yet. Finish signing in, then check again.".to_string();
+                return Some(());
+            }
+            token := field(v, "token");
+            id := field(v, "id");
+            if !canonical(token.bytes(), 64) || !canonical(id.bytes(), 32) { return None; }
+            self.needs_approval = !flag(v, "approved")?;
+            self.phone = id.to_string();
+            self.token = token.bytes().to_vec();
+            client_host::wipe(&mut self.device_code);
+            self.expires = 0;
+            self.page = .Save;
+        } else if self.page == .Approval || self.page == .Computers {
+            return self.directory(v);
+        } else if self.page == .Waiting {
+            if self.request_id.len() == 0 {
+                id := field(v, "request_id");
+                now := net_tunnel::wall_ms();
+                end := expiry(v);
+                if !canonical(id.bytes(), 32) || end <= now || end > now + 120000 { return None; }
+                self.request_id = id.to_string();
+                self.expires = end;
+                self.delay = 1000;
+            } else {
+                if !flag(v, "pending")? { return None; }
+                self.delay = (self.delay * 2).min(5000);
+            }
+            self.next_ms = net_tunnel::now_ms() + self.delay;
+        } else if self.page == .SignOut {
+            self.page = .Erase;
+        } else { return None; }
+        Some(())
+    }
+
+    fn complete(&mut self, status: u64, v: &json::Value) -> client_host::Attached? {
+        if status != 200 || !(flag(v, "ok") ?? false) {
+            if self.page == .SignOut && status == 401 { self.page = .Erase; return None; }
+            if status == 401 && self.signed_in() {
+                self.error = "This sign-in is no longer valid. Sign out and reconnect.".to_string();
+            } else if self.page == .Browser && status >= 400 && status < 500 && status != 429 {
+                self.cancel();
+                self.page = .Origin;
+                self.error = "Sign-in expired or was declined. Try again.".to_string();
+            } else {
+                self.error = "Borg Connect didn’t complete the request. Check your connection and try again.".to_string();
+            }
+            return None;
+        }
+        if self.page == .Waiting && self.request_id.len() > 0 && v.get("pending").is_none() {
+            result := self.grant(v);
+            self.expires = 0;
+            if result.is_none() && self.error.len() == 0 { self.error = "Couldn’t verify this computer’s grant. Request a new one.".to_string(); }
+            return result;
+        }
+        if self.accept(v).is_none() { self.error = "Invalid response from Borg Connect.".to_string(); }
+        None
+    }
+
+    pub fn wait_ms(&self) -> i32 {
+        if self.busy() { return 35; }
+        if self.expires == 0 { return -1; }
+        mut wait := self.expires.saturating_sub(net_tunnel::wall_ms());
+        if self.next_ms != 0 { wait = wait.min(self.next_ms.saturating_sub(net_tunnel::now_ms())); }
+        wait.min(2147483647).i32()
+    }
+
+    // (redraw, staged pairing) — run from the phone event loop, never spin or sleep here.
+    pub fn step(&mut self) -> (bool, client_host::Attached?) {
+        if self.expires != 0 && net_tunnel::wall_ms() >= self.expires {
+            if self.page == .Browser {
+                self.cancel();
+                self.page = .Origin;
+                self.error = "Sign-in timed out. Try again.".to_string();
+            } else {
+                self.cancel();
+                self.error = "Request expired. Make sure your computer is awake and try again.".to_string();
+            }
+            return (true, None);
+        }
+        if self.next_ms != 0 && net_tunnel::now_ms() >= self.next_ms {
+            data := f"{{\"request_id\":\"{self.request_id}\"}}";
+            self.send("receive", &data);
+            return (true, None);
+        }
+        Some(job) := &mut self.job else { return (false, None); };
+        _ := job.step();
+        if job.body.len() > 65536 { job.cancel(); }
+        if !job.done { return (false, None); }
+        status := if job.ok { job.status } else { 0 };
+        body := if status == 200 { json::parse(&job.body) ?? json::Value::Null } else { json::Value::Null };
+        client_host::wipe(&mut job.body);
+        self.job = None;
+        (true, self.complete(status, &body))
+    }
+}
