@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.4)
+## Unreleased (since 0.33.5)
+
+## 0.33.5 (2026-12-29)
 
 - **Voice-reactive dictation aurora (desktop & phone):** fixed the daemon meter drop race when audio arrives between ticks, switched Linux PipeWire capture to unbuffered 20 ms chunks (`stdbuf -o0 pw-record --latency 20ms`), added adaptive noise-floor tracking, three-band motion, smooth gap decay, and a partial-result fallback on Android, and calibrated listening colors and lift above the composer dock for the linear HDR compositor.
 - **Calmer aurora states:** slowed aurora drift by 50%, removed all aurora colour in `idle` sessions (and the Sessions list), and added a gentle deep blue-violet drift with zero aurora green while parked in `waiting`.
