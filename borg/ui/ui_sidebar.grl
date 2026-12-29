@@ -241,6 +241,11 @@ pub fn folder_tag(cwd: &str) -> string {
 }
 
 impl Sidebar {
+    pub fn reveal_search_hit(&mut self, archived: bool) {
+        if archived { self.show_archived = true; }
+        self.last_active = borg_types::Uuid::nil();
+    }
+
     pub fn moving(&self) -> bool {
         self.recent.spring.active() || self.archived.spring.active()
     }

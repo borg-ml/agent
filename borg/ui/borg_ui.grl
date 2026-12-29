@@ -293,6 +293,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     actions := search.actions.len() > 0;
     active_n := app.listed().len();
     arch_n := app.listed_archived().len();
+    archive_start := if search.open { active_n } else { active_n + 1 };
     count := if search.open { search.hits.len() } else { sessions_total_rows(app, show_archived) };
     raw_cursor := if search.open { search.cursor } else { app.list_cursor() };
     cursor := if count == 0 { 0 } else { raw_cursor.min(count - 1) };
@@ -373,8 +374,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             }
             continue;
         }
-        is_arch_row := !search.open && i > active_n;
-        row := if is_arch_row { &app.listed_archived()[i - active_n - 1] } else { &app.listed()[index] };
+        is_arch_row := index >= archive_start;
+        row := if is_arch_row { &app.listed_archived()[index - archive_start] } else { &app.listed()[index] };
         if touch && !search.open && !row.offline && row.can_operate && ((app.online && app.can_operate) || app.machines.len() > 1) {
             restore := if is_arch_row { rect(r.x + r.w - 112, r.y + 13, 108, 52) } else { rect(0, 0, 0, 0) };
             arch_hits.push(SessionArchHit { owner: row.machine_id.to_string(), box: restore, id: row.id, row: r, restore: is_arch_row });
@@ -410,7 +411,11 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             }
         }
         mut right_edge := r.x + r.w - pad_x;
-        if is_arch_row && !touch && !row.offline && row.can_operate && (app.machines.len() > 1 || app.can_operate) && (hov_row || i == cursor) {
+        if search.open && is_arch_row {
+            aw := w.label_width("Archived", 12.0, 520.0) ?? 58;
+            w.label(right_edge - aw, r.y + 24, aw + 2, "Archived", MUTED, 12.0, 520.0);
+            right_edge -= aw + 12;
+        } else if is_arch_row && !touch && !row.offline && row.can_operate && (app.machines.len() > 1 || app.can_operate) && (hov_row || i == cursor) {
             ab_r := rect(right_edge - 24, r.y + 10, 24, 24);
             arch_hits.push(SessionArchHit { owner: row.machine_id.to_string(), box: ab_r, id: row.id, .. });
             hov_ab := has_ptr && ui_geometry::contains(ab_r, px.i64(), py.i64());
@@ -554,13 +559,9 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             };
             w.label(inner_x, 126, inner_w, &sub_a, MUTED, 13.0, 440.0);
         } else {
-            prev_is_arch := !search.open && prev_pos > active_n;
-            srow := if prev_is_arch {
-                &app.listed_archived()[prev_pos - active_n - 1]
-            } else {
-                sel_idx := if search.open { search.hits[prev_pos] } else { prev_pos };
-                &app.listed()[sel_idx]
-            };
+            sel_idx := if search.open { search.hits[prev_pos] } else { prev_pos };
+            prev_is_arch := sel_idx >= archive_start;
+            srow := if prev_is_arch { &app.listed_archived()[sel_idx - archive_start] } else { &app.listed()[sel_idx] };
             mut cy: i64 = 100;
             pt := ui_window::ellipsis(w, &full_title(&srow.title), inner_w, 18.0, 600.0);
             w.label(inner_x, cy, inner_w, &pt, TEXT, 18.0, 600.0);
@@ -2476,9 +2477,13 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             if app.pending || app.creating || search.cursor >= search.hits.len() { continue; }
             index := search.hits[search.cursor];
             if search.actions.len() == 0 {
-                if index >= app.listed().len() { continue; }
-                opening_owner = app.listed()[index].machine_id.to_string();
-                opening = app.listed()[index].id;
+                n := app.listed().len();
+                if index >= n + app.listed_archived().len() { continue; }
+                row := if index < n { &app.listed()[index] } else { &app.listed_archived()[index - n] };
+                sidebar.reveal_search_hit(index >= n);
+                if index >= n { sessions_show_archived = true; }
+                opening_owner = row.machine_id.to_string();
+                opening = row.id;
                 search = ui_switch::new();
                 reading = false;
                 continue;

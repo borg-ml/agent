@@ -1157,7 +1157,7 @@ fn test_ui_switch_fuzzy_ranking() {
     s.palette(true, false, true, keys);
     _ := s.query.insert(b"tglsb");
     empty_rows := []ui_sessions::Row();
-    s.rank_rows(&empty_rows);
+    s.rank_rows(&empty_rows, &empty_rows);
     assert_true(s.hits.len() >= 1 && s.actions[s.hits[0]].action == ui_switch::Action::Sidebar, "fuzzy palette query 'tglsb' ranks Toggle left sidebar first");
 
     // Session finder ranked fuzzy matching across title + cwd
@@ -1186,13 +1186,13 @@ fn test_ui_switch_fuzzy_ranking() {
     };
     rows := []ui_sessions::Row[r0, r1, r2];
     _ := s2.query.insert(b"sblay");
-    s2.rank_rows(&rows);
+    s2.rank_rows(&rows, &empty_rows);
     assert_true(s2.hits.len() == 1 && s2.hits[0] == 1, "fuzzy session query 'sblay' matches 'Fix sidebar layout'");
 
     mut s3 := ui_switch::new();
     s3.open = true;
     _ := s3.query.insert(b"grail ir");
-    s3.rank_rows(&rows);
+    s3.rank_rows(&rows, &empty_rows);
     assert_true(s3.hits.len() >= 1 && s3.hits[0] == 2, "multi-term fuzzy query 'grail ir' ranks 'Grail IR pass' first");
 
     println("  ok test_ui_switch_fuzzy_ranking");

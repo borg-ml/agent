@@ -136,7 +136,7 @@ impl Search {
     // Keep the highlighted identity when live summaries reorder the list.
     // Ranked using Grail's AVX2 `lib/fuzzy` (`gfzf`) engine.
     pub fn refresh(&mut self, app: &ui_sessions::Browser) {
-        self.rank_rows(app.listed());
+        self.rank_rows(app.listed(), app.listed_archived());
     }
 
     fn focus_on(&mut self, row: &ui_sessions::Row) {
@@ -144,7 +144,7 @@ impl Search {
         if self.focus_machine != row.machine_id { self.focus_machine = row.machine_id.to_string(); }
     }
 
-    pub fn rank_rows(&mut self, rows: &[ui_sessions::Row]) {
+    pub fn rank_rows(&mut self, rows: &[ui_sessions::Row], archived: &[ui_sessions::Row]) {
         self.hits.clear();
         q := self.query.text().trim();
         mut fopts := fuzzy::default_options();
@@ -184,9 +184,12 @@ impl Search {
 
         self.cursor = 0;
         mut scores := []i64();
-        for i in rows.len() {
+        // Hits index the recent and archived slices back to back, without copying chat previews.
+        // A blank search stays a quick switcher for recent chats.
+        count := if q.len() == 0 { rows.len() } else { rows.len() + archived.len() };
+        for i in count {
             if q.len() == 0 { self.hits.push(i); continue; }
-            row := &rows[i];
+            row := if i < rows.len() { &rows[i] } else { &archived[i - rows.len()] };
             (ok1, sc1) := fuzzy::score_line(row.title.bytes(), &pat);
             (ok2, sc2) := fuzzy::score_line(row.cwd.bytes(), &pat);
             (ok3, sc3) := if row.machine_label.len() > 0 { fuzzy::score_line(row.machine_label.bytes(), &pat) } else { (false, i64::MIN) };
@@ -211,13 +214,17 @@ impl Search {
             }
         }
         for hi in self.hits.len() {
-            row := &rows[self.hits[hi]];
+            i := self.hits[hi];
+            row := if i < rows.len() { &rows[i] } else { &archived[i - rows.len()] };
             if row.id.eq(&self.focus) && row.machine_id == self.focus_machine {
                 self.cursor = hi;
                 return;
             }
         }
-        if self.hits.len() > 0 { self.focus_on(&rows[self.hits[0]]); }
+        if self.hits.len() > 0 {
+            i := self.hits[0];
+            self.focus_on(if i < rows.len() { &rows[i] } else { &archived[i - rows.len()] });
+        }
     }
 
     pub fn begin(&mut self, app: &ui_sessions::Browser) {
@@ -244,6 +251,7 @@ impl Search {
             rows := app.listed();
             index := self.hits[self.cursor];
             if index < rows.len() { self.focus_on(&rows[index]); }
+            else if index - rows.len() < app.listed_archived().len() { self.focus_on(&app.listed_archived()[index - rows.len()]); }
         }
     }
 }

@@ -40,8 +40,9 @@ folders, not folders on the device running the app. You can also paste a full
 path on the selected computer. The controls below the composer set the
 model, effort, supported speed and access for this draft. The session is
 created on the first send, without changing the computer’s defaults.
-Press Ctrl+K in the picker or chat to filter sessions by
-title or directory (ASCII case-insensitive). The desktop sidebar has separate
+Press Ctrl+K in the picker or chat for recent sessions. Type a title, directory
+or computer name to search recent and archived chats together. Archived matches
+are labeled and stay archived when opened. The desktop sidebar has separate
 scroll areas for recent and archived chats. Click **Archived** to fold or expand
 it. A number inside the spinner counts running and waiting subagents together.
 The count stays visible when the parent pauses and disappears at zero.
