@@ -557,6 +557,7 @@ pub struct Window {
     pub fading: bool = false,
     pub animate_activity: bool = false,
     pub activity_visible: bool = false,
+    pub aurora_drifting: bool = false,
     ribbon: Image = Image { .. },
     ribbon_pixels: []u8 = [],
     ribbon_phase: u64 = 0,
@@ -1268,8 +1269,9 @@ impl Window {
         energy := if listening { 1.0 } else { (state.intensity / 0.42).clamp(0.0, 1.0) };
         now := ticks();
         elapsed := now.saturating_sub(self.light_at);
-        drift := self.animate_activity && energy > 0.01 && self.foreground();
-        cadence: u64 = if listening { 24_000_000 } else { 32_000_000 };
+        drift := self.animate_activity && self.foreground();
+        self.aurora_drifting = drift;
+        cadence: u64 = if listening { 20_000_000 } else if energy > 0.01 { 32_000_000 } else { 36_000_000 };
         if self.aurora.texture == 0 || self.light_energy != energy || self.listening != listening || (drift && elapsed >= cadence) {
             if self.light_pixels.len() == 0 { self.light_pixels = []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4]; }
             dt := (elapsed.f64() * 1.0e-9).min(0.1);
@@ -1283,7 +1285,7 @@ impl Window {
                 }
                 ui_aurora::listen(&mut self.light_pixels, self.light_time, &self.voice);
             } else {
-                if drift { self.light_time += dt * 0.5 * energy; }
+                if drift { self.light_time += dt * (0.32 + 0.18 * energy); }
                 ui_aurora::paint(&mut self.light_pixels, self.light_time, energy);
             }
             mut image := self.aurora;
@@ -2026,6 +2028,7 @@ impl Window {
         self.text_alpha = 1.0;
         self.fading = false;
         self.activity_visible = false;
+        self.aurora_drifting = false;
         self.sweep_mode = 0;
         self.clip_on = false;
         // Linear clear color for deep warm obsidian #110e10 (translucent by default; 0.91 balances crisp dark contrast with subtle wallpaper blur)

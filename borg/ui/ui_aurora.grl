@@ -22,12 +22,13 @@ pub fn paint(pixels: &mut []u8, t: f64, energy: f64) {
         edge := (1.0 - x * x).max(0.0);
         // Light pockets drift past the folds. Keep the underlying wash broad,
         // but never trace the whole lower edge or the second curtain at once.
-        blue := bell((x - 0.16 * (0.53 * t).sin()) * 1.04);
-        violet := bell((x + 0.31 + 0.25 * (0.71 * t).cos()) * 1.11);
+        blue := bell((x - 0.22 * (0.53 * t).sin()) * 1.04);
+        violet := bell((x + 0.26 + 0.28 * (0.71 * t).cos()) * 1.11);
         green := bell((x - 0.24 - 0.29 * (0.88 * t).sin()) * 3.45) * (0.69 + 0.31 * fold);
         flash := bell((x + 0.39 * (0.95 * t).sin()) * 6.2);
         glint := bell((x + 0.19 - 0.21 * (0.63 * t).cos()) * 4.1);
         fold_light := 0.5 + 0.5 * (22.0 * wind + 0.68 * t).sin();
+        mist_pocket := bell((x - 0.28 * (0.82 * t + 0.6).sin()) * 2.4) * (0.72 + 0.28 * (7.5 * wind - 0.9 * t).cos());
         for j in HEIGHT {
             y := 1.0 - (j.f64() + 0.5) / HEIGHT.f64();
             dy := y - ridge;
@@ -35,17 +36,19 @@ pub fn paint(pixels: &mut []u8, t: f64, energy: f64) {
             haze := violet * bell((y - 0.17 - 0.44 * veil) * 1.98);
             curtain := bell(dy * (if dy < 0.0 { 7.5 } else { 2.85 }));
             lip := bell(dy * 11.0);
-            mint := (green + 0.52 * flash) * (0.54 * curtain + 0.46 * lip);
-            ice := glint * (0.5 + 0.5 * fold) * bell((y - veil) * 6.7);
+            mint := (green + 0.52 * flash) * (0.54 * curtain + 0.46 * lip) * energy;
+            ice := glint * (0.5 + 0.5 * fold) * bell((y - veil) * 6.7) * energy;
             strand := lip * fold_light * energy * (green + 0.5 * flash);
-            r := 22.0 * wash + 81.0 * haze + 20.0 * ice * energy;
-            g := 46.0 * wash + 19.0 * haze + (32.0 + 136.0 * energy) * mint + 29.0 * ice * energy + 33.0 * strand;
-            b := 124.0 * wash + 64.0 * haze + 48.0 * mint + 42.0 * ice * energy + 20.0 * strand;
+            // Gentle blue-violet curl while waiting (zero aurora green when energy == 0).
+            calm := (1.0 - energy) * mist_pocket * (0.60 * curtain + 0.40 * bell((y - veil) * 3.8));
+            r := 22.0 * wash + 81.0 * haze + 48.0 * calm + 20.0 * ice;
+            g := 40.0 * wash + 19.0 * haze + 28.0 * calm + 168.0 * mint + 29.0 * ice + 33.0 * strand;
+            b := 124.0 * wash + 64.0 * haze + 128.0 * calm + 48.0 * mint + 42.0 * ice + 20.0 * strand;
             at := (j * WIDTH + i) * 4;
             pixels[at] = r.min(255.0).u8();
             pixels[at + 1] = g.min(255.0).u8();
             pixels[at + 2] = b.min(255.0).u8();
-            pixels[at + 3] = (255.0 * edge * (wash + haze + mint).min(1.0) * (1.0 - bell(y * 6.0))).u8();
+            pixels[at + 3] = (255.0 * edge * (wash + haze + mint + 0.7 * calm).min(1.0) * (1.0 - bell(y * 6.0))).u8();
         }
     }
 }

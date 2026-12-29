@@ -1870,5 +1870,26 @@ fn test_aurora_voice_reactivity() {
     }
     assert_true(lo_b > lo_g * 4, "low band stays rich violet-blue");
     assert_true(hi_max_g > lo_max_g * 2 && hi_g * lo_b > lo_g * hi_b, "high band introduces warm peach-gold filaments");
+
+    // Waiting aurora (energy == 0) drifts gently over time with zero aurora green.
+    mut wait0 := []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4];
+    mut wait1 := []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4];
+    ui_aurora::paint(&mut wait0, 0.0, 0.0);
+    ui_aurora::paint(&mut wait1, 1.5, 0.0);
+    mut moved_px: u64 = 0;
+    mut green_px: u64 = 0;
+    for k in ui_aurora::WIDTH * ui_aurora::HEIGHT {
+        at := k * 4;
+        r0 := wait0[at]; g0 := wait0[at + 1]; b0 := wait0[at + 2]; a0 := wait0[at + 3];
+        r1 := wait1[at]; g1 := wait1[at + 1]; b1 := wait1[at + 2]; a1 := wait1[at + 3];
+        if a0 > 4 && g0 >= b0 { green_px += 1; }
+        if a1 > 4 && g1 >= b1 { green_px += 1; }
+        dr := if r1 >= r0 { (r1 - r0).u64() } else { (r0 - r1).u64() };
+        db := if b1 >= b0 { (b1 - b0).u64() } else { (b0 - b1).u64() };
+        da := if a1 >= a0 { (a1 - a0).u64() } else { (a0 - a1).u64() };
+        if dr + db + da > 12 { moved_px += 1; }
+    }
+    assert_true(green_px == 0, "waiting aurora adds zero green pixels");
+    assert_true(moved_px > 2000, "waiting aurora drifts visibly over time");
     println("  ok test_aurora_voice_reactivity");
 }

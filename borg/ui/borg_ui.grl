@@ -1716,9 +1716,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             else if anim_active { app.wait_ms().min(14) }
             else if pulse_anim { app.wait_ms().min(24) }
             else if w.activity_visible { app.wait_ms().min(16) }
+            else if w.aurora_drifting { app.wait_ms().min(40) }
             else if !update_ready { app.wait_ms().min(2000) } // keep looking for an installed update
             else { app.wait_ms() };
-        if pulse_anim || w.activity_visible { app.dirty = true; }
+        if pulse_anim || w.activity_visible || w.aurora_drifting { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         if Some((owner, x, y)) := paste {
             // The opening hold ends with motion and up. Only a new tap can
