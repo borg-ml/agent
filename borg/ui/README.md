@@ -25,7 +25,7 @@ Compositor desktop translucency and backdrop blur (`ext-background-effect-v1`)
 are enabled by default. Optional environment toggles: `BORG_UI_OPAQUE=1` (or
 `BORG_UI_TRANSPARENT=0`) disables window translucency,
 `BORG_UI_REDUCED_TRANSPARENCY=1` renders opaque high-legibility glass, and
-`BORG_UI_REDUCED_MOTION=1` snaps scroll and bottom mode-glow transitions
+`BORG_UI_REDUCED_MOTION=1` holds the aurora still and snaps scroll and mode transitions
 immediately.
 
 For an installed Borg, install only `borg/build/borg-ui` alongside a matching

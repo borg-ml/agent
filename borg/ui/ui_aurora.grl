@@ -1,0 +1,48 @@
+module ui_aurora;
+
+// A soft light field, not a screen-sized framebuffer. The compositor stretches
+// it with linear sampling. Work per frame stays the same on a phone and at 4K.
+pub const WIDTH: u64 = 256;
+pub const HEIGHT: u64 = 96;
+
+fn bell(x: f64) -> f64 {
+    a := (1.0 - x * x).max(0.0);
+    a * a * a
+}
+
+// Height is measured up from the dock. The curtains have a narrow lower lip
+// and diffuse upwards; different drift rates let the folds overtake each other.
+pub fn paint(pixels: &mut []u8, t: f64, energy: f64) {
+    for i in WIDTH {
+        x := (i.f64() + 0.5) * 2.0 / WIDTH.f64() - 1.0;
+        wind := x + 0.148 * (3.4 * x + 0.74 * t).sin();
+        ridge := 0.279 + 0.072 * (4.7 * wind - 0.78 * t).sin() + 0.026 * (9.0 * x + 0.47 * t).sin();
+        veil := 0.31 + 0.106 * (3.9 * x + 0.6 * t + 0.7).sin();
+        fold := (12.0 * wind + 1.17 * t).cos();
+        edge := (1.0 - x * x).max(0.0);
+        blue := bell((x - 0.16 * (0.53 * t).sin()) * 0.87);
+        violet := bell((x + 0.31 + 0.25 * (0.71 * t).cos()) * 1.11);
+        green := bell((x - 0.34 - 0.27 * (0.88 * t).sin()) * 1.65) * (0.69 + 0.31 * fold);
+        flash := bell((x + 0.39 * (0.95 * t).sin()) * 5.2);
+        fold_light := 0.5 + 0.5 * (22.0 * wind + 0.68 * t).sin();
+        for j in HEIGHT {
+            y := 1.0 - (j.f64() + 0.5) / HEIGHT.f64();
+            dy := y - ridge;
+            wash := blue * bell((y - 0.22) * 1.48);
+            haze := violet * bell((y - veil) * 1.98);
+            curtain := bell(dy * (if dy < 0.0 { 7.5 } else { 2.85 }));
+            lip := bell(dy * 14.0);
+            mint := (green + 0.52 * flash) * (0.54 * curtain + 0.46 * lip);
+            ice := (0.5 + 0.5 * fold) * bell((y - veil) * 6.7);
+            strand := lip * fold_light * energy;
+            r := 22.0 * wash + 81.0 * haze + 20.0 * ice * energy;
+            g := 46.0 * wash + 19.0 * haze + (32.0 + 136.0 * energy) * mint + 29.0 * ice * energy + 33.0 * strand;
+            b := 124.0 * wash + 64.0 * haze + 48.0 * mint + 42.0 * ice * energy + 20.0 * strand;
+            at := (j * WIDTH + i) * 4;
+            pixels[at] = r.min(255.0).u8();
+            pixels[at + 1] = g.min(255.0).u8();
+            pixels[at + 2] = b.min(255.0).u8();
+            pixels[at + 3] = (255.0 * edge * (wash + haze + mint).min(1.0) * (1.0 - bell(y * 6.0))).u8();
+        }
+    }
+}

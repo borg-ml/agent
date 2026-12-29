@@ -303,6 +303,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     list := if touch { ui_rows::scrolled(rect(list_x, 72, list_w, height - 118), row_h, count, at.floor().i64()) }
         else { ui_rows::reveal(rect(list_x, 72, list_w, height - 118), row_h, count, first, cursor) };
 
+    w.atmosphere(rect(0, 0, width, height), glow);
     w.glow(rect(0, 0, width, height), glow, 0.50);
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
@@ -1300,7 +1301,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         dt := ((now_ns - last_glow_ns).f64() / 1_000_000_000.0).clamp(0.0, 0.05);
         last_glow_ns = now_ns;
         if mode_glow.active() {
-            glow_state = mode_glow.advance(dt, reduced);
+            glow_state = mode_glow.advance(dt, reduced || !app.cfg.animations);
             app.dirty = true;
         }
         batching := burst != 0 && burst < 64 && ui_window::queued_typing();
@@ -1408,6 +1409,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if chat > 0 {
                     bottom := if editing { cell.prepare(w, app, chat) } else { drafts[draft].prepare(w, app, chat) };
                     app.html_previews.begin(w, visible, reduced || !app.cfg.animations);
+                    w.atmosphere(rect(sb_w, 0, chat, height), glow_state);
                     reader.paint(w, app, bottom, chat);
                     app.html_previews.finish();
                     app.previews.finish(visible && (ui_window::phone() || w.foreground()));

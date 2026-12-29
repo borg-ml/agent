@@ -6,6 +6,7 @@ use ffi_media;
 use ui_geometry;
 use ui_glass;
 use ui_motion;
+use ui_aurora;
 use ui_type;
 use ui_bidi;
 use ui_fonts;
@@ -555,6 +556,11 @@ pub struct Window {
     pub fading: bool = false,
     pub animate_activity: bool = false,
     pub activity_visible: bool = false,
+    aurora: Image = Image { .. },
+    light_pixels: []u8 = [],
+    light_time: f64 = 0.0,
+    light_at: u64 = 0,
+    light_energy: f64 = -1.0,
     sweep_mode: i32 = 0,
     sweep_center_x: f32 = 0.0,
     sweep_half_px: f32 = 0.0,
@@ -913,6 +919,8 @@ impl Window {
 
     // Every label is drawn again at the next frame.
     fn forget_textures(&mut self) {
+        self.aurora.release();
+        self.aurora = Image::missing();
         unsafe { gui_vk_atlas_clear(self.vk); }
         self.labels = [];
         self.label_buckets.clear();
@@ -1221,6 +1229,35 @@ impl Window {
         unsafe {
             gui_vk_push_icon(self.vk, self.layer, kind, (cx.f32() + ox) * s, cy.f32() * s, radius.f32() * s, 1.22 * s,
                 clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
+    pub fn atmosphere(&mut self, r: ui_geometry::Rect, state: ui_glass::GlowState) {
+        if self.contrast || self.reduced_transparency || r.w <= 0 || r.h <= 0 { return; }
+        energy := (state.intensity / 0.42).clamp(0.0, 1.0);
+        now := ticks();
+        elapsed := now.saturating_sub(self.light_at);
+        drift := self.animate_activity && energy > 0.01 && self.foreground();
+        if self.aurora.texture == 0 || self.light_energy != energy || (drift && elapsed >= 32_000_000) {
+            if self.light_pixels.len() == 0 { self.light_pixels = []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4]; }
+            if drift { self.light_time += (elapsed.f64() * 1.0e-9).min(0.1) * energy; }
+            ui_aurora::paint(&mut self.light_pixels, self.light_time, energy);
+            mut image := self.aurora;
+            if !self.rgba(&mut image, ui_aurora::WIDTH.u32(), ui_aurora::HEIGHT.u32(), &self.light_pixels) { return; }
+            self.aurora = image;
+            self.light_energy = energy;
+            self.light_at = now;
+        }
+        s := self.scale.f32();
+        // Widen the crop on a portrait screen so the light frames the dock.
+        width := (r.w + r.h / 3).min(1800);
+        height := (r.h * 2 / 3).min(560).min(r.w * 3 / 2);
+        left := r.x + (r.w - width) / 2;
+        alpha := (0.11 + 0.139 * energy) * (if self.transparent_window { 0.85 } else { 1.0 });
+        unsafe {
+            gui_vk_push_glyph(self.vk, 0, left.f32() * s, (r.y + r.h - height).f32() * s,
+                width.f32() * s, height.f32() * s, r.x.f32() * s, r.y.f32() * s, r.w.f32() * s, r.h.f32() * s,
+                0.0, 0.0, 1.0, 1.0, self.aurora.texture, 0xffffff, alpha.f32(), 1, 0);
         }
     }
 
