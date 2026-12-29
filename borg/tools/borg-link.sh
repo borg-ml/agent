@@ -15,6 +15,7 @@ for arg in "$@"; do
   fi
 done
 exec "${BORG_LLD:-ld.lld}" \
+  --gc-sections \
   -L"$REPO_ROOT/native/dist/lib" \
   -L"$GRAIL_UI_DIR/wayland" \
   -L"$GRAIL_UI_DIR/gpu" \
