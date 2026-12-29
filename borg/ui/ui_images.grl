@@ -6,8 +6,6 @@ use borg_catalog;
 use ui_html;
 use borg_proto;
 use ffi_client;
-use ffi_client::cstring;
-use ffi_sys;
 use ffi_media;
 use fs;
 use net_tunnel;
@@ -17,6 +15,7 @@ use ui_geometry;
 use ui_glass;
 use ui_motion;
 use ui_transcript;
+use tui_select;
 
 // Converted preview cards store up to 32 PNGs at 8 fps.
 pub const FRAME_MS: u64 = 125;
@@ -52,7 +51,7 @@ fn request_range(id: &[u8], blob: &[u8], offset: u64, max_len: u64) -> borg_prot
 
 fn cache_dir() -> []u8 { fs::join(&borg_paths::config_dir(), b"blob-cache").bytes }
 
-fn disk_path(blob: [32]u8) -> []u8 {
+pub fn disk_path(blob: [32]u8) -> []u8 {
     name := f"{net_tunnel::hex(blob[..]).to_text_lossy()}.bin";
     fs::join(&cache_dir(), name.bytes()).bytes
 }
@@ -64,43 +63,24 @@ pub fn load_disk(blob: [32]u8) -> ([]u8)? {
     Some(data)
 }
 
-pub fn cache_upload(data: &[u8]) -> [32]u8 {
-    hash := data.sha256_digest();
-    mut blob: [32]u8 = [0; 32];
-    for i in 32 { blob[i] = hash[i]; }
-    save_disk(blob, data);
-    blob
-}
+const MEM_BLOB_LIMIT: u64 = 8;
+const MEM_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
-fn save_disk(blob: [32]u8, data: &[u8]) {
-    if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return; }
-    dir := cache_dir();
-    p := disk_path(blob);
-    unsafe {
-        ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
-        _ := ffi_sys::borg_fs_write_atomic(cstring(&p).cstr(), data, 0o600);
-    }
-}
+struct MemBlob { blob: [32]u8, data: []u8 }
 
 fn preview_disk_path(blob: [32]u8) -> []u8 {
     name := f"{net_tunnel::hex(blob[..]).to_text_lossy()}.preview.bin";
     fs::join(&cache_dir(), name.bytes()).bytes
 }
 
+pub fn has_preview_disk(blob: [32]u8) -> bool {
+    fs::exists(&preview_disk_path(blob))
+}
+
 pub fn load_preview_disk(blob: [32]u8) -> ([]u8)? {
     data := fs::read(&preview_disk_path(blob)) ?? return None;
     if data.len() == 0 || data.len() > PREVIEW_MAX_BYTES { return None; }
     Some(data)
-}
-
-fn save_preview_disk(blob: [32]u8, data: &[u8]) {
-    if data.len() == 0 || data.len() > PREVIEW_MAX_BYTES { return; }
-    dir := cache_dir();
-    p := preview_disk_path(blob);
-    unsafe {
-        ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
-        _ := ffi_sys::borg_fs_write_atomic(cstring(&p).cstr(), data, 0o600);
-    }
 }
 
 fn ascii_lower_byte(b: u8) -> u8 {
@@ -267,6 +247,9 @@ struct RetryWait { blob: [32]u8, until_ms: u64 }
 pub struct Cache {
     entries: []Entry,
     retries: []RetryWait,
+    mem_blobs: []MemBlob = [],
+    mem_bytes: u64 = 0,
+    writer: tui_select::FileWriter = tui_select::FileWriter::new(),
     vk_gen: u32 = 0,
     preview_limit: u64 = 0,
     pub preview: u64 = 0,
@@ -471,8 +454,65 @@ impl Cache {
         true
     }
 
+    fn remember_mem(&mut self, blob: [32]u8, data: &[u8]) {
+        if data.len() == 0 || data.len() > MEM_BLOB_BYTES { return; }
+        for i in self.mem_blobs.len() {
+            if self.mem_blobs[i].blob == blob { return; }
+        }
+        while self.mem_blobs.len() >= MEM_BLOB_LIMIT || (self.mem_blobs.len() > 0 && self.mem_bytes + data.len() > MEM_BLOB_BYTES) {
+            old := self.mem_blobs.remove(0);
+            if self.mem_bytes >= old.data.len() { self.mem_bytes -= old.data.len(); }
+            else { self.mem_bytes = 0; }
+        }
+        self.mem_bytes += data.len();
+        self.mem_blobs.push(MemBlob { blob, data: data.to_vec() });
+    }
+
+    fn find_mem(&self, blob: [32]u8) -> ([]u8)? {
+        for m in &self.mem_blobs {
+            if m.blob == blob { return Some(m.data.clone()); }
+        }
+        None
+    }
+
+    pub fn cached_bytes(&self, blob: [32]u8) -> ([]u8)? {
+        if Some(mem) := self.find_mem(blob) { return Some(mem); }
+        load_disk(blob)
+    }
+
+    // Never block the GUI thread with synchronous fsync() for disposable blob-cache writes.
+    pub fn write_file_async(&mut self, path: &[u8], data: &[u8]) {
+        self.writer.write(path, data);
+    }
+
+    pub fn flush_writes(&self) {
+        self.writer.wait_for(b"");
+    }
+
+    fn save_disk_async(&mut self, blob: [32]u8, data: &[u8]) {
+        if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return; }
+        p := disk_path(blob);
+        self.writer.write(&p, data);
+    }
+
+    fn save_preview_disk_async(&mut self, blob: [32]u8, data: &[u8]) {
+        if data.len() == 0 || data.len() > PREVIEW_MAX_BYTES { return; }
+        p := preview_disk_path(blob);
+        self.writer.write(&p, data);
+    }
+
+    pub fn cache_upload(&mut self, data: &[u8]) -> [32]u8 {
+        hash := data.sha256_digest();
+        mut blob: [32]u8 = [0; 32];
+        for i in 32 { blob[i] = hash[i]; }
+        self.remember_mem(blob, data);
+        self.save_disk_async(blob, data);
+        blob
+    }
+
     pub fn has_cached(&self, blob: [32]u8) -> bool {
-        load_disk(blob).is_some()
+        if self.find_mem(blob).is_some() { return true; }
+        fs::exists(&disk_path(blob))
     }
 
     pub fn has_pending_decode(&self) -> bool {
@@ -499,7 +539,7 @@ impl Cache {
         }
         now := net_tunnel::now_ms();
         if self.in_cooldown(blob, now) { return None; }
-        if Some(cached) := load_disk(blob) {
+        if Some(cached) := self.cached_bytes(blob) {
             mut gif := Playback { .. };
             mut img := gif.decode(w, &cached, false);
             if w.drawable(img) {
@@ -537,8 +577,8 @@ impl Cache {
         if self.id.len() > 0 { return; }
         now := net_tunnel::now_ms();
         if self.in_cooldown(blob, now) { return; }
-        // Fast path: hash-verified disk cache hits in 0 ms, even offline.
-        if Some(cached) := load_disk(blob) {
+        // Fast path: RAM or hash-verified disk cache hits in 0 ms, even offline.
+        if Some(cached) := self.cached_bytes(blob) {
             self.id = b"disk".to_vec();
             self.blob = blob;
             self.total = cached.len();
@@ -659,8 +699,12 @@ impl Cache {
         blob := self.blob;
         mut data := []u8();
         if self.preview_limit == self.total && self.total == self.data.len() && self.data.sha256_digest() == blob[..] {
-            if self.id != b"disk" { save_disk(blob, &self.data); }
+            from_disk := self.id == b"disk";
             mem::swap(&mut self.data, &mut data);
+            if !from_disk {
+                self.remember_mem(blob, &data);
+                self.save_disk_async(blob, &data);
+            }
         }
         self.clear_request();
         Some((blob, data))
@@ -686,7 +730,9 @@ impl Cache {
                 img = w.decode(&self.data, false);
             }
             if w.drawable(img) {
-                save_preview_disk(self.blob, &self.data);
+                pb := self.blob;
+                pdata := mem::replace(&mut self.data, []u8());
+                self.save_preview_disk_async(pb, &pdata);
                 if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
                 self.entries.push(Entry { blob: self.blob, image: img, gif: Playback { .. }, is_preview: true });
             } else {
@@ -702,8 +748,14 @@ impl Cache {
         mut gif := Playback { .. };
         mut valid := false;
         if self.total > 0 && self.total == self.data.len() && self.data.sha256_digest() == self.blob[..] {
-            if self.id != b"disk" { save_disk(self.blob, &self.data); }
-            image = gif.decode(w, &self.data, self.preview != 0);
+            fb := self.blob;
+            from_disk := self.id == b"disk";
+            raw := mem::replace(&mut self.data, []u8());
+            if !from_disk {
+                self.remember_mem(fb, &raw);
+                self.save_disk_async(fb, &raw);
+            }
+            image = gif.decode(w, &raw, self.preview != 0);
             valid = w.drawable(image);
         }
         if self.preview != 0 {

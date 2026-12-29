@@ -465,6 +465,11 @@ fn test_image_cache_generation_and_retry() {
     mut b: [32]u8 = [0; 32];
     b[0] = 0xab;
     assert_true(!c.has_cached(b), "uncached blob reports false");
+    up_blob := c.cache_upload(b"\x89PNG\r\n\x1a\nfake-png-bytes");
+    assert_true(c.has_cached(up_blob), "cache_upload hits in-memory cache immediately without disk sync");
+    assert_true((c.cached_bytes(up_blob) ?? []u8()) == b"\x89PNG\r\n\x1a\nfake-png-bytes"[..], "cached_bytes serves uploaded payload from RAM");
+    c.flush_writes();
+    fs::remove_file(&ui_images::disk_path(up_blob)).ignore();
     assert_true(!c.expire(), "idle cache does not expire");
 
     // Remote inline auto-load gates large images unless the server negotiates IMAGE_PREVIEWS.

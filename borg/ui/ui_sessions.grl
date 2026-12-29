@@ -1510,7 +1510,7 @@ impl Browser {
         }
         while self.recall.images.len() < self.queued_items[count - 1].blobs.len() {
             blob := self.queued_items[count - 1].blobs[self.recall.images.len()].*;
-            Some(data) := ui_images::load_disk(blob) else {
+            Some(data) := self.images.cached_bytes(blob) else {
                 if self.images.visible && self.images.preview == 0 && !self.images.fetching() && !self.images.has_pending_decode() {
                     self.fetch_image(blob);
                 }
@@ -1729,7 +1729,7 @@ impl Browser {
 
     pub fn inspect_image(&mut self, i: u64) {
         m := self.transcript.view(i);
-        if (self.online && self.live) || self.images.has_cached(m.blob) || ui_images::load_preview_disk(m.blob).is_some() {
+        if (self.online && self.live) || self.images.has_cached(m.blob) || ui_images::has_preview_disk(m.blob) {
             self.images.open(m);
             if self.online && self.live && self.images.flush_cancel(self.client) {
                 self.flush_tx(net_tunnel::now_ms());
@@ -2779,7 +2779,7 @@ impl Browser {
     pub fn echo_sent(&mut self, text: &str, images: &[ui_attachment::Image]) {
         self.echo_blobs.clear();
         for image in images {
-            if image.is_image { self.echo_blobs.push(ui_images::cache_upload(&image.bytes)); }
+            if image.is_image { self.echo_blobs.push(self.images.cache_upload(&image.bytes)); }
         }
         self.echo = Some(if text.bytes().trim().len() == 0 { "Attached image.".to_string() } else { text.to_string() });
         self.echo_after = self.transcript.newest();

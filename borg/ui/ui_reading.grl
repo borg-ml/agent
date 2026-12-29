@@ -4627,7 +4627,6 @@ impl Reader {
             }
             if r0.qa_kind != 0 {
                 qblk := r0.block;
-                qcanc := r0.qa_cancelled;
                 mut bj := bi + 1;
                 while bj < shown_n && self.rows[bj].qa_kind != 0 && self.rows[bj].block == qblk { bj += 1; }
                 mut qy0 := self.row_y(bi) - 6;
@@ -4642,9 +4641,6 @@ impl Reader {
                 qch := (qy1 - qy0).max(30);
                 w.card(ui_geometry::Rect { x: left, y: qy0, w: width, h: qch },
                     10.0, 4.0, 1.0, 0x1d171c, 0.60, 0x161116, 0.64, 0xffffff, 0.075);
-                bar_col: u32 = if qcanc { ui_palette::TEXT_DIM } else { ui_palette::SHELL_BLUE };
-                w.card(ui_geometry::Rect { x: left + 1, y: qy0 + 10, w: 2, h: (qch - 20).max(10) },
-                    1.0, 2.0, 0.0, bar_col, if qcanc { 0.52 } else { 0.86 }, bar_col, if qcanc { 0.42 } else { 0.72 }, 0, 0.0);
                 bi = bj;
                 continue;
             }

@@ -1859,14 +1859,13 @@ impl Composer {
                     gen := w.renderer_generation();
                     need_dec := self.preview_gen != gen || self.preview_num != im.number || self.preview_len != im.bytes.len() || self.preview_img.is_none();
                     if need_dec {
+                        if Some(old) := self.preview_img.take() { old.release(); }
                         dec := w.decode(&im.bytes, false);
                         if w.drawable(dec) {
                             self.preview_img = Some(dec);
                             self.preview_gen = gen;
                             self.preview_num = im.number;
                             self.preview_len = im.bytes.len();
-                        } else {
-                            self.preview_img = None;
                         }
                     }
                     chip_top := if self.chips.len() > 0 { self.chips[0].box.y } else { dock_r.y - 26 };
@@ -1960,12 +1959,11 @@ impl Composer {
         }
     }
 
-    fn save_history(&self) {
+    fn save_history(&self, app: &mut ui_sessions::Browser) {
         @if target.env == .host {
             dir := Composer::history_dir();
-            fs::create_dir_all(&dir).ignore();
             bytes := tui_select::prompt_history_bytes(&self.prompt_history);
-            fs::write(&tui_select::prompt_history_path(&dir), &bytes).ignore();
+            app.images.write_file_async(&tui_select::prompt_history_path(&dir), &bytes);
         }
     }
 
@@ -2092,7 +2090,7 @@ impl Composer {
         self.reset_preview();
         if text.bytes().trim().len() > 0 {
             self.push_history_unique(text.bytes());
-            self.save_history();
+            self.save_history(app);
         }
         self.reset_history_nav();
         self.editor = ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
@@ -2242,7 +2240,7 @@ impl Composer {
     }
 
     fn reset_preview(&mut self) {
-        self.preview_img = None;
+        if Some(old) := self.preview_img.take() { old.release(); }
         self.preview_num = 0;
         self.preview_len = 0;
     }
