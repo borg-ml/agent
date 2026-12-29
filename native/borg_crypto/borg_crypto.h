@@ -77,6 +77,23 @@ BORG_CRYPTO_API int borg_random_bytes(uint8_t *out, size_t len);
 /* Fresh 256-bit pairing PSK (out must hold BORG_PSK_LEN bytes). */
 BORG_CRYPTO_API int borg_psk_generate(uint8_t *out);
 
+/* ----------------------------------------- Borg Connect invitation box */
+/* RFC 9180 base mode, X25519/HKDF-SHA256/ChaCha20-Poly1305. Raw keys, info =
+ * "borg-connect-invite-v1" (no NUL), box = enc(32) || ciphertext (includes
+ * 16-byte tag). Caller supplies expected AAD, authenticates the sender
+ * separately and wipes private key and cleartext.
+ * OpenSSL < 3.5: ERR_SUITE, no fallback. */
+#define BORG_CONNECT_BOX_KEY_LEN 32u
+#define BORG_CONNECT_BOX_OVERHEAD 48u
+#define BORG_CONNECT_BOX_MAX_CLEAR 4096u
+BORG_CRYPTO_API int borg_connect_box_keypair(uint8_t *pub, size_t pub_len, uint8_t *priv, size_t priv_len);
+BORG_CRYPTO_API int borg_connect_box_seal(const uint8_t *pub, size_t pub_len, const uint8_t *aad, size_t aad_len,
+                                          const uint8_t *clear, size_t clear_len, uint8_t *box, size_t box_cap,
+                                          size_t *box_len);
+BORG_CRYPTO_API int borg_connect_box_open(const uint8_t *priv, size_t priv_len, const uint8_t *aad, size_t aad_len,
+                                          const uint8_t *box, size_t box_len, uint8_t *clear, size_t clear_cap,
+                                          size_t *clear_len);
+
 /* ------------------------------------------- device operational identity */
 /* Ed25519 + ML-DSA-65 (suite 0x0001) or ML-DSA-87 (suite 0x0002) keypairs bound
  * to a 16-byte device id. A handle is either private (can sign) or public-only. */

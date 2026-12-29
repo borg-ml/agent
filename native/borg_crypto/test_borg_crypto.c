@@ -34,6 +34,38 @@ static int g_pass, g_fail;
     } while (0)
 #define OK(expr, name) CHECK_RC(expr, BORG_CRYPTO_OK, name)
 
+static void test_connect_box(void) {
+    uint8_t pub[32], priv[32], aad[] = {1, 0, 2};
+    uint8_t clear[BORG_CONNECT_BOX_MAX_CLEAR + 1] = {42}, box[BORG_CONNECT_BOX_MAX_CLEAR + BORG_CONNECT_BOX_OVERHEAD];
+    uint8_t out[BORG_CONNECT_BOX_MAX_CLEAR];
+    size_t n = 0, len = 0;
+    int rc = borg_connect_box_keypair(pub, sizeof pub, priv, sizeof priv);
+#if OPENSSL_VERSION_NUMBER < 0x30500000L || defined(OPENSSL_NO_HPKE) || defined(OPENSSL_NO_ECX)
+    CHECK_RC(rc, BORG_CRYPTO_ERR_SUITE, "invitation box unsupported");
+    return;
+#endif
+    OK(rc, "invitation keypair");
+    if (rc) return;
+    CHECK_RC(borg_connect_box_seal(pub, sizeof pub, aad, sizeof aad, clear, sizeof clear, box, sizeof box, &n),
+             BORG_CRYPTO_ERR_LIMIT, "oversize invitation");
+    OK(borg_connect_box_seal(pub, sizeof pub, aad, sizeof aad, clear, sizeof out, box, sizeof box, &n),
+       "seal invitation");
+    CHECK(n == sizeof box, "invitation box size");
+    if (n != sizeof box) return;
+    CHECK_RC(borg_connect_box_open(priv, sizeof priv - 1, aad, sizeof aad, box, n, out, sizeof out, &len),
+             BORG_CRYPTO_ERR_ARG, "short invitation key");
+    OK(borg_connect_box_open(priv, sizeof priv, aad, sizeof aad, box, n, out, sizeof out, &len), "open invitation");
+    CHECK(len == sizeof out && !memcmp(clear, out, len), "invitation round trip");
+    CHECK_RC(borg_connect_box_open(priv, sizeof priv, aad, sizeof aad - 1, box, n, out, sizeof out, &len),
+             BORG_CRYPTO_ERR_AUTH, "wrong invitation context");
+    CHECK(len == 0 && out[0] == 0, "no cleartext on failed open");
+    box[sizeof box - 1] ^= 1;
+    CHECK_RC(borg_connect_box_open(priv, sizeof priv, aad, sizeof aad, box, n, out, sizeof out, &len),
+             BORG_CRYPTO_ERR_AUTH, "invalid invitation tag");
+    CHECK_RC(borg_connect_box_open(priv, sizeof priv, aad, sizeof aad, box, 1, out, sizeof out, &len),
+             BORG_CRYPTO_ERR_FORMAT, "short invitation box");
+}
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -987,6 +1019,7 @@ int main(void) {
     CHECK(!borg_suite_is_supported(0x0000) && borg_suite_is_supported(1) && borg_suite_is_supported(2) &&
               !borg_suite_is_supported(3),
           "suite table");
+    test_connect_box();
     test_suite_handshake(BORG_SUITE_STANDARD);
     test_suite_handshake(BORG_SUITE_HIGH);
     test_identity_serialization();

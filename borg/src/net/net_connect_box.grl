@@ -1,0 +1,42 @@
+// RFC 9180 base mode: the caller supplies the expected context as AAD. This
+// does not authenticate the sender or enforce invitation expiry or single use.
+module net_connect_box;
+use ffi_crypto;
+
+// Raw X25519 (public, private). Keep the private key local to the phone.
+pub fn keypair() -> ([]u8, []u8)? {
+    mut public := []u8[0; ffi_crypto::BORG_CONNECT_BOX_KEY_LEN];
+    mut private := []u8[0; ffi_crypto::BORG_CONNECT_BOX_KEY_LEN];
+    rc := unsafe { ffi_crypto::borg_connect_box_keypair(&mut public, &mut private) };
+    if rc != 0 {
+        return None;
+    }
+    Some((public, private))
+}
+
+pub fn seal(public: &[u8], context: &[u8], clear: &[u8]) -> ([]u8)? {
+    if clear.len() > ffi_crypto::BORG_CONNECT_BOX_MAX_CLEAR {
+        return None;
+    }
+    mut box := []u8[0; clear.len() + ffi_crypto::BORG_CONNECT_BOX_OVERHEAD];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    rc := unsafe { ffi_crypto::borg_connect_box_seal(public, context, clear, &mut box, &mut n) };
+    if (rc != 0) || (n.val != box.len()) {
+        return None;
+    }
+    Some(box)
+}
+
+pub fn open(private: &[u8], context: &[u8], box: &[u8]) -> ([]u8)? {
+    overhead := ffi_crypto::BORG_CONNECT_BOX_OVERHEAD;
+    if (box.len() < overhead) || (box.len() > overhead + ffi_crypto::BORG_CONNECT_BOX_MAX_CLEAR) {
+        return None;
+    }
+    mut clear := []u8[0; box.len() - overhead];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    rc := unsafe { ffi_crypto::borg_connect_box_open(private, context, box, &mut clear, &mut n) };
+    if (rc != 0) || (n.val != clear.len()) {
+        return None;
+    }
+    Some(clear)
+}

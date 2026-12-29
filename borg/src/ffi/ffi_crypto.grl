@@ -112,6 +112,29 @@ pub extern "C" lib "borg_crypto" fn borg_suite_is_supported(suite: u16) -> i32;
 pub extern "C" lib "borg_crypto" fn borg_random_bytes(out: &mut [u8]) -> i32;
 pub extern "C" lib "borg_crypto" fn borg_psk_generate(out: CMutPtr) -> i32;
 
+// ---- Borg Connect invitation box (raw X25519 keys)
+pub const BORG_CONNECT_BOX_KEY_LEN: u64 = 32;
+pub const BORG_CONNECT_BOX_OVERHEAD: u64 = 48;
+pub const BORG_CONNECT_BOX_MAX_CLEAR: u64 = 4096;
+pub extern "C" lib "borg_crypto" fn borg_connect_box_keypair(
+    public: &mut [u8],
+    private: &mut [u8]
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_connect_box_seal(
+    public: &[u8],
+    context: &[u8],
+    clear: &[u8],
+    box: &mut [u8],
+    box_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_connect_box_open(
+    private: &[u8],
+    context: &[u8],
+    box: &[u8],
+    clear: &mut [u8],
+    clear_len: &mut SizeOut
+) -> i32;
+
 // ---- Device operational identity. `device_id` may be `CPtr::null()` for a random one.
 pub extern "C" lib "borg_crypto" fn borg_identity_generate(
     suite: u16,

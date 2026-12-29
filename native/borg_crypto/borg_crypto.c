@@ -1,6 +1,7 @@
 /* borg_crypto.c - Borg Remote v2 hybrid PQC + framed AEAD (OpenSSL >= 3.5, zstd). */
 #include "borg_crypto.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,16 @@
 #include <openssl/params.h>
 #include <openssl/rand.h>
 #include <zstd.h>
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L && !defined(OPENSSL_NO_HPKE) && !defined(OPENSSL_NO_ECX)
+#include <openssl/hpke.h>
+#define BORG_HAS_HPKE 1
+#endif
+
+/* Older 3.x headers lack this parameter name used by the identity code. */
+#ifndef OSSL_PKEY_PARAM_ML_DSA_SEED
+#define OSSL_PKEY_PARAM_ML_DSA_SEED "seed"
+#endif
 
 #define ED_PUB_LEN 32u
 #define ED_SIG_LEN 64u
@@ -112,6 +123,85 @@ int borg_random_bytes(uint8_t *out, size_t len) {
 }
 
 int borg_psk_generate(uint8_t *out) { return out ? borg_random_bytes(out, BORG_PSK_LEN) : BORG_CRYPTO_ERR_ARG; }
+
+/* ----------------------------------------- Borg Connect invitation box */
+
+#ifdef BORG_HAS_HPKE
+static const OSSL_HPKE_SUITE BOX_SUITE = {
+    OSSL_HPKE_KEM_ID_X25519, OSSL_HPKE_KDF_ID_HKDF_SHA256, OSSL_HPKE_AEAD_ID_CHACHA_POLY1305
+};
+static const uint8_t BOX_INFO[] = "borg-connect-invite-v1";
+#endif
+
+int borg_connect_box_keypair(uint8_t *pub, size_t pub_len, uint8_t *priv, size_t priv_len) {
+    if (!pub || !priv || pub == priv || pub_len != BORG_CONNECT_BOX_KEY_LEN || priv_len != BORG_CONNECT_BOX_KEY_LEN)
+        return BORG_CRYPTO_ERR_ARG;
+#ifdef BORG_HAS_HPKE
+    EVP_PKEY *key = NULL;
+    bool ok = OSSL_HPKE_keygen(BOX_SUITE, pub, &pub_len, &key, NULL, 0, NULL, NULL) == 1 &&
+              pub_len == BORG_CONNECT_BOX_KEY_LEN && EVP_PKEY_get_raw_private_key(key, priv, &priv_len) == 1 &&
+              priv_len == BORG_CONNECT_BOX_KEY_LEN;
+    EVP_PKEY_free(key);
+    if (!ok) OPENSSL_cleanse(priv, BORG_CONNECT_BOX_KEY_LEN);
+    return ok ? BORG_CRYPTO_OK : ssl_fail();
+#else
+    return BORG_CRYPTO_ERR_SUITE;
+#endif
+}
+
+int borg_connect_box_seal(const uint8_t *pub, size_t pub_len, const uint8_t *aad, size_t aad_len,
+                          const uint8_t *clear, size_t clear_len, uint8_t *box, size_t box_cap, size_t *box_len) {
+    if (!pub || pub_len != BORG_CONNECT_BOX_KEY_LEN || (!aad && aad_len) || (!clear && clear_len))
+        return BORG_CRYPTO_ERR_ARG;
+    if (clear_len > BORG_CONNECT_BOX_MAX_CLEAR || aad_len > INT_MAX) return BORG_CRYPTO_ERR_LIMIT;
+    int rc = need_buffer(clear_len + BORG_CONNECT_BOX_OVERHEAD, box_cap, box, box_len);
+    if (rc) return rc;
+#ifdef BORG_HAS_HPKE
+    OSSL_HPKE_CTX *ctx = OSSL_HPKE_CTX_new(OSSL_HPKE_MODE_BASE, BOX_SUITE, OSSL_HPKE_ROLE_SENDER, NULL, NULL);
+    size_t enc_len = BORG_CONNECT_BOX_KEY_LEN, ct_len = *box_len - enc_len;
+    bool ok = ctx && OSSL_HPKE_encap(ctx, box, &enc_len, pub, pub_len, BOX_INFO, sizeof BOX_INFO - 1) == 1 &&
+              enc_len == BORG_CONNECT_BOX_KEY_LEN &&
+              OSSL_HPKE_seal(ctx, box + enc_len, &ct_len, aad, aad_len, clear, clear_len) == 1 &&
+              enc_len + ct_len == *box_len;
+    OSSL_HPKE_CTX_free(ctx);
+    if (!ok) *box_len = 0;
+    return ok ? BORG_CRYPTO_OK : ssl_fail();
+#else
+    return BORG_CRYPTO_ERR_SUITE;
+#endif
+}
+
+int borg_connect_box_open(const uint8_t *priv, size_t priv_len, const uint8_t *aad, size_t aad_len,
+                          const uint8_t *box, size_t box_len, uint8_t *clear, size_t clear_cap, size_t *clear_len) {
+    if (!priv || priv_len != BORG_CONNECT_BOX_KEY_LEN || (!aad && aad_len) || !box || !clear_len)
+        return BORG_CRYPTO_ERR_ARG;
+    if (box_len < BORG_CONNECT_BOX_OVERHEAD) return BORG_CRYPTO_ERR_FORMAT;
+    size_t len = box_len - BORG_CONNECT_BOX_OVERHEAD;
+    if (len > BORG_CONNECT_BOX_MAX_CLEAR || aad_len > INT_MAX) return BORG_CRYPTO_ERR_LIMIT;
+    int rc = need_buffer(len, clear_cap, clear, clear_len);
+    if (rc && len) return rc;
+#ifdef BORG_HAS_HPKE
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key_ex(NULL, "X25519", NULL, priv, priv_len);
+    OSSL_HPKE_CTX *ctx = OSSL_HPKE_CTX_new(OSSL_HPKE_MODE_BASE, BOX_SUITE, OSSL_HPKE_ROLE_RECEIVER, NULL, NULL);
+    uint8_t empty;
+    uint8_t *out = len ? clear : &empty;
+    size_t enc_len = BORG_CONNECT_BOX_KEY_LEN;
+    bool ok = key && ctx && OSSL_HPKE_decap(ctx, box, enc_len, key, BOX_INFO, sizeof BOX_INFO - 1) == 1 &&
+              OSSL_HPKE_open(ctx, out, clear_len, aad, aad_len, box + enc_len, box_len - enc_len) == 1 &&
+              *clear_len == len;
+    OSSL_HPKE_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    if (!ok) {
+        if (len) OPENSSL_cleanse(clear, len);
+        *clear_len = 0;
+        ERR_clear_error();
+        return BORG_CRYPTO_ERR_AUTH;
+    }
+    return BORG_CRYPTO_OK;
+#else
+    return BORG_CRYPTO_ERR_SUITE;
+#endif
+}
 
 /* ------------------------------------------------------ OpenSSL helpers */
 
