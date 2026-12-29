@@ -682,27 +682,14 @@ impl HttpsJob {
             alpn = b"h2";
         }
         ctx := net_tunnel::tls_client_ctx(ep.ca_file[..], alpn) ?? return PushError::Tls;
-        mut tcp := net_tunnel::TcpStream { fd: -1 };
-        match net_tunnel::TcpStream::open(ep.addr[..]) {
-            Err(e) => {
+        conn := match net_tunnel::Conn::open_async(ep.addr[..], ctx, ep.sni[..]) {
+            Err(_) => {
                 net_tunnel::tls_client_ctx_free(ctx);
                 return PushError::Connect;
             },
-            Ok(t) => {
-                tcp = t;
-            }
-        }
-        mut s := net_tunnel::TlsStream::plain(tcp);
-        match net_tunnel::TlsStream::client(tcp, ctx, ep.sni[..]) {
-            Err(e) => {
-                net_tunnel::tls_client_ctx_free(ctx);
-                return PushError::Tls;
-            },
-            Ok(t) => {
-                s = t;
-            }
-        }
-        HttpsJob { conn: net_tunnel::Conn::pending(s), ctx, h2, req: request, sent: false, h1: net_http::HttpParser::response(), h2r: H2Reader::new(), deadline: net_tunnel::now_ms() + timeout_ms, status: 0, body: []u8(), done: false, ok: false }
+            Ok(c) => c
+        };
+        HttpsJob { conn, ctx, h2, req: request, sent: false, h1: net_http::HttpParser::response(), h2r: H2Reader::new(), deadline: net_tunnel::now_ms() + timeout_ms, status: 0, body: []u8(), done: false, ok: false }
     }
 
     pub fn fd(&self) -> i32 {
@@ -723,7 +710,13 @@ impl HttpsJob {
         self.conn.has_pending()
     }
 
+    pub fn cancel(&mut self) {
+        if !self.done { self.finish(false); }
+    }
+
     fn finish(&mut self, ok: bool) {
+        for i in self.req.len() { self.req[i] = 0; }
+        self.req.clear();
         self.done = true;
         self.ok = ok;
         self.conn.close();

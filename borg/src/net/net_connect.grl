@@ -1,0 +1,64 @@
+module net_connect;
+use strings;
+use net_tunnel;
+use net_http;
+use net_push;
+
+// One origin for the browser, directory and relay. Do not follow redirects or
+// accept credentials, paths, query strings or ambiguous browser authorities.
+fn endpoint(origin: &str) -> net_push::Endpoint? {
+    raw := origin.bytes();
+    if !raw.starts_with(b"https://") || raw.len() > 266 { return None; }
+    authority := raw[8..];
+    mut host := authority.to_vec();
+    mut port: u64 = 443;
+    if Some((name, p)) := net_tunnel::split_host_port(authority) {
+        if p.len() > 5 || p.starts_with(b"0") { return None; }
+        port = net_tunnel::parse_dec(&p) ?? return None;
+        if port < 1 || port == 443 || port > 65535 { return None; }
+        host = name;
+    }
+    if host.len() == 0 || host.len() > 253 || authority.starts_with(b"[") { return None; }
+    for label in host.split(b".") {
+        if label.len() == 0 || label.len() > 63 || label[0] == b'-' || label[label.len()-1] == b'-' { return None; }
+        for b in label {
+            if !(b >= b'a' && b <= b'z') && !(b >= b'0' && b <= b'9') && b != b'-' { return None; }
+        }
+    }
+    mut ep := net_push::endpoint(&host, port);
+    ep.authority = authority.to_vec();
+    Some(ep)
+}
+
+pub fn valid_origin(origin: &str) -> bool { endpoint(origin).is_some() }
+
+pub fn relay(origin: &str) -> string {
+    ep := endpoint(origin) ?? return "".to_string();
+    f"wss://{ep.addr.to_text_lossy()}"
+}
+
+pub fn activation(origin: &str, code: &str) -> string {
+    if !valid_origin(origin) || code.len() != 8 { return "".to_string(); }
+    for c in code.bytes() {
+        if !(c >= b'A' && c <= b'Z') && !(c >= b'0' && c <= b'9') { return "".to_string(); }
+    }
+    f"{origin}/connect/activate?code={code}"
+}
+
+pub fn context(host_id: &str, phone: &str, request_id: &str) -> []u8 {
+    f"borg-connect/v1/{host_id}/{phone}/{request_id}".bytes().to_vec()
+}
+
+pub fn start(origin: &str, ca: &[u8], action: &str, token: &str, data: &str, wait: bool = false) -> string!net_push::HttpsJob {
+    mut ep := endpoint(origin) ?? return "Use an HTTPS origin without a path".to_string();
+    ep.ca_file = ca.to_vec();
+    mut headers := []net_http::Header[net_http::Header::new(b"Content-Type", b"application/json"),
+        net_http::Header::new(b"Connection", b"close")];
+    if wait { headers.push(net_http::Header::new(b"Prefer", b"wait=45")); }
+    if token.len() != 0 {
+        headers.push(net_http::Header::new(b"Authorization", f"Bearer {token}".bytes()));
+    }
+    req := net_http::write_request(b"POST", f"/connect/v1/{action}".bytes(), &ep.authority, &headers, data.bytes())
+        ?? return "Invalid Connect request".to_string();
+    net_push::HttpsJob::start(&ep, false, req, if wait { 60000 } else { 15000 }) ?? return "Could not reach the Connect server".to_string()
+}

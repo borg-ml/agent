@@ -18,6 +18,8 @@ use ffi_sys;
 use ffi_media;
 use ffi_push;
 use net_tunnel;
+use net_connect;
+use rt_connect;
 use net_xfer;
 use net_endpoints;
 use borg_service;
@@ -777,6 +779,11 @@ fn print_remote_status(r: &json::Value) {
     devices := field_u64(r, "paired_devices");
     peers := match r.get("peers") { Some(p) => p.len(), None => 0 };
     println(f"remote: {summary}");
+    origin := text(&field_text(r, "connect_origin"));
+    if origin.len() > 0 {
+        state := text(&field_text(r, "connect_state"));
+        println(f"  Connect         {origin} ({state})");
+    }
     if label.len() != 0 {
         println(f"  host            {label} ({host})");
     } else {
@@ -963,6 +970,7 @@ Options:
   --relay <ws|wss://..>  register with a borg-relay
   --no-relay             clear any configured relay
   --ca <pem-path>        CA bundle for a private wss:// relay
+  --connect <https://server>  sign in and accept devices approved by your trusted computers
   --keep-awake <mode>    sleep prevention while running or remote is up: lid (default), on, off
   --no-keep-awake        do not change the keep_awake setting
   --exec / --no-exec     allow or disable (default) remote shell execution from paired peers
@@ -971,6 +979,130 @@ Options:
   --no-pair              skip creating a pairing URI / QR code
   --ttl <secs>           pairing window lifetime in seconds (default: 600)
   --json                 machine-readable output");
+}
+
+// Browser authorization returns an opaque one-time code. The directory's bearer
+// is never an argument, a browser query parameter or part of status output.
+fn directory_call(origin: &str, ca: &[u8], action: &str, token: &str, args: []json::Member) -> json::Value? {
+    data := json::to_text(&json::Value::Object(args));
+    Ok(mut job) := net_connect::start(origin, ca, action, token, &data) else {
+        println("Borg Connect: could not start a secure connection"); return None;
+    };
+    while !job.done {
+        if !job.step() { time::sleep_ms(10); }
+        if job.body.len() > 262144 { job.cancel(); }
+    }
+    if !job.ok || job.body.len() > 262144 { println("Borg Connect: secure request failed"); return None; }
+    if job.status != 200 {
+        if job.status == 401 && action == "logout" { return Some(json::Value::Null); }
+        if job.status == 403 { println("Borg Connect: this computer needs approval from an already trusted computer"); }
+        else { println(f"Borg Connect: {action} failed (HTTP {job.status})"); }
+        return None;
+    }
+    reply := json::parse(&job.body) ?? return None;
+    if !field_bool(&reply, "ok") { return None; }
+    Some(reply)
+}
+
+fn connect_signin(origin: &str, status: &json::Value) -> u64 {
+    meta := call_borgd("borg up", b"connect.info", json::Value::Null) ?? return 1;
+    r := meta.get("result") ?? return 1;
+    if field_text(r, "id").len() != 0 {
+        if field_text(r, "origin") != origin.bytes() { println("Run `borg remote logout` before changing servers."); return 1; }
+        state := text(&field_text(r, "state"));
+        println(f"Borg Connect: {origin} ({state})");
+        return 0;
+    }
+    host := field_text(status, "host_id");
+    label := field_text(status, "host_label");
+    ca := field_text(r, "ca");
+    start := directory_call(origin, &ca, "start", "", []json::Member[jm("kind", js(b"host")), jm("host_id", js(&host)), jm("label", js(&label))]) ?? return 1;
+    code := text(&field_text(&start, "user_code"));
+    secret := field_text(&start, "device_code");
+    url := net_connect::activation(origin, &code);
+    if url.len() == 0 || !rt_connect::hex(&text(&secret), 64) { println("Invalid activation link"); return 1; }
+    println("Linking accepts phones approved by any trusted computer on this account.");
+    println(f"Open {url} and confirm code {code} for {text(&label)}.");
+    deadline := net_tunnel::now_ms() + 600000;
+    while net_tunnel::now_ms() < deadline {
+        time::sleep_ms(2000);
+        polled := directory_call(origin, &ca, "poll", "", []json::Member[jm("device_code", js(&secret))]) ?? return 1;
+        if field_bool(&polled, "pending") { continue; }
+        token := field_text(&polled, "token");
+        params := json::Value::Object([]json::Member[jm("id", js(&field_text(&polled, "id"))), jm("token", js(&token)),
+            jm("host_id", js(&host)), jm("ca", js(&ca)), jm("origin", js(origin.bytes()))]);
+        if call_borgd("Borg Connect", b"connect.link", params).is_none() {
+            println("Could not confirm local enrollment. Check `borg remote devices` before retrying."); return 1;
+        }
+        if field_bool(&polled, "approved") {
+            println("Computer linked. Sign in on the phone, then run `borg remote approve CODE` here.");
+        } else { println(f"Waiting for approval. On a trusted computer run: borg remote approve {code}"); }
+        return 0;
+    }
+    println("Borg Connect: the code expired");
+    1
+}
+
+fn manage_connect(sub: &[u8], rest: &[[]u8]) -> u64 {
+    mut json_out := false;
+    mut key := []u8();
+    for i in 1..rest.len() {
+        if rest[i] == b"--json" { json_out = true; continue; }
+        if key.len() != 0 { remote_usage(); return 2; }
+        key = rest[i].clone();
+    }
+    if (sub == b"approve" && key.len() != 8) || (sub == b"revoke" && key.len() != 32)
+        || ((sub == b"devices" || sub == b"logout") && key.len() != 0) { remote_usage(); return 2; }
+    meta := call_borgd("borg remote", b"connect.info", json::Value::Null) ?? return 1;
+    r := meta.get("result") ?? return 1;
+    id := field_text(r, "id");
+    if id.len() == 0 { println("Not linked. Run `borg up --connect https://SERVER` first."); return 1; }
+    raw := fs::read(&field_text(r, "file")) ?? return 1;
+    cred := json::parse(&raw) ?? return 1;
+    h := rt_connect::parse(&cred) ?? return 1;
+    if h.id.bytes() != id || h.origin.bytes() != field_text(r, "origin") { return 1; }
+    if sub == b"logout" {
+        _ := directory_call(&h.origin, h.ca.bytes(), "logout", &h.token, []json::Member()) ?? return 1;
+        // An in-flight inbox can already have observed our logout.
+        _ := call_borgd("borg remote", b"connect.unlink", json::Value::Object([]json::Member[jm("id", js(&id))])) ?? return 1;
+        if !json_out { println("Signed out. Connect devices disconnected; independent QR pairings are unchanged."); }
+    } else {
+        list := directory_call(&h.origin, h.ca.bytes(), "list", &h.token, []json::Member()) ?? return 1;
+        if field_text(&list, "id") != id { return 1; }
+        devices := (list.get("devices") ?? return 1).as_array() ?? return 1;
+        if sub == b"devices" && json_out { println(f"{json::to_text(&list)}"); return 0; }
+        mut found := false;
+        for d in devices {
+            name := text(&field_text(d, "label"));
+            kind := text(&field_text(d, "kind"));
+            enrolled := text(&field_text(d, "id"));
+            code := field_text(d, "user_code");
+            active := field_bool(d, "approved");
+            if sub == b"devices" {
+                status := if active { "approved".to_string() } else { f"pending {text(&code)}" };
+                println(f"{enrolled}  {kind}  {name}  {status}");
+                continue;
+            }
+            if sub == b"approve" {
+                if active || code != key { continue; }
+                _ := directory_call(&h.origin, h.ca.bytes(), "approve", &h.token, []json::Member[
+                    jm("id", js(enrolled.bytes())), jm("user_code", js(&code))]) ?? return 1;
+                if !json_out { println(f"Approved {kind} {name} for this account."); }
+            } else {
+                if enrolled.bytes() != key { continue; }
+                if key == id { println("Use `borg remote logout` for this computer."); return 2; }
+                _ := directory_call(&h.origin, h.ca.bytes(), "revoke", &h.token, []json::Member[jm("id", js(&key))]) ?? return 1;
+                if !json_out { println(f"Revoked {kind} {name}. Hosts apply this at their next directory check."); }
+            }
+            found = true;
+            break;
+        }
+        if sub == b"devices" { return 0; }
+        if !found { println("No matching enrollment. Run `borg remote devices` to check the code or ID."); return 1; }
+        _ := local_rpc(b"connect.refresh", json::Value::Null);
+    }
+    if json_out { println("{\"ok\":true}"); }
+    0
 }
 
 fn up_cmd(rest: &[[]u8]) -> u64 {
@@ -982,6 +1114,7 @@ fn up_cmd(rest: &[[]u8]) -> u64 {
     mut ca := []u8();
     mut want_service := true;
     mut want_pair := true;
+    mut origin := "".to_string();
     mut keep_awake_arg := "auto".bytes().to_vec();
     mut set_keep_awake := true;
     mut set_allow_exec := false;
@@ -1011,7 +1144,7 @@ fn up_cmd(rest: &[[]u8]) -> u64 {
         if a == "--remote-cells" { set_remote_cells = true; remote_cells_val = true; continue; }
         if a == "--no-remote-cells" { set_remote_cells = true; remote_cells_val = false; continue; }
         if a == "--yes" { continue; }
-        if (a == "--listen") || (a == "--relay") || (a == "--ca") || (a == "--ttl") || (a == "--keep-awake") {
+        if (a == "--listen") || (a == "--connect") || (a == "--relay") || (a == "--ca") || (a == "--ttl") || (a == "--keep-awake") {
             if i >= rest.len() {
                 f := text(&a);
                 println(f"borg up: {f} needs a value");
@@ -1022,6 +1155,11 @@ fn up_cmd(rest: &[[]u8]) -> u64 {
             if a == "--listen" {
                 want_direct = true;
                 listen = v;
+            } else if a == "--connect" {
+                if origin.len() != 0 || !net_connect::valid_origin(&text(&v)) {
+                    println("borg up: --connect needs one HTTPS origin without a path"); return 2;
+                }
+                origin = text(&v);
             } else if a == "--relay" {
                 has_relay = true;
                 relay = v;
@@ -1048,8 +1186,22 @@ fn up_cmd(rest: &[[]u8]) -> u64 {
         println(f"borg up: unknown argument {w} (see borg up --help)");
         return 2;
     }
-    if !ensure_borgd_ready("borg up") {
-        return 1;
+    if origin.len() != 0 {
+        if has_relay || json_out || ttl != 0 {
+            println("borg up: --connect is interactive and sets the relay; omit --relay, --no-relay, --json and --ttl"); return 2;
+        }
+        has_relay = true;
+        relay = net_connect::relay(&origin).bytes().to_vec();
+        want_pair = false;
+    }
+    if !ensure_borgd_ready("borg up") { return 1; }
+    if origin.len() > 0 {
+        meta := call_borgd("borg up", b"connect.info", json::Value::Null) ?? return 1;
+        r := meta.get("result") ?? return 1;
+        current := field_text(r, "origin");
+        if current.len() > 0 && current != origin.bytes() {
+            println("Run `borg remote logout` before changing servers."); return 1;
+        }
     }
     mut params := []json::Member[
         jm("listen", js(&listen)),
@@ -1194,6 +1346,7 @@ fn up_cmd(rest: &[[]u8]) -> u64 {
         return 1;
     }
 
+    if origin.len() > 0 { return connect_signin(&origin, st); }
     println("Borg Remote is ready on this host. Test the connection from the other device.");
     print_remote_status(st);
     if svc_status.supported {
@@ -1655,6 +1808,10 @@ fn remote_usage() {
 
 Commands:
   status                                   relay, direct listener, Tailscale/LAN, paired devices and peers
+  devices                                  list linked computers and phones, including pending codes
+  approve CODE                             trust a device for ALL linked computers on your account
+  revoke ID                                remove a phone or computer by enrollment ID
+  logout                                   sign this computer out and remove Connect phone access
   enroll <borg-pair://v2/...> [--name L]   enroll another host as a remote peer
   exec <peer> [--cwd D] [--shell S] [--timeout S] [--] <cmd...>
                                            run a shell command directly on a paired peer (no SSH)
@@ -1678,6 +1835,7 @@ fn remote(rest: &[[]u8]) -> u64 {
         remote_usage();
         return 0;
     }
+    if sub == "devices" || sub == "approve" || sub == "revoke" || sub == "logout" { return manage_connect(&sub, rest); }
     if sub != "exec" {
         for a in rest {
             if (a == "--help") || (a == "-h") || (a == "help") {

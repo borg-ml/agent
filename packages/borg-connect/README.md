@@ -116,6 +116,8 @@ server {
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header Content-Type $content_type;
         proxy_set_header Authorization $http_authorization;
+        proxy_set_header Prefer $http_prefer;
+        proxy_read_timeout 75s;
         proxy_pass http://directory;
     }
     location / { return 404; }

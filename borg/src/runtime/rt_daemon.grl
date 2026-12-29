@@ -38,6 +38,9 @@ use net_tunnel;
 use net_xfer;
 use net_endpoints;
 use net_push;
+use rt_connect;
+use net_connect;
+use net_connect_box;
 use rt_durable;
 use rt_undo;
 use rt_context;
@@ -823,6 +826,7 @@ pub struct KnownDevice {
     pub psk: []u8,
     pub name: string,
     pub role: string,
+    connect_id: string = "",
     push_provider: u64,
     push_token: []u8
 }
@@ -887,7 +891,8 @@ fn device_record(d: &KnownDevice, root_pub: &[u8]) -> rt_durable::Device {
 pub struct PairWindow {
     pub psk: []u8,
     pub ticket: []u8,
-    pub expires_ms: u64
+    pub expires_ms: u64,
+    connect_id: string = ""
 }
 
 pub struct PairingUri {
@@ -2912,6 +2917,7 @@ pub struct Daemon {
     dict_rec: string,
     dict_level_ms: u64,
     pushes: []PushTask,
+    account: rt_connect::Host,
     wake_retries: []WakeRetry,
     pub wakes: []WakeRecord,
     pub recovered: []RecoveryRecord,
@@ -3686,6 +3692,7 @@ impl Daemon {
             dict_rec: "".to_string(),
             dict_level_ms: 0,
             pushes: []PushTask(),
+            account: rt_connect::Host { .. },
             wake_retries: []WakeRetry(),
             wakes: []WakeRecord(),
             recovered: []RecoveryRecord(),
@@ -3841,6 +3848,14 @@ impl Daemon {
             self.provision_local()?;
         }
         self.load_pairings();
+        if Some(mut raw) := read_file(&self.connect_path()) {
+            if Ok(v) := json::parse(&raw) {
+                if jget_str(&v, b"host_id") == net_tunnel::hex(&self.keys.host_id).to_text_lossy() {
+                    if Some(host) := rt_connect::parse(&v) { self.account = host; }
+                }
+            }
+            wipe(&mut raw);
+        }
         self.open_peers();
         self.load_extensions();
         if self.cfg.defer_boot_work {
@@ -3896,12 +3911,17 @@ impl Daemon {
             if id.len() != 16 {
                 continue;
             }
-            psk := read_file(&psk_path(&cfgdir, &id)) ?? continue;
-            if psk.len() != 32 {
-                continue;
+            // Account devices store the authorizing enrollment beside the PSK
+            // so a restart or partially completed pairing cannot lose revocation.
+            mut psk := read_file(&psk_path(&cfgdir, &id)) ?? continue;
+            mut connect_id := "".to_string();
+            if psk.len() == 48 {
+                connect_id = net_tunnel::hex(psk[32..]).to_text_lossy();
+                psk.truncate(32);
             }
+            if psk.len() != 32 { continue; }
             public := rebuild_public(&self.keys.public, r.suite_id, &id, &r.ed25519_pub, &r.mldsa_pub);
-            mut d := KnownDevice { device_id: id.clone(), public, psk, name: r.name.bytes().to_text_lossy(), role: r.role.bytes().to_text_lossy(), push_provider: 0, push_token: []u8() };
+            mut d := KnownDevice { device_id: id.clone(), public, psk, name: r.name.bytes().to_text_lossy(), role: r.role.bytes().to_text_lossy(), connect_id, push_provider: 0, push_token: []u8() };
             if Some(raw) := read_file(&push_path(&cfgdir, &id)) {
                 if Some(v) := prov_types::parse_json(&raw) {
                     d.push_provider = jget_u64(&v, b"provider", 0);
@@ -3923,7 +3943,7 @@ impl Daemon {
 
     // Registers (or refreshes) a paired device: PSK file 0600, durable Device row.
     // Fails closed without corrupting prior state if either durable persistence step fails.
-    pub fn register_device(&mut self, public: &[u8], psk: &[u8], name: &[u8], role: &[u8]) -> DaemonError![]u8 {
+    pub fn register_device(&mut self, public: &[u8], psk: &[u8], name: &[u8], role: &[u8], connect_id: &str = "") -> DaemonError![]u8 {
         h := net_tunnel::identity_from_public(public);
         if h == 0 {
             return derr(b"invalid device identity");
@@ -3935,7 +3955,16 @@ impl Daemon {
         psk_file := psk_path(&cfgdir, &id);
         mut prior_psk := read_file(&psk_file) ?? []u8();
         had_prior := prior_psk.len() > 0;
-        psk_rc := write_mode_rc(&psk_file, psk, MODE_SECRET);
+        mut record := psk.to_vec();
+        if connect_id.len() != 0 {
+            if !rt_connect::hex(connect_id, 32) { return derr(b"invalid phone enrollment"); }
+            if Some(di) := self.find_device(&id) {
+                if self.devices[di].connect_id != connect_id { return derr(b"device already paired independently"); }
+            }
+            record.append(&(net_tunnel::unhex(connect_id.bytes()) ?? return derr(b"invalid enrollment")));
+        }
+        psk_rc := write_mode_rc(&psk_file, &record, MODE_SECRET);
+        wipe(&mut record);
         if psk_rc != 0 {
             wipe(&mut prior_psk);
             pp := psk_file.to_text_lossy();
@@ -3943,7 +3972,7 @@ impl Daemon {
             self.record_storage_error(rt_durable::is_disk_full_errno(psk_rc), &msg);
             return derr(msg.bytes());
         }
-        dev := KnownDevice { device_id: id.clone(), public: own(public), psk: own(psk), name: name.to_text_lossy(), role: role.to_text_lossy(), push_provider: 0, push_token: []u8() };
+        dev := KnownDevice { device_id: id.clone(), public: own(public), psk: own(psk), name: name.to_text_lossy(), role: role.to_text_lossy(), connect_id: connect_id.to_string(), push_provider: 0, push_token: []u8() };
         rec := device_record(&dev, &self.keys.root_pub);
         match self.store.upsert_device(&rec) {
             Err(e) => {
@@ -3965,6 +3994,9 @@ impl Daemon {
             Some(i) => {
                 self.devices[i].public = own(public);
                 self.devices[i].psk = own(psk);
+                self.devices[i].connect_id = connect_id.to_string();
+                self.devices[i].role = role.to_string();
+                self.devices[i].name = name.to_text_lossy();
             },
             None => {
                 self.devices.push(dev);
@@ -4038,6 +4070,7 @@ impl Daemon {
     fn save_pairings(&self) {
         mut items := []json::Value();
         for w in &self.pairings {
+            if w.connect_id.len() != 0 { continue; }
             items.push(jobj([]json::Member[jm("psk", jstr(&net_tunnel::hex(&w.psk))), jm("expires_ms", jint(w.expires_ms))]));
         }
         text := json::to_text(&jobj([]json::Member[jm("windows", json::Value::Array(items))]));
@@ -4094,7 +4127,7 @@ impl Daemon {
         self.create_pairing_uri_opts(relay_url, b"", b"", ttl_secs)
     }
 
-    pub fn create_pairing_uri_opts(&mut self, relay_url: &[u8], lan_override: &[u8], ts_override: &[u8], ttl_secs: u64) -> DaemonError!PairingUri {
+    pub fn create_pairing_uri_opts(&mut self, relay_url: &[u8], lan_override: &[u8], ts_override: &[u8], ttl_secs: u64, connect_id: &str = "") -> DaemonError!PairingUri {
         mut ttl := ttl_secs;
         if ttl == 0 {
             ttl = PAIR_TTL_DEFAULT_SECS;
@@ -4152,8 +4185,8 @@ impl Daemon {
         uri := own(out[..n.val]);
         wipe(&mut out);
         ticket := relay_ticket(&self.keys.host_id, &psk);
-        self.pairings.push(PairWindow { psk, ticket: ticket.clone(), expires_ms: expires });
-        self.save_pairings();
+        self.pairings.push(PairWindow { psk, ticket: ticket.clone(), expires_ms: expires, connect_id: connect_id.to_string() });
+        if connect_id.len() == 0 { self.save_pairings(); }
         self.relay_sync_ticket();
         PairingUri { uri: uri.to_text_lossy(), expires_ms: expires, ticket: ticket.to_text_lossy(), relay_url: relay.to_text_lossy(), lan_hint, tailscale_hint: ts_hint }
     }
@@ -5616,6 +5649,14 @@ impl Daemon {
                 }
             }
         }
+        if Some(job) := &self.account.job {
+            fds.push(job.fd());
+            ev.push(job.events());
+            if job.has_pending() { timeout = 0; }
+            else { timeout = timeout.min(if job.conn.is_resolving() { 15 } else { 500 }); }
+        } else if self.account.due > 0 {
+            timeout = timeout.min(self.account.due.saturating_sub(mono_ms()));
+        }
         for t in &self.pushes {
             fds.push(t.job.fd());
             ev.push(t.job.events());
@@ -5968,6 +6009,7 @@ impl Daemon {
         self.step_bridge_questions();
         self.step_reaping();
         self.step_pushes();
+        self.step_account();
         self.step_dictation();
         self.step_login();
         self.step_mcp_auth();
@@ -6454,6 +6496,10 @@ impl Daemon {
                     return;
                 }
             };
+            if self.devices[di].connect_id.len() != 0 && !self.account_access() {
+                self.conns[i].closed = true;
+                return;
+            }
             keys.psk = self.devices[di].psk.clone();
             keys.clients.push(net_tunnel::PeerIdentity { device_id: dev.clone(), public: self.devices[di].public.clone() });
             self.conns[i].device_id = dev.clone();
@@ -6486,8 +6532,24 @@ impl Daemon {
                 mut psk := self.conns[i].pair_psk.clone();
                 wipe(&mut self.conns[i].pair_psk);
                 self.conns[i].pair_psk.clear();
+                // Recheck at completion: a second handshake may have consumed this
+                // invitation, or a revocation may have arrived in the meantime.
+                mut valid := false;
+                mut phone := "".to_string();
+                for w in &self.pairings {
+                    if w.expires_ms > wall_ms() && net_tunnel::ct_eq(&w.psk, &psk) {
+                        phone = w.connect_id.to_string();
+                        valid = phone.len() == 0 || self.account_access();
+                        break;
+                    }
+                }
+                if !valid { self.conns[i].closed = true; wipe(&mut psk); return; }
                 mut reg_ok := false;
-                match self.register_device(&public, &psk, b"paired device", b"owner") {
+                label := if phone.len() == 0 { "paired device" } else { "Connect phone" };
+                // An account grants chat and approval privileges, not the right
+                // to mint unrelated owner pairings or administer the machine.
+                role := if phone.len() == 0 { "owner" } else { "operate" };
+                match self.register_device(&public, &psk, label.bytes(), role.bytes(), &phone) {
                     Ok(id) => {
                         self.conns[i].device_id = id;
                         reg_ok = true;
@@ -23192,6 +23254,7 @@ impl Daemon {
     }
 
     fn dispatch_wake(&mut self, dk: u64, blob: &[u8], wake: u64, attempts: u64, expires_ms: u64) {
+        if self.devices[dk].connect_id.len() > 0 && !self.account_access() { return; }
         mut url := self.cfg.push_url.bytes().to_vec();
         if url.len() == 0 {
             url = self.cfg.relay_url.bytes().to_vec();
@@ -23221,6 +23284,166 @@ impl Daemon {
                 self.queue_wake_retry(dev_id, own(blob), wake, attempts, expires_ms);
             }
         }
+    }
+
+    fn connect_path(&self) -> []u8 {
+        path_join(self.cfg.config_dir.bytes(), b"connect.json")
+    }
+
+    fn account_access(&self) -> bool {
+        self.account.matches(&self.cfg.relay_url) && self.account.recent()
+    }
+
+    // Revoke devices and outstanding windows together; the inbox receipt is
+    // deferred until the durable tombstone and live transport close succeed.
+    fn revoke_phone(&mut self, phone: &str) -> DaemonError!() {
+        mut i: u64 = 0;
+        mut changed := false;
+        while i < self.pairings.len() {
+            id := &self.pairings[i].connect_id;
+            if id.len() > 0 && (phone.len() == 0 || phone == id) {
+                mut window := self.pairings.remove(i);
+                wipe(&mut window.psk);
+                changed = true;
+            } else { i += 1; }
+        }
+        if changed { self.relay_sync_ticket(); }
+        i = 0;
+        while i < self.devices.len() {
+            id := &self.devices[i].connect_id;
+            if id.len() > 0 && (phone.len() == 0 || phone == id) {
+                raw := net_tunnel::hex(&self.devices[i].device_id);
+                self.revoke_device(&raw)?;
+            } else { i += 1; }
+        }
+        ()
+    }
+
+    fn unlink_account(&mut self) -> DaemonError!() {
+        self.account.pause();
+        self.revoke_phone("")?;
+        if fs::exists(&self.connect_path()) {
+            fs::remove_file(&self.connect_path()) ?? return derr(b"cannot remove Connect enrollment");
+        }
+        self.account = rt_connect::Host { .. };
+        ()
+    }
+
+    fn account_control(&mut self, i: u64, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
+        if self.conns[i].wire != Wire::Local { return derr(b"local socket required"); }
+        if method == b"connect.link" {
+            if self.account.id.len() != 0 || fs::exists(&self.connect_path()) { return derr(b"already enrolled; log out first"); }
+            host := rt_connect::parse(params) ?? return derr(b"invalid Connect enrollment");
+            if !host.matches(&self.cfg.relay_url) || host.ca != self.cfg.relay_ca || jget_str(params, b"host_id") != net_tunnel::hex(&self.keys.host_id).to_text_lossy() {
+                return derr(b"relay or host changed during sign-in");
+            }
+            // Never inherit another account's already paired keys.
+            self.revoke_phone("")?;
+            if !write_mode(&self.connect_path(), json::to_text(params).bytes(), MODE_SECRET) {
+                return derr(b"could not save Connect enrollment");
+            }
+            self.account = host;
+        } else if method == b"connect.unlink" {
+            if self.account.id.len() > 0 && jget_str(params, b"id") != self.account.id { return derr(b"enrollment changed"); }
+            self.unlink_account()?;
+        } else if method == b"connect.refresh" {
+            self.account.due = 0;
+        }
+        // Only report the path. The local CLI reads the protected file; there is
+        // no RPC to export its bearer token to another client.
+        jobj([]json::Member[jm("state", jstr(self.account.state.bytes())), jm("origin", jstr(self.account.origin.bytes())),
+            jm("id", jstr(self.account.id.bytes())), jm("file", jstr(&self.connect_path())), jm("ca", jstr(self.cfg.relay_ca.bytes()))])
+    }
+
+    fn step_account(&mut self) {
+        if self.account.id.len() == 0 { return; }
+        if !self.account.matches(&self.cfg.relay_url) {
+            if self.account.state != "paused" { self.account.pause(); self.disconnect_account(); }
+            return;
+        }
+        now := mono_ms();
+        if self.account.verified > 0 && !self.account.recent() {
+            self.account.verified = 0;
+            self.disconnect_account();
+        }
+        if Some(job) := &mut self.account.job {
+            _ := job.step();
+            if job.body.len() > 262144 { job.cancel(); }
+            if !job.done { return; }
+        } else {
+            if self.account.due > now { return; }
+            self.account.due = 0;
+            receipt := json::Value::Array(mem::replace(&mut self.account.ack, []json::Value()));
+            body := json::to_text(&jobj([]json::Member[jm("ack", receipt)]));
+            self.account.request("inbox", &body);
+            return;
+        }
+        job := mem::replace(&mut self.account.job, None) ?? return;
+        if job.ok && job.status == 401 {
+            self.account.pause();
+            self.disconnect_account();
+            if Err(_) := self.unlink_account() { self.account.backoff(); }
+            return;
+        }
+        if job.ok && job.status == 403 {
+            self.account.verified = 0;
+            self.disconnect_account();
+            self.account.state = "waiting for approval".to_string();
+            self.account.due = now + 8000;
+            return;
+        }
+        if !job.ok || job.status != 200 || job.body.len() > 262144 { self.account.backoff(); return; }
+        Ok(reply) := json::parse(&job.body) else { self.account.backoff(); return; };
+        if !jget_bool(&reply, b"ok") { self.account.backoff(); return; }
+        self.account.retry = 0;
+        if self.account.delivering { self.account.due = now + 100; return; }
+        if !self.account_inbox(&reply) { self.account.backoff(); }
+    }
+
+    fn disconnect_account(&mut self) {
+        for i in self.conns.len() {
+            if Some(di) := self.find_device(&self.conns[i].device_id) {
+                if self.devices[di].connect_id.len() > 0 { self.conns[i].closed = true; }
+            }
+        }
+    }
+
+    fn account_inbox(&mut self, reply: &json::Value) -> bool {
+        revoked := (reply.get("revoked") ?? return false).as_array() ?? return false;
+        requests := (reply.get("requests") ?? return false).as_array() ?? return false;
+        if revoked.len() > 64 || requests.len() > 64 { return false; }
+        for it in revoked {
+            id := it.as_str() ?? return false;
+            if !rt_connect::hex(id, 32) { return false; }
+            if Err(_) := self.revoke_phone(id) { self.account.verified = 0; self.disconnect_account(); return false; }
+            self.account.ack.push(jstr(id.bytes()));
+        }
+        first := self.account.verified == 0;
+        self.account.verified = mono_ms();
+        self.account.state = "linked".to_string();
+        // First successful check starts a wait immediately. A directory without
+        // spare long-poll capacity falls back to one check every 15 seconds.
+        self.account.due = mono_ms() + if revoked.len() > 0 || jget_bool(reply, b"waited") || first { 100 } else { 15000 };
+        if !self.relay_online() { return true; }
+        // One short-lived grant in flight. If a submission races logout or
+        // expiry the issuer still needs a current approval for this exact id.
+        for it in requests {
+            phone := jget_str(it, b"id");
+            rid := jget_str(it, b"request_id");
+            key := net_tunnel::unhex(jget_str(it, b"public_key").bytes()) ?? continue;
+            exp := jget_u64(it, b"expires_ms", 0);
+            left := exp.saturating_sub(wall_ms());
+            if !rt_connect::hex(&phone, 32) || !rt_connect::hex(&rid, 32) || key.len() != 32 || left < 5000 || left > 125000 { continue; }
+            relay := self.cfg.relay_url.bytes().to_vec();
+            host := net_tunnel::hex(&self.keys.host_id).to_text_lossy();
+            ctx := net_connect::context(&host, &phone, &rid);
+            grant := self.create_pairing_uri_opts(&relay, b"", b"", (left / 1000 - 1).min(110), &phone) ?? return false;
+            sealed := net_connect_box::seal(&key, &ctx, grant.uri.bytes()) ?? return false;
+            data := jobj([]json::Member[jm("request_id", jstr(rid.bytes())), jm("box", jstr(&net_tunnel::hex(&sealed)))]);
+            self.account.request("deliver", &json::to_text(&data));
+            break;
+        }
+        true
     }
 
     fn step_pushes(&mut self) {
@@ -24103,6 +24326,9 @@ impl Daemon {
     }
 
     fn rpc_call(&mut self, i: u64, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
+        if method == b"connect.info" || method == b"connect.link" || method == b"connect.unlink" || method == b"connect.refresh" {
+            return self.account_control(i, method, params);
+        }
         // Control requests from a paired UI must obey the same roles as native session frames.
         // Device administration, host configuration and peer delegation are owner operations.
         rank := self.peer_role_rank(i);
@@ -25935,6 +26161,8 @@ impl Daemon {
             jm("summary", jstr(parts.join(", ").bytes())),
             jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id))),
             jm("host_label", jstr(&host_label())),
+            jm("connect_origin", jstr(self.account.origin.bytes())),
+            jm("connect_state", jstr(self.account.state.bytes())),
             jm("relay_url", jstr(self.cfg.relay_url.bytes())),
             jm("relay_online", jbool(self.relay_online())),
             jm("relay_verified", jbool(self.relay_verified())),
@@ -29498,6 +29726,7 @@ impl Daemon {
     // Closes every link, stops child workers and agents, removes the socket and pid file and
     // releases the store and the lock. Idempotent.
     pub fn shutdown(&mut self) {
+        self.account.pause();
         self.stopping = true;
         while self.peer_exec_jobs.len() > 0 {
             job := self.peer_exec_jobs.remove(0);

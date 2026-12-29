@@ -1,0 +1,71 @@
+// Optional account enrollment. The local daemon is the only service that needs
+// a directory credential. Nothing here is loaded for a QR-only installation.
+module rt_connect;
+use json;
+use net_connect;
+use net_push;
+use net_tunnel;
+
+pub struct Host {
+    pub origin: string = "",
+    pub id: string = "",
+    pub token: string = "",
+    pub ca: string = "",
+    pub verified: u64 = 0,
+    pub due: u64 = 0,
+    pub retry: u64 = 0,
+    pub state: string = "not linked",
+    pub job: net_push::HttpsJob? = None,
+    pub delivering: bool = false,
+    pub ack: []json::Value = []
+}
+
+pub fn hex(s: &str, n: u64) -> bool {
+    if s.len() != n { return false; }
+    for c in s.bytes() {
+        if !(c >= b'a' && c <= b'f') && !(c >= b'0' && c <= b'9') { return false; }
+    }
+    true
+}
+
+pub fn parse(v: &json::Value) -> Host? {
+    endpoint := (v.get("origin") ?? return None).as_str() ?? return None;
+    id := (v.get("id") ?? return None).as_str() ?? return None;
+    token := (v.get("token") ?? return None).as_str() ?? return None;
+    ca := (v.get("ca") ?? return None).as_str() ?? return None;
+    if !net_connect::valid_origin(endpoint) || !hex(id, 32) || !hex(token, 64) { return None; }
+    Some(Host { origin: endpoint.to_string(), id: id.to_string(), token: token.to_string(), ca: ca.to_string(), state: "checking approval", .. })
+}
+
+impl Host {
+    pub fn matches(&self, relay: &str) -> bool {
+        self.id.len() != 0 && net_connect::relay(&self.origin) == relay
+    }
+
+    pub fn recent(&self) -> bool {
+        self.verified != 0 && net_tunnel::now_ms().saturating_sub(self.verified) < 120000
+    }
+
+    pub fn pause(&mut self) {
+        if Some(job) := &mut self.job { job.cancel(); }
+        self.job = None;
+        self.verified = 0;
+        self.due = 0;
+        self.state = "paused".to_string();
+    }
+
+    pub fn backoff(&mut self) {
+        self.retry = (self.retry * 2).max(2000).min(30000);
+        self.due = net_tunnel::now_ms() + self.retry;
+        self.state = "directory unavailable".to_string();
+    }
+
+    pub fn request(&mut self, action: &str, body: &str) {
+        self.delivering = action == "deliver";
+        wait := action == "inbox" && self.recent();
+        match net_connect::start(&self.origin, self.ca.bytes(), action, &self.token, body, wait) {
+            Ok(job) => { self.job = Some(job); },
+            Err(_) => { self.backoff(); }
+        }
+    }
+}

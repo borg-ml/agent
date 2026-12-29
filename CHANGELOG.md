@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.6)
 
+- Link a host with `borg up --connect https://SERVER`; list, approve and revoke account devices with `borg remote`. Hosts apply revocations after reconnect without touching unrelated QR pairings.
 - Self-host the optional Borg Connect directory to link computers and approve devices through your identity provider. Account-wide trust requires explicit enrollment.
 - After network changes Borg tries alternate routes sooner, checks the paired host before switching, and keeps pending messages on their original connection when possible.
 - Phones distinguish drafts, messages queued on the phone and host-confirmed delivery. Timed-out messages resume without sending twice, and temporary push relay failures are retried.
