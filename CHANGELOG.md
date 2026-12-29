@@ -5,7 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.5)
 
-- Gemini chats and subagents now share one Antigravity server per daemon for the same login and permission settings, instead of keeping a server running for every chat.
+- Gemini chats and subagents now share one Antigravity server per daemon for the same login and permission settings, instead of keeping a server running for every chat. Borg rejects missing or conflicting conversation IDs before sending prompts.
 - Sidebar chats show the project first, followed by the computer and time. Local chats use “This PC”.
 
 ## 0.32.5 (2026-12-29)

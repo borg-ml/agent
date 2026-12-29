@@ -2580,6 +2580,12 @@ impl AcpProcess {
         self.client.handle(line.bytes(), &mut self.ready);
     }
 
+    pub fn reject_binding(&mut self) {
+        self.client.session_id.clear();
+        self.ready.clear();
+        self.ready.push(.Provider(prov_types::protocol_error("AGY returned a session ID already in use")));
+    }
+
     pub fn deliver(&mut self, message: prov_acp::Incoming) {
         mut events := []prov_acp::AcpEvent();
         self.client.receive(message, &mut events);

@@ -21340,6 +21340,16 @@ impl Daemon {
         self.agy.len() - 1
     }
 
+    fn agy_session_taken(&self, si: u64, id: &[u8]) -> bool {
+        server := self.sessions[si].acp[0].server;
+        if server == 0 || id.len() == 0 { return false; }
+        for i, s in &self.sessions {
+            if i == si || s.acp.len() == 0 || s.acp[0].server != server { continue; }
+            if s.acp[0].client.session_id.bytes() == id || (s.turn.acp_stage == AcpStage::ResumeSession && s.acp_resume_id.bytes() == id) { return true; }
+        }
+        false
+    }
+
     fn pump_agy(&mut self, a: &mut AgyServer) -> bool {
         if a.wire.initialized.len() == 0 && mono_ms() >= a.started_ms + 25000 { return false; }
         if !a.wire.flush() { return false; }
@@ -21371,7 +21381,13 @@ impl Daemon {
                 }
             }
             if Some(si) := owner {
+                opening := self.sessions[si].acp[0].client.session_id.len() == 0;
                 self.sessions[si].acp[0].deliver(msg);
+                // Reject an ambiguous binding before setup can send a model, prompt or
+                // session/close to another conversation, even within this same drain.
+                if opening && self.agy_session_taken(si, self.sessions[si].acp[0].client.session_id.bytes()) {
+                    self.sessions[si].acp[0].reject_binding();
+                }
             } else if Some(reply) := prov_acp::reject_unrouted(&msg) {
                 a.wire.enqueue(reply);
             }
@@ -21797,6 +21813,7 @@ impl Daemon {
             return derr(b"ACP agent is gone");
         }
         if self.can_resume_acp_session(si)
+            && !self.agy_session_taken(si, self.sessions[si].acp_resume_id.bytes())
             && (self.sessions[si].acp[0].client.resume_support || self.sessions[si].acp[0].client.load_session_support) {
             resume_id := self.sessions[si].acp_resume_id.bytes().to_vec();
             cwd := self.sessions[si].cwd.bytes().to_vec();
@@ -22438,10 +22455,6 @@ impl Daemon {
             } else {
                 self.acp_advance_after_session(si)
             }
-        } else if (st == AcpStage::ResumeSession) && ((method == b"session/resume") || (method == b"session/load")) {
-            self.sessions[si].turn.acp_pending_fresh = false;
-            self.sessions[si].acp_model = "".to_string();
-            self.acp_advance_after_session(si)
         } else if (st == AcpStage::ResumeSession) && ((method == b"session/resume") || (method == b"session/load")) {
             self.sessions[si].turn.acp_pending_fresh = false;
             self.sessions[si].acp_model = "".to_string();

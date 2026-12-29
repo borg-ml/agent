@@ -906,6 +906,10 @@ impl AcpClient {
             sid := prov_types::text_of(r, "sessionId");
             self.session_id = if sid.len() > 0 { sid } else { self.pending_resume_id.bytes().to_text_lossy() };
             self.pending_resume_id = "".to_string();
+            if self.session_id.len() == 0 {
+                out.push(.Provider(prov_types::protocol_error("ACP session has no session ID")));
+                return false;
+            }
             self.prompt_id = 0;
             self.turn_text = "".to_string();
             self.step_text = "".to_string();
