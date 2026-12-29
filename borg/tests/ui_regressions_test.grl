@@ -1493,6 +1493,26 @@ fn test_remote_ui_sync_reconciliation_and_diagnostics() {
     assert_true(!b.auth_blocked, "retry_now() clears auth_blocked for manual recovery");
 
     b.close();
+    empty_row := ui_sessions::Row {
+        id: borg_types::Uuid::nil(),
+        title: "New session".to_string(),
+        cwd: "/home/shulgin/grail".to_string(),
+        model: "claude-opus-5-6".to_string(),
+        ..
+    };
+    assert_true(ui_sessions::is_unused_session_row(&empty_row, false, false), "unused New session is hidden before list_loaded");
+    assert_true(!ui_sessions::is_unused_session_row(&empty_row, true, false), "active New session stays visible");
+    assert_true(!ui_sessions::is_unused_session_row(&empty_row, false, true), "creating New session stays visible");
+    arch_empty := ui_sessions::Row { id: borg_types::Uuid::nil(), title: "New session".to_string(), cwd: "".to_string(), model: "".to_string(), archived: true, .. };
+    assert_true(!ui_sessions::is_unused_session_row(&arch_empty, false, false), "archived empty row is not filtered from Archived");
+    with_latest := ui_sessions::Row { id: borg_types::Uuid::nil(), title: "New session".to_string(), cwd: "".to_string(), model: "".to_string(), latest_text: "hi".to_string(), .. };
+    assert_true(!ui_sessions::is_unused_session_row(&with_latest, false, false), "row with latest_text stays visible");
+    running_empty := ui_sessions::Row { id: borg_types::Uuid::nil(), title: "New session".to_string(), cwd: "".to_string(), model: "".to_string(), state: 1, .. };
+    assert_true(!ui_sessions::is_unused_session_row(&running_empty, false, false), "running row stays visible");
+    unread_empty := ui_sessions::Row { id: borg_types::Uuid::nil(), title: "New session".to_string(), cwd: "".to_string(), model: "".to_string(), unread: 1, .. };
+    assert_true(!ui_sessions::is_unused_session_row(&unread_empty, false, false), "unread row stays visible");
+    titled := ui_sessions::Row { id: borg_types::Uuid::nil(), title: "Fix crash".to_string(), cwd: "".to_string(), model: "".to_string(), .. };
+    assert_true(!ui_sessions::is_unused_session_row(&titled, false, false), "titled row stays visible");
     println("  ok test_remote_ui_sync_reconciliation_and_diagnostics");
 }
 

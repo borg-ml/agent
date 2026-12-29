@@ -607,6 +607,22 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         attention_reason: s.attention_reason().to_string(), .. })
 }
 
+pub fn is_unused_session_row(item: &Row, active: bool, creating: bool) -> bool {
+    !item.archived
+        && !active
+        && !creating
+        && (item.title.len() == 0 || item.title == "New session")
+        && item.prompt.len() == 0
+        && item.response.len() == 0
+        && item.latest_text.len() == 0
+        && item.state == 0
+        && item.pending_approvals == 0
+        && item.running_subagents == 0
+        && item.waiting_subagents == 0
+        && item.unread == 0
+        && !item.needs_attention
+}
+
 fn row_newer(a: &Row, b: &Row) -> bool {
     if a.updated_ms != b.updated_ms { return a.updated_ms > b.updated_ms; }
     if a.turn_at_ms != b.turn_at_ms { return a.turn_at_ms > b.turn_at_ms; }
@@ -3733,8 +3749,8 @@ impl Browser {
                         break;
                     }
                 }
-                // Sessions opened and never used say nothing in the list.
-                if !is_arch && self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) && !(self.creating && id.bytes == self.command) { continue; }
+                // Sessions opened and never used say nothing in the list, including while offline or reconnecting.
+                if is_unused_session_row(&item, id.eq(&self.active), self.creating && id.bytes == self.command) { continue; }
                 if item.unread > 0 && self.is_locally_read(id, item.updated_ms) {
                     item.unread = 0;
                 }
