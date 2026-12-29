@@ -835,6 +835,7 @@ pub struct Composer {
     notice: string = "".to_string(), // last toast, kept while it fades out
     painted: []Painted = [],
     id: borg_types::Uuid,
+    pub draft_key: []u8 = [],
     pub draft_cwd: string = "".to_string(),
     pub machine_id: string = "".to_string(),
     create_id: []u8 = [],
@@ -883,6 +884,17 @@ pub fn new(id: borg_types::Uuid) -> Composer {
     mut editor := ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
     editor.history(true);
     Composer { id, runtime: "".to_string(), editor, lines: [], .. }
+}
+
+pub fn insert_dictation(drafts: &mut [Composer], key: &[u8], text: &str) -> u64? {
+    if key.len() == 0 { return None; }
+    for i in drafts.len() {
+        if drafts[i].draft_key[..] == key {
+            drafts[i].insert_text(text);
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {

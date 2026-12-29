@@ -1037,6 +1037,7 @@ fn open_ui_link(url: &str, w: &mut ui_window::Window, app: &mut ui_sessions::Bro
 fn composer_for(app: &ui_sessions::Browser) -> ui_composer::Composer {
     mut composer := ui_composer::new(app.active);
     composer.machine_id = app.machine_id.to_string();
+    composer.draft_key = net_tunnel::uuid_v7();
     composer
 }
 
@@ -1273,12 +1274,13 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
             }
         }
-        if reading && !editing && drafts.len() > draft {
-            dt_txt := app.take_dictation_text();
-            if dt_txt.len() > 0 {
-                drafts[draft].insert_text(&dt_txt);
-                app.dirty = true;
+        while Some((key, transcript)) := network.take_dictation_text(app) {
+            if Some(owner) := ui_composer::insert_dictation(&mut drafts[..], &key, &transcript) {
+                if owner == draft { store.observe(drafts[owner].text()); }
+                app.toast(if reading && !editing && owner == draft { "Dictation inserted" } else { "Dictation added to original draft" });
             }
+        }
+        if reading && !editing && drafts.len() > draft {
             if Some(rec) := app.take_recalled_prompt() {
                 drafts[draft].apply_recalled(&rec.text, rec.images);
                 store.observe(drafts[draft].text());
@@ -1322,9 +1324,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if drafts[i].machine_id == owner && drafts[i].draft_cwd == cwd { saved = i; break; }
             }
             moving := new_chat.changing && reading && app.active.is_nil() && draft < drafts.len() &&
-                (drafts[draft].text().len() > 0 || drafts[draft].has_image());
+                (drafts[draft].text().len() > 0 || drafts[draft].has_image() || network.dictating_into(app, &drafts[draft].draft_key));
             if moving && saved < drafts.len() && saved != draft &&
-                (drafts[saved].text().len() > 0 || drafts[saved].has_image()) {
+                (drafts[saved].text().len() > 0 || drafts[saved].has_image() || network.dictating_into(app, &drafts[saved].draft_key)) {
                 app.toast("That folder already has an unsent draft. Your draft hasn’t moved.");
                 w.typing(true);
                 continue;
@@ -3616,7 +3618,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                                 app.toast("Transcribing…");
                             }
                         } else {
-                            app.toggle_dictation(!reduced && app.cfg.animations && !w.is_contrast() && !w.reduced_transparency);
+                            app.toggle_dictation(&drafts[draft].draft_key, !reduced && app.cfg.animations && !w.is_contrast() && !w.reduced_transparency);
                         }
                         app.dirty = true;
                         continue;
