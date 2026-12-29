@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.5)
 
+- On Android and iOS, swipe left or right to archive a chat or restore an archived one. A yellow strip with one icon replaces the changing swipe labels and permanent Unarchive buttons.
 - Type in **Find session** (Ctrl+K) to search archived chats alongside recent ones, even when Archived is collapsed. Opening a match does not unarchive it.
 - Each chat in Sessions shows one live count for running and waiting subagents combined. In the desktop sidebar the number sits below the status icon, leaving every spinner the same size.
 - Archived chats get twice the room where space allows and use spare height on tall screens. Scroll smoothly with a wheel or trackpad, or drag the scrollbar to jump through a long history.

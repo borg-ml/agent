@@ -239,7 +239,6 @@ struct SessionArchHit {
     owner: string,
     box: ui_geometry::Rect,
     id: borg_types::Uuid,
-    row: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     restore: bool = true
 }
 
@@ -254,26 +253,20 @@ struct SessionSwipe {
 }
 
 impl SessionSwipe {
-    fn travel(&self) -> f64 { if self.restore { -self.dx } else { self.dx } }
-    fn ready(&self) -> bool { self.horizontal && self.travel() >= 96.0 }
+    fn ready(&self) -> bool { self.horizontal && self.dx.abs() >= 96.0 }
 
     fn reveal(&self, w: &mut ui_window::Window, r: ui_geometry::Rect) -> i64 {
-        amount := self.travel().round().i64().clamp(0, 130);
-        if !self.horizontal || amount == 0 { return 0; }
-        x := if self.restore { r.x } else { r.x + r.w - amount };
-        color: u32 = if self.restore { 0x7be3ca } else { 0xffb570 };
-        ink := if self.ready() { 0x201816.u32() } else { color };
-        opacity := if self.ready() { 0.94 } else { 0.18 };
-        w.card(rect(x, r.y + 4, amount, r.h - 8), 13.0, 3.0, 0.0, color, opacity, color, opacity * 0.9, 0, 0.0);
-        if amount >= 30 {
-            cx := x + amount / 2;
-            text := if self.restore { "Unarchive" } else { "Archive" };
-            tw := w.label_width(text, 12.5, 600.0) ?? 68;
-            named := amount >= tw + 12;
-            w.archive_icon(cx.f64(), r.y.f64() + (if named { 29.0 } else { 39.0 }), 10.0, ink, 1.0, self.restore);
-            if named { w.label(cx - tw / 2, r.y + 56, tw + 4, text, ink, 12.5, 600.0); }
-        }
-        if self.restore { amount } else { -amount }
+        if !self.horizontal { return 0; }
+        // Finger deltas are scroll distances, opposite to the movement of the row.
+        shift := (-self.dx).round().i64().clamp(-130, 130);
+        amount := shift.abs();
+        if amount == 0 { return 0; }
+        x := if shift > 0 { r.x } else { r.x + r.w - amount };
+        yellow: u32 = 0xffd426;
+        w.card(rect(x, r.y + 4, amount, r.h - 8), 13.0, 3.0, 0.0, yellow, 1.0, yellow, 1.0, 0, 0.0);
+        radius := (amount.f64() * 0.36).min(12.0);
+        w.archive_icon(x.f64() + amount.f64() * 0.5, (r.y + r.h / 2).f64(), radius, 0x221b09, 1.0, self.restore);
+        shift
     }
 }
 
@@ -377,16 +370,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         is_arch_row := index >= archive_start;
         row := if is_arch_row { &app.listed_archived()[index - archive_start] } else { &app.listed()[index] };
         if touch && !search.open && !row.offline && row.can_operate && ((app.online && app.can_operate) || app.machines.len() > 1) {
-            restore := if is_arch_row { rect(r.x + r.w - 112, r.y + 13, 108, 52) } else { rect(0, 0, 0, 0) };
-            arch_hits.push(SessionArchHit { owner: row.machine_id.to_string(), box: restore, id: row.id, row: r, restore: is_arch_row });
+            arch_hits.push(SessionArchHit { owner: row.machine_id.to_string(), box: r, id: row.id, restore: is_arch_row });
             if row.machine_id == swipe.owner && row.id.eq(&swipe.id) && swipe.restore == is_arch_row { r.x += swipe.reveal(w, r); }
-            if is_arch_row {
-                r.w -= 112;
-                w.pill(rect(r.x + r.w, r.y + 21, 104, 36), 0x253933, 1.0, 0x182b26, 1.0, 0x79d9be, 0.36);
-                w.archive_icon((r.x + r.w + 17).f64(), (r.y + 39).f64(), 7.5, 0x8fe6cd, 1.0, true);
-                w.label(r.x + r.w + 32, r.y + 44, 71, "Unarchive", 0x8fe6cd, 12.5, 560.0);
-                w.describe(.Button, "Unarchive session", "", false, restore.x, restore.y, restore.w, restore.h);
-            }
         }
         owned := row.machine_id.len() == 0 || row.machine_id == app.machine_id;
         active := owned && row.id.eq(&app.active);
@@ -427,7 +412,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             w.archive_icon((ab_r.x + ab_r.w / 2).f64(), (ab_r.y + ab_r.h / 2).f64(), 6.8, if hov_ab { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_SECONDARY }, 0.94, true);
             w.describe(.Button, "Unarchive session", "", false, ab_r.x, ab_r.y, ab_r.w, ab_r.h);
             right_edge = ab_r.x - 10;
-        } else if !is_arch_row || !touch {
+        } else {
             ts_ms := if row.turn_at_ms > 0 { row.turn_at_ms } else { row.updated_ms };
             age_s := format_age(ts_ms, now_ms);
             if age_s.len() > 0 {
@@ -1907,7 +1892,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if !app.creating {
                     if ui_window::phone() && !search.open && y >= 72 && y < w.height - 46 {
                         for ah in &sessions_arch_hits {
-                            if ui_geometry::contains(ah.row, x, y) {
+                            if ui_geometry::contains(ah.box, x, y) {
                                 swipe = SessionSwipe { owner: ah.owner.to_string(), id: ah.id, restore: ah.restore, .. };
                                 break;
                             }
@@ -3473,19 +3458,20 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             st_r := search_trigger(w.width);
             set_r := settings_button(w.width);
             acc_r := accounts_button(w.width);
-            mut hit_unarch := false;
-            for ah in &sessions_arch_hits {
-                if ui_window::phone() && (cy < 72 || cy >= w.height - 46) { break; }
-                if ui_geometry::contains(ah.box, cx, cy) {
-                    _ := network.archive(app, &ah.owner, ah.id, false);
-                    last_hover_key = 0;
-                    app.dirty = true;
-                    hit_unarch = true;
-                    break;
+            if !ui_window::phone() {
+                mut restored := false;
+                for ah in &sessions_arch_hits {
+                    if ui_geometry::contains(ah.box, cx, cy) {
+                        _ := network.archive(app, &ah.owner, ah.id, false);
+                        last_hover_key = 0;
+                        app.dirty = true;
+                        restored = true;
+                        break;
+                    }
                 }
+                if restored { continue; }
             }
-            if hit_unarch {
-            } else if st_r.w > 0 && ui_geometry::contains(st_r, cx, cy) {
+            if st_r.w > 0 && ui_geometry::contains(st_r, cx, cy) {
                 search.begin(app);
                 w.typing(true);
                 app.dirty = true;

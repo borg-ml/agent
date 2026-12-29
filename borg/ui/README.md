@@ -49,6 +49,8 @@ The count stays visible when the parent pauses and disappears at zero.
 Drag either scrollbar or click its track to jump through long lists. The
 Archived heading shows the visible range while the list overflows. Opening an
 archived chat keeps it archived until you send a new message.
+On phones, swipe a chat in either direction to archive it. Expand **Archived**
+and swipe either way to restore a chat. A short swipe cancels on release.
 Click the status dot for host connection details (not model availability) or
 the cog for Settings.
 
