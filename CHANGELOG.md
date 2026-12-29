@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.2)
+## Unreleased (since 0.33.3)
+
+## 0.33.3 (2026-12-29)
 
 - Unused empty `New session` drafts no longer flash in the Sessions list while connecting or reconnecting before disappearing once synced.
 
