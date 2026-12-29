@@ -3014,7 +3014,10 @@ pub struct Daemon {
     claude_device_id: string,
     claude_account_cache: []prov_types::Header,
     http_pool: prov_router::HttpPool,
-    // At most one pre-warmed standby ACP process (`agy acp`), progressed non-blockingly in step().
+    // Default AGY uses one stdio transport per compatible launch profile. Custom
+    // ACP commands may only implement single-session stdio and stay dedicated.
+    agy: []AgyServer = [],
+    next_agy: u64 = 1,
     warm_acp: []WarmAcp,
     warm_acp_unavailable: bool,
     warm_acp_deferred: bool,
@@ -3067,6 +3070,13 @@ $copy enum WarmState {
     Session,
     Ready,
     Model
+}
+
+struct AgyServer {
+    wire: prov_router::AcpServer,
+    full: bool,
+    auth_gen: u64,
+    started_ms: u64
 }
 
 struct WarmAcp {
@@ -5587,6 +5597,16 @@ impl Daemon {
                 timeout = 0;
             }
         }
+        for a in &self.agy {
+            fd := a.wire.child.stdout_fd();
+            if fd >= 0 { fds.push(fd); ev.push(net_tunnel::POLLIN); }
+            if a.wire.wants_write() {
+                fds.push(a.wire.child.proc.stdin_fd.wrap_i32());
+                ev.push(net_tunnel::POLLOUT);
+            }
+            if a.wire.child.has_queued() { timeout = 0; }
+            else if a.wire.initialized.len() == 0 { timeout = timeout.min(1000); }
+        }
         if self.warm_acp.len() > 0 {
             wfd := self.warm_acp[0].proc.stdout_fd();
             if wfd >= 0 {
@@ -5904,6 +5924,7 @@ impl Daemon {
         for i in self.conns.len() {
             self.flush_peer(i);
         }
+        self.step_agy();
         for si in self.sessions.len() {
             self.advance_turn(si);
         }
@@ -13393,9 +13414,8 @@ impl Daemon {
         mut warm_full := false;
         self.finalize_acp_tools(si, true);
         if self.sessions[si].acp.len() > 0 {
-            // Like legacy Borg v1, drop the ACP process immediately on explicit cancel so a hung
-            // tool subprocess is reaped asynchronously and `prompting()` can never wedge subsequent
-            // prompts. The next turn replays durable canonical history onto a fresh ACP session.
+            // Discard this conversation on explicit cancel. Shared AGY must keep serving
+            // other chats even when this prompt or one of its tools is wedged.
             mut proc := self.sessions[si].acp.remove(0);
             proc.send_cancel() ?? ();
             self.close_acp_async(&mut proc);
@@ -20959,6 +20979,9 @@ impl Daemon {
     }
 
     pub fn warm_acp_ready(&self) -> bool {
+        for a in &self.agy {
+            if a.auth_gen == self.acp_auth_gen && a.wire.initialized.len() > 0 { return true; }
+        }
         (self.warm_acp.len() > 0) && (self.warm_acp[0].state == WarmState::Ready)
     }
 
@@ -21296,8 +21319,94 @@ impl Daemon {
         }
     }
 
-    // Starts or retargets one non-blocking standby ACP process so the first Gemini turn skips
-    // `spawn` + `initialize` + `session/new` without delaying daemon or TUI startup.
+    // Launch flags and login are process-wide. CWD, MCP, model and prompt are per session.
+    fn ensure_agy(&mut self, cwd: &[u8], full: bool) -> DaemonError!u64 {
+        for i, a in &self.agy {
+            if a.full == full && a.auth_gen == self.acp_auth_gen { return i; }
+        }
+        mut p := match prov_router::spawn_acp(&self.acp_argv(full), cwd, prov_acp::antigravity(), prov_login::antigravity_env(&self.gemini_home)) {
+            Ok(p) => p,
+            Err(e) => { return derr(f"ACP agent: {e.message}".bytes()); }
+        };
+        init := p.client.initialize(f"borgd/{VERSION}".bytes());
+        mut wire := p.into_server(self.next_agy);
+        if unsafe { ffi_sys::borg_ipc_set_nonblocking(wire.child.proc.stdin_fd, 1) } != 0 {
+            if Some(bp) := wire.child.detach_for_reap() { self.reap_proc_async(bp, 300); }
+            return derr(b"Cannot configure AGY input pipe");
+        }
+        wire.enqueue(init);
+        self.next_agy += 1;
+        self.agy.push(AgyServer { wire, full, auth_gen: self.acp_auth_gen, started_ms: mono_ms() });
+        self.agy.len() - 1
+    }
+
+    fn pump_agy(&mut self, a: &mut AgyServer) -> bool {
+        if a.wire.initialized.len() == 0 && mono_ms() >= a.started_ms + 25000 { return false; }
+        if !a.wire.flush() { return false; }
+        // Bound each drain so that a busy session cannot starve other daemon work.
+        for _ in 256 {
+            Some(line) := (a.wire.child.read_line_nowait() ?? return false) else { break; };
+            msg := prov_acp::decode(line.bytes()) ?? return false;
+            // initialize is the only broadcast; later attachments get its cached reply.
+            if a.wire.initialized.len() == 0 {
+                match &msg {
+                    .Response(r) => {
+                        if r.id.as_i64() != Some(1) || prov_types::uint_of(&r.result, "protocolVersion") != Some(1) { return false; }
+                        a.wire.initialized = line;
+                        for s in &mut self.sessions {
+                            if s.acp.len() > 0 && s.acp[0].server == a.wire.id { s.acp[0].accept_init(&a.wire.initialized); }
+                        }
+                        continue;
+                    },
+                    .Failure(_) => { return false; },
+                    _ => {}
+                }
+            }
+            mut owner: u64? = None;
+            for i, s in &self.sessions {
+                if s.acp.len() == 0 || s.acp[0].server != a.wire.id { continue; }
+                if s.acp[0].client.owns(&msg) {
+                    if owner.is_some() { return false; }
+                    owner = Some(i);
+                }
+            }
+            if Some(si) := owner {
+                self.sessions[si].acp[0].deliver(msg);
+            } else if Some(reply) := prov_acp::reject_unrouted(&msg) {
+                a.wire.enqueue(reply);
+            }
+        }
+        true
+    }
+
+    fn step_agy(&mut self) {
+        mut i: u64 = 0;
+        while i < self.agy.len() {
+            mut a := self.agy.remove(i);
+            stale := a.auth_gen != self.acp_auth_gen;
+            if self.pump_agy(&mut a) {
+                if stale {
+                    for si in self.sessions.len() {
+                        if !self.sessions[si].turn.active && self.sessions[si].acp.len() > 0 && self.sessions[si].acp[0].server == a.wire.id {
+                            self.close_acp_session(si);
+                        }
+                    }
+                }
+                if a.wire.attached() || (self.cfg.warm_acp && !stale && self.agy.len() == 0) {
+                    self.agy.insert(i, a);
+                    i += 1;
+                    continue;
+                }
+            }
+            // On EOF, detach all affected clients together. Active turns take their normal
+            // recovery path and the next request can start one replacement server.
+            for si in self.sessions.len() {
+                if self.sessions[si].acp.len() > 0 && self.sessions[si].acp[0].server == a.wire.id { self.close_acp_session(si); }
+            }
+            if Some(bp) := a.wire.child.detach_for_reap() { self.reap_proc_async(bp, 300); }
+        }
+    }
+
     fn ensure_warm_acp(&mut self, cwd: &[u8], full: bool) {
         if !self.cfg.warm_acp {
             return;
@@ -21307,6 +21416,13 @@ impl Daemon {
             return;
         }
         target_cwd := if cwd.len() > 0 { cwd.to_text_lossy() } else { self.cfg.workspace.bytes().to_text_lossy() };
+        if self.cfg.acp_cmd.len() == 0 {
+            // Prewarm initialize only. session/new carries a chat-specific MCP bridge,
+            // project and instructions and must never be reused by a different chat.
+            for a in &self.agy { if a.auth_gen == self.acp_auth_gen { return; } }
+            if Err(_) := self.ensure_agy(target_cwd.bytes(), full) { self.warm_acp_unavailable = true; }
+            return;
+        }
         target_skills_notes := format_skills_notes(&self.skills_for_cwd(target_cwd.bytes()));
         target_skills_sig := skills_digest(&target_skills_notes);
         if self.warm_acp.len() > 0 {
@@ -21431,7 +21547,7 @@ impl Daemon {
                                     if (wm.len() > 0) && (w.proc.client.models.len() > 0) {
                                         match w.proc.client.set_model_effort(wm.bytes(), we.bytes()) {
                                             Ok(line) => {
-                                                match w.proc.child.write_line(line.bytes()) {
+                                                match w.proc.write_line(line.bytes()) {
                                                     Err(e) => { _ := e; ok = false; break; },
                                                     _ => {
                                                         w.acp_model = want;
@@ -21722,7 +21838,7 @@ impl Daemon {
             if (cur_mode.len() > 0) && (cur_mode.bytes() != want_mode) {
                 mut proc := self.sessions[si].acp.remove(0);
                 line := proc.client.set_mode(want_mode);
-                wrote := match proc.child.write_line(line.bytes()) {
+                wrote := match proc.write_line(line.bytes()) {
                     Err(e) => { _ := e; false },
                     _ => true
                 };
@@ -21737,7 +21853,7 @@ impl Daemon {
             // Do not inherit Antigravity's auto/accept-edits mode in non-FullAccess Borg sessions.
             mut proc := self.sessions[si].acp.remove(0);
             line := proc.client.set_mode(b"default");
-            wrote := match proc.child.write_line(line.bytes()) {
+            wrote := match proc.write_line(line.bytes()) {
                 Err(e) => { _ := e; false },
                 _ => true
             };
@@ -21762,7 +21878,7 @@ impl Daemon {
                 mut proc := self.sessions[si].acp.remove(0);
                 match proc.client.set_config_model(model.bytes()) {
                     Ok(line) => {
-                        match proc.child.write_line(line.bytes()) {
+                        match proc.write_line(line.bytes()) {
                             Err(e) => {
                                 self.close_acp_async(&mut proc);
                                 self.sessions[si].acp_model = "".to_string();
@@ -21796,7 +21912,7 @@ impl Daemon {
             mut proc := self.sessions[si].acp.remove(0);
             match proc.client.set_model_effort(model.bytes(), effort.bytes()) {
                 Ok(line) => {
-                    match proc.child.write_line(line.bytes()) {
+                    match proc.write_line(line.bytes()) {
                         Err(e) => {
                             self.close_acp_async(&mut proc);
                             self.sessions[si].acp_model = "".to_string();
@@ -22186,6 +22302,18 @@ impl Daemon {
             ident := self.subagent_identity_appendix(si);
             if ident.len() > 0 { sys.append(&ident); }
             self.sessions[si].turn.acp_pending_system = sys;
+            if default_cmd && self.is_agy_acp(si) {
+                ai := self.ensure_agy(&cwd, full)?;
+                self.sessions[si].acp.push(self.agy[ai].wire.attach());
+                self.sessions[si].acp_full = full;
+                self.sessions[si].acp_auth_gen = self.acp_auth_gen;
+                self.sessions[si].acp_ext_gen = self.ext_gen;
+                self.sessions[si].acp_skills_sig = live_skills_sig;
+                self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].turn.acp_stage = AcpStage::Init;
+                self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
+                return ();
+            }
             mut adopted_warm := false;
             if self.warm_acp.len() > 0 {
                 same_cmd := self.warm_acp[0].acp_cmd == self.cfg.acp_cmd;
@@ -29387,6 +29515,10 @@ impl Daemon {
                 tool_builtins::terminate(&ep, 200);
             }
             mc.worker.shutdown(1000);
+        }
+        while self.agy.len() > 0 {
+            mut a := self.agy.remove(0);
+            a.wire.child.close(5000);
         }
         while self.warm_acp.len() > 0 {
             mut w := self.warm_acp.remove(0);

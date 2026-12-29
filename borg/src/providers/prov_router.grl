@@ -9,6 +9,7 @@
 // (the assemblers' completeness rules) and never replayed underneath the caller.
 module prov_router;
 use mem;
+use rc;
 use bytes;
 use strings;
 use json;
@@ -2475,9 +2476,61 @@ const RAW_ID_BASE: u64 = 1000000000;
 
 // An external agent spoken to over ACP v1 (NDJSON JSON-RPC on stdio).
 pub struct AcpProcess {
-    pub child: Child,
+    child: []Child,
     pub client: prov_acp::AcpClient,
-    raw_id: u64
+    raw_id: u64,
+    pub server: u64 = 0,
+    outbox: []rc::Rc<Mutex<[]string>> = [],
+    ready: []prov_acp::AcpEvent = []
+}
+
+// One owner reads and writes stdio. A logical ACP session never closes the shared
+// descriptors or reads a reply that belongs to a different prompt.
+pub struct AcpServer {
+    pub child: Child,
+    base: prov_acp::AcpClient,
+    outbox: rc::Rc<Mutex<[]string>>,
+    pub initialized: string,
+    pub id: u64,
+    writing: string = "".to_string(),
+    sent: u64 = 0
+}
+
+impl AcpServer {
+    pub fn attach(&self) -> AcpProcess {
+        mut p := AcpProcess { child: []Child(), client: self.base.sibling(), raw_id: RAW_ID_BASE,
+            server: self.id, outbox: []rc::Rc<Mutex<[]string>>[self.outbox.clone()], .. };
+        if self.initialized.len() > 0 { p.accept_init(&self.initialized); }
+        p
+    }
+
+    pub fn attached(&self) -> bool { self.outbox.strong_count() > 1 }
+
+    pub fn wants_write(&self) -> bool {
+        self.writing.len() > 0 || self.outbox.get().lock(|q| q.len() > 0)
+    }
+
+    pub fn enqueue(&self, line: string) {
+        self.outbox.get().lock([move line] |q| q.push(line));
+    }
+
+    // Drain both sides of the pipe concurrently. Many simultaneous session/new calls
+    // or a large image can otherwise block stdin while the server is writing stdout.
+    pub fn flush(&mut self) -> bool {
+        for _ in 64 {
+            if self.writing.len() == 0 {
+                self.writing = self.outbox.get().lock(|q| if q.len() > 0 { q.remove(0) } else { "".to_string() });
+                if self.writing.len() == 0 { break; }
+                self.sent = 0;
+            }
+            n := ffi_sys::feed(self.child.proc.stdin_fd, self.writing.bytes()[self.sent..]);
+            if n < 0 { return false; }
+            self.sent += n.u64();
+            if self.sent < self.writing.len() { break; }
+            self.writing = "".to_string();
+        }
+        true
+    }
 }
 
 fn acp_line(r: prov_acp::AcpError!string) -> NetError!string {
@@ -2498,16 +2551,44 @@ pub fn spawn_acp(argv: &[string], cwd: &[u8], vendor: prov_acp::Vendor, env: ([]
     keys.push("META_API_KEY".to_string());
     vals.push("".to_string());
     child := spawn_child_env(argv, cwd, &keys, &vals)?;
-    AcpProcess { child, client: prov_acp::AcpClient::new(vendor), raw_id: RAW_ID_BASE }
+    AcpProcess { child: []Child[child], client: prov_acp::AcpClient::new(vendor), raw_id: RAW_ID_BASE, .. }
 }
 
 impl AcpProcess {
+    pub fn into_server(self, id: u64) -> AcpServer {
+        mut child := self.child;
+        AcpServer { child: child.remove(0), base: self.client, id, initialized: "".to_string(),
+            outbox: rc::Rc::new(Mutex::new([]string())), .. }
+    }
+
     pub fn stdout_fd(&self) -> i32 {
-        self.child.stdout_fd()
+        if self.server != 0 { -1 } else { self.child[0].stdout_fd() }
     }
 
     pub fn has_queued(&self) -> bool {
-        self.child.has_queued()
+        if self.server != 0 { self.ready.len() > 0 } else { self.child[0].has_queued() }
+    }
+
+    pub fn write_line(&mut self, line: &[u8]) -> NetError!() {
+        if self.server == 0 { return self.child[0].write_line(line); }
+        text := line.to_text_lossy();
+        self.outbox[0].get().lock([move text] |q| q.push(text));
+        ()
+    }
+
+    pub fn accept_init(&mut self, line: &str) {
+        self.client.handle(line.bytes(), &mut self.ready);
+    }
+
+    pub fn deliver(&mut self, message: prov_acp::Incoming) {
+        mut events := []prov_acp::AcpEvent();
+        self.client.receive(message, &mut events);
+        for ev in events {
+            match ev {
+                .Reply(line) => { self.write_line(line.bytes()) ?? (); },
+                other => { self.ready.push(other); }
+            }
+        }
     }
 
     fn apply_line(&mut self, line: &[u8], out: &mut []prov_acp::AcpEvent) -> NetError!() {
@@ -2522,7 +2603,7 @@ impl AcpProcess {
                 _ => {}
             }
             if reply.len() > 0 {
-                self.child.write_line(&reply)?;
+                self.write_line(&reply)?;
             } else {
                 out.push(ev);
             }
@@ -2533,7 +2614,8 @@ impl AcpProcess {
     // Reads one line and applies it. Lines the client must answer now are written back here;
     // everything else is returned.
     pub fn pump(&mut self, timeout_ms: u64) -> NetError![]prov_acp::AcpEvent {
-        line := self.child.read_line(timeout_ms)?;
+        if self.server != 0 { return self.pump_nowait(); }
+        line := self.child[0].read_line(timeout_ms)?;
         mut out := []prov_acp::AcpEvent();
         self.apply_line(&line, &mut out)?;
         out
@@ -2541,9 +2623,10 @@ impl AcpProcess {
 
     // Drains all currently readable stdout lines without blocking.
     pub fn pump_nowait(&mut self) -> NetError![]prov_acp::AcpEvent {
+        if self.server != 0 { return mem::replace(&mut self.ready, []prov_acp::AcpEvent()); }
         mut out := []prov_acp::AcpEvent();
         loop {
-            Some(line) := self.child.read_line_nowait()? else {
+            Some(line) := self.child[0].read_line_nowait()? else {
                 break;
             };
             self.apply_line(&line, &mut out)?;
@@ -2553,7 +2636,7 @@ impl AcpProcess {
 
     pub fn start_initialize(&mut self, version: &[u8]) -> NetError!() {
         line := self.client.initialize(version);
-        self.child.write_line(&line)
+        self.write_line(&line)
     }
 
     pub fn start_new_session(
@@ -2563,7 +2646,7 @@ impl AcpProcess {
         system: &[u8]
     ) -> NetError!() {
         session := self.client.new_session(cwd, servers, system);
-        self.child.write_line(&session)
+        self.write_line(&session)
     }
 
     pub fn start_resume_session(
@@ -2574,7 +2657,7 @@ impl AcpProcess {
         system: &[u8]
     ) -> NetError!() {
         session := self.client.resume_session(session_id, cwd, servers, system);
-        self.child.write_line(&session)
+        self.write_line(&session)
     }
 
     fn await_setup(&mut self, method: &[u8], timeout_ms: u64) -> NetError!() {
@@ -2616,14 +2699,14 @@ impl AcpProcess {
         timeout_ms: u64
     ) -> NetError!() {
         line := self.client.initialize(version);
-        self.child.write_line(&line)?;
+        self.write_line(&line)?;
         self.await_setup("initialize", timeout_ms)?;
         session := self.client.new_session(cwd, servers, system);
-        self.child.write_line(&session)?;
+        self.write_line(&session)?;
         self.await_setup("session/new", timeout_ms)?;
         if model.len() > 0 {
             set := acp_line(self.client.set_model(model))?;
-            self.child.write_line(&set)?;
+            self.write_line(&set)?;
             self.await_setup("session/set_model", timeout_ms)?;
         }
         ()
@@ -2637,7 +2720,7 @@ impl AcpProcess {
 
     pub fn prompt_parts(&mut self, parts: &[prov_types::ContentPart]) -> NetError!() {
         line := acp_line(self.client.prompt(parts))?;
-        self.child.write_line(&line)
+        self.write_line(&line)
     }
 
     pub fn answer_permission(
@@ -2646,7 +2729,7 @@ impl AcpProcess {
         approved: bool
     ) -> NetError!() {
         line := self.client.answer_permission(request, approved);
-        self.child.write_line(&line)
+        self.write_line(&line)
     }
 
     // Non-blocking halves of `steer_parts` for an event loop: `send_cancel` interrupts the
@@ -2654,12 +2737,12 @@ impl AcpProcess {
     // steer carrying the CANCELED step's already-shown text.
     pub fn send_cancel(&mut self) -> NetError!() {
         line := self.client.cancel();
-        self.child.write_line(&line)
+        self.write_line(&line)
     }
 
     pub fn send_steer_parts(&mut self, text: &[u8], images: &[prov_types::ContentPart]) -> NetError!() {
         line := acp_line(self.client.steer_parts(text, images))?;
-        self.child.write_line(&line)
+        self.write_line(&line)
     }
 
     // Interrupts the running prompt and sends `text` as the next one. ACP forbids overlapping
@@ -2674,7 +2757,7 @@ impl AcpProcess {
         mut seen := []prov_acp::AcpEvent();
         if self.client.prompting() {
             cancel := self.client.cancel();
-            self.child.write_line(&cancel)?;
+            self.write_line(&cancel)?;
             deadline := host::now_ms() + drain_ms;
             while self.client.prompting() {
                 now := host::now_ms();
@@ -2693,7 +2776,7 @@ impl AcpProcess {
             }
         }
         line := acp_line(self.client.steer_parts(text, images))?;
-        self.child.write_line(&line)?;
+        self.write_line(&line)?;
         seen
     }
 
@@ -2705,16 +2788,17 @@ impl AcpProcess {
         params: json::Value,
         timeout_ms: u64
     ) -> NetError!json::Value {
+        if self.server != 0 { return net_error("acp", "raw calls require dedicated ACP stdio"); }
         self.raw_id += 1;
         id := self.raw_id;
-        self.child.write_line(&prov_acp::request_line(id, method, params))?;
+        self.write_line(&prov_acp::request_line(id, method, params))?;
         deadline := host::now_ms() + timeout_ms;
         loop {
             now := host::now_ms();
             if now >= deadline {
                 return net_error("timeout", &f"{method.to_text_lossy()} did not answer");
             }
-            line := self.child.read_line(deadline - now)?;
+            line := self.child[0].read_line(deadline - now)?;
             match prov_acp::decode(&line) {
                 Ok(m) => {
                     match m {
@@ -2739,11 +2823,16 @@ impl AcpProcess {
     }
 
     pub fn detach_for_reap(&mut self) -> ffi_sys::BorgProc? {
-        self.child.detach_for_reap()
+        if self.server != 0 {
+            if Some(line) := self.client.close_session() { self.write_line(line.bytes()) ?? (); }
+            return None;
+        }
+        self.child[0].detach_for_reap()
     }
 
     pub fn close(&mut self) -> i32 {
-        self.child.close(5000)
+        if self.server != 0 { return 0; }
+        self.child[0].close(5000)
     }
 }
 

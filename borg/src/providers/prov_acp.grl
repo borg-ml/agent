@@ -12,6 +12,7 @@ use mem;
 use strings;
 use json;
 use prov_types;
+use rc;
 
 const PROTOCOL_VERSION: u64 = 1;
 const MAX_CANCELED_REPLY_BYTES: u64 = 24576;
@@ -150,6 +151,13 @@ pub fn decode(text: &[u8]) -> string!Incoming {
     "JSON-RPC message is neither request, notification nor response".to_string()
 }
 
+pub fn reject_unrouted(message: &Incoming) -> string? {
+    match message {
+        .Request(r) => Some(error_line(&r.id, INVALID_PARAMS, "Unknown ACP session")),
+        _ => None
+    }
+}
+
 fn id_is(id: &json::Value, n: u64) -> bool {
     (n != 0) && (id.as_i64() == Some(n.i64()))
 }
@@ -261,12 +269,13 @@ struct Pending {
 
 pub struct AcpClient {
     vendor: Vendor,
-    next_id: u64,
+    next_id: rc::Rc<Mutex<u64>>,
     pending: []Pending,
     pub session_id: string,
     pub image_support: bool,
     pub append_support: bool,
     pub resume_support: bool,
+    close_support: bool = false,
     pub load_session_support: bool,
     pub supports_compact: bool,
     pub available_commands: []string,
@@ -369,7 +378,7 @@ impl AcpClient {
     pub fn new(vendor: Vendor) -> AcpClient {
         AcpClient {
             vendor,
-            next_id: 1,
+            next_id: rc::Rc::new(Mutex::new(1.u64())),
             pending: []Pending(),
             session_id: "".to_string(),
             image_support: false,
@@ -397,9 +406,36 @@ impl AcpClient {
         }
     }
 
+    fn next_request_id(&self) -> u64 {
+        self.next_id.get().lock(|n| { id := n.*; n.* += 1; id })
+    }
+
+    // Only the ID sequence and initialize capabilities belong to the transport. Every
+    // conversation starts with its own model selection, history and pending requests.
+    pub fn sibling(&self) -> AcpClient {
+        mut c := AcpClient::new(antigravity());
+        c.next_id = self.next_id.clone();
+        c.pending.push(Pending { id: self.pending[0].id, method: "initialize".to_string() });
+        c
+    }
+
+    pub fn owns(&self, message: &Incoming) -> bool {
+        match message {
+            .Response(r) => self.expects(&r.id),
+            .Failure(f) => self.expects(&f.id),
+            .Request(r) => self.session_id.len() > 0 && prov_types::text_of(&r.params, "sessionId") == self.session_id,
+            .Notification(n) => self.session_id.len() > 0 && prov_types::text_of(&n.params, "sessionId") == self.session_id
+        }
+    }
+
+    fn expects(&self, id: &json::Value) -> bool {
+        if id_is(id, self.prompt_id) { return true; }
+        for p in &self.pending { if id_is(id, p.id) { return true; } }
+        false
+    }
+
     fn request(&mut self, method: &[u8], params: json::Value) -> string {
-        id := self.next_id;
-        self.next_id += 1;
+        id := self.next_request_id();
         self.pending.push(Pending { id, method: method.to_text_lossy() });
         request_line(id, method, params)
     }
@@ -597,8 +633,7 @@ impl AcpClient {
         }
         mut p := session_params(&self.session_id);
         p.set("prompt", .Array(prompt));
-        id := self.next_id;
-        self.next_id += 1;
+        id := self.next_request_id();
         self.prompt_id = id;
         self.turn_text = "".to_string();
         self.step_text = "".to_string();
@@ -625,6 +660,11 @@ impl AcpClient {
         self.history.push(HistoryEntry { role: .User, text: text.to_string() });
         self.replay_guard = "".to_string();
         self.prompt_line(&text, parts)
+    }
+
+    pub fn close_session(&self) -> string? {
+        if !self.close_support || self.session_id.len() == 0 { return None; }
+        Some(request_line(self.next_request_id(), "session/close", session_params(&self.session_id).value()))
     }
 
     pub fn cancel(&self) -> string {
@@ -718,34 +758,34 @@ impl AcpClient {
 
     pub fn handle(&mut self, text: &[u8], out: &mut []AcpEvent) {
         match decode(text) {
-            Ok(message) => {
-                match message {
-                    .Response(r) => {
-                        self.response(&r.id, Some(&r.result), out);
-                    },
-                    .Failure(f) => {
-                        if !self.response(&f.id, None, out) {
-                            return;
-                        }
-                        out.push(
-                            .Provider(prov_types::failure(.Fatal, &f"rpc_{f.code}", &f.message))
-                        );
-                    },
-                    .Request(r) => {
-                        self.agent_request(&r, out);
-                    },
-                    .Notification(n) => {
-                        if (n.method == "session/update")
-                            && (prov_types::text_of(&n.params, "sessionId") == self.session_id) {
-                            if Some(update) := n.params.get("update") {
-                                self.update(update, out);
-                            }
-                        }
+            Ok(message) => { self.receive(message, out); },
+            Err(error) => { out.push(.Provider(prov_types::protocol_error(&error))); }
+        }
+    }
+
+    pub fn receive(&mut self, message: Incoming, out: &mut []AcpEvent) {
+        match message {
+            .Response(r) => {
+                self.response(&r.id, Some(&r.result), out);
+            },
+            .Failure(f) => {
+                if !self.response(&f.id, None, out) {
+                    return;
+                }
+                out.push(
+                    .Provider(prov_types::failure(.Fatal, &f"rpc_{f.code}", &f.message))
+                );
+            },
+            .Request(r) => {
+                self.agent_request(&r, out);
+            },
+            .Notification(n) => {
+                if (n.method == "session/update")
+                    && (prov_types::text_of(&n.params, "sessionId") == self.session_id) {
+                    if Some(update) := n.params.get("update") {
+                        self.update(update, out);
                     }
                 }
-            },
-            Err(error) => {
-                out.push(.Provider(prov_types::protocol_error(&error)));
             }
         }
     }
@@ -848,8 +888,10 @@ impl AcpClient {
                     || (caps.get("load_session").and_then(|v| v.as_bool()) ?? false);
                 if Some(sc) := caps.get("sessionCapabilities") {
                     self.resume_support = sc.get("resume").is_some();
+                    self.close_support = sc.get("close").is_some();
                 } else if Some(sc) := caps.get("session_capabilities") {
                     self.resume_support = sc.get("resume").is_some();
+                    self.close_support = sc.get("close").is_some();
                 }
                 if Some(meta) := caps.get("_meta") {
                     if Some(vendor) := meta.get(&self.vendor.meta_key) {

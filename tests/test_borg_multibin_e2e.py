@@ -827,6 +827,45 @@ class RelayPairingTest(LiveCase):
 class AcpSteerTest(LiveCase):
     """2: Gemini ACP steer through real borgd + mock_acp.py: the CANCELED step is never replayed."""
 
+    def test_shared_agy_isolates_concurrent_chats(self):
+        # Exercise the default agy path, not --acp-cmd (which may be single-session).
+        record = self.root / "shared.ndjson"
+        (self.root / "agy").symlink_to(MOCK_ACP)
+        self.env.update(PATH=f"{self.root}:{self.env['PATH']}", MOCK_ACP_RECORD=str(record))
+        self.start_borgd(self.start_mock(), "--no-self-update")
+        c = self.local_engine("shared.db")
+        c.start()
+        self.assertTrue(c.wait(c.ready, 15))
+        other = self.root / "other"
+        other.mkdir()
+        first, second = [c.create_session(str(path), "gemini", "") for path in (self.root / "ws", other)]
+        for sid in (first, second):
+            self.assertTrue(c.subscribe(sid))
+
+        def deltas(sid):
+            return b"".join(e.capnp for e in c.events if e.type == EV_RENDER_BLOCK_DELTA and e.session_id == sid)
+
+        c.send_prompt(first, "[[mock:cancel-omit-history]] check the workspace")
+        c.send_prompt(second, "blueberry")
+        self.assertTrue(c.wait(lambda: b"green." in deltas(first) and TURN_COMPLETED in c.turn_states(second), 15))
+        self.assertNotIn(TURN_COMPLETED, c.turn_states(first))
+        c.steer(first, "cranberry")
+        self.assertTrue(c.wait(lambda: TURN_COMPLETED in c.turn_states(first), 15))
+        self.assertIn(b"blueberry", deltas(second))
+        self.assertNotIn(b"blueberry", deltas(first))
+        self.assertIn(b"cranberry", deltas(first))
+        self.assertNotIn(b"cranberry", deltas(second))
+        self.assertNotIn(b"green.", deltas(second))
+
+        frames = [json.loads(line) for line in record.read_text().splitlines()]
+        msgs = [f["msg"] for f in frames if f["dir"] == "in"]
+        self.assertEqual(sum(m.get("method") == "initialize" for m in msgs), 1)
+        setups = [m["params"] for m in msgs if m.get("method") == "session/new"]
+        self.assertCountEqual([p["cwd"] for p in setups], [str(self.root / "ws"), str(other)])
+        bridges = [e["value"] for p in setups for s in p["mcpServers"] for e in s["env"]
+                   if e["name"] == "BORG_AGENT_MCP_SESSION"]
+        self.assertEqual(len(set(bridges)), 2)
+
     def test_steer_omits_canceled_step(self):
         sys.path.insert(0, str(MOCK_ACP.parent))
         try:

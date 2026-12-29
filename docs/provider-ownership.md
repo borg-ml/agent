@@ -55,8 +55,13 @@ old Google OAuth files, switch named Google logins, or fall back to API keys.
 If retiring an old Borg OAuth grant, revoke it in your Google account; Borg
 leaves existing credential files untouched.
 
-Borg uses `agy acp --sandbox` as an agent, not a raw model proxy. Its session
-gets the scoped Borg MCP server, including `runtime_exec` (Python/Bun), the
+Borg uses `agy acp --sandbox` as an agent, not a raw model proxy. Chats and
+subagents connected to the same `borgd` share one server for the same login and
+launch flags. Full Access runs separately from Auto and Manual. Independent
+daemons and custom `--acp-cmd` commands do not share stdio. Prewarming starts
+the shared server without opening a conversation; `--no-warm-acp` defers startup
+until the first request. Each chat has its own ACP session with a scoped Borg
+MCP server, including `runtime_exec` (Python/Bun), the
 session's workspace and team tools, and authorized integrations via code mode.
 In Borg Full Access, `agy` starts with `--dangerously-skip-permissions` to skip
 Antigravity's extra prompts. In Auto and Manual, Borg omits that flag, selects
