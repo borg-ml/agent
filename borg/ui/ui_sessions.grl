@@ -494,6 +494,7 @@ fn rejection_text(wire: &[u8]) -> string {
 
 // Full settings replies carry every provider's model catalog.
 const REPLY_LIMIT: u64 = 8388608;
+const LIST_STALL_MS: u64 = 15000;
 
 // A `borg.control` request waiting for its reply.
 pub struct Recalled {
@@ -1224,7 +1225,7 @@ impl Browser {
         for i in 16 { self.list_rpc_id[i] = cmd[i]; }
         self.list_rpc_buf.clear();
         self.list_rpc_total = 0;
-        self.list_due = net_tunnel::now_ms() + 15000;
+        self.list_due = net_tunnel::now_ms() + LIST_STALL_MS;
         self.flush_tx(net_tunnel::now_ms());
     }
 
@@ -3141,6 +3142,8 @@ impl Browser {
             have := self.list_rpc_buf.len();
             if offset <= have && offset + data.len() > have {
                 self.list_rpc_buf.append(data[have - offset..data.len()]);
+                // A slow link can take longer than 15s to transfer the list. Only retry a stall.
+                self.list_due = net_tunnel::now_ms() + LIST_STALL_MS;
             }
             if self.list_rpc_buf.len() == total {
                 body := mem::replace(&mut self.list_rpc_buf, []u8());
