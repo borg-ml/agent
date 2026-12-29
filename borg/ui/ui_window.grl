@@ -559,7 +559,6 @@ pub struct Window {
     ribbon: Image = Image { .. },
     ribbon_pixels: []u8 = [],
     ribbon_phase: u64 = 0,
-    ribbon_agent: bool = false,
     aurora: Image = Image { .. },
     light_pixels: []u8 = [],
     light_time: f64 = 0.0,
@@ -1105,16 +1104,15 @@ impl Window {
         self.activity_visible = cw > 0.0 && ch > 0.0 && x < cx + cw && x + w > cx && y < cy + ch && y + h > cy;
     }
 
-    pub fn running(&mut self, x: i64, y: i64, agent: bool) -> bool {
+    pub fn running(&mut self, x: i64, y: i64) -> bool {
         phase := if self.animate_activity { ticks() % ui_aurora::RIBBON_NS } else { 0 };
-        if self.ribbon.texture == 0 || phase != self.ribbon_phase || agent != self.ribbon_agent {
+        if self.ribbon.texture == 0 || phase != self.ribbon_phase {
             if self.ribbon_pixels.len() == 0 { self.ribbon_pixels = []u8[0; ui_aurora::RIBBON * ui_aurora::RIBBON * 4]; }
-            ui_aurora::ribbon(&mut self.ribbon_pixels, phase, agent);
+            ui_aurora::ribbon(&mut self.ribbon_pixels, phase);
             mut image := self.ribbon;
             if !self.rgba(&mut image, ui_aurora::RIBBON.u32(), ui_aurora::RIBBON.u32(), &self.ribbon_pixels) { return false; }
             self.ribbon = image;
             self.ribbon_phase = phase;
-            self.ribbon_agent = agent;
         }
         s := self.scale.f32();
         side := 20.0 * s;

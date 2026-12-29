@@ -252,7 +252,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             if !app.online {
                 w.pill(rect(cx, sy - 8, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
             } else if st_spin {
-                if !hero || !w.running(cx - 1, sy - 14, app.focused_subagent) {
+                if !hero || !w.running(cx - 1, sy - 14) {
                     w.spinner(cx, sy - 9, disp_col, 0.96);
                 }
             } else if waiting {

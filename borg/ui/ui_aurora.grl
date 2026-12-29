@@ -63,7 +63,7 @@ fn pose(beat: f64, at: f64) -> f64 {
 pub const RIBBON: u64 = 40;
 pub const RIBBON_NS: u64 = 45_000_000_000;
 
-pub fn ribbon(pixels: &mut []u8, elapsed: u64, agent: bool) {
+pub fn ribbon(pixels: &mut []u8, elapsed: u64) {
     // Three passes through the shapes before the light and orientation repeat.
     cycle := elapsed.f64() / RIBBON_NS.f64();
     phase := 3.0 * cycle;
@@ -100,15 +100,13 @@ pub fn ribbon(pixels: &mut []u8, elapsed: u64, agent: bool) {
             + 0.055 * fold * (twist + t).sin() + 0.077 * halo * (2.0 * u - t).sin()
             + 0.052 * bloom * petal.sin() + 0.057 * lens * (2.0 * u + 3.0 * t).cos());
 
-        // The highlight travels independently of the shape, warming from
-        // violet through peach, then cooling to mint. Agents stay more violet.
+        // The same salmon, orange and gold as tui_chrome::sunburst_color.
+        // Vary brightness across the folds without mixing in a cool highlight.
         light := 0.5 + 0.5 * (u + 5.0 * turn + 0.45 * (3.0 * u - t).sin()).cos();
-        cool := 0.5 - 0.5 * (5.0 * turn - 1.42 + 0.5 * (3.0 * u + t).sin()).cos();
-        mint := light * light * cool;
-        warm := light * (1.0 - cool);
-        red := 113.0 + 162.0 * warm + 18.0 * light - 114.0 * mint;
-        green := 51.0 + 67.0 * warm + 34.0 * light + 161.0 * mint;
-        blue := 226.0 - 168.0 * warm + 32.0 * light - 89.0 * mint;
+        first := (light * 2.0).min(1.0);
+        last := (light * 2.0 - 1.0).max(0.0);
+        green := 132.0 + 36.0 * first + 54.0 * last;
+        blue := 112.0 - 48.0 * first + 56.0 * last;
         face := 0.5 + 0.5 * (2.0 * u - 3.0 * t + 0.45).cos();
         shade := (0.72 + 0.38 * depth) * (1.0 - 0.16 * knot * (1.0 - depth));
         // Extend the colour beyond the antialiased edge for linear filtering.
@@ -131,9 +129,10 @@ pub fn ribbon(pixels: &mut []u8, elapsed: u64, agent: bool) {
                 top[pixel] = rank;
                 glint := 0.50 * bell((q - 0.19) * 1.47) * face * face * face
                     + 0.48 * bell((q - 0.82) * 3.7) + flare + 0.10 * bell(q);
-                pixels[at] = (shade * ((if agent { 0.54 * red + 0.46 * blue } else { red }) + glint * 119.0)).min(255.0).u8();
-                pixels[at + 1] = (shade * (green + glint * 124.0)).min(255.0).u8();
-                pixels[at + 2] = (shade * ((if agent { 242.0 } else { blue }) + glint * 124.0)).min(255.0).u8();
+                intensity := (0.87 * shade + 0.39 * glint).min(1.0);
+                pixels[at] = (255.0 * intensity).u8();
+                pixels[at + 1] = (green * intensity).u8();
+                pixels[at + 2] = (blue * intensity).u8();
             }
         }
     }

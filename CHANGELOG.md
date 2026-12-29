@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.33.0)
 
+- The running spinner now uses only Borg’s Sunburst colors: salmon, orange and gold.
 This is the first packaged release of the 0.33 series. It fixes Windows startup by using Borg's bundled library instead of looking for a separate `crypto.dll`.
 
 - **Connect your computers.** Sign in on the phone and authorize it from a trusted computer. You can self-host the directory and relay, or keep using QR pairing without an account.
