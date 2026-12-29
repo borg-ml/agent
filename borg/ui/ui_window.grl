@@ -302,7 +302,8 @@ $c pub struct Event {
     pub finger_x: f32 = 0.0,
     pub finger_y: f32 = 0.0,
     pub finger_cancelled: u8 = 0,
-    pub finger: u8 = 0
+    pub finger: u8 = 0,
+    pub precise_scroll: u8 = 0
 }
 
 $copy pub struct Preedit { pub start: u64 = 0, pub end: u64 = 0 }
@@ -354,6 +355,7 @@ fn translate_event(raw: &WlEvent) -> Event {
         // Wayland dy > 0 scrolls down; borg_ui expects e.x = -delta (notches), e.y bits = direction (0).
         e.x = -raw.y / 15.0;
         e.y = f32::from_bits(0);
+        e.precise_scroll = ((raw.flags >> 2) & 1).u8();
         if phone() {
             e.finger_cancelled = ((raw.flags >> 5) & 1).u8();
             e.finger = if (raw.flags & 8) != 0 { ui_motion::FINGER_END } else if (raw.flags & 16) != 0 { ui_motion::FINGER_DRAG } else { ui_motion::FINGER_FLING };

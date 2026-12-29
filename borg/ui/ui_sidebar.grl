@@ -6,6 +6,9 @@ use borg_types;
 use ui_composer;
 use ui_geometry;
 use ui_glass;
+use ui_motion;
+use ui_rows;
+use ui_scroll;
 use ui_sessions;
 use ui_palette;
 use ui_window;
@@ -26,11 +29,12 @@ pub const ACT_TOGGLE_ARCHIVED: u8 = 11;
 
 const HEADER_H: i64 = 88;
 const FOOTER_H: i64 = 34;
-pub const THREAD_H: i64 = 44;
+const THREAD_H: i64 = 44;
 const SECTION_H: i64 = 30;
 const SECTION_GAP: i64 = 12;
-const RECENT_LIMIT: i64 = 7;
-const ARCHIVED_LIMIT: i64 = 4;
+const RECENT_ROWS: i64 = 7;
+const ARCHIVED_MIN: i64 = 8;
+const GUTTER: i64 = 11;
 
 const TEXT: u32 = 0xf6ede8;
 const MUTED: u32 = 0xa89aa0;
@@ -126,24 +130,67 @@ struct HitBox {
 struct ThreadList {
     top: i64 = 0,
     height: i64 = 0,
-    first: i64 = 0,
-    limit: i64 = 0
+    limit: f64 = 0.0,
+    offset: f64 = 0.0,
+    spring: ui_motion::Spring = ui_motion::rest(),
+    grab: f64 = -1.0
 }
 
 impl ThreadList {
     fn place(&mut self, top: i64, slots: i64, count: u64) {
         self.top = top;
         self.height = slots * THREAD_H;
-        self.limit = (count.i64() - slots).max(0);
-        self.first = self.first.min(self.limit);
+        self.limit = ((count.i64() - slots).max(0) * THREAD_H).f64();
+        self.offset = self.offset.min(self.limit);
+        if self.height == 0 || self.limit == 0.0 {
+            self.grab = -1.0;
+            self.spring = ui_motion::rest();
+        }
     }
 
-    fn wheel(&mut self, y: i64, delta: f64) -> bool {
-        if y < self.top || y >= self.top + self.height { return false; }
-        next := (self.first + delta.round().i64()).clamp(0, self.limit);
-        if next == self.first { return false; }
-        self.first = next;
+    fn view(&self) -> ui_scroll::View {
+        ui_scroll::View { extent: self.limit + self.height.f64(), visible: self.height.f64(), offset: self.offset }
+    }
+
+    fn clip(&self, r: ui_geometry::Rect) -> ui_geometry::Rect {
+        y := r.y.max(self.top);
+        rect(r.x, y, r.w, (r.y + r.h).min(self.top + self.height) - y)
+    }
+
+    fn inside(&self, y: i64) -> bool {
+        y >= self.top && y < self.top + self.height && self.limit > 0.0
+    }
+
+    fn move_by(&mut self, pixels: f64) {
+        self.offset = (self.offset + pixels).clamp(0.0, self.limit);
+        if self.offset == 0.0 || self.offset == self.limit { self.spring = ui_motion::rest(); }
+    }
+
+    fn advance(&mut self, dt: f64) {
+        if self.spring.active() {
+            distance := self.spring.advance(dt, false);
+            if distance != 0.0 { self.move_by(distance); }
+        }
+    }
+
+    fn wheel(&mut self, y: i64, pixels: f64, direct: bool) -> bool {
+        if !self.inside(y) || self.grab >= 0.0 { return false; }
+        if direct || (pixels < 0.0 && self.offset == 0.0) || (pixels > 0.0 && self.offset == self.limit) {
+            self.spring = ui_motion::rest();
+            self.move_by(pixels);
+        } else { self.spring.push(pixels); }
         true
+    }
+
+    fn thumb(&self) -> ui_scroll::Thumb? {
+        ui_scroll::thumb(self.view(), self.height.f64(), 28.0)
+    }
+
+    fn drag(&mut self, y: i64, press: bool) {
+        Some(t) := self.thumb() else { return; };
+        at := (y - self.top).f64();
+        if press { self.grab = ui_scroll::grab(t, at); }
+        self.offset = ui_scroll::drag(t, self.grab, at);
     }
 }
 
@@ -154,6 +201,7 @@ pub struct Sidebar {
     last_archived: bool = false,
     last_active: borg_types::Uuid = borg_types::Uuid::nil(),
     last_machine: string = "".to_string(),
+    last_tick: u64 = 0,
     hits: []HitBox = []
 }
 
@@ -203,8 +251,38 @@ pub fn folder_tag(cwd: &str) -> string {
 }
 
 impl Sidebar {
-    pub fn wheel(&mut self, y: i64, delta: f64) -> bool {
-        self.recent.wheel(y, delta) || self.archived.wheel(y, delta)
+    pub fn moving(&self) -> bool {
+        self.recent.spring.active() || self.archived.spring.active()
+    }
+
+    pub fn advance(&mut self) {
+        now := ui_window::ticks();
+        dt := (now - self.last_tick).f64() / 1_000_000_000.0;
+        self.last_tick = now;
+        self.recent.advance(dt);
+        self.archived.advance(dt);
+    }
+
+    pub fn wheel(&mut self, y: i64, e: &ui_window::Event, reduced: bool) -> bool {
+        // Trackpads already supply logical pixels and momentum. Only ease discrete notches.
+        notches := -e.x.f64();
+        pixels := if e.precise_scroll != 0 { e.finger_y.f64() } else { notches.clamp(-8.0, 8.0) * (2 * THREAD_H).f64() };
+        if pixels == 0.0 || !pixels.is_finite() { return false; }
+        if !self.moving() { self.last_tick = ui_window::ticks(); }
+        direct := reduced || e.precise_scroll != 0 || notches != notches.trunc();
+        self.recent.wheel(y, pixels, direct) || self.archived.wheel(y, pixels, direct)
+    }
+
+    pub fn dragging(&self) -> bool { self.recent.grab >= 0.0 || self.archived.grab >= 0.0 }
+
+    pub fn drag(&mut self, y: i64) {
+        if self.recent.grab >= 0.0 { self.recent.drag(y, false); }
+        if self.archived.grab >= 0.0 { self.archived.drag(y, false); }
+    }
+
+    pub fn release(&mut self) {
+        self.recent.grab = -1.0;
+        self.archived.grab = -1.0;
     }
 
     pub fn hover_key(&self, x: i64, y: i64) -> u64 {
@@ -219,7 +297,15 @@ impl Sidebar {
         0
     }
 
-    pub fn click(&mut self, x: i64, y: i64) -> ClickResult {
+    pub fn click(&mut self, x: i64, y: i64, width: i64) -> ClickResult {
+        // Stop on the frame the user clicked, including when a wheel step is still settling.
+        self.recent.spring = ui_motion::rest();
+        self.archived.spring = ui_motion::rest();
+        if x >= width - GUTTER {
+            if self.recent.inside(y) { self.recent.drag(y, true); }
+            if self.archived.inside(y) { self.archived.drag(y, true); }
+            if self.dragging() { return ClickResult { .. }; }
+        }
         mut i := self.hits.len();
         while i > 0 {
             i -= 1;
@@ -301,13 +387,36 @@ impl Sidebar {
         archived := app.listed_archived();
         section_h := if archived.len() > 0 { SECTION_GAP + SECTION_H } else { 0 };
         slots := ((height - HEADER_H - FOOTER_H - section_h - 8) / THREAD_H).max(0);
-        want_arch := if self.show_archived { archived.len().i64().min(ARCHIVED_LIMIT) } else { 0 };
-        // Share a short window without stretching either list to fill a tall one.
-        reserved := want_arch.min((slots * 2 + 2) / 5);
-        recent_n := rows.len().i64().clamp(1, RECENT_LIMIT).min(slots - reserved);
+        want_arch := if self.show_archived { archived.len().i64() } else { 0 };
+        // Keep room for recent chats on short screens. Both lists can use space the other leaves free.
+        reserved := want_arch.min(ARCHIVED_MIN).min(slots * 2 / 3);
+        recent_n := rows.len().i64().max(1).min(RECENT_ROWS.max(slots - want_arch)).min(slots - reserved);
         self.recent.place(HEADER_H, recent_n, rows.len());
         section_y := HEADER_H + self.recent.height;
         self.archived.place(section_y + section_h, want_arch.min(slots - recent_n), archived.len());
+
+        current_machine := if app.machines.len() > 1 { &app.machine_id } else { "" };
+        active := if app.root_session.is_nil() { app.active } else { app.root_session };
+        // Reveal on a focus change or restore, not on every incoming summary.
+        if !active.is_nil() {
+            for is_arch_row in [false, true] {
+                if active.eq(&self.last_active) && self.last_machine == app.machine_id && self.last_archived == is_arch_row { continue; }
+                items := if is_arch_row { archived } else { rows };
+                pane := if is_arch_row { &mut self.archived } else { &mut self.recent };
+                if pane.height == 0 { continue; }
+                for i, row in items {
+                    if row.machine_id == current_machine && active.eq(&row.id) {
+                        start := (i.i64() * THREAD_H).f64();
+                        pane.offset = ui_scroll::reveal(pane.view(), start, start + THREAD_H.f64());
+                        pane.spring = ui_motion::rest();
+                        self.last_active = active;
+                        self.last_machine = app.machine_id.to_string();
+                        self.last_archived = is_arch_row;
+                        break;
+                    }
+                }
+            }
+        }
 
         if archived.len() > 0 {
             w.fill_alpha(rect(left, section_y + 5, right - left, 1), 0xffffff, 0.08);
@@ -318,47 +427,41 @@ impl Sidebar {
             col: u32 = if hov_h { TEXT } else { 0xd4c9cf };
             w.chevron(icon_x, mid - 5, col, 0.9, if self.show_archived { 0.0 } else { 1.57079632679 });
             w.label(text_x, mid + 4, 96, "Archived", col, 12.5, 550.0);
-            cnt_s := f"{archived.len()}";
+            cnt_s := if self.archived.height > 0 && self.archived.limit > 0.0 {
+                first := self.archived.offset.round().i64() / THREAD_H;
+                last := (self.archived.offset.round().i64() + self.archived.height + THREAD_H - 1) / THREAD_H;
+                f"{first + 1}–{last} / {archived.len()}"
+            } else { f"{archived.len()}" };
             cnt_w := w.label_width_tabular(&cnt_s, 11.5, 480.0) ?? 16;
             w.label_tabular(right - 4 - cnt_w, mid + 4, cnt_w + 3, &cnt_s, MUTED, 11.5, 480.0);
-            w.describe(.Button, &f"Archived sessions, {cnt_s}", if self.show_archived { "Expanded" } else { "Collapsed" }, false, hr.x, hr.y, hr.w, hr.h);
+            w.describe(.Button, &f"Archived sessions, {archived.len()}", if self.show_archived { "Expanded" } else { "Collapsed" }, false, hr.x, hr.y, hr.w, hr.h);
             self.hits.push(HitBox { rect: hr, action: ACT_TOGGLE_ARCHIVED, key: 900 });
         }
-        if rows.len() == 0 {
+        if rows.len() == 0 && recent_n > 0 {
             w.label(text_x, HEADER_H + 26, right - text_x, if app.online { "No sessions yet" } else { "Connecting…" }, DIM, 12.5, 450.0);
         }
 
-        current_machine := if app.machines.len() > 1 { &app.machine_id } else { "" };
-        active := if app.root_session.is_nil() { app.active } else { app.root_session };
         for is_arch_row in [false, true] {
             items := if is_arch_row { archived } else { rows };
-            pane := if is_arch_row { &mut self.archived } else { &mut self.recent };
+            pane := if is_arch_row { &self.archived } else { &self.recent };
             if pane.height == 0 || items.len() == 0 { continue; }
-            visible := pane.height / THREAD_H;
-            // Reveal on a focus change or restore, not on every incoming summary.
-            if !active.is_nil() && (!active.eq(&self.last_active) || self.last_machine != app.machine_id || self.last_archived != is_arch_row) {
-                for i in items.len() {
-                    if items[i].machine_id == current_machine && active.eq(&items[i].id) {
-                        pane.first = pane.first.clamp(i.i64() + 1 - visible, i.i64());
-                        self.last_active = active;
-                        self.last_machine = app.machine_id.to_string();
-                        self.last_archived = is_arch_row;
-                        break;
-                    }
-                }
-            }
-            for slot in visible.u64() {
-                i := pane.first.u64() + slot;
+            bounds := rect(0, pane.top, sb_w - 1, pane.height);
+            list := ui_rows::scrolled(bounds, THREAD_H, items.len(), pane.offset.round().i64());
+            w.clip_rect(bounds);
+            for i in list.first..list.end {
                 row := &items[i];
-                cur_y := pane.top + slot.i64() * THREAD_H;
-                rr := rect(left - 2, cur_y + 1, (right - left) + 4, THREAD_H - 2);
+                slot := ui_rows::row(list, i) ?? continue;
+                rr := rect(left - 2, slot.y + 1, (right - left) + 4, THREAD_H - 2);
+                hit := pane.clip(rr);
+                if hit.h <= 0 { continue; }
                 current := row.machine_id == current_machine;
                 is_active := current && !app.active.is_nil() &&
                     (app.active.eq(&row.id) || (!app.root_session.is_nil() && app.root_session.eq(&row.id)));
-                hov_t := has_ptr && ui_geometry::contains(rr, mpx, mpy);
+                hov_t := has_ptr && !self.dragging() && mpx < sb_w - GUTTER && ui_geometry::contains(hit, mpx, mpy);
                 arch_r := rect(rr.x + rr.w - 28, rr.y + (rr.h - 24) / 2, 24, 24);
+                arch_hit := pane.clip(arch_r);
                 can_arch := !row.offline && row.can_operate && (!current || (app.online && app.can_operate));
-                show_arch_btn := can_arch && hov_t;
+                show_arch_btn := can_arch && hov_t && arch_hit.h > 0;
                 hov_arch := show_arch_btn && ui_geometry::contains(arch_r, mpx, mpy);
 
                 // Clean understated selection card — no loud accent bar on the left.
@@ -397,7 +500,7 @@ impl Sidebar {
                         w.card(arch_r, 6.5, 3.0, 1.0, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.20);
                     }
                     w.archive_icon(arch_r.x.f64() + 12.0, arch_r.y.f64() + 12.0, 6.8, if hov_arch { 0xffffff } else { MUTED }, if hov_arch { 0.98 } else { 0.84 }, is_arch_row);
-                    w.describe(.Button, if is_arch_row { "Unarchive session" } else { "Archive session" }, &row.machine_label, false, arch_r.x, arch_r.y, arch_r.w, arch_r.h);
+                    w.describe(.Button, if is_arch_row { "Unarchive session" } else { "Archive session" }, &row.machine_label, false, arch_hit.x, arch_hit.y, arch_hit.w, arch_hit.h);
                 }
 
                 // Keep offline status visible even when the title and metadata are truncated.
@@ -450,20 +553,20 @@ impl Sidebar {
                 if w.accessible {
                     mut meta := row_meta(&folder, &details);
                     if row.offline { meta.append(", Offline"); }
-                    w.describe(.Option, &title, &f"{meta}{agent_description(row)}", is_active, rr.x, rr.y, rr.w, rr.h);
+                    w.describe(.Option, &title, &f"{meta}{agent_description(row)}", is_active, hit.x, hit.y, hit.w, hit.h);
                 }
 
                 base_key: u64 = if is_arch_row { 20000 + i } else { 10000 + i };
                 self.hits.push(HitBox {
-                    rect: rr,
+                    rect: hit,
                     action: ACT_SELECT,
                     id: row.id,
                     machine_id: row.machine_id.to_string(),
                     key: base_key
                 });
-                if can_arch {
+                if can_arch && arch_hit.h > 0 {
                     self.hits.push(HitBox {
-                        rect: arch_r,
+                        rect: arch_hit,
                         action: if is_arch_row { ACT_UNARCHIVE } else { ACT_ARCHIVE },
                         id: row.id,
                         machine_id: row.machine_id.to_string(),
@@ -471,10 +574,16 @@ impl Sidebar {
                     });
                 }
             }
-            if pane.limit > 0 {
-                th := (pane.height * visible / items.len().i64()).max(18);
-                ty := pane.top + (pane.height - th) * pane.first / pane.limit;
-                w.card(rect(sb_w - 6, ty, 3, th), 1.5, 2.0, 0.0, 0xffffff, 0.18, 0xffffff, 0.18, 0, 0.0);
+            w.unclip();
+            if Some(t) := pane.thumb() {
+                track := rect(sb_w - GUTTER, pane.top, GUTTER, pane.height);
+                self.hits.push(HitBox { rect: track, action: ACT_NONE, key: if is_arch_row { 902 } else { 901 } });
+                hot := pane.grab >= 0.0 || ui_geometry::contains(track, mpx, mpy);
+                if hot { w.fill_alpha(track, 0xffffff, 0.045); }
+                width := if hot { 6.i64() } else { 4.i64() };
+                alpha := if pane.grab >= 0.0 { 0.65 } else if hot { 0.46 } else { 0.24 };
+                bar := rect(sb_w - 6 - width / 2, pane.top + t.start.round().i64(), width, t.length.round().i64());
+                w.card(bar, width.f64() * 0.5, 2.0, 0.0, 0xffffff, alpha, 0xffffff, alpha, 0, 0.0);
             }
         }
 

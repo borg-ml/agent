@@ -1303,6 +1303,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         problem := viewer.poll();
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if w.requested() { app.dirty = true; }
+        if sidebar.moving() { sidebar.advance(); app.dirty = true; }
         if reader.animate() || pane.rubber.relax(ui_window::ticks()) || app.images.animate() { app.dirty = true; }
         if reading && reader.near_start { app.load_older(); }
         if terminal.pump() { app.dirty = true; }
@@ -1710,7 +1711,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             }
         }
         pulse_anim := reading && (app.dict_state == 1 || app.dict_state == 2);
-        anim_active := if settings.open { settings.animating() } else { picker.animating() || plan_pop.animating() || bg_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding() };
+        anim_active := if settings.open { settings.animating() } else { sidebar.moving() || picker.animating() || plan_pop.animating() || bg_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding() };
         if anim_active || (!settings.open && reader.moving()) { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
@@ -1781,6 +1782,17 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         if ui_window::phone() && (e.kind == 0x400 || e.kind == 0x401 || e.kind == 0x20f || e.kind == 0x404 || e.kind == 0x206) {
             if swipe.horizontal { app.dirty = true; }
             swipe = SessionSwipe { .. };
+        }
+        if sidebar.dragging() {
+            if !visible || e.kind == 0x20f || e.kind == 0x401 || e.kind == 0x300 {
+                sidebar.release();
+                app.dirty = true;
+            } else if e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1) {
+                if w.coordinates(&mut e) { sidebar.drag(e.y.i64()); }
+                if e.kind == 0x402 || (e.code & 1) == 0 { sidebar.release(); }
+                app.dirty = true;
+                continue;
+            }
         }
         if w.dialog_event(&e) { continue; }
         if new_chat.open {
@@ -2902,7 +2914,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     continue;
                 }
                 if sb_w > 0 && mpx.i64() < sb_w {
-                    if sidebar.wheel(mpy.i64(), w.scrolled(&e, ui_sidebar::THREAD_H.f64(), true)) { app.dirty = true; }
+                    if sidebar.wheel(mpy.i64(), &e, reduced) { app.dirty = true; }
                     continue;
                 }
                 if e.finger != 0 {
@@ -2976,7 +2988,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 }
                 if sb_w > 0 && cx < sb_w {
                     if app.pending { continue; }
-                    res := sidebar.click(cx, cy);
+                    res := sidebar.click(cx, cy, sb_w);
                     if res.action == ui_sidebar::ACT_SELECT {
                         opening_owner = res.machine_id.to_string();
                         opening = res.id;
