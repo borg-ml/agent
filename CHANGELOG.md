@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.32.6)
+## Unreleased (since 0.33.0)
+
+## 0.33.0 (2026-12-29)
 
 - Find the session ID for a browser invitation with `borg share --list` on the host.
 - Remote chats load large successful tool cards and diffs on expansion. Auto-expanded cards, failures, approval prompts and local sessions keep their full previews.
