@@ -49,28 +49,18 @@ fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
 }
 
-// Shared by the rail and the full session picker. Reserve space on the metadata line only.
+fn agent_total(row: &ui_sessions::Row) -> u32 {
+    row.running_subagents.u32() + row.waiting_subagents.u32()
+}
+
+// The full session picker has room for a label. The rail uses the status column instead.
 pub fn agent_badge(w: &mut ui_window::Window, row: &ui_sessions::Row, right: i64, baseline: i64) -> i64 {
-    if row.running_subagents == 0 && row.waiting_subagents == 0 { return 0; }
-    mut x := right;
-    for waiting in [true, false] {
-        n := if waiting { row.waiting_subagents } else { row.running_subagents };
-        if n == 0 { continue; }
-        label := f"{n}";
-        color := if waiting { ui_palette::WAITING_TEAL } else { ui_palette::SUBAGENT_PURPLE };
-        width := w.label_width_tabular(&label, 12.0, 560.0) ?? 38;
-        x -= width;
-        if !waiting && !row.archived { w.set_sweep_status(x, width, true); }
-        w.label_tabular(x, baseline, width + 2, &label, color, 12.0, 560.0);
-        w.clear_sweep();
-        x -= 13;
-        if waiting { w.hourglass_icon(x, baseline - 9, color, 0.96); }
-        else { w.play_icon((x + 5).f64(), (baseline - 4).f64(), 4.8, color, 0.96); }
-        x -= 6;
-    }
-    aw := w.label_width("Agents", 11.5, 460.0) ?? 40;
-    w.label(x - aw, baseline, aw + 2, "Agents", ui_palette::TEXT_SECONDARY, 11.5, 460.0);
-    right - x + aw + 10
+    n := agent_total(row);
+    if n == 0 { return 0; }
+    label := if n == 1 { "1 agent".to_string() } else { f"{n} agents" };
+    width := w.label_width_tabular(&label, 12.0, 560.0) ?? 60;
+    w.label_tabular(right - width, baseline, width + 2, &label, ui_palette::SUBAGENT_PURPLE, 12.0, 560.0);
+    width + 10
 }
 
 pub fn agent_description(row: &ui_sessions::Row) -> string {
@@ -479,18 +469,34 @@ impl Sidebar {
                 is_queued := !is_arch_row && (row.state == borg_proto::TURN_STATE_QUEUED || row.state == borg_proto::TURN_STATE_AWAITING_INPUT);
                 is_failed := !is_arch_row && row.state == borg_proto::TURN_STATE_FAILED;
 
+                agents := agent_total(row);
+                running_color := if is_active { ui_palette::RUNNING_WARM } else { ui_palette::RUNNING_PEACH };
                 if has_approval {
                     w.pill(rect(icon_x + 1, sy1 - 3, 7, 7), GOLD, 0.98, GOLD, 0.98, 0, 0.0);
                 } else if !is_arch_row && row.needs_attention {
                     attention(w, icon_x + 4, sy1);
                 } else if is_running {
-                    w.spinner(icon_x, sy1 - 5, if is_active { ui_palette::RUNNING_WARM } else { ui_palette::RUNNING_PEACH }, 0.96);
+                    if agents == 0 || agents >= 100 { w.spinner(icon_x, sy1 - 5, running_color, 0.96); }
                 } else if is_queued {
                     w.hourglass_icon(icon_x, sy1 - 5, WAITING_TEAL, 0.92);
                 } else if is_failed {
                     w.pill(rect(icon_x + 1, sy1 - 3, 6, 6), ERR_RED, 0.95, ERR_RED, 0.95, 0, 0.0);
                 } else if !is_arch_row && !is_active && row.unread > 0 {
                     w.pill(rect(icon_x + 1, sy1 - 3, 6, 6), UNREAD_RED, 0.98, UNREAD_RED, 0.98, 0, 0.0);
+                }
+
+                if agents > 0 {
+                    // Keep approval, error and unread indicators visible above the count.
+                    ring := is_running && !has_approval && !row.needs_attention && agents < 100;
+                    cx := icon_x + 3;
+                    occupied := has_approval || row.needs_attention || is_running || is_queued || is_failed || (!is_active && row.unread > 0);
+                    cy := if occupied && !ring { sy2 - 4 } else { sy1 };
+                    if ring { w.spinner_ring(cx.f64(), cy.f64(), 9.5, running_color, 1.0); }
+                    label := if agents > 999 { "999+".to_string() } else { f"{agents}" };
+                    size := if agents < 10 { 11.5 } else if agents < 100 { 10.5 } else { 9.5 };
+                    width := w.label_width_tabular(&label, size, 650.0) ?? 12;
+                    color := if row.running_subagents > 0 { ui_palette::SUBAGENT_PURPLE } else { WAITING_TEAL };
+                    w.label_tabular(cx - width / 2, cy + 4, width + 2, &label, if ring { 0xffe6d5 } else { color }, size, 650.0);
                 }
 
                 // Reserve a fixed right slot for the hover Archive/Unarchive icon so titles never shift on hover.
@@ -531,8 +537,7 @@ impl Sidebar {
                 machine := if row.machine_id == "local" { "This PC" } else { &row.machine_label };
                 age := short_age(now_ms, row.updated_ms);
                 details := if machine.len() > 0 { f"{machine} · {age}" } else { age };
-                agents_w := agent_badge(w, row, right_limit, sy2);
-                mw := (right_limit - text_x - agents_w).max(0);
+                mw := (right_limit - text_x).max(0);
                 if mw > 0 {
                     // Shorten a long project before it crowds out the computer and age.
                     folder_w := if machine.len() > 0 {

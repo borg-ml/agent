@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.32.5)
 
+- Each chat in Sessions shows one live count for running and waiting subagents combined. In the desktop sidebar the number sits inside the spinner, without taking space from the title or project.
 - Archived chats get twice the room where space allows and use spare height on tall screens. Scroll smoothly with a wheel or trackpad, or drag the scrollbar to jump through a long history.
 - Gemini chats and subagents now share one Antigravity server per daemon for the same login and permission settings, instead of keeping a server running for every chat. Borg rejects missing or conflicting conversation IDs before sending prompts.
 - Sidebar chats show the project first, followed by the computer and time. Local chats use “This PC”.

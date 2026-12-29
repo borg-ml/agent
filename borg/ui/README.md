@@ -43,7 +43,9 @@ created on the first send, without changing the computer’s defaults.
 Press Ctrl+K in the picker or chat to filter sessions by
 title or directory (ASCII case-insensitive). The desktop sidebar has separate
 scroll areas for recent and archived chats. Click **Archived** to fold or expand
-it. Drag either scrollbar or click its track to jump through long lists. The
+it. A number inside the spinner counts running and waiting subagents together.
+The count stays visible when the parent pauses and disappears at zero.
+Drag either scrollbar or click its track to jump through long lists. The
 Archived heading shows the visible range while the list overflows. Opening an
 archived chat keeps it archived until you send a new message.
 Click the status dot for host connection details (not model availability) or
