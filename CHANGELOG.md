@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.33.17)
 
+- Unified all floating cards, popovers, and modals (`Sessions`, `Subagents`, `Goal`, `Plan`, `Watchers`, `Picker`, `Question`, `Project`, `New session`, `Connections`, `Approval bar`, attachment preview, and reading hint bar) onto one shared optical Liquid Glass card (`ui_glass::card()` / `Window::glass_card`) matching the floating Sessions card, removing opaque painted `POPOVER_FILL`/`MODAL_FILL` layers and softening inner input wells.
+- Fixed the Subagents popover left status column so each row always displays its true live state (`spinner` when working, teal `⌛` when waiting, status dot for approval/failure/idle) instead of replacing waiting/idle state with a confusing green `✓` on the currently viewed thread (marked by the active-row highlight instead).
+
 ## 0.33.17 (2026-12-30)
 
 - Deepened smoked Liquid Glass absorption and soft-shoulder contrast (`grail-ui`) and tuned main window translucency (`WINDOW_ALPHA = 0.81`) to eliminate bright milky wash over text, aurora, and bright wallpapers while keeping the silky 18 px frost and crisp thin Fresnel rim.

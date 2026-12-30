@@ -650,9 +650,7 @@ impl Popover {
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
         w.unclip();
-        w.glass(br, 18.0, 4.0, ui_glass::sheet(), px, py, 0.25 * ease);
-        w.set_layer(1);
-        w.card(br, 18.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP * ease, 0x120e12, ui_glass::POPOVER_FILL_BOT * ease, 0xffffff, 0.08 * ease);
+        w.glass_card(br, ease);
         w.set_text_alpha(ease);
 
         // Header: Subagents + quiet live count + × close button (when pinned)
@@ -691,11 +689,11 @@ impl Popover {
                 hov := has_ptr && ui_geometry::contains(self.list_rect, px.i64(), py.i64()) && ui_geometry::contains(rr, px.i64(), py.i64());
                 sel := self.pinned && idx == self.selected;
                 if sel {
-                    w.card(rr, 10.0, 4.0, 1.0, ui_palette::SUBAGENT_PURPLE, 0.20 * ease, ui_palette::SUBAGENT_PURPLE, 0.12 * ease, ui_palette::SUBAGENT_PURPLE, 0.38 * ease);
-                } else if hov {
-                    w.card(rr, 10.0, 4.0, 0.0, 0xffffff, 0.055 * ease, 0xffffff, 0.035 * ease, 0, 0.0);
+                    w.card(rr, 8.0, 3.0, 1.0, ui_palette::SUBAGENT_PURPLE, 0.20 * ease, ui_palette::SUBAGENT_PURPLE, 0.12 * ease, ui_palette::SUBAGENT_PURPLE, 0.38 * ease);
                 } else if r.is_focused {
-                    w.card(rr, 10.0, 4.0, 1.0, ui_palette::SUBAGENT_PURPLE, 0.08 * ease, ui_palette::SUBAGENT_PURPLE, 0.04 * ease, ui_palette::SUBAGENT_PURPLE, 0.20 * ease);
+                    w.card(rr, 8.0, 3.0, 1.0, 0xffffff, (if hov { 0.12 } else { 0.092 }) * ease, 0xffffff, (if hov { 0.075 } else { 0.052 }) * ease, 0xffffff, 0.10 * ease);
+                } else if hov {
+                    w.card(rr, 8.0, 3.0, 0.0, 0xffffff, 0.058 * ease, 0xffffff, 0.032 * ease, 0, 0.0);
                 }
 
                 if r.target_kind == TARGET_INACTIVE {
@@ -705,22 +703,18 @@ impl Popover {
                     continue;
                 }
 
-                // Left status glyph (matches ui_picker ✓ and ui_plan spinner/dot)
+                // Left status glyph always reflects true agent state (active row highlight marks viewed agent)
                 ix := rr.x + 12;
                 working := r.is_working && !r.is_approval;
                 if working {
                     w.spinner(ix, rr.y + 11, ui_palette::SUBAGENT_PURPLE, 0.96 * ease);
-                } else if r.is_focused {
-                    w.label(ix, rr.y + 20, 14, "✓", ui_palette::OK_GREEN, 13.0, 680.0);
+                } else if r.is_waiting {
+                    w.hourglass_icon(ix, rr.y + 11, ui_palette::WAITING_TEAL, 0.96 * ease);
                 } else {
-                    if r.is_waiting {
-                        w.hourglass_icon(ix, rr.y + 11, ui_palette::WAITING_TEAL, 0.96 * ease);
-                    } else {
-                        dcol: u32 = if r.is_approval { ui_palette::WARN_AMBER }
-                            else if r.is_failed { ui_palette::ERR_CORAL }
-                            else { ui_palette::SUBAGENT_MUTED };
-                        w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.86 * ease, dcol, 0.86 * ease, 0, 0.0);
-                    }
+                    dcol: u32 = if r.is_approval { ui_palette::WARN_AMBER }
+                        else if r.is_failed { ui_palette::ERR_CORAL }
+                        else { ui_palette::SUBAGENT_MUTED };
+                    w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.86 * ease, dcol, 0.86 * ease, 0, 0.0);
                 }
 
                 // Right-aligned quiet state + optional context usage

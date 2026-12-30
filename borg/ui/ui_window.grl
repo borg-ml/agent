@@ -1093,6 +1093,25 @@ impl Window {
         self.card(rect, r, 2.0, 1.0, top_rgb, top_a, bot_rgb, bot_a, brd_rgb, brd_a);
     }
 
+    // Standard floating Liquid Glass card (the exact optical material, corner geometry,
+    // Fresnel rim, and pointer specular light used by the floating Sessions card).
+    // Leaves layer 1 set so all card content renders crisply above the glass.
+    pub fn glass_card(&mut self, r: ui_geometry::Rect, opacity: f64 = 1.0, radius: f64 = 22.0) {
+        if r.w <= 0 || r.h <= 0 { return; }
+        (px, py) := self.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        cx := r.x.f64() + r.w.f64() * 0.5;
+        cy := r.y.f64() + r.h.f64() * 0.5;
+        lx := cx + (px - cx) * 0.35;
+        ly := cy + (py - cy) * 0.35;
+        rad := radius.min((r.h.f64() * 0.5).max(1.0));
+        op := opacity.clamp(0.0, 1.0);
+        self.glass_opacity = op.f32();
+        self.glass(r, rad, 4.0, ui_glass::card(), lx, ly, if has_ptr { 0.40 * op } else { 0.0 });
+        self.glass_opacity = 1.0;
+        self.layer = 1;
+    }
+
     // Every small control floating over content: the composer's glass, a faint tint of its
     // state colour, and the same hover light. Leaves layer 1 set for its label.
     pub fn glass_pill(&mut self, r: ui_geometry::Rect, accent: u32, shown: f64) -> bool {

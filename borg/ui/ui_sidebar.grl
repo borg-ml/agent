@@ -435,18 +435,7 @@ impl Sidebar {
         mpy := py.i64();
 
         if floating {
-            // Full optical Liquid Glass floating card: crystal curved 27px meniscus rim + silky 3-level frost body.
-            mut card_mat := ui_glass::dock();
-            card_mat.bevel_px = 27.0;
-            card_mat.refraction_px = 18.0;
-            card_mat.dispersion = 0.22;
-            card_mat.vibrancy = 1.35;
-            card_mat.tint_alpha = 0.50;
-            card_mat.rim_strength = 0.42;
-            lx := frame.x.f64() + frame.w.f64() * 0.5 + (px - (frame.x.f64() + frame.w.f64() * 0.5)) * 0.35;
-            ly := frame.y.f64() + frame.h.f64() * 0.5 + (py - (frame.y.f64() + frame.h.f64() * 0.5)) * 0.35;
-            w.glass(frame, 22.0, 4.0, card_mat, lx, ly, if has_ptr { 0.40 } else { 0.0 });
-            w.set_layer(1);
+            w.glass_card(frame);
         } else {
             // The rail is the glass backdrop, not an overlay that dims its highlights.
             w.set_layer(0);

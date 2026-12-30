@@ -701,9 +701,8 @@ fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
     hov_bar := has_ptr && ui_geometry::contains(bar, px.i64(), py.i64());
-    w.glass(bar, 16.0, 4.0, ui_glass::sheet(), px, py, if hov_bar { 0.28 } else { 0.12 });
-    w.set_layer(1);
-    w.card(bar, 16.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP, 0x120e12, ui_glass::POPOVER_FILL_BOT, ui_palette::WARN_AMBER, 0.34);
+    w.glass_card(bar, 1.0, 20.0);
+    w.card(bar, 20.0, 4.0, 1.0, 0, 0.0, 0, 0.0, ui_palette::WARN_AMBER, 0.36);
     // Buttons right-aligned: [Inspect] [Allow session] [Allow once] [Deny]
     mut rx := bar.x + bar.w - 8;
     // Allow once
@@ -1913,9 +1912,7 @@ impl Composer {
                         card_x := ax.clamp(min_x, max_x);
                         card_y := (chip_top - card_h - 10).max(12);
                         card_r := rect(card_x, card_y, card_w, card_h);
-                        w.glass(card_r, 16.0, 4.0, ui_glass::sheet(), px, py, 0.22);
-                        w.set_layer(1);
-                        w.card(card_r, 16.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP, 0x120e12, ui_glass::POPOVER_FILL_BOT, 0xffffff, 0.10);
+                        w.glass_card(card_r);
                         img_x := card_x + (card_w - dw) / 2;
                         img_y := card_y + 8;
                         w.card(rect(img_x - 1, img_y - 1, dw + 2, dh + 2), 6.0, 2.0, 1.0, 0x0d0b10, 0.80, 0x0d0b10, 0.80, 0xffffff, 0.10);

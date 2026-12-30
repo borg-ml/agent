@@ -66,6 +66,12 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w: width, h: height }
 }
 
+fn rects_overlap(a: ui_geometry::Rect, b: ui_geometry::Rect) -> bool {
+    a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
+        && a.x < b.x + b.w && a.x + a.w > b.x
+        && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
 fn new_button(width: i64) -> ui_geometry::Rect {
     bw: i64 = if ui_window::phone() { 124 } else { 156 };
     rect(width - 16 - bw, 12, bw, 36)
@@ -1511,14 +1517,26 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 corner_mode := !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER;
                 in_tool := reader.focused_tool != 0;
                 sb_w := if corner_mode { 0.i64() } else { ui_sidebar::effective_width(app.cfg.ui_sidebar, width, ui_window::phone()) };
-                corner_open := corner_mode && app.cfg.ui_sidebar && (!in_tool || corner_in_tool_override);
-                corner_w := if corner_open { ui_sidebar::corner_width(true, width, ui_window::phone()) } else { 0.i64() };
-                corner_r := if corner_w > 0 {
+                modal_open := app.project.open || conn_sheet || new_chat.open || (picker.open() && picker.kind == .Model);
+                corner_base_open := corner_mode && app.cfg.ui_sidebar && (!in_tool || corner_in_tool_override) && !modal_open;
+                corner_base_w := if corner_base_open { ui_sidebar::corner_width(true, width, ui_window::phone()) } else { 0.i64() };
+                corner_cand := if corner_base_w > 0 {
                     ch := ui_sidebar::corner_height(height, app.listed().len(), app.listed_archived().len(), sidebar.effective_show_archived(true));
-                    rect(width - corner_w - ui_sidebar::CORNER_MARGIN_X, ui_sidebar::CORNER_MARGIN_Y, corner_w, ch)
+                    rect(width - corner_base_w - ui_sidebar::CORNER_MARGIN_X, ui_sidebar::CORNER_MARGIN_Y, corner_base_w, ch)
                 } else {
                     rect(0, 0, 0, 0)
                 };
+                pop_hits_corner := corner_base_w > 0 && (
+                    (team_pop.open() && rects_overlap(corner_cand, team_pop.box_r)) ||
+                    (goal_pop.open() && rects_overlap(corner_cand, goal_pop.box)) ||
+                    (plan_pop.open() && rects_overlap(corner_cand, plan_pop.box)) ||
+                    (bg_pop.open() && rects_overlap(corner_cand, bg_pop.box)) ||
+                    (picker.open() && rects_overlap(corner_cand, picker.box)) ||
+                    (app.question.active() && rects_overlap(corner_cand, app.question.hits.card))
+                );
+                corner_open := corner_base_open && !pop_hits_corner;
+                corner_w := if corner_open { corner_base_w } else { 0.i64() };
+                corner_r := if corner_open { corner_cand } else { rect(0, 0, 0, 0) };
                 (sb_px, sb_py) := w.raw_pointer_pos();
                 sb_pi := sb_px.i64();
                 sb_pj := sb_py.i64();
@@ -1807,9 +1825,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     hw := (chat - 64).max(240);
                     x := sb_w + (chat - hw) / 2;
                     hint_r := rect(x - 8, height - 30, hw + 16, 24);
-                    w.glass(hint_r, 10.0, 4.0, ui_glass::pill(), px, py, 0.0);
-                    w.set_layer(1);
-                    w.card(hint_r, 10.0, 4.0, 1.0, 0x161115, 0.62, 0x120e12, 0.66, 0xffffff, 0.09);
+                    w.glass_card(hint_r, 1.0, 12.0);
                     hint := if !reader.visible() { f"{ui_switch::hint(keys.next)}   Next heading    Esc   Draft" }
                         else { f"Enter   Open / toggle    Esc   Draft    {ui_switch::hint(keys.next)} / {ui_switch::hint(keys.previous)}   Next / previous    Ctrl+C   Copy text" };
                     w.label(x, height - 16, hw, &hint, ACCENT, 12.5, 500.0);
@@ -3900,9 +3916,7 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser, offset
     (px, py) := w.pointer_pos();
     w.set_layer(0);
     w.fill_alpha(rect(0, 0, w.width, w.height), 0x090708, 0.42);
-    w.glass(card, 22.0, 4.0, ui_glass::sheet(), px, py, 0.25);
-    w.set_layer(1);
-    w.card(card, 22.0, 4.0, 1.0, 0x161115, 0.84, 0x120e12, 0.88, 0xffffff, 0.10);
+    w.glass_card(card);
     w.set_text_alpha(1.0);
     w.label(x, cy + 36, width - 80, "Connection", TEXT, 17.0, 620.0);
     close_r := rect(x + width - 68, cy + 14, 68, 32);
