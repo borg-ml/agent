@@ -5,8 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.17)
 
-- Unified all floating cards, popovers, and modals (`Sessions`, `Subagents`, `Goal`, `Plan`, `Watchers`, `Picker`, `Question`, `Project`, `New session`, `Connections`, `Approval bar`, attachment preview, and reading hint bar) onto one shared optical Liquid Glass card (`ui_glass::card()` / `Window::glass_card`) matching the floating Sessions card, removing opaque painted `POPOVER_FILL`/`MODAL_FILL` layers and softening inner input wells.
-- Fixed the Subagents popover left status column so each row always displays its true live state (`spinner` when working, teal `⌛` when waiting, status dot for approval/failure/idle) instead of replacing waiting/idle state with a confusing green `✓` on the currently viewed thread (marked by the active-row highlight instead).
+- Unified the entire `borg-ui` card and surface system onto the floating Sessions Liquid Glass standard (`ui_glass::card()` / `Window::glass_card`): removed opaque fullscreen `w.fill()` walls and opaque `94–100%` flat cards across Settings, Accounts, File Viewer, Spreadsheet Viewer, Terminal, Pairing, Sessions list, and all 14 floating popovers/modals (`Subagents`, `Goal`, `Plan`, `Watchers`, `Picker`, `Question`, `Project`, `New session`, `Connections`, `Approval bar`, attachment preview, and reading hint bar); softened inner inputs, segmented tracks, toggles, and viewer grids into translucent glass wells; and standardized close pills, dividers, and modal backdrop dimming.
+- Fixed the Subagents popover status column so each row always shows its true live state (`spinner` working, teal `⌛` waiting, or status dot) instead of replacing waiting/idle state with a confusing green `✓` on the currently viewed thread, and matched the composer status strip `⌛ 1 waiting` subagents icon to purple (`SUBAGENT_PURPLE`).
 
 ## 0.33.17 (2026-12-30)
 

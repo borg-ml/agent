@@ -56,7 +56,7 @@ impl Panel {
             r := rect(self.x, self.y, self.width, 64);
             self.y += 72;
             if r.y > w.height || r.y + r.h < 0 { continue; }
-            w.card(r, 16.0, 3.5, 1.0, 0xffffff, 0.085, 0xffffff, 0.04, 0xffffff, 0.14);
+            w.glass_card(r, 1.0, 18.0);
             name := ui_window::ellipsis(w, &host.label, r.w - 60, 16.0, 580.0);
             w.label(r.x + 16, r.y + 26, r.w - 52, &name, TEXT, 16.0, 580.0);
             suffix := host.host_id[24..];

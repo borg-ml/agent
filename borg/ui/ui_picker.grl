@@ -240,6 +240,8 @@ impl Picker {
         ease := if w.prefs.reduced { 1.0 } else { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) };
         b := self.box;
         (px, py) := w.pointer_pos();
+        w.set_layer(0);
+        w.fill_alpha(rect(0, 0, w.width, w.height), 0x090708, 0.42 * ease);
         w.glass_card(b, ease);
         w.set_text_alpha(ease);
         w.label(b.x + 22, b.y + 32, b.w - 90, "Choose model", 0xf2e9e7, 16.0, 620.0);

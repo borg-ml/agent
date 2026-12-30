@@ -1335,7 +1335,7 @@ impl Cache {
         hdr_r := ui_geometry::Rect { x: 16, y: 10, w: (w.width - 32).max(200), h: 46 };
         self.hdr_rect = hdr_r;
         hover_hdr := has_ptr && py <= 72.0;
-        w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if hover_hdr { 0.30 } else { 0.0 });
+        w.glass(hdr_r, 23.0, 2.0, ui_glass::dock(), px, py.min(58.0), if hover_hdr { 0.30 } else { 0.0 });
 
         w.set_layer(1);
         // Lift the pill one point to balance the glass bar's heavier bottom rim.

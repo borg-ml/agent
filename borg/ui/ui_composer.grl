@@ -340,8 +340,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             }
             ag_active := ag_run > 0 || ag_wait > 0;
             ag_col: u32 = if hover_ag || pane_open { 0xffffff }
-                else if ag_run > 0 { ui_palette::SUBAGENT_PURPLE }
-                else if ag_wait > 0 { ui_palette::WAITING_TEAL }
+                else if ag_active { ui_palette::SUBAGENT_PURPLE }
                 else { ui_palette::SUBAGENT_MUTED };
             if ag_run > 0 {
                 w.spinner(cx, sy - 9, ag_col, 0.96);

@@ -739,7 +739,7 @@ impl Picker {
             w.label(r.x + 5, r.y + 32, r.w - 10, message, ui_palette::TEXT_SECONDARY, 14.0, 460.0);
         }
         bottom := r.y + r.h + 10;
-        w.fill_alpha(rect(r.x, bottom, r.w, 1), 0xffffff, 0.10);
+        w.fill_alpha(rect(r.x, bottom, r.w, 1), 0xffffff, 0.06);
         self.choose = rect(r.x + r.w - 131, bottom + 11, 131, 44);
         hover := ui_geometry::contains(self.choose, mx, my);
         raw := self.path.text();
@@ -920,7 +920,7 @@ impl Picker {
             mx0 := (self.host_btn.x + self.host_btn.w - mw).max(x);
             my0 := self.host_btn.y + self.host_btn.h + 6;
             self.host_menu_rect = rect(mx0, my0, mw, mh);
-            w.card(self.host_menu_rect, 14.0, 3.0, 1.0, 0x1a1419, 0.96, 0x130f13, 0.97, 0xffffff, 0.14);
+            w.card(self.host_menu_rect, 16.0, 4.0, 1.0, 0x141016, 0.95, 0x100d12, 0.96, 0xffffff, 0.14);
             for i in self.hosts.len() {
                 r := rect(mx0 + pad, my0 + pad + i.i64() * rh, mw - pad * 2, rh);
                 self.hosts[i].box = r;

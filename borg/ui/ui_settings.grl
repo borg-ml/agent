@@ -665,8 +665,7 @@ impl Settings {
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
 
-        // Unified warm obsidian fullscreen workspace
-        w.fill(rect(0, 0, sw, sh), 0x110e12);
+        // Keep the translucent warm-obsidian window canvas (matches chat & Sessions)
         narrow := sw < 720 || sh < 340;
         side_w: i64 = if narrow { 0 } else { (sw / 5).clamp(216, 248) };
         hdr_h: i64 = 62;
@@ -681,8 +680,12 @@ impl Settings {
         } else { 1.0 };
 
         if !narrow {
-            w.fill(rect(0, 0, side_w, sh), 0x161217);
-            w.fill_alpha(rect(side_w, 0, 1, sh), 0xffffff, 0.06);
+            w.set_layer(0);
+            w.fill_alpha(rect(0, 0, side_w, sh), 0x09070c, 0.44);
+        }
+        w.set_layer(1);
+        if !narrow {
+            w.fill_alpha(rect(side_w, 0, 1, sh), 0xffffff, 0.08);
         }
         w.fill_alpha(rect(0, hdr_h, sw, 1), 0xffffff, 0.06);
         w.set_text_alpha(ease);
@@ -851,7 +854,7 @@ impl Settings {
             for k in i..g_end { card_h += self.items[k].height; }
             card_r := rect(cx, ry, cw, card_h);
             if card_r.y + card_r.h >= cy0 && card_r.y <= cy0 + ch {
-                w.card(card_r, 12.0, 4.0, 1.0, 0x1a1519, 0.94 * ease, 0x151115, 0.96 * ease, 0xffffff, 0.075 * ease);
+                w.glass_card(card_r, ease);
             }
 
             mut row_y := ry;
@@ -867,7 +870,7 @@ impl Settings {
                 self.row_rects.push(visible);
                 rhov := has_ptr && ui_geometry::contains(visible, px.i64(), py.i64());
                 if rhov && it.kind != 3 {
-                    w.card(rect(rr.x + 2, rr.y + 2, rr.w - 4, rr.h - 4), 10.0, 4.0, 0.0, 0xffffff, 0.024 * ease, 0xffffff, 0.014 * ease, 0, 0.0);
+                    w.card(rect(rr.x + 6, rr.y + 3, rr.w - 12, rr.h - 6), 10.0, 3.0, 0.0, 0xffffff, 0.048 * ease, 0xffffff, 0.026 * ease, 0, 0.0);
                 }
 
                 w.label(rr.x + 18, rr.y + 26, it.text_width, &it.title, ui_palette::TEXT_BRIGHT, 13.8, 560.0);
@@ -880,7 +883,7 @@ impl Settings {
                 // Recessed track backdrop for segmented controls
                 if it.kind == 1 && it.track_rect.w > 0 {
                     tr := rect(rr.x + it.track_rect.x, rr.y + it.track_rect.y, it.track_rect.w, it.track_rect.h);
-                    w.card(tr, 9.0, 4.0, 1.0, 0x0e0b0f, 0.88 * ease, 0x0c0a0d, 0.90 * ease, 0xffffff, 0.075 * ease);
+                    w.card(tr, 9.0, 4.0, 1.0, 0x000000, 0.28 * ease, 0x000000, 0.24 * ease, 0xffffff, 0.10 * ease);
                 }
 
                 for oi in it.controls.len() {
@@ -899,13 +902,13 @@ impl Settings {
                             w.pill(pr, 0xf27d24, (if hov { 0.95 } else { 0.84 }) * ease, 0xdc6418, (if hov { 0.90 } else { 0.78 }) * ease, 0xffb570, 0.52 * ease);
                             w.pill(rect(pr.x + pr.w - 21, pr.y + 3, 18, 18), 0xffffff, 0.98 * ease, 0xf5ece8, 0.98 * ease, 0, 0.0);
                         } else {
-                            w.pill(pr, 0x0e0b0f, 0.92 * ease, 0x0b090c, 0.94 * ease, 0xffffff, (if hov { 0.28 } else { 0.15 }) * ease);
+                            w.pill(pr, 0x000000, 0.34 * ease, 0x000000, 0.28 * ease, 0xffffff, (if hov { 0.30 } else { 0.16 }) * ease);
                             w.pill(rect(pr.x + 3, pr.y + 3, 18, 18), if hov { 0xe0d6da } else { 0xa89ea3 }, 0.94 * ease, 0x8f858a, 0.94 * ease, 0, 0.0);
                         }
                         w.describe(.Button, &it.title, if it.on { "On" } else { "Off" }, it.on, hit.x, hit.y, hit.w, hit.h);
                     } else if it.kind == 3 {
                         // Recessed status badge with live dot
-                        w.card(pr, 8.0, 4.0, 1.0, 0x0e0b0f, 0.80 * ease, 0x0c0a0d, 0.84 * ease, 0xffffff, 0.07 * ease);
+                        w.card(pr, 8.0, 4.0, 1.0, 0x000000, 0.28 * ease, 0x000000, 0.24 * ease, 0xffffff, 0.10 * ease);
                         dcol: u32 = if it.status_ok { ui_palette::OK_GREEN } else { 0x62585d };
                         w.pill(rect(pr.x + 10, pr.y + pr.h / 2 - 3, 6, 6), dcol, 0.94 * ease, dcol, 0.94 * ease, 0, 0.0);
                         value := ui_window::ellipsis(w, &it.value_text, (pr.w - 26).max(20), 12.0, 500.0);

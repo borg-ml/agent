@@ -316,9 +316,7 @@ impl Popover {
 
         self.close_rect = rect(b.x + b.w - 34, b.y + 10, 24, 24);
         hov_c := has_ptr && ui_geometry::contains(self.close_rect, mx.i64(), my.i64());
-        if hov_c {
-            w.pill(self.close_rect, 0xffffff, 0.12 * ease, 0xffffff, 0.07 * ease, 0xffffff, 0.22 * ease);
-        }
+        w.pill(self.close_rect, 0xffffff, (if hov_c { 0.14 } else { 0.05 }) * ease, 0xffffff, (if hov_c { 0.10 } else { 0.03 }) * ease, 0xffffff, (if hov_c { 0.24 } else { 0.10 }) * ease);
         w.label(self.close_rect.x + 7, self.close_rect.y + 17, 16, "×", if hov_c { 0xfaf4f1 } else { 0x9b9095 }, 14.0, 500.0);
 
         // Full-width sleek progress track

@@ -1222,12 +1222,10 @@ impl SheetViewer {
         if !self.open { return; }
         w.begin(&f"Borg — {self.name}");
         w.set_layer(0);
-        w.fill(rect(0, 0, w.width + 1, w.height + 1), 0x110e10);
-
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
         hdr_r := rect(16, 10, (w.width - 32).max(260), HDR_H);
-        w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if has_ptr && py <= 68.0 { 0.28 } else { 0.0 });
+        w.glass(hdr_r, 23.0, 2.0, ui_glass::dock(), px, py.min(58.0), if has_ptr && py <= 68.0 { 0.28 } else { 0.0 });
 
         w.set_layer(1);
         self.back_r = if self.read_only { rect(20, 12, 82, 42) } else { rect(24, 18, 78, 30) };
@@ -1282,7 +1280,8 @@ impl SheetViewer {
         self.sort_clear_r = rect(0, 0, 0, 0);
 
         if self.confirm_close {
-            w.card(bar, 12.0, 2.0, 1.0, 0x2b1d15, 0.96, 0x221610, 0.96, 0xf0ad32, 0.55);
+            w.glass_card(bar, 1.0, 18.0);
+            w.card(bar, 18.0, 4.0, 1.0, 0, 0.0, 0, 0.0, 0xf0ad32, 0.45);
             w.label(bar.x + 14, bar.y + 23, (bar.w - 300).max(80), "Unsaved changes — save before leaving?", 0xf7d08a, 13.5, 540.0);
             mut bx := bar.x + bar.w - 8;
             bx -= 68; self.cfm_cancel_r = rect(bx, bar.y + 3, 68, 30);
@@ -1295,7 +1294,7 @@ impl SheetViewer {
             bx -= 110; self.cfm_save_r = rect(bx, bar.y + 3, 104, 30);
             self.draw_pill(w, self.cfm_save_r, "Save & Close", true, false, px, py);
         } else {
-            w.card(bar, 12.0, 2.0, 1.0, 0x1a1417, 0.96, 0x161114, 0.96, 0x3b2d33, 0.75);
+            w.glass_card(bar, 1.0, 18.0);
             mut bx := bar.x + bar.w - 10;
 
             // Right-aligned row count & active sort pill
@@ -1323,9 +1322,9 @@ impl SheetViewer {
 
             f_w := (bx - bar.x - 20).clamp(if self.read_only { 88 } else { 140 }, 420);
             self.filter_r = rect(bar.x + 8, bar.y + 4, f_w, 28);
-            brd_col: u32 = if self.filter_focused { 0xf27d24 } else { 0x3f3138 };
-            brd_a := if self.filter_focused { 0.65 } else { 0.55 };
-            w.card(self.filter_r, 8.0, 2.0, 1.0, 0x120e10, 0.98, 0x120e10, 0.98, brd_col, brd_a);
+            brd_col: u32 = if self.filter_focused { 0xf27d24 } else { 0xffffff };
+            brd_a := if self.filter_focused { 0.56 } else { 0.14 };
+            w.card(self.filter_r, 8.0, 3.0, 1.0, 0x000000, 0.28, 0x000000, 0.24, brd_col, brd_a);
 
             q_str := self.filter_buf.text().to_text_lossy();
             mut text_w := f_w - 20;
@@ -1360,7 +1359,7 @@ impl SheetViewer {
         grid_top := bar_y + BAR_H + 8;
         grid := rect(16, grid_top, (w.width - 32).max(260), (w.height - grid_top - FOOT_H - 6).max(100));
         self.grid_r = grid;
-        w.card(grid, 12.0, 2.0, 1.0, 0x151114, 1.0, 0x130f12, 1.0, 0x33272d, 0.85);
+        w.glass_card(grid);
 
         data_h := (grid.h - COL_HDR_H - 2).max(ROW_H);
         data_w := (grid.w - GUTTER_W - 2).max(60);
@@ -1374,12 +1373,9 @@ impl SheetViewer {
         // Clip inside rounded grid border
         w.clip_rect(rect(grid.x + 1, grid.y + 1, grid.w - 2, grid.h - 2));
 
-        // Sticky Header Row background
-        w.fill(rect(grid.x + 1, grid.y + 1, grid.w - 2, COL_HDR_H), 0x1e181c);
-        w.fill(rect(grid.x + 1, grid.y + COL_HDR_H, grid.w - 2, 1), 0x382c32);
-        // Corner '#' cell
-        w.fill(rect(grid.x + 1, grid.y + 1, GUTTER_W, COL_HDR_H - 1), 0x221b1f);
-        w.fill(rect(grid.x + GUTTER_W, grid.y + 1, 1, grid.h - 2), 0x34282e);
+        // Translucent Sticky Header & gutter dividers inside Liquid Glass grid
+        w.fill_alpha(rect(grid.x + 12, grid.y + COL_HDR_H, (grid.w - 24).max(1), 1), 0xffffff, 0.08);
+        w.fill_alpha(rect(grid.x + GUTTER_W, grid.y + 12, 1, (grid.h - 24).max(1)), 0xffffff, 0.06);
         w.label(grid.x + GUTTER_W - 20, grid.y + 20, 20, "#", 0x8f8388, 12.0, 560.0);
 
         // Column headers (horizontally scrolled, clipped right of gutter)
@@ -1398,7 +1394,7 @@ impl SheetViewer {
                 } else if is_sel_col {
                     w.fill_alpha(rect(col_x, grid.y + 1, cw, COL_HDR_H - 1), 0xffffff, 0.035);
                 }
-                w.fill(rect(col_x + cw - 1, grid.y + 1, 1, COL_HDR_H - 1), 0x2e2329);
+                w.fill_alpha(rect(col_x + cw - 1, grid.y + 8, 1, (COL_HDR_H - 12).max(1)), 0xffffff, 0.06);
 
                 lbl_max := if is_sorted { cw - 28 } else { cw - 16 };
                 h_el := ui_window::ellipsis(w, &self.headers[c], lbl_max.max(20), 12.5, 600.0);
@@ -1430,13 +1426,13 @@ impl SheetViewer {
 
             // Row background + sticky row-number gutter
             w.clip_rect(rect(grid.x + 1, body_y0, grid.w - 2, data_h));
-            row_bg: u32 = if is_sel_row { 0x221a1e } else if (vr & 1) == 1 { 0x181316 } else { 0x141013 };
-            w.fill(rect(grid.x + 1, ry, grid.w - 2, ROW_H), row_bg);
-            w.fill(rect(grid.x + 1, ry + ROW_H - 1, grid.w - 2, 1), 0x231b1f);
-
-            // Sticky gutter cell (1-based original row index)
-            w.fill(rect(grid.x + 1, ry, GUTTER_W - 1, ROW_H - 1), if is_sel_row { 0x261c20 } else { 0x1a1518 });
-            w.fill(rect(grid.x + GUTTER_W, ry, 1, ROW_H), 0x2e2329);
+            if is_sel_row {
+                w.fill_alpha(rect(grid.x + 6, ry, (grid.w - 12).max(1), ROW_H), 0xffffff, 0.065);
+            } else if (vr & 1) == 1 {
+                w.fill_alpha(rect(grid.x + 6, ry, (grid.w - 12).max(1), ROW_H), 0xffffff, 0.022);
+            }
+            w.fill_alpha(rect(grid.x + 10, ry + ROW_H - 1, (grid.w - 20).max(1), 1), 0xffffff, 0.05);
+            w.fill_alpha(rect(grid.x + GUTTER_W, ry, 1, ROW_H), 0xffffff, 0.06);
             rnum := f"{dr + 1}";
             rnw := w.label_width_tabular(&rnum, 12.0, 460.0) ?? 20;
             w.label_tabular(grid.x + GUTTER_W - rnw - 10, ry + 18, GUTTER_W - 12, &rnum, if is_sel_row { 0xffc694 } else { 0x766970 }, 12.0, 460.0);
@@ -1452,10 +1448,10 @@ impl SheetViewer {
                     vx1 := (cx + cw).min(grid.x + grid.w - 1);
                     if vx1 > vx0 {
                         w.clip_rect(rect(vx0, body_y0.max(ry), vx1 - vx0, (ry + ROW_H).min(grid.y + grid.h - 1) - body_y0.max(ry)));
-                        w.fill(rect(cx + cw - 1, ry, 1, ROW_H), 0x241c20);
+                        w.fill_alpha(rect(cx + cw - 1, ry, 1, ROW_H), 0xffffff, 0.045);
 
                         if is_sel_cell && self.editing_cell {
-                            w.fill(rect(cx + 1, ry + 1, cw - 2, ROW_H - 2), 0x120d10);
+                            w.fill_alpha(rect(cx + 1, ry + 1, cw - 2, ROW_H - 2), 0x000000, 0.48);
                             ed_txt := self.edit_buf.text().to_text_lossy();
                             w.label_tabular(cx + 8, ry + 18, (cw - 14).max(16), &ed_txt, 0xffffff, 13.0, 480.0);
                             pref := self.edit_buf.text()[0..self.edit_buf.caret()].to_text_lossy();

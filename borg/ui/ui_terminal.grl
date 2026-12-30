@@ -190,7 +190,7 @@ impl Terminal {
                 if !s.pty.done { s.pty.resize(rows, cols); }
             }
             w.begin("Local terminal");
-            w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x120f10);
+            // Preserve translucent obsidian window canvas (cleared by w.begin)
             label := if s.pty.done { "Shell exited" } else if s.blocked { "Input stopped" } else { "Local terminal" };
             if s.screen.offset() > 0 {
                 status := if w.width < 445 { f"↑ {s.screen.offset()}    Shift+End   Live" }

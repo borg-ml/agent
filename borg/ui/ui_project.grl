@@ -262,7 +262,7 @@ impl Panel {
         path := ui_window::ellipsis(w, &self.root, bw - 36, 12.5, 420.0);
         w.label(x, b.y + 52, bw - 36, &path, ui_palette::TEXT_SECONDARY, 12.5, 420.0);
         body := rect(b.x + 10, b.y + 64, bw - 22, bh - 112);
-        w.fill_alpha(rect(x, foot - 4, bw - 36, 1), 0xffffff, 0.09);
+        w.fill_alpha(rect(x, foot - 4, bw - 36, 1), 0xffffff, 0.06);
         if self.deadline != 0 {
             w.label(x, body.y + 24, body.w - 20, "Waiting for borgd…", ui_palette::TEXT_PRIMARY, 14.0, 440.0);
             return;

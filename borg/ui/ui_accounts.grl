@@ -1117,12 +1117,12 @@ fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: 
 
 const SIGNIN_NAME_ERROR: string = "Login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
 
-fn panel(w: &ui_window::Window, r: ui_geometry::Rect) {
-    w.card(r, 12.0, 4.0, 1.0, 0x1a1519, 0.94, 0x151115, 0.96, 0xffffff, 0.075);
+fn panel(w: &mut ui_window::Window, r: ui_geometry::Rect) {
+    w.glass_card(r);
 }
 
 fn input_box(w: &ui_window::Window, r: ui_geometry::Rect) {
-    w.card(rect(r.x, r.y - 4, r.w, r.h), 9.0, 4.0, 1.0, 0x100d11, 0.95, 0x0d0b0e, 0.96, 0xf2a15f, 0.42);
+    w.card(rect(r.x, r.y - 4, r.w, r.h), 9.0, 4.0, 1.0, 0x000000, 0.28, 0x000000, 0.24, 0xf2a15f, 0.44);
 }
 
 // Draws a crisp rounded-rectangle button matching the unified Settings design and returns x past it.
@@ -2712,7 +2712,7 @@ impl Accounts {
                 box_w := (width - 80 - paste_w - 8 - clear_w).max(140);
                 box := rect(40, box_y, box_w, 34);
                 self.signin.code_box = rect(box.x + w.origin_x, box.y, box.w, box.h);
-                w.card(box, 10.0, 4.0, 1.0, 0x110d10, 0.88, 0x0e0b0e, 0.90, 0xf29a4b, 0.56);
+                w.card(box, 10.0, 4.0, 1.0, 0x000000, 0.28, 0x000000, 0.24, 0xf29a4b, 0.56);
 
                 inner_x := box.x + 11;
                 inner_w := (box.w - 22).max(20);
@@ -3040,7 +3040,7 @@ impl Accounts {
             px_cur += pw + 7;
         }
         strip_h := if self.lanes.len() > 0 { (py_cur + pill_h + pad_in) - y } else { 56 };
-        w.card(rect(cx, y, cw, strip_h), 12.0, 4.0, 1.0, 0x1a1519, 0.94 * ease, 0x151115, 0.96 * ease, 0xffffff, 0.075 * ease);
+        w.glass_card(rect(cx, y, cw, strip_h), ease);
         px_cur = inner_x;
         py_cur = y + pad_in;
         for i in self.lanes.len() {
@@ -3061,9 +3061,9 @@ impl Accounts {
             if on {
                 w.card(pr, 8.0, 4.0, 1.0, 0xf27d24, 0.21 * ease, 0xdc6418, 0.13 * ease, 0xffb570, 0.44 * ease);
             } else if hov {
-                w.card(pr, 8.0, 4.0, 1.0, 0x241e23, 0.92 * ease, 0x1c171c, 0.94 * ease, 0xffffff, 0.14 * ease);
+                w.card(pr, 8.0, 4.0, 1.0, 0xffffff, 0.10 * ease, 0xffffff, 0.06 * ease, 0xffffff, 0.18 * ease);
             } else {
-                w.card(pr, 8.0, 4.0, 1.0, 0x0f0c10, 0.86 * ease, 0x0c0a0d, 0.90 * ease, 0xffffff, 0.065 * ease);
+                w.card(pr, 8.0, 4.0, 1.0, 0xffffff, 0.045 * ease, 0xffffff, 0.025 * ease, 0xffffff, 0.09 * ease);
             }
             dot_col: u32 = if connected { ui_palette::OK_GREEN } else { 0x5c5257 };
             w.pill(rect(pr.x + 11, pr.y + 13, 6, 6), dot_col, 0.95 * ease, dot_col, 0.95 * ease, 0, 0.0);
@@ -3192,10 +3192,12 @@ impl Accounts {
                 self.card_rects.push(vis_r);
                 on := i == self.cursor;
                 hov_c := has_ptr && ui_geometry::contains(vis_r, px.i64(), py.i64());
-                w.card(cr, 12.0, 4.0, 1.0,
-                    if on { 0x221b20 } else if hov_c { 0x1e181d } else { 0x1a1519 }, 0.94 * ease,
-                    if on { 0x1b151a } else if hov_c { 0x181318 } else { 0x151115 }, 0.96 * ease,
-                    if on { 0xffb570 } else { 0xffffff }, (if on { 0.28 } else if hov_c { 0.13 } else { 0.075 }) * ease);
+                w.glass_card(cr, ease);
+                if on || hov_c {
+                    w.card(cr, 22.0, 4.0, 1.0,
+                        0, 0.0, 0, 0.0,
+                        if on { 0xffb570 } else { 0xffffff }, (if on { 0.34 } else { 0.14 }) * ease);
+                }
 
                 mut right := cr.x + cr.w - 14;
                 mut acts := [](string, u8, u32)();

@@ -844,12 +844,10 @@ impl FileViewer {
         if !self.open { return; }
         w.begin(&f"Borg — {self.name}");
         w.set_layer(0);
-        w.fill(rect(0, 0, w.width + 1, w.height + 1), 0x110e10);
-
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
         hdr_r := rect(16, 10, (w.width - 32).max(260), HDR_H);
-        w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if has_ptr && py <= 68.0 { 0.28 } else { 0.0 });
+        w.glass(hdr_r, 23.0, 2.0, ui_glass::dock(), px, py.min(58.0), if has_ptr && py <= 68.0 { 0.28 } else { 0.0 });
 
         w.set_layer(1);
         self.back_r = if self.read_only { rect(20, 12, 82, 42) } else { rect(24, 18, 78, 30) };
@@ -916,7 +914,8 @@ impl FileViewer {
 
         if self.confirm_close {
             bar := rect(16, body_top, (w.width - 32).max(260), BAR_H);
-            w.card(bar, 12.0, 2.0, 1.0, 0x2b1d15, 0.96, 0x221610, 0.96, 0xf0ad32, 0.55);
+            w.glass_card(bar, 1.0, 18.0);
+            w.card(bar, 18.0, 4.0, 1.0, 0, 0.0, 0, 0.0, 0xf0ad32, 0.45);
             w.label(bar.x + 14, bar.y + 23, (bar.w - 300).max(80), "Unsaved changes — save before leaving?", 0xf7d08a, 13.5, 540.0);
             mut bx := bar.x + bar.w - 8;
             cw: i64 = 68; bx -= cw; self.cfm_cancel_r = rect(bx, bar.y + 3, cw, 30);
@@ -931,7 +930,7 @@ impl FileViewer {
             body_top += BAR_H + 8;
         } else if self.find_open {
             bar := rect(16, body_top, (w.width - 32).max(260), BAR_H);
-            w.card(bar, 12.0, 2.0, 1.0, 0x1b1518, 0.96, 0x161114, 0.96, 0x45353c, 0.75);
+            w.glass_card(bar, 1.0, 18.0);
             mut bx := bar.x + bar.w - 8;
             bx -= 28; self.find_close_r = rect(bx, bar.y + 3, 28, 30);
             self.draw_pill(w, self.find_close_r, "×", false, false, px, py);
@@ -949,7 +948,7 @@ impl FileViewer {
             }
             box_w := (bx - bar.x - 16).max(if self.read_only { 56 } else { 120 });
             self.find_box_r = rect(bar.x + 8, bar.y + 4, box_w, 28);
-            w.card(self.find_box_r, 8.0, 2.0, 1.0, 0x120e10, 0.98, 0x120e10, 0.98, 0xf27d24, 0.55);
+            w.card(self.find_box_r, 8.0, 3.0, 1.0, 0x000000, 0.28, 0x000000, 0.24, 0xf27d24, 0.52);
             q_str := self.find_buf.text().to_text_lossy();
             if q_str.len() == 0 {
                 w.label(self.find_box_r.x + 10, self.find_box_r.y + 19, box_w - 20, "Find in file… (Enter next, Shift+Enter prev)", 0x766a70, 13.0, 420.0);
@@ -970,7 +969,7 @@ impl FileViewer {
         // Main code viewport
         vp := rect(16, body_top, (w.width - 32).max(260), (w.height - body_top - FOOT_H - 6).max(80));
         self.viewport_r = vp;
-        w.card(vp, 12.0, 2.0, 1.0, 0x161215, 1.0, 0x131013, 1.0, 0x33272d, 0.85);
+        w.glass_card(vp);
 
         self.mono_w = (w.code_width("MMMMMMMMMM") ?? 84).f64() / 10.0;
         total := self.line_count();
@@ -987,10 +986,9 @@ impl FileViewer {
         }
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y);
 
-        // Gutter background + divider
+        // Gutter hairline divider (sits cleanly inside Liquid Glass card)
         w.clip_rect(rect(vp.x + 1, vp.y + 1, vp.w - 2, vp.h - 2));
-        w.fill(rect(vp.x + 1, vp.y + 1, self.gutter_w, vp.h - 2), 0x1a1518);
-        w.fill(rect(vp.x + self.gutter_w, vp.y + 1, 1, vp.h - 2), 0x2c2227);
+        w.fill_alpha(rect(vp.x + self.gutter_w, vp.y + 12, 1, (vp.h - 24).max(1)), 0xffffff, 0.06);
 
         first_row := (self.scroll_y / LINE_H).max(0).u64();
         last_row := (first_row + self.vis_rows + 2).min(total);
