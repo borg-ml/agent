@@ -290,7 +290,7 @@ extern "C" lib "grail_graphics" fn gr_device_destroy(dev: u64);
 $c pub struct Event {
     pub kind: u32,
     reserved: u32,
-    timestamp: u64,
+    pub timestamp: u64,
     window: u32,
     pub device: u32,
     pub code: u32,

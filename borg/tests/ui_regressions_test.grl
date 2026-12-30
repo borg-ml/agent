@@ -518,6 +518,20 @@ fn test_pretty_model_and_dates() {
 }
 
 fn test_composer_prompt_history() {
+    sid := borg_types::Uuid { bytes: [0x01, 0x91, 0, 0, 0, 1, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 7] };
+    mut gate := ui_composer::InterruptTarget::new();
+    gate.present(sid, 1, 100);
+    gate.present(sid, 1, 110);
+    assert_true(gate.accepts(&sid, 1, 101), "repaint keeps an intentional stop valid");
+    assert_true(!gate.accepts(&sid, 2, 101) && !gate.accepts(&borg_types::Uuid::nil(), 1, 101), "stop cannot change targets");
+    gate.present(sid, 2, 120);
+    assert_true(!gate.accepts(&sid, 2, 120) && gate.accepts(&sid, 2, 121), "discard events predating a new turn");
+    mut send := ui_composer::new(sid);
+    assert_true(!send.stop_button_ready(), "Send must never act as Interrupt");
+    send.hits.send_stops_turn = true;
+    assert_true(send.stop_button_ready(), "empty live interrupt button");
+    send.insert_text(" ");
+    assert_true(!send.stop_button_ready(), "a whitespace draft cannot stop the turn");
     mut c := ui_composer::new(borg_types::Uuid::nil());
     c.push_history_unique(b"first prompt");
     c.push_history_unique(b"second prompt");

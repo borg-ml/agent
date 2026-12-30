@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.12)
 
+- **Interrupts:** The desktop only stops a turn from controls shown for that turn. A click on Send with a whitespace draft no longer interrupts, stale or unfocused stop keys are ignored, and Escape clears a transcript selection first. Stop notices describe the client request rather than attributing intent.
+
 - **Project work:** `get_project_work(id=…)` returns that task, not the board. The tool catalog now shows the optional `list`, `show` and `history` operations.
 
 ## 0.33.12 (2026-12-30)

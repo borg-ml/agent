@@ -85,7 +85,33 @@ fn truncate_cwd(w: &mut ui_window::Window, text: &str, max_w: i64) -> string {
     f"{prefix}…"
 }
 
+// Do not retarget an event queued for another session, turn or button. Keep
+// the original timestamp through animation frames, not the most recent repaint.
+pub struct InterruptTarget {
+    session: borg_types::Uuid = borg_types::Uuid::nil(),
+    turn: u64 = 0,
+    shown: u64 = 0,
+}
+
+impl InterruptTarget {
+    pub fn new() -> InterruptTarget { InterruptTarget { .. } }
+
+    pub fn present(&mut self, session: borg_types::Uuid, turn: u64, now: u64) {
+        if self.turn != turn || !self.session.eq(&session) {
+            self.session = session;
+            self.turn = turn;
+            self.shown = now;
+        }
+    }
+
+    pub fn accepts(&self, session: &borg_types::Uuid, turn: u64, timestamp: u64) -> bool {
+        turn != 0 && turn == self.turn && self.session.eq(session) && timestamp > self.shown
+    }
+}
+
 pub struct StripHits {
+    pub status_stops_turn: bool = false,
+    pub send_stops_turn: bool = false,
     pub status: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub team: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub goal: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -237,6 +263,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if sw > 0 {
         sr := strip_pill_rect(st_x0, sy, sw + icon_w);
         hits.status = sr;
+        hits.status_stops_turn = can_stop && !has_app && !cell_run && app.online && app.running;
         hov_st := has_ptr && ui_geometry::contains(sr, px.i64(), py.i64());
         if hov_st {
             hcol: u32 = if can_stop { 0xff5e6e } else if has_app { 0xf0ad32 } else { 0xffffff };
@@ -1759,6 +1786,7 @@ impl Composer {
         btn_w: i64 = if code { 72 } else { 32 };
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, btn_y, btn_w, btn_h);
         self.hits.send = btn_r;
+        self.hits.send_stops_turn = is_stop_btn;
         hover_btn := !slow && px > 0.0 && py > 0.0 && ui_geometry::contains(btn_r, px.i64(), py.i64());
         if slow {
             w.pill(btn_r, 0xffffff, 0.04, 0xffffff, 0.025, 0xffffff, 0.10);
@@ -2198,10 +2226,7 @@ impl Composer {
                 self.rejected = false;
                 return;
             }
-            if code == 55 {
-                if shift { app.stop_cell(self.id, app.transcript.running_cell()); }
-                else if self.runtime.len() == 0 { app.stop(self.id); }
-            }
+            if code == 55 && shift { app.stop_cell(self.id, app.transcript.running_cell()); }
             if code == 4 { self.editor.select_all(); }
             if code == 6 || code == 27 {
                 if code == 27 { self.widen_selection_for_tokens(); }
@@ -2407,19 +2432,15 @@ impl Composer {
         .Text
     }
 
+    pub fn stop_button_ready(&self) -> bool {
+        self.hits.send_stops_turn && self.runtime.len() == 0 && self.editor.text().len() == 0 &&
+            !self.composing() && self.images.len() == 0 && net_tunnel::now_ms().saturating_sub(self.last_send_ms) >= 500
+    }
+
     pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64, clicks: u32) -> bool {
         hit := self.pointer(app, x, y);
         if hit == .Hand {
-            if self.hits.send.w > 0 && ui_geometry::contains(self.hits.send, x, y) {
-                empty_chat := self.runtime.len() == 0 && self.editor.text().trim().len() == 0 && self.images.len() == 0;
-                if empty_chat && app.running {
-                    if net_tunnel::now_ms().saturating_sub(self.last_send_ms) >= 500 {
-                        app.stop(self.id);
-                        app.toast("Stopping turn…");
-                    }
-                    return false;
-                }
-            }
+            if self.hits.send_stops_turn { return false; }
             self.submit(app);
             return false;
         }

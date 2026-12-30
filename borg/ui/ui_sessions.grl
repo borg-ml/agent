@@ -2602,6 +2602,10 @@ impl Browser {
         self.queued_prompt(rc, &cmd, false)
     }
 
+    pub fn interrupt_turn(&self) -> u64 {
+        if self.running && self.know_turn { self.turn } else { 0 }
+    }
+
     pub fn stop(&mut self, target: borg_types::Uuid) -> bool {
         self.submit(target, "", true)
     }

@@ -1017,6 +1017,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
     mut new_chat := ui_new::new();
+    mut interrupt := ui_composer::InterruptTarget::new();
     mut drafts := []ui_composer::Composer();
     mut draft: u64 = 0;
     mut editing := false;
@@ -1719,7 +1720,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         w.describe(.Button, "Paste", "", false, r.x, r.y, r.w, r.h);
                     } else { paste = None; }
                 }
-                if w.present() { terminal.resume_chat(); }
+                presented := w.present();
+                if presented { terminal.resume_chat(); }
+                active_turn := if presented && !editing && chat > 0 { app.interrupt_turn() } else { 0 };
+                interrupt.present(app.active, active_turn, ui_window::ticks());
             } else {
                 list = draw(w, app, &mut search, keys, list.first, &mut pane, glow_state, &mut list_sel_y, dt, sessions_show_archived, &mut sessions_arch_hits, &swipe);
                 wide := w.width >= 1140 && !search.open;
@@ -1754,6 +1758,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             else { app.wait_ms() };
         if pulse_anim || w.activity_visible || w.aurora_drifting { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
+        can_interrupt := (event.kind == 0x300 || event.kind == 0x401) &&
+            interrupt.accepts(&app.active, app.interrupt_turn(), event.timestamp) &&
+            (ui_window::phone() || w.focused_event(&event, 0));
         if Some((owner, x, y)) := paste {
             // The opening hold ends with motion and up. Only a new tap can
             // paste, and an outside tap must not reach Send or other controls.
@@ -2610,8 +2617,13 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     }
                     else if reader.focused_tool != 0 { action = Action::Back; }
                     else if reader.target != 0 { action = Action::Back; }
+                    else if reader.has_selection() {
+                        reader.clear_selection();
+                        app.dirty = true;
+                        continue;
+                    }
                     else if app.running {
-                        app.stop(app.active);
+                        if can_interrupt { app.stop(app.active); }
                         app.dirty = true;
                         continue;
                     } else { action = Action::Back; }
@@ -3052,6 +3064,11 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                             }
                         }
                     }
+                } else if e.code == 55 && (mods & 0xc0) != 0 && (mods & 3) == 0 {
+                    if can_interrupt && e.repeat == 0 && (mods & 0xf00) == 0 &&
+                        !drafts[draft].composing() && drafts[draft].runtime.len() == 0 {
+                        app.stop(app.active);
+                    }
                 } else { drafts[draft].key(app, e.code, mods); }
                 if e.code == 82 && reader.target != 0 { reader.step = -1; }
                 if e.code == 81 && reader.target != 0 { reader.step = 1; }
@@ -3272,8 +3289,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         } else if app.transcript.running_cell() != 0 {
                             app.stop_cell(app.active, app.transcript.running_cell());
                         } else if app.running {
-                            app.stop(app.active);
-                            app.toast("Stopping turn…");
+                            if can_interrupt && h.status_stops_turn && app.stop(app.active) { app.toast("Stopping turn…"); }
                         } else {
                             search.palette(reading, reader.target != 0, app.online, keys);
                         }
@@ -3436,7 +3452,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     hid := drafts[draft].hit_hint(cx, cy);
                     if hid != ui_composer::HINT_NONE {
                         if hid == ui_composer::HINT_ACTIONS { search.palette(reading, reader.target != 0, app.online, keys); }
-                        else if hid == ui_composer::HINT_STOP { app.stop(app.active); app.toast("Stopping turn…"); }
+                        else if hid == ui_composer::HINT_STOP && can_interrupt && app.stop(app.active) { app.toast("Stopping turn…"); }
                         else if hid == ui_composer::HINT_STOP_CELL { app.stop_cell(app.active, app.transcript.running_cell()); }
                         else if hid == ui_composer::HINT_EDIT_CELL { editing = cell.edit(app, 0); }
                         app.dirty = true;
@@ -3499,7 +3515,12 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     }
                     if !reader.select_clicks(cx, cy, chat, clicks) {
                         if pending_link.len() == 0 {
-                            selecting = drafts[draft].click(app, cx, cy, w.scale, clicks);
+                            send := drafts[draft].hits.send;
+                            if drafts[draft].hits.send_stops_turn && ui_geometry::contains(send, cx, cy) {
+                                if can_interrupt && clicks <= 1 && drafts[draft].stop_button_ready() && app.stop(app.active) {
+                                    app.toast("Stopping turn…");
+                                }
+                            } else { selecting = drafts[draft].click(app, cx, cy, w.scale, clicks); }
                         }
                     }
                 }

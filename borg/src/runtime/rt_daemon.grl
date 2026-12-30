@@ -8261,7 +8261,7 @@ impl Daemon {
             if m.has_turn_id() && (m.turn_id() != self.sessions[si].turn.id) {
                 self.send_turn_state(i, si);
             } else {
-                self.cancel_turn(si, b"cancelled by user");
+                self.cancel_turn(si, b"stop requested by client");
             }
             self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"");
             for ci in self.conns.len() {
