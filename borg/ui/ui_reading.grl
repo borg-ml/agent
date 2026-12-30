@@ -2849,17 +2849,17 @@ impl Reader {
 
     pub fn bottom(&self) -> i64 { TOP_Y + self.height.max(0) }
 
-    fn inspector_signature(msg: &ui_transcript::Message) -> u64 {
+    pub fn inspector_signature(msg: &ui_transcript::Message) -> u64 {
         mut h: u64 = 14695981039346656037;
-        h = (h ^ msg.block_id) * 1099511628211;
-        h = (h ^ msg.status.u64()) * 1099511628211;
-        h = (h ^ msg.text.len()) * 1099511628211;
-        h = (h ^ msg.tool_input.len()) * 1099511628211;
-        h = (h ^ msg.tool_output.len()) * 1099511628211;
-        h = (h ^ msg.tool_meta.len()) * 1099511628211;
+        h = (h ^ msg.block_id).wrap_mul(1099511628211);
+        h = (h ^ msg.status.u64()).wrap_mul(1099511628211);
+        h = (h ^ msg.text.len()).wrap_mul(1099511628211);
+        h = (h ^ msg.tool_input.len()).wrap_mul(1099511628211);
+        h = (h ^ msg.tool_output.len()).wrap_mul(1099511628211);
+        h = (h ^ msg.tool_meta.len()).wrap_mul(1099511628211);
         for s in [&msg.text, &msg.tool_input, &msg.tool_output, &msg.tool_meta] {
-            for b in s.bytes() { h = (h ^ b.u64()) * 1099511628211; }
-            h = (h ^ 0xff) * 1099511628211;
+            for b in s.bytes() { h = (h ^ b.u64()).wrap_mul(1099511628211); }
+            h = (h ^ 0xff).wrap_mul(1099511628211);
         }
         h
     }
