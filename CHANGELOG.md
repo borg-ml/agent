@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.17)
+## Unreleased (since 0.34.0)
+
+## 0.34.0 (2026-12-30)
 
 - Unified the entire `borg-ui` card and surface system onto the floating Sessions Liquid Glass standard (`ui_glass::card()` / `Window::glass_card`): removed opaque fullscreen `w.fill()` walls and opaque `94–100%` flat cards across Settings, Accounts, File Viewer, Spreadsheet Viewer, Terminal, Pairing, Sessions list, and all 14 floating popovers/modals (`Subagents`, `Goal`, `Plan`, `Watchers`, `Picker`, `Question`, `Project`, `New session`, `Connections`, `Approval bar`, attachment preview, and reading hint bar); softened inner inputs, segmented tracks, toggles, and viewer grids into translucent glass wells; and standardized close pills, dividers, and modal backdrop dimming.
 - Fixed the Subagents popover status column so each row always shows its true live state (`spinner` working, teal `⌛` waiting, or status dot) instead of replacing waiting/idle state with a confusing green `✓` on the currently viewed thread, and matched the composer status strip `⌛ 1 waiting` subagents icon to purple (`SUBAGENT_PURPLE`).
