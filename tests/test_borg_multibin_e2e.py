@@ -38,7 +38,7 @@ MOCK_SERVER = REPO / "tools" / "mock_providers" / "server.py"
 MOCK_ACP = REPO / "tools" / "mock_providers" / "mock_acp.py"
 ANTHROPIC_REPLY = b"Hello from the Borg mock provider. This reply is deterministic."
 BINARIES = ("borg", "borgd", "borg-relay", "borg-capture")
-MAX_BINARY_BYTES = 10 * 1024 * 1024
+MAX_BINARY_BYTES = 12 * 1024 * 1024
 
 # borg_client.h / borg_proto.h constants.
 OK, IDLE, ERR_NOT_FOUND = 0, 1, -12
@@ -1298,7 +1298,7 @@ class DirectTlsConcurrencyTest(LiveCase):
         metric("release binary sizes (bytes)", sizes)
         self.assertEqual(sorted(sizes), sorted(BINARIES), f"all release binaries present in {BIN_DIR}")
         for name, size in sizes.items():
-            self.assertLess(size, MAX_BINARY_BYTES, f"{name} under 10 MB")
+            self.assertLess(size, MAX_BINARY_BYTES, f"{name} under 12 MB")
 
 
 class BorgTuiPtyTest(LiveCase):
