@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.12)
+## Unreleased (since 0.33.13)
+
+## 0.33.13 (2026-12-30)
 
 - **Action inspector scroll stability:** Fixed the focused tool/action page snapping back to the top when scrolling up during a live turn (inspector rows now carry their exact row index in `part_row`), anchored `Source` lines when `Live output` grows above them in Code Mode, and cached inspector layout by the focused block's own content signature instead of re-shaping on unrelated transcript updates.
 
