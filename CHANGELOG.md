@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.9)
+## Unreleased (since 0.33.10)
+
+## 0.33.10 (2026-12-30)
 
 - **Non-blocking `ask_user` by default (`blocking: true` opt-in):** `ask_user` now opens the interactive quick-pick card and returns immediately (`pending: true, blocking: false`) across direct tool calls, Code Mode (`borg.ask_user`), and the `borg_agent` MCP bridge without stalling the turn or pausing active long-running goals; answers submitted on the card are delivered automatically to the session. Passing `blocking: true` preserves synchronous waiting and goal pause when the agent is genuinely blocked, with tool schema and system prompts discouraging `blocking: true` on long-running tasks.
 
