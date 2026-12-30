@@ -1,4 +1,5 @@
 module ui_transcript;
+use mem;
 use strings;
 use borg_proto;
 use json;
@@ -49,6 +50,8 @@ pub struct Message {
     pub preview_kind: string = "".to_string(),
     // Byte starts after the first fragment. Common short messages need none.
     pub cuts: []u64 = [],
+    pub cut_fence_open: []bool = [],
+    pub fence_tail_open: bool = false,
     pub detail: string = "".to_string(),
     pub raw_tool: string = "".to_string(),
     pub tool_name: string = "".to_string(),
@@ -67,13 +70,26 @@ pub struct Message {
     pub plan_steps: []PlanStep = [],
     pub plan_done: u64 = 0,
     pub qa_items: []QuestionAnswerItem = [],
-    pub meta: string = "".to_string()
+    pub meta: string = "".to_string(),
+    pub pretty_meta_cached: string = "".to_string()
+}
+
+fn is_fence_delim_bytes(line: &[u8]) -> bool {
+    mut i: u64 = 0;
+    while i < line.len() && (line[i] == 32 || line[i] == 9) { i += 1; }
+    if i + 3 > line.len() { return false; }
+    ch := line[i];
+    if ch != 96 && ch != 126 { return false; }
+    line[i + 1] == ch && line[i + 2] == ch
 }
 
 impl Message {
     // Only the unfinished tail can change on append. Prefer a hard break,
     // keeping CRLF together. Never split a UTF-8 code point.
     fn index_tail(&mut self) {
+        if self.meta.len() > 0 && self.pretty_meta_cached.len() == 0 {
+            self.pretty_meta_cached = pretty_meta(&self.meta);
+        }
         if self.image_rows != 0 || self.language == "plan" || self.language == "question" { return; }
         b := self.text.bytes();
         mut start := self.cuts.last().map_or(0, |cut| cut.*);
@@ -85,9 +101,25 @@ impl Message {
             if end == b.len() { break; }
             if b[end - 1] == 13 && b[end] == 10 { end -= 1; }
             while (b[end] & 192) == 128 { end -= 1; }
+            mut at := start;
+            while at < end {
+                mut stop := at;
+                while stop < end && b[stop] != 10 && b[stop] != 13 { stop += 1; }
+                if is_fence_delim_bytes(b[at..stop]) { self.fence_tail_open = !self.fence_tail_open; }
+                if stop == end { break; }
+                at = stop + 1;
+                if b[stop] == 13 && at < end && b[at] == 10 { at += 1; }
+            }
             self.cuts.push(end);
+            self.cut_fence_open.push(self.fence_tail_open);
             start = end;
         }
+    }
+
+    pub fn fence_open_before_part(&self, part: u64) -> bool {
+        if part == 0 { false }
+        else if part - 1 < self.cut_fence_open.len() { self.cut_fence_open[part - 1] }
+        else { false }
     }
 
     pub fn last_part(&self) -> u64 {
@@ -1469,6 +1501,27 @@ impl Transcript {
     // Their ids sort after every journaled block, so new blocks go in above them.
     pub fn set_waiting(&mut self, items: &[Waiting]) {
         if self.waiting == 0 && items.len() == 0 { return; }
+        // Skip full reallocation + transcript revision bump when waiting queue is unchanged.
+        mut expected: u64 = 0;
+        for k, m in items {
+            if items.len() - k > 64 { continue; }
+            expected += 1 + m.blobs.len();
+        }
+        if expected == self.waiting {
+            mut same := true;
+            mut pos := self.rows.len() - self.waiting;
+            for k, m in items {
+                if items.len() - k > 64 { continue; }
+                if self.rows[pos].text != m.text || self.rows[pos].tool_meta != m.label { same = false; break; }
+                pos += 1;
+                for blob in &m.blobs {
+                    if self.rows[pos].blob != blob.* { same = false; break; }
+                    pos += 1;
+                }
+                if !same { break; }
+            }
+            if same { return; }
+        }
         while self.waiting > 0 { self.rows.pop(); self.waiting -= 1; }
         self.recall_block = 0;
         for k, m in items {
@@ -1788,10 +1841,9 @@ impl Transcript {
                 if found {
                     expanded := self.rows[at].expanded;
                     prev_ts := self.rows[at].created_ms;
-                    prev_out := self.rows[at].tool_output.to_string();
                     row.created_ms = if wire_ts > 0 { wire_ts } else if prev_ts > 0 { prev_ts } else { net_tunnel::wall_ms() };
-                    if row.tool_output.len() == 0 && prev_out.len() > 0 && row.is_running_tool() {
-                        row.tool_output = prev_out;
+                    if row.tool_output.len() == 0 && self.rows[at].tool_output.len() > 0 && row.is_running_tool() {
+                        row.tool_output = mem::replace(&mut self.rows[at].tool_output, "".to_string());
                     }
                     self.rows[at] = row;
                     self.rows[at].expanded = expanded;

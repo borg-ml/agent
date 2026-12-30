@@ -584,8 +584,8 @@ pub struct Window {
     pub height: i64 = 740,
     pub scale: f64 = 1.0,
     font: []u8, mono: []u8, fallback: []u8, rtl: []u8, emoji: []u8, symbols: []u8,
-    labels: []Label, label_buckets: []u32 = [], next: u64 = 0,
-    widths: []WidthEntry = [], width_buckets: []u32 = [], width_next: u64 = 0
+    labels: []Label, label_buckets: []u32 = [], label_tombstones: u64 = 0, next: u64 = 0,
+    widths: []WidthEntry = [], width_buckets: []u32 = [], width_tombstones: u64 = 0, width_next: u64 = 0
 }
 
 pub fn phone() -> bool {
@@ -1110,7 +1110,7 @@ impl Window {
     }
 
     pub fn running(&mut self, x: i64, y: i64) -> bool {
-        phase := if self.animate_activity { ticks() % ui_aurora::RIBBON_NS } else { 0 };
+        phase := if self.animate_activity { ((ticks() % ui_aurora::RIBBON_NS) / 33_000_000) * 33_000_000 } else { 0 };
         if self.ribbon.texture == 0 || phase != self.ribbon_phase {
             if self.ribbon_pixels.len() == 0 { self.ribbon_pixels = []u8[0; ui_aurora::RIBBON * ui_aurora::RIBBON * 4]; }
             ui_aurora::ribbon(&mut self.ribbon_pixels, phase);
@@ -1288,8 +1288,9 @@ impl Window {
         }
         drift := self.animate_activity && self.foreground() && (listening || energy > 0.01 || waiting || self.wait_fade > 0.005);
         self.aurora_drifting = drift && (waiting || self.wait_fade > 0.005);
-        cadence: u64 = if listening { 20_000_000 } else if energy > 0.01 { 32_000_000 } else { 36_000_000 };
-        if self.aurora.texture == 0 || self.light_energy != energy || self.listening != listening || (drift && elapsed >= cadence) {
+        q_energy := (energy * 64.0).round() / 64.0;
+        cadence: u64 = if listening { 24_000_000 } else if energy > 0.01 { 40_000_000 } else { 48_000_000 };
+        if self.aurora.texture == 0 || self.listening != listening || (elapsed >= cadence && (drift || self.light_energy != q_energy)) {
             if self.light_pixels.len() == 0 { self.light_pixels = []u8[0; ui_aurora::WIDTH * ui_aurora::HEIGHT * 4]; }
             if !listening || !drift || elapsed > 400_000_000 { self.voice = ui_aurora::Voice::quiet(); }
             if listening {
@@ -1308,7 +1309,7 @@ impl Window {
             if !self.rgba(&mut image, ui_aurora::WIDTH.u32(), ui_aurora::HEIGHT.u32(), &self.light_pixels) { return; }
             self.aurora = image;
             self.listening = listening;
-            self.light_energy = energy;
+            self.light_energy = q_energy;
             self.light_at = now;
         }
         s := self.scale.f32();
@@ -1337,11 +1338,15 @@ impl Window {
             below := unsafe { gui_wl_below(self.wl) };
             if below < 60.0 * s { h += below; }
         }
+        hfrac := state.height_frac.f32();
+        band := (h * (hfrac * 2.2).min(1.0)).max(80.0 * s).min(h);
+        top_y := rect.y.f32() * s + (h - band);
+        adj_hfrac := if band > 0.0 { hfrac * (h / band) } else { hfrac };
         unsafe {
             gui_vk_push_glow(self.vk,
-                rect.x.f32() * s, rect.y.f32() * s, rect.w.f32() * s, h,
+                rect.x.f32() * s, top_y, rect.w.f32() * s, band,
                 state.primary_rgb.u32(), state.secondary_rgb.u32(),
-                state.intensity.f32(), state.height_frac.f32(),
+                state.intensity.f32(), adj_hfrac,
                 state.rim_strength.f32(), focus_x.clamp(0.0, 1.0).f32());
         }
     }
@@ -1488,6 +1493,7 @@ impl Window {
 
     fn rebuild_buckets(&mut self) {
         self.label_buckets.clear();
+        self.label_tombstones = 0;
         for _ in LABEL_BUCKETS { self.label_buckets.push(0); }
         mask := LABEL_BUCKETS - 1;
         for i in self.labels.len() {
@@ -1502,8 +1508,25 @@ impl Window {
         }
     }
 
+    fn index_remove(&mut self, slot: u64, h: u64) {
+        if self.label_buckets.len() != LABEL_BUCKETS { return; }
+        mask := LABEL_BUCKETS - 1;
+        target := (slot + 1).u32();
+        mut b := h & mask;
+        for _ in 32 {
+            v := self.label_buckets[b];
+            if v == 0 { return; }
+            if v == target {
+                self.label_buckets[b] = 0xffff_ffff;
+                self.label_tombstones += 1;
+                return;
+            }
+            b = (b + 1) & mask;
+        }
+    }
+
     fn index_insert(&mut self, slot: u64, h: u64) {
-        if self.label_buckets.len() != LABEL_BUCKETS {
+        if self.label_buckets.len() != LABEL_BUCKETS || self.label_tombstones >= 512 {
             self.rebuild_buckets();
             return;
         }
@@ -1511,7 +1534,8 @@ impl Window {
         mut b := h & mask;
         for _ in 32 {
             v := self.label_buckets[b];
-            if v == 0 || v == (slot + 1).u32() {
+            if v == 0 || v == 0xffff_ffff || v == (slot + 1).u32() {
+                if v == 0xffff_ffff && self.label_tombstones > 0 { self.label_tombstones -= 1; }
                 self.label_buckets[b] = (slot + 1).u32();
                 return;
             }
@@ -1529,6 +1553,7 @@ impl Window {
             for _ in 32 {
                 v := self.label_buckets[b];
                 if v == 0 { return None; }
+                if v == 0xffff_ffff { b = (b + 1) & mask; continue; }
                 i := (v - 1).u64();
                 if i < self.labels.len() {
                     l := &self.labels[i];
@@ -1578,10 +1603,21 @@ impl Window {
                 self.index_insert(slot, h);
                 return Some(slot);
             }
-            slot := self.next;
+            // Prefer reclaiming a stale atlas-generation slot before evicting live entries.
+            mut slot := self.next;
+            n_lbl := self.labels.len();
+            for step in 8 {
+                cand := (self.next + step) % n_lbl;
+                if gui_vk_atlas_gen(self.vk, self.labels[cand].page) != self.labels[cand].gen {
+                    slot = cand;
+                    break;
+                }
+            }
+            old_h := self.labels[slot].hash;
+            self.index_remove(slot, old_h);
             self.labels[slot] = label;
-            self.next = (slot + 1) % self.labels.len();
-            self.rebuild_buckets();
+            self.next = (slot + 1) % n_lbl;
+            self.index_insert(slot, h);
             Some(slot)
         }
     }
@@ -1703,6 +1739,7 @@ impl Window {
 
     fn rebuild_width_buckets(&mut self) {
         self.width_buckets.clear();
+        self.width_tombstones = 0;
         for _ in WIDTH_BUCKETS { self.width_buckets.push(0); }
         mask := WIDTH_BUCKETS - 1;
         for i in self.widths.len() {
@@ -1717,8 +1754,25 @@ impl Window {
         }
     }
 
+    fn width_remove(&mut self, slot: u64, h: u64) {
+        if self.width_buckets.len() != WIDTH_BUCKETS { return; }
+        mask := WIDTH_BUCKETS - 1;
+        target := (slot + 1).u32();
+        mut b := h & mask;
+        for _ in 32 {
+            v := self.width_buckets[b];
+            if v == 0 { return; }
+            if v == target {
+                self.width_buckets[b] = 0xffff_ffff;
+                self.width_tombstones += 1;
+                return;
+            }
+            b = (b + 1) & mask;
+        }
+    }
+
     fn width_insert(&mut self, slot: u64, h: u64) {
-        if self.width_buckets.len() != WIDTH_BUCKETS {
+        if self.width_buckets.len() != WIDTH_BUCKETS || self.width_tombstones >= 1024 {
             self.rebuild_width_buckets();
             return;
         }
@@ -1726,7 +1780,8 @@ impl Window {
         mut b := h & mask;
         for _ in 32 {
             v := self.width_buckets[b];
-            if v == 0 || v == (slot + 1).u32() {
+            if v == 0 || v == 0xffff_ffff || v == (slot + 1).u32() {
+                if v == 0xffff_ffff && self.width_tombstones > 0 { self.width_tombstones -= 1; }
                 self.width_buckets[b] = (slot + 1).u32();
                 return;
             }
@@ -1743,6 +1798,7 @@ impl Window {
         for _ in 32 {
             v := self.width_buckets[b];
             if v == 0 { return None; }
+            if v == 0xffff_ffff { b = (b + 1) & mask; continue; }
             i := (v - 1).u64();
             if i < self.widths.len() {
                 e := &self.widths[i];
@@ -1779,9 +1835,11 @@ impl Window {
             self.width_insert(slot, h);
         } else {
             slot := self.width_next;
+            old_h := self.widths[slot].hash;
+            self.width_remove(slot, old_h);
             self.widths[slot] = entry;
             self.width_next = (slot + 1) % self.widths.len();
-            self.rebuild_width_buckets();
+            self.width_insert(slot, h);
         }
         Some((adv / s).ceil().i64())
     }
