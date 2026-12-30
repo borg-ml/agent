@@ -243,6 +243,8 @@ pub struct Reader {
     tool_return_shift: i64 = 0,
     inspector_total: u64 = 0,
     inspector_block: u64 = 0,
+    inspector_sig: u64 = 0,
+    inspector_output_rows: u64 = 0,
     layout_dirty: bool = false,
     groups_dirty: bool = false,
     block: u64 = 0,
@@ -2631,6 +2633,8 @@ impl Reader {
         self.clear_selection();
         self.interrupt();
         self.inspector_block = 0;
+        self.inspector_sig = 0;
+        self.inspector_output_rows = 0;
         self.layout_dirty = true;
         true
     }
@@ -2845,12 +2849,31 @@ impl Reader {
 
     pub fn bottom(&self) -> i64 { TOP_Y + self.height.max(0) }
 
+    fn inspector_signature(msg: &ui_transcript::Message) -> u64 {
+        mut h: u64 = 14695981039346656037;
+        h = (h ^ msg.block_id) * 1099511628211;
+        h = (h ^ msg.status.u64()) * 1099511628211;
+        h = (h ^ msg.text.len()) * 1099511628211;
+        h = (h ^ msg.tool_input.len()) * 1099511628211;
+        h = (h ^ msg.tool_output.len()) * 1099511628211;
+        h = (h ^ msg.tool_meta.len()) * 1099511628211;
+        for s in [&msg.text, &msg.tool_input, &msg.tool_output, &msg.tool_meta] {
+            for b in s.bytes() { h = (h ^ b.u64()) * 1099511628211; }
+            h = (h ^ 0xff) * 1099511628211;
+        }
+        h
+    }
+
     // Locate the block in O(log n), then only shape neighboring messages with exact variable-height pixel layout.
-    fn rebuild_focused_tool(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, width: i64, height: i64, cached_batch: []Row) {
+    fn rebuild_focused_tool(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, width: i64, height: i64, cached_batch: []Row, sig: u64) {
         msg := t.view(idx);
         mut batch := cached_batch;
         running := msg.is_running_tool();
+        prev_block := self.inspector_block;
+        prev_out_rows := self.inspector_output_rows;
+        mut new_out_rows := prev_out_rows;
         if batch.len() == 0 {
+        new_out_rows = 0;
         is_th := msg.language == "thinking";
         is_am := msg.language == "agent_msg";
         is_pm := msg.language == "peer_msg";
@@ -2876,6 +2899,7 @@ impl Reader {
                 olbl := if running { "Live output" } else { "Output" };
                 append_inspector_mono(&mut batch, w, msg.block_id, olbl, &msg.tool_output, false, true, width);
             }
+            new_out_rows = batch.len();
             if msg.tool_input.len() > 0 {
                 slbl := if generating { "Streaming source" } else { "Source" };
                 append_inspector_mono(&mut batch, w, msg.block_id, slbl, &msg.tool_input, false, false, width);
@@ -2917,7 +2941,12 @@ impl Reader {
             }
         }
         }
+        if msg.is_codemode() && prev_block == msg.block_id && !self.follow && new_out_rows > prev_out_rows && self.row_idx >= prev_out_rows {
+            self.row_idx += new_out_rows - prev_out_rows;
+        }
         self.inspector_block = msg.block_id;
+        self.inspector_sig = sig;
+        self.inspector_output_rows = new_out_rows;
         self.inspector_total = batch.len();
         content_h := (height - TAIL_PAD).max(24);
         mut index: i64 = 0;
@@ -2999,7 +3028,8 @@ impl Reader {
             end_i += 1;
         }
         mut bi: u64 = 0;
-        for row in batch {
+        for mut row in batch {
+            row.part_row = bi;
             if bi < ab_from {
                 self.spare_head.push(row);
             } else if bi < start {
@@ -3046,8 +3076,9 @@ impl Reader {
         if self.focused_tool != 0 && t.len() > 0 && height >= 24 && width >= 1 {
             fi := t.locate(self.focused_tool);
             if fi < t.len() && t.view(fi).block_id == self.focused_tool {
+                sig := Reader::inspector_signature(t.view(fi));
                 mut cached := []Row();
-                if same_geom && same_rev && self.inspector_block == self.focused_tool {
+                if same_geom && self.inspector_block == self.focused_tool && self.inspector_sig == sig {
                     for r in mem::replace(&mut self.spare_head, []Row()) { cached.push(r); }
                     for r in mem::replace(&mut self.above, []Row()) { cached.push(r); }
                     for r in mem::replace(&mut self.rows, []Row()) { cached.push(r); }
@@ -3065,15 +3096,19 @@ impl Reader {
                 self.revision = t.revision;
                 self.layout_dirty = false;
                 self.groups_dirty = false;
-                self.rebuild_focused_tool(w, t, fi, width, height, cached);
+                self.rebuild_focused_tool(w, t, fi, width, height, cached, sig);
                 return;
             }
             self.focused_tool = 0;
             self.inspector_block = 0;
+            self.inspector_sig = 0;
+            self.inspector_output_rows = 0;
             self.inspector_total = 0;
         }
         was_inspector := self.inspector_block != 0;
         self.inspector_block = 0;
+        self.inspector_sig = 0;
+        self.inspector_output_rows = 0;
         stale: u64 = if !same_geom || was_inspector { 2 } else if !same_rev || self.groups_dirty { 1 } else { 0 };
         mut pool := self.take_pool(stale);
         self.width = width;

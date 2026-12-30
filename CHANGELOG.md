@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.12)
 
+- **Action inspector scroll stability:** Fixed the focused tool/action page snapping back to the top when scrolling up during a live turn (inspector rows now carry their exact row index in `part_row`), anchored `Source` lines when `Live output` grows above them in Code Mode, and cached inspector layout by the focused block's own content signature instead of re-shaping on unrelated transcript updates.
+
 - **Fast local image loading:** Desktop `borg-ui` now fetches and decodes visible images even when unfocused, prefetches newly committed local `ImageRef` blobs immediately, wakes immediately when bytes are readable on the socket, and uses tighter local stall/retry timeouts (3s/0.5s vs 12s/2s remote); `borgd` raises local IPC `L3_BULK` feeding and TX backlog headroom from 16 KiB to 256 KiB while keeping 16 KiB on remote/relay links.
 
 - **Session sidebar model badge:** Desktop sidebar session rows now display the lead/director model name (e.g. `Opus 5.6`, `GPT-6.3 Astra`) in the metadata subtitle, dropping the redundant `This PC` tag on local threads before truncating the model name.
