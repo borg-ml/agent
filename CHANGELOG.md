@@ -7,6 +7,7 @@ Git comparison.
 
 - Added a **Sessions layout** option in Settings → Appearance (`Left sidebar` vs `Top-right card`) so desktop users can choose between the classic full-height left rail and a compact, content-sized floating top-right Liquid Glass card, with a continuous 4-octave Dual-Kawase optical blur cascade (`scene → fine → mid → 5-level frost`) and unified bevel-to-interior luminance/rim feathering.
 - **Warm vibrant pink bottom working glow:** Updated the active working/streaming bottom glow in `borg-ui` to a warm vibrant pink (`#ff6ea8` -> `#de3c8e`).
+- **Compaction reason for inline media cap:** When Antigravity/ACP auto-compaction fires because accumulated inline images reached the 16 MiB soft limit while text context still has headroom, both the `Compacting context` and `Compacted context` notices now state the inline media limit (e.g. `~16 MiB inline media limit`).
 
 ## 0.33.14 (2026-12-30)
 

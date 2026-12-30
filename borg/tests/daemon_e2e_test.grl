@@ -3382,15 +3382,24 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     mc_sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&mc_sid).expect("mc_sid") };
     mc_blocks := rt_durable::read_blocks(&d.store, &mc_sid_obj, borg_types::Seq(0)) ?? []rt_durable::JournalBlock();
     mut mc_saw_compact := false;
+    mut mc_saw_media_start := false;
+    mut mc_saw_media_done := false;
     for blk in &mc_blocks {
         match &blk.block {
             .Markdown(m) => {
                 if contains(m.text.bytes(), b"Compacted-seen=1") { mc_saw_compact = true; }
             },
+            .Notice(n) => {
+                if (n.code == "compaction_started") && contains(n.text.bytes(), b"inline media limit") {
+                    mc_saw_media_start = true;
+                } else if (n.code == "compaction_summary") && contains(n.text.bytes(), b"inline media limit") {
+                    mc_saw_media_done = true;
+                }
+            },
             _ => {}
         }
     }
-    check(t, mc_saw_compact, "acp_media: proactive /compact triggered after 22 image views");
+    check(t, mc_saw_compact && mc_saw_media_start && mc_saw_media_done, f"acp_media: proactive /compact triggered after 22 image views and explains inline media limit (compact={mc_saw_compact}, start={mc_saw_media_start}, done={mc_saw_media_done})");
 
     c.free();
     d.shutdown();
