@@ -444,7 +444,7 @@ impl Picker {
         Some(path)
     }
 
-    fn line(&self, w: &ui_window::Window, bytes: &[u8]) -> []ui_type::Line {
+    fn line(&self, w: &mut ui_window::Window, bytes: &[u8]) -> []ui_type::Line {
         w.layout(false, bytes, ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false }, 131072.0)
     }
 

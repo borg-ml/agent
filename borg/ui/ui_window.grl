@@ -584,6 +584,7 @@ pub struct Window {
     pub height: i64 = 740,
     pub scale: f64 = 1.0,
     font: []u8, mono: []u8, fallback: []u8, rtl: []u8, emoji: []u8, symbols: []u8,
+    shaper: ui_type::Shaper = ui_type::Shaper::new(),
     labels: []Label, label_buckets: []u32 = [], label_tombstones: u64 = 0, next: u64 = 0,
     widths: []WidthEntry = [], width_buckets: []u32 = [], width_tombstones: u64 = 0, width_next: u64 = 0
 }
@@ -671,7 +672,7 @@ pub struct Mixed {
     pub key: string
 }
 
-pub fn mixed(w: &Window, text: &[u8], style: ui_type::Style, width: f64) -> ([]Mixed)? {
+pub fn mixed(w: &mut Window, text: &[u8], style: ui_type::Style, width: f64) -> ([]Mixed)? {
     if text.len() > 1024 { return None; }
     mut breaks := []u64();
     for _ in 4 {
@@ -835,33 +836,35 @@ impl Window {
     }
 
     // Segoe UI and the Windows CJK faces lack ticks, triangles and diamonds; Segoe UI Symbol has them.
-    fn spare(&self, text: &[u8]) -> &[u8] {
-        if self.symbols.len() > 0 {
+    fn use_symbols(has_symbols: bool, text: &[u8]) -> bool {
+        if has_symbols {
             for (_, c) in text.char_indices() {
                 u := c.u32();
-                if u == 0x2298 || u == 0x26a0 || u == 0x2713 || u == 0x2717 || (u >= 0x25a0 && u <= 0x25ff) { return &self.symbols; }
+                if u == 0x2298 || u == 0x26a0 || u == 0x2713 || u == 0x2717 || (u >= 0x25a0 && u <= 0x25ff) { return true; }
             }
         }
-        &self.fallback
+        false
     }
 
-    pub fn layout(&self, code: bool, text: &[u8], style: ui_type::Style, width: f64) -> []ui_type::Line {
+    pub fn layout(&mut self, code: bool, text: &[u8], style: ui_type::Style, width: f64) -> []ui_type::Line {
+        use_sym := Window::use_symbols(self.symbols.len() > 0, text);
         primary := if code { &self.mono } else { &self.font };
-        ui_type::layout_with_fallback(primary, self.spare(text), text, style, width)
+        alt := if use_sym { &self.symbols } else { &self.fallback };
+        self.shaper.layout_with_fallback(primary, alt, text, style, width)
     }
 
-    pub fn color_layout(&self, text: &[u8], style: ui_type::Style, width: f64) -> []ui_type::Line {
+    pub fn color_layout(&mut self, text: &[u8], style: ui_type::Style, width: f64) -> []ui_type::Line {
         if self.emoji.len() == 0 { return []; }
-        ui_type::layout_with_fallback(&self.font, &self.fallback, text, style, width, &self.emoji)
+        self.shaper.layout_with_fallback(&self.font, &self.fallback, text, style, width, &self.emoji)
     }
 
-    pub fn color_text(&self, text: &[u8], style: ui_type::Style) -> ui_type::ColorLine? {
-        ui_type::color_line(&self.font, &self.emoji, text, style, 0xe8e0df, &self.fallback)
+    pub fn color_text(&mut self, text: &[u8], style: ui_type::Style) -> ui_type::ColorLine? {
+        self.shaper.color_line(&self.font, &self.emoji, text, style, 0xe8e0df, &self.fallback)
     }
 
-    pub fn visual(&self, text: &[u8], style: ui_type::Style, runs: &[ui_bidi::Run]) -> ui_type::VisualLine? {
+    pub fn visual(&mut self, text: &[u8], style: ui_type::Style, runs: &[ui_bidi::Run]) -> ui_type::VisualLine? {
         alt := if self.rtl.len() != 0 { &self.rtl } else { &self.fallback };
-        ui_type::visual_line(&self.font, alt, text, style, runs)
+        self.shaper.visual_line(&self.font, alt, text, style, runs)
     }
 
     pub fn is_typing(&self) -> bool { self.typing_on }
@@ -1009,6 +1012,7 @@ impl Window {
         self.clear_cells();
         unsafe {
             if self.vk != 0 { gui_vk_destroy(self.vk); self.vk = 0; }
+            self.shaper.destroy();
             if self.wl != 0 { gui_wl_close(self.wl); self.wl = 0; }
         }
         self.labels = [];
@@ -1686,7 +1690,9 @@ impl Window {
             if self.cells.tiles[i].phase == phase && self.cells.tiles[i].text == text { return Some(i); }
         }
         style := ui_type::Style { px: self.scale * 14.0, weight: 400.0, tabular: false };
-        mut run := ui_type::raster_with_fallback(&self.mono, self.spare(text.bytes()), text.bytes(), style, phase) ?? return None;
+        use_sym := Window::use_symbols(self.symbols.len() > 0, text.bytes());
+        alt := if use_sym { &self.symbols } else { &self.fallback };
+        mut run := self.shaper.raster_with_fallback(&self.mono, alt, text.bytes(), style, phase) ?? return None;
         if run.w > 40 || run.h > 40 || run.w <= 0 || run.h <= 0 { return None; }
         if self.contrast { Window::lift(&mut run.rgba); }
         i := bucket * 8 + self.cells.next[bucket];
@@ -1825,8 +1831,10 @@ impl Window {
             return Some((adv / s).ceil().i64());
         }
         // Slow path: pure-CPU HarfBuzz advance only (NO rasterization, NO Vulkan texture upload!)
+        use_sym := Window::use_symbols(self.symbols.len() > 0, text.bytes());
         face := if code { &self.mono } else { &self.font };
-        adv := ui_type::measure_width(face, self.spare(text.bytes()), text.bytes(), style) ?? return None;
+        alt := if use_sym { &self.symbols } else { &self.fallback };
+        adv := self.shaper.measure_width(face, alt, text.bytes(), style) ?? return None;
         h := label_hash(text, style, code, false);
         entry := WidthEntry { hash: h, text: text.to_string(), code, tabular: style.tabular, px: style.px, weight: style.weight, optical_pt: style.optical_pt, advance: adv };
         if self.widths.len() < WIDTH_CAP {
@@ -1861,8 +1869,10 @@ impl Window {
         optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
         style := ui_type::Style { px: s * size, weight, tabular, optical_pt };
         if Some(i) := self.lookup(text, style, code, false) { return Some(i); }
+        use_sym := Window::use_symbols(self.symbols.len() > 0, text.bytes());
         face := if code { &self.mono } else { &self.font };
-        run := ui_type::raster_with_fallback(face, self.spare(text.bytes()), text.bytes(), style)?;
+        alt := if use_sym { &self.symbols } else { &self.fallback };
+        run := self.shaper.raster_with_fallback(face, alt, text.bytes(), style)?;
         self.upload(text, style, code, false, &run)
     }
 

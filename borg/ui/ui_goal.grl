@@ -701,7 +701,7 @@ impl Popover {
         (true, cmd_none())
     }
 
-    fn reflow_objective(&mut self, w: &ui_window::Window, width: i64) {
+    fn reflow_objective(&mut self, w: &mut ui_window::Window, width: i64) {
         s := w.scale;
         if self.obj_scale == s && self.obj_width == width && self.obj_display[..] == self.obj_buf.text() {
             return;
@@ -753,7 +753,7 @@ impl Popover {
         self.obj_width = width;
     }
 
-    fn wrap_objective(&self, w: &ui_window::Window, text: &str, text_w: i64) -> []string {
+    fn wrap_objective(&self, w: &mut ui_window::Window, text: &str, text_w: i64) -> []string {
         mut out := []string();
         if text.len() == 0 { return out; }
         s := w.scale;

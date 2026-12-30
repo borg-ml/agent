@@ -1357,7 +1357,7 @@ impl Composer {
         ok
     }
 
-    fn layout_paragraph(&mut self, w: &ui_window::Window, paragraph: &[u8], abs_start: u64, style: ui_type::Style, width: f64, code: bool) -> []ui_type::Line {
+    fn layout_paragraph(&mut self, w: &mut ui_window::Window, paragraph: &[u8], abs_start: u64, style: ui_type::Style, width: f64, code: bool) -> []ui_type::Line {
         if paragraph.len() <= ui_buffer::LAYOUT_CHUNK_BYTES {
             if !code && ui_window::directional(paragraph) {
                 return self.mixed(w, paragraph, abs_start, style, width) ?? w.layout(false, paragraph, style, width);
@@ -1378,7 +1378,7 @@ impl Composer {
         rows
     }
 
-    fn tail(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> []ui_type::Line {
+    fn tail(&mut self, w: &mut ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> []ui_type::Line {
         while self.painted.len() > 0 && self.painted[self.painted.len()-1].offset >= start { self.painted.pop(); }
         code := self.runtime.len() > 0;
         if bytes.len() <= ui_buffer::LAYOUT_CHUNK_BYTES && (code || !ui_window::directional(bytes)) {
@@ -1400,7 +1400,7 @@ impl Composer {
         rows
     }
 
-    fn mixed(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> ([]ui_type::Line)? {
+    fn mixed(&mut self, w: &mut ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> ([]ui_type::Line)? {
         mixed := ui_window::mixed(w, bytes, style, width)?;
         mut lines := []ui_type::Line();
         mut extra := []Painted();
@@ -1416,7 +1416,7 @@ impl Composer {
         Some(lines)
     }
 
-    fn ordinary(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64, code: bool) -> []ui_type::Line {
+    fn ordinary(&mut self, w: &mut ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64, code: bool) -> []ui_type::Line {
         if !code && ui_window::pictographs(bytes) {
             lines := w.color_layout(bytes, style, width);
             mut extra := []Painted();

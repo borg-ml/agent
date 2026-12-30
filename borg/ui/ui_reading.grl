@@ -299,7 +299,7 @@ fn tool_scroll_offset(scrolls: &[GroupScroll], key: u64, max_off: u64, live: boo
     if live { max_off } else { 0 }
 }
 
-fn special(rows: &mut []Row, w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
+fn special(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
     if ui_window::directional(text) { return mixed(rows, w, msg, first, text, style, width); }
     if !ui_window::pictographs(text) { return false; }
     lines := w.color_layout(text, style, width);
@@ -326,7 +326,7 @@ fn special(rows: &mut []Row, w: &ui_window::Window, msg: &ui_transcript::Message
     true
 }
 
-fn mixed(rows: &mut []Row, w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
+fn mixed(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
     lines := ui_window::mixed(w, text, style, width) ?? return false;
     for item in lines {
         mut row := item;

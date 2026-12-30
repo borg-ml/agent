@@ -212,7 +212,7 @@ impl Panel {
         None
     }
 
-    fn wrap(&mut self, w: &ui_window::Window, width: i64) {
+    fn wrap(&mut self, w: &mut ui_window::Window, width: i64) {
         if width == self.line_width && w.scale == self.line_scale { return; }
         self.line_width = width;
         self.line_scale = w.scale;

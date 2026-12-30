@@ -235,7 +235,7 @@ impl Search {
         if cursor < rows.len() { self.focus_on(&rows[cursor]); }
     }
 
-    pub fn key(&mut self, code: u32, mods: u32, app: &ui_sessions::Browser, w: &ui_window::Window) {
+    pub fn key(&mut self, code: u32, mods: u32, app: &ui_sessions::Browser, w: &mut ui_window::Window) {
         word_mod := (mods & 0x3c0) != 0;
         if (code == 42 && word_mod) || (code == 26 && (mods & 0xc0) != 0) {
             self.cursor = 0;
