@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.15)
+## Unreleased (since 0.33.16)
+
+## 0.33.16 (2026-12-30)
 
 - Matched main window translucency (`WINDOW_ALPHA = 0.74`) to the floating Sessions Liquid Glass card.
 - Updated default app preferences to match the recommended setup (`ui_sidebar = true`, `ui_sidebar_layout = "corner"`, `streaming_word = true`, `show_done_at = true`, `sound = "unfocused"`, `keep_awake = "lid"`, `auto_copy = true`) and renamed the streaming reply option from **Word by word** to **Token by token**.
