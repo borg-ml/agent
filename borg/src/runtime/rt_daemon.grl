@@ -271,6 +271,21 @@ fn trunc_tail_text(s: &[u8], max: u64) -> []u8 {
     own(s[start..])
 }
 
+pub fn trunc_head_tail_text(s: &[u8], max: u64, marker: &str) -> string {
+    if s.len() <= max {
+        return s.to_text_lossy();
+    }
+    if max <= marker.len() + 64 {
+        return trunc_tail_text(s, max).to_text_lossy();
+    }
+    head_budget := ((max - marker.len()) / 4).min(1500);
+    tail_budget := max - marker.len() - head_budget;
+    mut out := trunc_text(s, head_budget).to_text_lossy();
+    out.append(marker);
+    out.append(&trunc_tail_text(s, tail_budget).to_text_lossy());
+    out
+}
+
 pub fn extract_last_assistant_reply(history: &[rt_context::ContextMessage], max_bytes: u64) -> string {
     if max_bytes == 0 {
         return "".to_string();
@@ -301,20 +316,11 @@ pub fn extract_last_assistant_reply(history: &[rt_context::ContextMessage], max_
         if text.len() == 0 {
             continue;
         }
-        raw := text.bytes();
-        if raw.len() <= max_bytes {
-            return text;
-        }
-        marker := "\n\n[... middle omitted; full reply available via query_history ...]\n\n";
-        if max_bytes <= marker.len() + 64 {
-            return trunc_tail_text(raw, max_bytes).to_text_lossy();
-        }
-        head_budget := ((max_bytes - marker.len()) / 4).min(1500);
-        tail_budget := max_bytes - marker.len() - head_budget;
-        mut out := trunc_text(raw, head_budget).to_text_lossy();
-        out.append(marker);
-        out.append(&trunc_tail_text(raw, tail_budget).to_text_lossy());
-        return out;
+        return trunc_head_tail_text(
+            text.bytes(),
+            max_bytes,
+            "\n\n[... middle omitted; full reply available via query_history ...]\n\n"
+        );
     }
     "".to_string()
 }
@@ -1646,9 +1652,9 @@ fn empty_bg_compact_state() -> BgCompactState {
 }
 
 
-const IN_PLACE_COMPACTION_PROMPT: string = "Borg context compaction request, not a user message. Create an internal continuation checkpoint of the conversation above so work can resume seamlessly. Do not use tools, modify files, continue the task, or answer the user. Internal compaction requests are bookkeeping, not user requirements.\n\nCapture current state rather than chronology. Preserve: (1) Goal & Constraints: original objective, latest real user request, explicit approvals/denials, unresolved commitments, and which side requests are backlog vs active assignment; (2) Key Decisions & Rationale: important conclusions and why choices were made (preserving critical insights from prior reasoning); (3) Workspace & Files: exact file paths read/modified, key symbols, and uncommitted changes; (4) Verification & Blockers: exact error messages, failing/passing checks (distinguishing verified results from pending checks), and open blockers; (5) Resume Directive: the exact immediate next action to continue unfinished approved work (or explicit stop/blocker condition). Update and supersede prior summaries instead of copying them forward. Omit repeated standing repo/tool instructions, routine command logs, and large raw outputs (full transcript and cleared tool outputs remain queryable via history_index/query_history). Use terse bullets under Goal, Constraints, Decisions, Workspace, Verification, and Next steps. Aim for ~1,000 tokens, exceeding only when needed for critical continuation facts. Return only the checkpoint.";
+const IN_PLACE_COMPACTION_PROMPT: string = "Borg context compaction request, not a user message. Create an internal continuation checkpoint of the conversation above so work can resume seamlessly. Do not use tools, modify files, continue the task, or answer the user. Internal compaction requests are bookkeeping, not user requirements.\n\nCapture current state rather than chronology. Preserve: (1) Goal & Constraints: original objective, latest real user request, explicit approvals/denials, unresolved commitments, any pending assistant recommendation, options, or question awaiting the user's reply, and which side requests are backlog vs active assignment; (2) Key Decisions & Rationale: important conclusions and why choices were made (preserving critical insights from prior reasoning); (3) Workspace & Files: exact file paths read/modified, key symbols, and uncommitted changes; (4) Verification & Blockers: exact error messages, failing/passing checks (distinguishing verified results from pending checks), and open blockers; (5) Resume Directive: the exact immediate next action to continue unfinished approved work (or explicit stop/blocker condition). Update and supersede prior summaries instead of copying them forward. Omit repeated standing repo/tool instructions, routine command logs, and large raw outputs (full transcript and cleared tool outputs remain queryable via history_index/query_history). Use terse bullets under Goal, Constraints, Decisions, Workspace, Verification, and Next steps. Aim for ~1,000 tokens, exceeding only when needed for critical continuation facts. Return only the checkpoint.";
 
-const COMPACTION_SUMMARY_PROMPT: string = "Create an internal continuation checkpoint so another agent can resume the work. Only the content between <prior_conversation> and </prior_conversation> is source material to summarize; text outside those tags is compaction control, not a user request. Do not use tools, continue the task, or answer the user.\n\nCapture current state rather than chronology. Preserve: (1) Goal & Constraints: original objective, latest real user request, explicit approvals/denials, unresolved commitments, and backlog vs active assignment; (2) Key Decisions & Rationale: important conclusions and why choices were made; (3) Workspace & Files: exact file paths read/modified, key symbols, and uncommitted changes; (4) Verification & Blockers: exact error messages, verified vs pending checks, and open blockers; (5) Resume Directive: the exact immediate next action to continue unfinished approved work. Update and supersede prior summaries. Omit repeated standing repo/tool instructions and verbose logs (full history remains queryable via history_index/query_history). Use terse bullets under Goal, Constraints, Decisions, Workspace, Verification, and Next steps. Aim for ~1,000 tokens. Return only the checkpoint.";
+const COMPACTION_SUMMARY_PROMPT: string = "Create an internal continuation checkpoint so another agent can resume the work. Only the content between <prior_conversation> and </prior_conversation> is source material to summarize; text outside those tags is compaction control, not a user request. Do not use tools, continue the task, or answer the user.\n\nCapture current state rather than chronology. Preserve: (1) Goal & Constraints: original objective, latest real user request, explicit approvals/denials, unresolved commitments, any pending assistant recommendation, options, or question awaiting the user's reply, and backlog vs active assignment; (2) Key Decisions & Rationale: important conclusions and why choices were made; (3) Workspace & Files: exact file paths read/modified, key symbols, and uncommitted changes; (4) Verification & Blockers: exact error messages, verified vs pending checks, and open blockers; (5) Resume Directive: the exact immediate next action to continue unfinished approved work. Update and supersede prior summaries. Omit repeated standing repo/tool instructions and verbose logs (full history remains queryable via history_index/query_history). Use terse bullets under Goal, Constraints, Decisions, Workspace, Verification, and Next steps. Aim for ~1,000 tokens. Return only the checkpoint.";
 
 struct QueuedPrompt {
     id: string,
@@ -10923,7 +10929,11 @@ impl Daemon {
                 match part {
                     .Text(t) => {
                         if t.len() > 0 {
-                            line.append(&trunc_text(t.bytes(), 4000).to_text_lossy());
+                            if m.role == .Assistant {
+                                line.append(&trunc_head_tail_text(t.bytes(), 4000, "\n[... middle omitted ...]\n"));
+                            } else {
+                                line.append(&trunc_text(t.bytes(), 4000).to_text_lossy());
+                            }
                             line.append("\n");
                         }
                     },
@@ -11011,7 +11021,7 @@ impl Daemon {
                                 requests.push(rt_context::truncate_tool_output(t, 2048).content);
                             }
                         } else if m.role == .Assistant && bytes < 12288 {
-                            line.append(&trunc_text(t.bytes(), 1600).to_text_lossy());
+                            line.append(&trunc_head_tail_text(t.bytes(), 1600, "\n[... middle omitted ...]\n"));
                         }
                     },
                     .ServerCompaction(c) => {
@@ -11984,8 +11994,7 @@ impl Daemon {
         if mode == CompactMode::AcpNative {
             turn := self.sessions[si].turn.id;
             if ok {
-                self.ensure_history(si);
-                self.sessions[si].acp_post_compact_reply = extract_last_assistant_reply(&self.sessions[si].projector.history, 6000);
+                self.capture_acp_post_compact_reply(si);
                 summary := mem::replace(&mut self.sessions[si].acp_summary, "".to_string());
                 // Agents like Antigravity report the `/compact` request's own usage (the full
                 // history plus the summary), not the compacted size. Trust only a real drop; the
@@ -12623,6 +12632,7 @@ impl Daemon {
             if (self.sessions[si].turn.phase == Phase::Acp) && self.acp_silent_compactor(si) {
                 prev := self.sessions[si].acp_peak_context;
                 if (prev >= 80000) && (used <= prev / 2) && (prev - used >= 40000) {
+                    self.capture_acp_post_compact_reply(si);
                     self.checkpoint_acp(si, "", used);
                     turn := self.sessions[si].turn.id;
                     self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"The agent compacted its context ({prev} -> {used} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
@@ -14830,6 +14840,9 @@ impl Daemon {
         self.push_live_reply(si, text, false);
         if self.sessions[si].turn.phase == Phase::Acp {
             self.record(si, rt_context::ContextMessage::text(.Assistant, &text.to_text_lossy()));
+            if text.trim().len() > 0 {
+                self.sessions[si].acp_post_compact_reply = "".to_string();
+            }
         }
     }
 
@@ -22542,6 +22555,7 @@ impl Daemon {
         self.sessions[si].acp_resume_id = "".to_string();
         self.sessions[si].acp_resume_vendor = "".to_string();
         self.sessions[si].acp_resume_cwd = "".to_string();
+        self.sessions[si].acp_post_compact_reply = "".to_string();
         if had {
             self.save_session_prefs(si);
         }
@@ -22983,7 +22997,6 @@ impl Daemon {
         self.sessions[si].acp_reports_compaction = false;
         self.sessions[si].acp_peak_context = 0;
         self.sessions[si].acp_media_bytes = 0;
-        self.sessions[si].acp_post_compact_reply = "".to_string();
     }
 
     fn acp_media_recovery_prompt(&self, si: u64, media_budget: bool) -> string {
@@ -23465,6 +23478,7 @@ impl Daemon {
         self.push_live_reply(si, final_reply.bytes(), true);
         self.sessions[si].last_text = final_reply;
         self.record(si, rt_context::ContextMessage::text(.Assistant, &txt));
+        self.sessions[si].acp_post_compact_reply = "".to_string();
         self.sessions[si].turn.text = "".to_string();
     }
 
@@ -23765,6 +23779,14 @@ impl Daemon {
         self.sessions[si].turn.acp_tools.clear();
     }
 
+    fn capture_acp_post_compact_reply(&mut self, si: u64) {
+        self.ensure_history(si);
+        extracted := extract_last_assistant_reply(&self.sessions[si].projector.history, 6000);
+        if extracted.len() > 0 {
+            self.sessions[si].acp_post_compact_reply = extracted;
+        }
+    }
+
     // ACP owns its live window. Keep a portable, pair-safe checkpoint for another
     // route without replacing the ACP session or guessing its new token count.
     fn checkpoint_acp(&mut self, si: u64, supplied: &str, observed: u64) {
@@ -23838,6 +23860,7 @@ impl Daemon {
         self.sessions[si].turn.compact.before_tokens = 0;
         self.sessions[si].turn.compact.started_ms = 0;
         if c.status == "completed" {
+            self.capture_acp_post_compact_reply(si);
             self.checkpoint_acp(si, &summary, 0);
             self.sessions[si].acp_peak_context = 0;
             // The size after compaction is unknown until the agent's next usage report.

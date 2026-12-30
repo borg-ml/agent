@@ -5,7 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.33.6)
 
-- **ACP/Gemini post-compaction continuity:** capture the immediately preceding visible assistant reply (up to 6 KB, preserving both opening context and closing recommendation/offer) before ACP `/compact` finishes and prepend it once to the next user prompt, so short follow-ups like `ok` no longer force history lookups.
+- **Post-compaction continuity across all providers:** capture the immediately preceding visible assistant reply (up to 6 KB, keeping both opening context and closing recommendation/offer) across all ACP compaction paths (Borg `/compact`, agent-initiated `compaction_update` such as Muse, and silent compactions, preserved across double `/compact` and session resume) and prepend it once to the next user prompt; on non-ACP providers (OpenAI/Codex, Claude, and Chat Completions lanes), guard `plan_compaction_split` so a large follow-up prompt still retains the immediately preceding assistant reply verbatim, keep head+tail instead of head-only when truncating assistant replies for compaction transcripts/offline summaries, and instruct compaction prompts to preserve any pending assistant recommendation, options, or question awaiting user reply.
 ## 0.33.6 (2026-12-29)
 
 - **Non-blocking image send & cleaner Answered card:** moved disposable `blob-cache` image/preview writes and composer prompt-history writes off the main GUI thread onto `tui_select::FileWriter` (removing synchronous `fsync()` stalls under heavy disk I/O), added a bounded in-memory upload cache for instant zero-disk-read echo rendering and recall, fixed a hover-preview GPU texture leak, and removed the vertical left accent bar from inline Answered/dismissed question cards.

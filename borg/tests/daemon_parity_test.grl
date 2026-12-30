@@ -2806,12 +2806,16 @@ fn test_acp_post_compact_reply_preservation(t: &mut Tally) {
     mut hist2 := []rt_context::ContextMessage();
     hist2.push(rt_context::ContextMessage {
         role: .Assistant,
-        parts: []rt_context::ContextPart[rt_context::ContextPart::Text(big)],
+        parts: []rt_context::ContextPart[rt_context::ContextPart::Text(big.to_string())],
         seq: 1,
     });
     bounded := rt_daemon::extract_last_assistant_reply(&hist2, 600);
     check(t, bounded.bytes().len() <= 600, "long assistant reply stays within byte cap");
     check(t, bounded.starts_with("OPENING_HEADER:") && bounded.ends_with("FINAL_RECOMMENDATION: sync saves to suspect."), "long assistant reply preserves both opening and closing recommendation");
+
+    // Shared head+tail truncation helper also preserves closing recommendation for compact transcripts & offline summaries
+    ht := rt_daemon::trunc_head_tail_text(big.bytes(), 400, "\n[... middle omitted ...]\n");
+    check(t, ht.bytes().len() <= 400 && ht.starts_with("OPENING_HEADER:") && ht.ends_with("FINAL_RECOMMENDATION: sync saves to suspect."), "trunc_head_tail_text keeps opening and closing recommendation within cap");
 }
 
 fn main() -> u64 {

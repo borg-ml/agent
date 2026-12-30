@@ -334,6 +334,17 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, rt_context::plan_compaction_split(&p.history, from4 + 1).expect("plan_compaction_split succeeds").index == 3, "split: more kept tokens move the split earlier");
     check(t, rt_context::split_is_pair_safe(&p.history, big_keep.index) && p.history[big_keep.index].role != .ToolResult, "split: chosen boundary is pair safe");
     check(t, rt_context::plan_compaction_split(&p.history, 1000000) == None, "split: nothing to compact when keeping everything");
+    // Large new user prompt filling keep_recent_tokens must still preserve the immediately preceding visible assistant reply
+    large_follow := [
+        user(&long),
+        rt_context::ContextMessage::text(.Assistant, "Recommendation: sync saves to suspect."),
+        user(&long)
+    ];
+    lf_keep := rt_context::message_tokens(&large_follow[2]);
+    lf_split := rt_context::plan_compaction_split(&large_follow, lf_keep).expect("large-prompt split succeeds");
+    check(t, lf_split.index == 1, "split: large new user prompt still keeps preceding visible assistant reply verbatim");
+    // Emergency keep_recent_tokens=1 still allows compacting past the preceding assistant reply on overflow
+    check(t, rt_context::plan_compaction_split(&large_follow, 1).expect("overflow split succeeds").index == 2, "split: keep_recent=1 still compacts maximally on overflow");
     pending := [user("go"), tool_use("x", false), user("steer while x runs")];
     pend := rt_context::plan_compaction_split(&pending, 1).expect("plan_compaction_split succeeds");
     check(t, pend.index == 1, "split: uncompleted turn keeps its pending tool call");

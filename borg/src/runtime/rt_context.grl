@@ -1184,6 +1184,16 @@ fn is_user_turn(m: &ContextMessage) -> bool {
     true
 }
 
+fn has_visible_text(m: &ContextMessage) -> bool {
+    for p in &m.parts {
+        match p {
+            .Text(t) => { if t.bytes().trim().len() > 0 { return true; } },
+            _ => {}
+        }
+    }
+    false
+}
+
 // Keep the recent token tail and pending calls. A long turn can span multiple checkpoints:
 // once a complete tool batch fits in the prefix, its prompt can go into the summary too.
 pub fn plan_compaction_split(messages: &[ContextMessage], keep_recent_tokens: u64) -> CompactionSplit? {
@@ -1210,6 +1220,19 @@ pub fn plan_compaction_split(messages: &[ContextMessage], keep_recent_tokens: u6
     while limit > 0 && acc < keep_recent_tokens.max(1) {
         limit -= 1;
         acc += message_tokens(&messages[limit]);
+    }
+    // When a large new user prompt alone fills `keep_recent_tokens`, keep the immediately
+    // preceding visible assistant reply verbatim too (when reasonably sized and pair-safe)
+    // so non-ACP providers never lose the recommendation or question being answered.
+    if keep_recent_tokens > 1 && limit == n - 1 && last_user == n - 1 && n >= 3 {
+        prev := &messages[n - 2];
+        if prev.role == .Assistant
+            && has_visible_text(prev)
+            && message_tokens(prev) <= keep_recent_tokens
+            && (n - 2 > 1 || messages[0].role != .CompactionSummary)
+            && split_is_pair_safe(messages, n - 2) {
+            limit = n - 2;
+        }
     }
     mut i := limit;
     while i > 0 {
