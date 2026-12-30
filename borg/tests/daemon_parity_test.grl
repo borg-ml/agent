@@ -2688,8 +2688,22 @@ fn test_ask_user_bridge_and_goal_pause(t: &mut Tally, mock: &str) {
     mut r_mcp := rpc_open(&f"{root}/run/borgd.sock");
     mut r_ui := rpc_open(&f"{root}/run/borgd.sock");
 
-    // 1. Start ask_user via borg_agent MCP bridge (non-blocking park).
-    ask_req := f"{{\"id\":101,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"questions\":[{{\"id\":\"ord\",\"header\":\"Ordering\",\"question\":\"How should sessions be ordered?\",\"options\":[\"(Recommended) Sort by most recent\",\"Frozen\"]}},{{\"id\":\"lay\",\"header\":\"Layout\",\"question\":\"Flat or grouped?\",\"options\":[{{\"label\":\"Flat with tags\",\"recommended\":true}},{{\"label\":\"Grouped\"}}]}}]}}}}}}\n";
+    // 0. By default (blocking omitted/false), ask_user returns immediately without parking,
+    //    opens the detached card, and does NOT block or pause active goals.
+    ask_nb := f"{{\"id\":100,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Optional preference?\",\"options\":[\"Option A\",\"Option B\"]}}}}}}\n";
+    unsafe { ffi_sys::borg_tty_write_all(r_mcp.fd, ask_nb.bytes()); }
+    nb_res := sub(&rpc_read(&mut r_mcp, &mut d, 100), b"result");
+    nb_txt := text_at(&nb_res, b"content");
+    check(t, !rt_daemon::jget_bool(&nb_res, b"is_error") && contains(nb_txt.bytes(), b"\"pending\":true") && contains(nb_txt.bytes(), b"\"blocking\":false"),
+        &f"default ask_user returns immediately non-blocking ({nb_txt})");
+    qg_nb := sub(&rpc(&mut r_ui, &mut d, 90, "question.get", &f"{{\"session_id\":\"{skey}\"}}"), b"result");
+    qg_nb_txt := json::to_text(&qg_nb);
+    check(t, contains(qg_nb_txt.bytes(), b"\"detached\":true") && contains(qg_nb_txt.bytes(), b"\"blocking\":false") && contains(qg_nb_txt.bytes(), b"Optional preference?"),
+        &f"default non-blocking ask_user exposes detached pending card ({qg_nb_txt})");
+    _ := rpc(&mut r_ui, &mut d, 91, "question.answer", &f"{{\"session_id\":\"{skey}\",\"cancelled\":true}}");
+
+    // 1. Start blocking ask_user via borg_agent MCP bridge (blocking=true parks until answered).
+    ask_req := f"{{\"id\":101,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"blocking\":true,\"questions\":[{{\"id\":\"ord\",\"header\":\"Ordering\",\"question\":\"How should sessions be ordered?\",\"options\":[\"(Recommended) Sort by most recent\",\"Frozen\"]}},{{\"id\":\"lay\",\"header\":\"Layout\",\"question\":\"Flat or grouped?\",\"options\":[{{\"label\":\"Flat with tags\",\"recommended\":true}},{{\"label\":\"Grouped\"}}]}}]}}}}}}\n";
     unsafe { ffi_sys::borg_tty_write_all(r_mcp.fd, ask_req.bytes()); }
     for _ in 12 { d.step(5); }
 
@@ -2724,8 +2738,8 @@ fn test_ask_user_bridge_and_goal_pause(t: &mut Tally, mock: &str) {
     check(t, contains(j_ans.text.bytes(), b"\"resolved_question\"") && contains(j_ans.text.bytes(), b"\"shown_as_prompt\":false") && contains(j_ans.text.bytes(), b"Sort by most recent") && contains(j_ans.text.bytes(), b"Flat with tags"),
         "question.answer persists structured resolved_question notice for thread display");
 
-    // 5. Chat message fallback resolves an open question cleanly with via_chat=true.
-    ask2 := f"{{\"id\":102,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Pick release timing?\",\"options\":[\"Now\",\"Later\"]}}}}}}\n";
+    // 5. Chat message fallback resolves an open blocking question cleanly with via_chat=true.
+    ask2 := f"{{\"id\":102,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"blocking\":true,\"question\":\"Pick release timing?\",\"options\":[\"Now\",\"Later\"]}}}}}}\n";
     unsafe { ffi_sys::borg_tty_write_all(r_mcp.fd, ask2.bytes()); }
     for _ in 10 { d.step(5); }
     d.submit_prompt(0, b"Wait until tomorrow morning", false);
@@ -2737,8 +2751,8 @@ fn test_ask_user_bridge_and_goal_pause(t: &mut Tally, mock: &str) {
     check(t, contains(j_chat.text.bytes(), b"\"shown_as_prompt\":true"),
         "chat-answered ask_user marks resolved_question shown_as_prompt=true to avoid thread duplication");
 
-    // 6. Dismissing a question resolves cleanly with cancelled=true.
-    ask3 := f"{{\"id\":103,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Cancel test?\",\"options\":[\"Yes\",\"No\"]}}}}}}\n";
+    // 6. Dismissing a blocking question resolves cleanly with cancelled=true.
+    ask3 := f"{{\"id\":103,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{skey}\",\"name\":\"ask_user\",\"arguments\":{{\"blocking\":true,\"question\":\"Cancel test?\",\"options\":[\"Yes\",\"No\"]}}}}}}\n";
     unsafe { ffi_sys::borg_tty_write_all(r_mcp.fd, ask3.bytes()); }
     for _ in 10 { d.step(5); }
     can := sub(&rpc(&mut r_ui, &mut d, 7, "question.answer", &f"{{\"session_id\":\"{skey}\",\"cancelled\":true}}"), b"result");
