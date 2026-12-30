@@ -1112,8 +1112,8 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(ui_sidebar::effective_width(false, 1440, false) == 0, "disabled sidebar has 0 width");
     assert_true(ui_sidebar::effective_width(true, 1440, true) == 0, "touch/phone hides desktop sidebar");
     assert_true(ui_sidebar::effective_width(true, 720, false) == 0, "narrow window hides sidebar below threshold");
-    assert_true(ui_sidebar::effective_width(true, 760, false) == ui_sidebar::SIDEBAR_WIDTH, "wide desktop shows default sidebar width");
-    assert_true(ui_sidebar::effective_width(true, 2000, false) == 320, "wide desktop caps sidebar at 320px");
+    assert_true(ui_sidebar::effective_width(true, 760, false) == ui_sidebar::SIDEBAR_WIDTH, "wide desktop shows 256px sidebar");
+    assert_true(ui_sidebar::effective_width(true, 2000, false) == 288, "wide desktop caps sidebar at 288px");
     // Guard against Grail trapping on u64 multiply overflow inside inspector_signature().
     mut imsg := ui_transcript::Message { block_id: 42, user: false, text: "".to_string(), streaming: false, tool_input: "print(1)".to_string(), tool_output: "1\n".to_string(), status: borg_proto::TOOL_STATUS_RUNNING, .. };
     sig1 := ui_reading::Reader::inspector_signature(&imsg);

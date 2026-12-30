@@ -8,7 +8,6 @@ Git comparison.
 ## Unreleased (since 0.33.13)
 
 - **Fix crash opening action/tool inspector:** Replaced trapping `*` with `.wrap_mul()` in `ui_reading::Reader::inspector_signature`, which panicked with `SIGABRT` on `u64` FNV-1a multiplication overflow whenever a tool card was opened.
-- **Cleaner sidebar header and wider session titles:** Replaced the stacked dual glass capsules at the top of the Sessions rail with a calmer unified header and recessed search field, widened the desktop sidebar (`276–320 px`), and stopped reserving 34 px of blank right margin on non-hovered rows so much more of each session title and model subtitle stays visible.
 
 ## 0.33.13 (2026-12-30)
 
