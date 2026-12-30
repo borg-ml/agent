@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.7)
+## Unreleased (since 0.33.8)
+
+## 0.33.8 (2026-12-30)
 
 - **Faster text shaping, Vulkan rendering, and mobile responsiveness (`grail-ui` `ce88827` + `borg-ui`):** wired the new cached HarfBuzz `ui_type::Shaper` into `ui_window::Window` (reusing parsed `hb_face_t`, styled `hb_font_t`, `hb_buffer_t`, and `hb_raster_draw_t` across calls for ~16× faster `measure_width` and ~1.9× faster rasterization); double-buffered Vulkan frame command buffers and mapped storage rings with timeline-fence pipelining instead of per-frame `gr_queue_wait_idle`; added dirty row-band atlas sub-rect uploads and a persistent staging buffer + reusable command buffer/fence in `grail_graphics_crossplatform.patch` (eliminating 4 MiB per-upload `vkAllocateMemory` + `vkQueueWaitIdle` stalls on mobile/cross-platform builds); bypassed `scene_tex` + `blit_swap` when `glass_count == 0`, scissored Kawase blur passes to active glass panel bands, and simplified flat-interior `liquid_glass.frag` sampling from 5 taps to 1; replaced Android's per-pump JNI inset reflection storm with `OnApplyWindowInsetsListener`, throttled mobile fling polling from 500 Hz to 120 Hz, and made `gui_wl_peek_event` non-blocking.
 - **Faster transcript layout, rendering & glyph/width caching (desktop & mobile):** replaced O(W²)/O(C²) inline-code prose wrapping with O(W) incremental measurement + O(log C) binary search, preserved finalized streaming prose parts and pooled rows across scroll/toggle actions instead of wiping the layout pool, cached focused-tool inspector rows across scroll frames, precomputed per-part code-fence state and `pretty_meta` on `Message`, replaced O(R²) `row_y` layout scans and per-frame `Message` clones in `paint()` with O(R) prefix sums and zero-copy views, switched `Window` label/width hash caches from full-table rebuilds to O(1) tombstone reuse, bounded the aurora/glow quad to its active bottom band, and quantized running ribbon/atmosphere texture updates.
