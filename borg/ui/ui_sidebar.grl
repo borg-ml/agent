@@ -558,8 +558,8 @@ impl Sidebar {
                     w.label_tabular(icon_x + 4 - width / 2, sy2, width + 2, &label, ui_palette::SUBAGENT_PURPLE, size, 600.0);
                 }
 
-                // Reserve a fixed right slot for the hover Archive/Unarchive icon; make room for hover/confirm controls.
-                right_limit := if show_del_confirm { del_confirm_r.x - 6 } else if show_copy_btn { copy_r.x - 6 } else if can_arch { rr.x + rr.w - 34 } else { rr.x + rr.w - 10 };
+                // Give titles the full row width at rest; only shrink when hover/confirm controls are visible.
+                right_limit := if show_del_confirm { del_confirm_r.x - 6 } else if show_copy_btn { copy_r.x - 6 } else if show_arch_btn { arch_r.x - 6 } else if show_del_btn { del_r.x - 6 } else { rr.x + rr.w - 10 };
                 if show_del_confirm {
                     w.card(
                         del_confirm_r, 7.0, 3.0, 1.0,

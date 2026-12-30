@@ -1076,11 +1076,17 @@ impl Window {
         (px, py) := self.pointer_pos();
         hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
         self.glass_opacity = shown.f32();
-        self.glass(r, r.h.f64() * 0.5, 2.0, ui_glass::pill(), px, py, if hov { 0.45 } else { 0.0 });
+        mut mat := ui_glass::pill();
+        mat.bevel_px = 10.0;
+        mat.refraction_px = 3.5;
+        mat.tint_alpha = 0.20;
+        mat.rim_strength = 0.22;
+        mat.shadow_px = 5.0;
+        mat.shadow_alpha = 0.06;
+        self.glass(r, r.h.f64() * 0.5, 2.0, mat, px, py, if hov { 0.45 } else { 0.0 });
         self.glass_opacity = 1.0;
         self.layer = 1;
-        inner := ui_geometry::Rect { x: r.x + 2, y: r.y + 2, w: r.w - 4, h: r.h - 4 };
-        self.pill(inner, accent, (if hov { 0.16 } else { 0.07 }) * shown, accent, (if hov { 0.09 } else { 0.03 }) * shown, 0xffffff, (if hov { 0.20 } else { 0.0 }) * shown);
+        self.pill(r, accent, (if hov { 0.16 } else { 0.06 }) * shown, accent, (if hov { 0.09 } else { 0.025 }) * shown, 0xffffff, (if hov { 0.20 } else { 0.0 }) * shown);
         hov
     }
 
