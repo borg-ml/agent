@@ -29,7 +29,7 @@ rm -rf "$stage" "$work/graphics" "$work/classes"; mkdir -p "$stage/lib" "$work/c
 cp -RL "$GRAIL_HOME/graphics" "$work/graphics"
 patch -s -d "$work/graphics" -p1 < "$ui/gpu/grail_graphics_crossplatform.patch"
 cp "$ui"/android/java/ml/grail/ui/*.java "$work/classes/"
-[[ $(git hash-object "$work/classes/GrailActivity.java") == 7ad7e8be3b2ffc13eb46ef52f42528fb7f9c7e0b ]] || {
+[[ $(git hash-object "$work/classes/GrailActivity.java") == 6077780689640bb813f820a9d1f0d9f304cd4de1 ]] || {
     echo "grail-ui GrailActivity.java changed; review $here/dictate.patch" >&2; exit 1;
 }
 patch -s -F 0 "$work/classes/GrailActivity.java" < "$here/dictate.patch"
