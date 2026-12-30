@@ -1268,6 +1268,7 @@ pub struct WsDecoder {
     frag_op: WsOpcode,
     frag: []u8,
     messages: []WsMessage,
+    msg_head: u64,
     closed: bool,
     failed: bool,
     pub max_frame: u64,
@@ -1283,6 +1284,7 @@ impl WsDecoder {
             frag_op: .Binary,
             frag: []u8(),
             messages: []WsMessage(),
+            msg_head: 0,
             closed: false,
             failed: false,
             max_frame: DEFAULT_MAX_WS_FRAME,
@@ -1314,10 +1316,26 @@ impl WsDecoder {
     }
 
     pub fn next(&mut self) -> WsMessage? {
-        if self.messages.len() == 0 {
+        if self.msg_head >= self.messages.len() {
             return None;
         }
-        Some(self.messages.remove(0))
+        idx := self.msg_head;
+        self.msg_head += 1;
+        out := mem::replace(&mut self.messages[idx], WsMessage { opcode: .Binary, data: []u8() });
+        if self.msg_head >= self.messages.len() {
+            self.messages.clear();
+            self.msg_head = 0;
+        } else if self.msg_head >= 64 && self.msg_head * 2 >= self.messages.len() {
+            mut kept := []WsMessage();
+            mut i := self.msg_head;
+            while i < self.messages.len() {
+                kept.push(mem::replace(&mut self.messages[i], WsMessage { opcode: .Binary, data: []u8() }));
+                i += 1;
+            }
+            self.messages = kept;
+            self.msg_head = 0;
+        }
+        Some(out)
     }
 
     // True once a Close frame has been received.

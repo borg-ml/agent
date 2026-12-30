@@ -26,6 +26,8 @@ fn collect(src: &[ui_sessions::Row], machine: &ui_sessions::Machine, dest: &mut 
 pub struct Network {
     others: []ui_sessions::Browser = [],
     due: u64 = 0,
+    dir_due: u64 = 0,
+    dir_dirty: bool = false,
     frozen: bool = false,
     pub detached: bool = false
 }
@@ -94,7 +96,7 @@ impl Network {
         now := net_tunnel::now_ms();
         mut changed := false;
         if now >= self.due && app.pending_pair.is_none() {
-            self.due = now + 10000;
+            self.due = now + 60000;
             changed = self.discover(app);
             if self.detached { return; }
         }
@@ -127,8 +129,11 @@ impl Network {
         }
         if self.frozen && !app.freeze_row_order { changed = true; }
         self.frozen = app.freeze_row_order;
-        if !changed { return; }
-        app.dirty = true;
+        if changed { self.dir_dirty = true; app.dirty = true; }
+        if !self.dir_dirty { return; }
+        if app.viewing && app.directory.len() > 0 && now < self.dir_due { return; }
+        self.dir_dirty = false;
+        self.dir_due = now + 250;
         if app.machines.len() <= 1 {
             app.directory.clear(); app.directory_archived.clear();
             return;

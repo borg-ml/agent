@@ -1129,29 +1129,54 @@ impl Link {
     fn drain_ws(&mut self, now: u64, budget_ms: u64) {
         start := if budget_ms > 0 { net_tunnel::now_ms() } else { 0 };
         mut done: u64 = 0;
+        mut batch := []u8();
         self.ws_pending = false;
         loop {
             m := self.ws_dec.next() ?? break;
             done += 1;
             if m.opcode == .Binary {
                 if m.data.len() > 0 {
-                    unsafe {
-                        ffi_client::borg_client_transport_recv(self.client, self.gen, &m.data, now);
+                    if batch.len() == 0 {
+                        batch = m.data;
+                    } else {
+                        batch.append(m.data[..]);
                     }
                 }
-            } else if m.opcode == .Ping {
-                self.conn.send(&net_tunnel::ws_message(true, .Pong, &m.data));
-                self.conn.flush_tx();
-            } else if m.opcode == .Close {
-                self.fail(now);
-                return;
+                if batch.len() >= 65536 {
+                    unsafe {
+                        ffi_client::borg_client_transport_recv(self.client, self.gen, &batch, now);
+                    }
+                    batch.clear();
+                    if !self.has_conn { return; }
+                    if budget_ms > 0 && net_tunnel::now_ms().saturating_sub(start) >= budget_ms {
+                        self.ws_pending = true;
+                        return;
+                    }
+                }
+            } else {
+                if batch.len() > 0 {
+                    unsafe {
+                        ffi_client::borg_client_transport_recv(self.client, self.gen, &batch, now);
+                    }
+                    batch.clear();
+                    if !self.has_conn { return; }
+                }
+                if m.opcode == .Ping {
+                    self.conn.send(&net_tunnel::ws_message(true, .Pong, &m.data));
+                    self.conn.flush_tx();
+                } else if m.opcode == .Close {
+                    self.fail(now);
+                    return;
+                }
             }
-            if !self.has_conn {
-                return;
-            }
-            if budget_ms > 0 && done >= 1 && net_tunnel::now_ms().saturating_sub(start) >= budget_ms {
+            if budget_ms > 0 && done >= 16 && batch.len() == 0 && net_tunnel::now_ms().saturating_sub(start) >= budget_ms {
                 self.ws_pending = true;
                 return;
+            }
+        }
+        if batch.len() > 0 && self.has_conn {
+            unsafe {
+                ffi_client::borg_client_transport_recv(self.client, self.gen, &batch, now);
             }
         }
     }
@@ -1196,7 +1221,7 @@ impl Link {
                 mut chunks: u64 = 0;
                 while self.has_conn && self.rx_off < self.rx_backlog.len() {
                     rem := self.rx_backlog.len() - self.rx_off;
-                    step := if budget_ms > 0 && rem > 262144 { 262144 } else { rem };
+                    step := if budget_ms > 0 && rem > 65536 { 65536 } else { rem };
                     end := self.rx_off + step;
                     slice := self.rx_backlog[self.rx_off..end];
                     self.rx_off = end;

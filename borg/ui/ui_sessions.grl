@@ -604,7 +604,7 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         state: s.state().u16(), pending_approvals: s.pending_approvals(),
         running_subagents: s.running_subagents(), waiting_subagents: s.waiting_subagents(),
         unread: s.unread(), needs_attention: s.needs_attention(),
-        attention_reason: s.attention_reason().to_string(), .. })
+        attention_reason: s.attention_reason().to_string(), archived: s.archived(), .. })
 }
 
 pub fn is_unused_session_row(item: &Row, active: bool, creating: bool) -> bool {
@@ -633,16 +633,7 @@ fn row_newer(a: &Row, b: &Row) -> bool {
 }
 
 pub fn sort_rows_by_recency(rows: &mut []Row) {
-    mut i: u64 = 1;
-    while i < rows.len() {
-        mut j := i;
-        while j > 0 && row_newer(&rows[j], &rows[j - 1]) {
-            item := rows.remove(j);
-            rows.insert(j - 1, item);
-            j -= 1;
-        }
-        i += 1;
-    }
+    rows.sort_by(|a, b| row_newer(a, b));
 }
 
 fn rows_in_recency_order(rows: &[Row]) -> bool {
@@ -3833,6 +3824,58 @@ impl Browser {
         true
     }
 
+    // Apply a live SessionSummary directly in memory without a full SQLite table scan.
+    fn apply_summary_delta(&mut self, id: borg_types::Uuid, data: &[u8]) -> bool {
+        if self.rows.len() == 0 && self.archived_rows.len() == 0 { return false; }
+        Some(mut item) := summary(data, id) else { return true; };
+        is_arch := item.archived;
+        // Preserve previous prompt/response preview if the incoming summary omits it.
+        mut found_active: u64? = None;
+        for i in self.rows.len() {
+            if self.rows[i].id.eq(&id) { found_active = Some(i); break; }
+        }
+        mut found_arch: u64? = None;
+        if found_active.is_none() {
+            for i in self.archived_rows.len() {
+                if self.archived_rows[i].id.eq(&id) { found_arch = Some(i); break; }
+            }
+        }
+        if Some(i) := found_active {
+            if item.prompt.len() == 0 && self.rows[i].prompt.len() > 0 { item.prompt = self.rows[i].prompt.to_string(); }
+            if item.response.len() == 0 && self.rows[i].response.len() > 0 { item.response = self.rows[i].response.to_string(); }
+        } else if Some(i) := found_arch {
+            if item.prompt.len() == 0 && self.archived_rows[i].prompt.len() > 0 { item.prompt = self.archived_rows[i].prompt.to_string(); }
+            if item.response.len() == 0 && self.archived_rows[i].response.len() > 0 { item.response = self.archived_rows[i].response.to_string(); }
+        }
+        unused := is_unused_session_row(&item, id.eq(&self.active), self.creating && (id.bytes == self.command || id.eq(&self.active)));
+        if item.unread > 0 && self.is_locally_read(id, item.updated_ms) { item.unread = 0; }
+        if id.eq(&self.active) {
+            if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }
+            if item.cwd.len() > 0 { self.cwd = item.cwd.to_string(); }
+        }
+        selected := self.selected_row_id();
+        if unused {
+            if Some(i) := found_active { _ := self.rows.remove(i); }
+            if Some(i) := found_arch { _ := self.archived_rows.remove(i); }
+        } else if is_arch {
+            if Some(i) := found_active { _ := self.rows.remove(i); }
+            if Some(i) := found_arch { self.archived_rows[i] = item; }
+            else { self.archived_rows.push(item); }
+            if !self.freeze_row_order { sort_rows_by_recency(&mut self.archived_rows); }
+            else { self.order_dirty = !rows_in_recency_order(&self.rows) || !rows_in_recency_order(&self.archived_rows); }
+        } else {
+            if Some(i) := found_arch { _ := self.archived_rows.remove(i); }
+            if Some(i) := found_active { self.rows[i] = item; }
+            else { self.rows.push(item); }
+            if !self.freeze_row_order { sort_rows_by_recency(&mut self.rows); }
+            else { self.order_dirty = !rows_in_recency_order(&self.rows) || !rows_in_recency_order(&self.archived_rows); }
+        }
+        self.rows_version += 1;
+        _ := self.select_row(selected);
+        self.dirty = true;
+        true
+    }
+
     pub fn set_row_order_frozen(&mut self, frozen: bool) {
         if self.freeze_row_order == frozen { return; }
         self.freeze_row_order = frozen;
@@ -4119,7 +4162,8 @@ impl Browser {
             // queued while the screen was off isn't dropped as a stale timeout.
             // Budget inbound transport work and event draining per frame so mobile input
             // loopers (Android ALooper / iOS) never hit ANR on large sync bursts.
-            self.link.recv_budgeted(now, 32);
+            recv_budget: u64 = if self.live { 6 } else { 16 };
+            self.link.recv_budgeted(now, recv_budget);
             self.link.try_handover(now, self.online && !self.events_pending && !self.pending && !self.creating &&
                 self.upload.is_none() && self.token.len() == 0 && self.project.deadline == 0 && !self.account_waiting &&
                 !self.accounts.signin_active() && !self.images.fetching() && self.list_due == 0);
@@ -4327,13 +4371,11 @@ impl Browser {
                     }
                 } else if e.type == ffi_client::BorgEventType::SessionSummary.u32() {
                     sid := borg_types::Uuid { bytes: e.session_id };
-                    if self.first_approval(&sid).is_some() {
-                        data := e.capnp.to_vec<u8>(e.capnp_len);
-                        if resolved(&data) {
-                            while Some(i) := self.first_approval(&sid) { self.approvals.remove(i); }
-                        }
+                    data := e.capnp.to_vec<u8>(e.capnp_len);
+                    if self.first_approval(&sid).is_some() && resolved(&data) {
+                        while Some(i) := self.first_approval(&sid) { self.approvals.remove(i); }
                     }
-                    summaries = true;
+                    if !self.apply_summary_delta(sid, &data) { summaries = true; }
                 } else if e.type == ffi_client::BorgEventType::SyncState.u32() && e.session_id == self.active.bytes &&
                     (self.detail_visible() || self.detach_after_send) {
                     self.live = e.state == ffi_client::BorgSyncState::Live.u32();
@@ -4380,7 +4422,8 @@ impl Browser {
                         }
                     }
                 }
-                if ev_count >= 1 && net_tunnel::now_ms().saturating_sub(ev_start) >= 40 {
+                ev_budget: u64 = if self.live { 6 } else { 16 };
+                if ev_count >= 1 && net_tunnel::now_ms().saturating_sub(ev_start) >= ev_budget {
                     self.events_pending = true;
                     self.dirty = true;
                     break;

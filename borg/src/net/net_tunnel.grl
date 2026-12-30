@@ -1313,10 +1313,12 @@ impl Conn {
             return progress;
         }
         mut buf := []u8[0; 65536];
-        while !self.eof && (self.rx.len() < MAX_RX_BUFFER) {
+        mut pumped: u64 = 0;
+        while !self.eof && (self.rx.len() < MAX_RX_BUFFER) && (pumped < 262144) {
             r := self.s.read(&mut buf);
             if r.st == .Ok {
                 self.rx.append(buf[..r.n]);
+                pumped += r.n;
                 self.last_rx_ms = now_ms();
                 progress = true;
             } else if r.st == .WantRead {

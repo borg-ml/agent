@@ -988,7 +988,7 @@ fn ev_compact_if_needed(c: &mut Client) {
         while i < c.ev.len() {
             nv.push(EvItem {
                 e: copy_event(&c.ev[i].e),
-                buf: c.ev[i].buf.clone(),
+                buf: mem::replace(&mut c.ev[i].buf, []u8()),
                 gen: c.ev[i].gen,
                 credit: c.ev[i].credit,
                 lane: c.ev[i].lane
@@ -4303,8 +4303,7 @@ pub extern "C" as "borg_client_poll_event" fn borg_client_poll_event(c_addr: u64
     gen := c.ev[idx].gen;
     credit := c.ev[idx].credit;
     lane := c.ev[idx].lane;
-    c.ev_cur = c.ev[idx].buf.clone();
-    c.ev[idx].buf = []u8();
+    c.ev_cur = mem::replace(&mut c.ev[idx].buf, []u8());
     ev_compact_if_needed(c);
     e.capnp = vec_addr(c.ev_cur[..]);
     unsafe { _ := memcpy(ev_addr, (&e).ptr().addr(), SIZEOF_EVENT); }
@@ -4958,11 +4957,17 @@ pub extern "C" as "borg_client_clear_summary" fn borg_client_clear_summary(c_add
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
     id := id16_from_slice(&c_read_bytes(session_id, 16));
+    was_batch := c.in_batch;
     rc := mut_begin(c);
     if rc != BORG_CLIENT_OK { return rc; }
     stmt := stmt_reset(c, client_sqlite::S_SUMMARY_CLEAR);
     bind_id16(stmt, 1, &id);
-    mut_end(c, step_done(stmt))
+    end_rc := mut_end(c, step_done(stmt));
+    if !was_batch {
+        c_rc := batch_commit(c);
+        if end_rc == BORG_CLIENT_OK { return c_rc; }
+    }
+    end_rc
 }
 
 pub extern "C" as "borg_client_cached_sessions" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_addr: u64) -> i32 {
