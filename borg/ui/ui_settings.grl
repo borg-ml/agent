@@ -571,14 +571,14 @@ impl Settings {
                 app.set_config_key("steer_active", if opt_idx == 0 { "true" } else { "false" });
             } else if id == "response_streaming" {
                 app.cfg.streaming_word = opt_idx == 1;
-                app.set_config_key("response_streaming", if opt_idx == 1 { "word" } else { "paragraph" });
+                app.set_config_key("response_streaming", if opt_idx == 1 { "token" } else { "paragraph" });
             } else if id == "diff_expansion" {
                 app.cfg.diff_expansion = opt_idx;
-                v := if opt_idx == 0 { "expanded" } else if opt_idx == 1 { "collapsed" } else { "until_next_message" };
+                v := if opt_idx == 0 { "expanded" } else if opt_idx == 1 { "collapsed" } else { "until_next_action" };
                 app.set_config_key("diff_expansion", v);
             } else if id == "tool_click" {
                 app.cfg.tool_click_inline = opt_idx == 1;
-                app.set_config_key("tool_click", if opt_idx == 1 { "in_place" } else { "fullscreen" });
+                app.set_config_key("tool_click", if opt_idx == 1 { "inline" } else { "fullscreen" });
             } else if id == "ui_sidebar_layout" {
                 app.cfg.ui_sidebar_layout = opt_idx.min(1);
                 ui_sessions::Browser::save_local_sidebar_layout(app.cfg.ui_sidebar_layout);
@@ -610,14 +610,14 @@ impl Settings {
                 app.set_config_key("capture.mode", v);
             } else if id == "capture.hold_button" {
                 app.cfg.capture_hold_button = opt_idx;
-                v := if opt_idx == 1 { "back" } else if opt_idx == 2 { "off" } else { "forward" };
+                v := if opt_idx == 1 { "back" } else if opt_idx == 2 { "none" } else { "forward" };
                 app.set_config_key("capture.hold_button", v);
             } else if id == "capture.multiframe_target" {
                 app.cfg.capture_multiframe_window = opt_idx == 1;
-                app.set_config_key("capture.multiframe_target", if opt_idx == 1 { "window" } else { "display" });
+                app.set_config_key("capture.multiframe_target", if opt_idx == 1 { "window" } else { "full" });
             } else if id == "prevent_sleep" {
                 app.cfg.keep_awake = opt_idx;
-                v := if opt_idx == 1 { "on" } else if opt_idx == 2 { "lid_closed" } else { "off" };
+                v := if opt_idx == 1 { "on" } else if opt_idx == 2 { "lid" } else { "off" };
                 app.set_config_key("prevent_sleep", v);
             }
         }

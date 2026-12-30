@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.15)
 
+- **Fix desktop Settings save errors (`ui_settings.grl`):** Fixed six setting choices that sent mismatched values to `borgd` and failed to save (`response_streaming` `"word"` → `"token"`, `tool_click` `"in_place"` → `"inline"`, `diff_expansion` `"until_next_message"` → `"until_next_action"`, `prevent_sleep` `"lid_closed"` → `"lid"`, `capture.hold_button` `"off"` → `"none"`, and `capture.multiframe_target` `"display"` → `"full"`).
+
 ## 0.33.15 (2026-12-30)
 
 - Added a **Sessions layout** option in Settings → Appearance (`Left sidebar` vs `Top-right card`) so desktop users can choose between the classic full-height left rail and a compact, content-sized floating top-right Liquid Glass card, with a continuous 4-octave Dual-Kawase optical blur cascade (`scene → fine → mid → 5-level frost`) and unified bevel-to-interior luminance/rim feathering.
