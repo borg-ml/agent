@@ -140,10 +140,10 @@ fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64, reading: bool) -
 }
 
 struct WorkingGlow {
-    prev_primary: u64 = 0xff5472,
-    prev_secondary: u64 = 0xd4265c,
-    target_primary: u64 = 0xff5472,
-    target_secondary: u64 = 0xd4265c,
+    prev_primary: u64 = 0xff6ea8,
+    prev_secondary: u64 = 0xde3c8e,
+    target_primary: u64 = 0xff6ea8,
+    target_secondary: u64 = 0xde3c8e,
     rise: ui_motion::Scalar,
     color_blend: ui_motion::Scalar,
     height_frac: f64 = 0.18
@@ -151,10 +151,10 @@ struct WorkingGlow {
 
 fn working_glow() -> WorkingGlow {
     WorkingGlow {
-        prev_primary: 0xff5472,
-        prev_secondary: 0xd4265c,
-        target_primary: 0xff5472,
-        target_secondary: 0xd4265c,
+        prev_primary: 0xff6ea8,
+        prev_secondary: 0xde3c8e,
+        target_primary: 0xff6ea8,
+        target_secondary: 0xde3c8e,
         rise: ui_motion::scalar(0.0, 8.5),
         color_blend: ui_motion::scalar(1.0, 10.0),
         height_frac: 0.18
@@ -163,7 +163,7 @@ fn working_glow() -> WorkingGlow {
 
 fn glow_mode_colors(mode: ui_glass::Mode) -> ui_glass::ModeColors {
     if mode == .Tool || mode == .Streaming {
-        return ui_glass::ModeColors { primary: 0xff5472, secondary: 0xd4265c, height_frac: 0.18, intensity: 0.48 };
+        return ui_glass::ModeColors { primary: 0xff6ea8, secondary: 0xde3c8e, height_frac: 0.18, intensity: 0.48 };
     }
     ui_glass::mode_colors(mode)
 }

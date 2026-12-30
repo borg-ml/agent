@@ -6,7 +6,7 @@ Git comparison.
 ## Unreleased (since 0.33.14)
 
 - Added a **Sessions layout** option in Settings → Appearance (`Left sidebar` vs `Top-right card`) so desktop users can choose between the classic full-height left rail and a compact, content-sized floating top-right Liquid Glass card that leaves the rest of the window full-width.
-- **Warm vibrant pink bottom working glow:** Updated the active working/streaming bottom glow in `borg-ui` to a warm yellow-tinted vibrant pink (`#ff5472` -> `#d4265c`).
+- **Warm vibrant pink bottom working glow:** Updated the active working/streaming bottom glow in `borg-ui` to a warm vibrant pink (`#ff6ea8` -> `#de3c8e`).
 
 ## 0.33.14 (2026-12-30)
 
