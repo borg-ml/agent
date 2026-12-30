@@ -1519,10 +1519,22 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 } else {
                     rect(0, 0, 0, 0)
                 };
-                (sb_px, sb_py) := w.pointer_pos();
+                (sb_px, sb_py) := w.raw_pointer_pos();
+                sb_pi := sb_px.i64();
+                sb_pj := sb_py.i64();
+                sb_has_ptr := sb_px > 0.0 && sb_py > 0.0;
                 sb_hover_rect := if sb_w > 0 { rect(0, 0, sb_w, height) } else { corner_r };
-                app.set_row_order_frozen(sb_hover_rect.w > 0 && sb_px > 0.0 && sb_py > 0.0 && ui_geometry::contains(sb_hover_rect, sb_px.i64(), sb_py.i64()));
+                app.set_row_order_frozen(sb_hover_rect.w > 0 && sb_has_ptr && ui_geometry::contains(sb_hover_rect, sb_pi, sb_pj));
                 chat := width - sb_w;
+                in_corner := corner_w > 0 && sb_has_ptr && ui_geometry::contains(corner_r, sb_pi, sb_pj);
+                in_question := chat > 0 && !editing && app.question.active() && !team_pop.open() && !picker.open() && !search.open && !app.accounts.open && consent.serial == 0
+                    && sb_has_ptr && app.question.hits.card.w > 0 && ui_geometry::contains(app.question.hits.card, sb_pi, sb_pj);
+                layer2_modal := chat > 0 && !editing && (picker.open() || goal_pop.open() || plan_pop.open() || bg_pop.open());
+                layer2_sheet := app.project.open || conn_sheet || new_chat.open;
+                in_team_pop := team_pop.open() && chat > 0 && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() && !bg_pop.open() && !settings.open
+                    && sb_has_ptr && team_pop.contains(sb_pi, sb_pj);
+                layer2_blocks := layer2_modal || layer2_sheet || in_team_pop;
+                layer0_blocks := layer2_blocks || in_corner || in_question;
                 reader.origin_x = sb_w;
                 drafts[draft].origin_x = sb_w;
                 cell.origin_x = sb_w;
@@ -1530,6 +1542,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
 
                 // ---- Layer 0: Base scene (transcript + animated bottom mode aurora) ----
                 w.set_layer(0);
+                w.set_pointer_masked(layer0_blocks);
                 if chat > 0 {
                     bottom := if editing { cell.prepare(w, app, chat) } else { drafts[draft].prepare(w, app, chat) };
                     app.html_previews.begin(w, visible, reduced || !app.cfg.animations);
@@ -1648,6 +1661,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
 
                 // ---- Layer 1: Sessions sidebar / top-right card + floating navigation pills + alert chips ----
                 w.set_layer(1);
+                w.set_pointer_masked(layer2_blocks);
                 if sb_w > 0 {
                     sidebar.paint(w, app, rect(0, 0, sb_w, height), false, net_tunnel::wall_ms(), ui_switch::hint(keys.find));
                 } else if corner_w > 0 {
@@ -1655,6 +1669,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 } else {
                     sidebar.clear();
                 }
+                w.set_pointer_masked(layer2_blocks || in_corner);
                 if chat > 0 && !editing && app.question.active() && !team_pop.open() && !picker.open() && !search.open && !app.accounts.open && consent.serial == 0 {
                     has_app := app.first_approval(&app.active).is_some();
                     app.question.paint(w, drafts[draft].dock_rect, has_app, (height - 190).max(160), app.cfg.animations);
@@ -1801,6 +1816,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 }
 
                 // Floating Liquid Glass Picker popover (Model / Effort / Speed / Access / Context)
+                w.set_pointer_masked(layer2_sheet);
                 if team_pop.open() && chat > 0 && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() && !bg_pop.open() && !settings.open {
                     rm := if app.focused_subagent && app.root_model.len() > 0 { &app.root_model } else { &app.model };
                     re := if app.focused_subagent && app.root_effort.len() > 0 { &app.root_effort } else { &app.effort };
@@ -1822,6 +1838,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if bg_pop.open() && chat > 0 && !editing {
                     bg_pop.paint(w, &app.shells, &app.watchers, width, height, app.cfg.animations);
                 }
+                w.set_pointer_masked(false);
                 if app.project.open { app.project.paint(w); }
                 if conn_sheet { conn_hits = draw_conn_sheet(w, app, conn_hits.scroll); }
                 if new_chat.open { new_chat.paint(w); }
@@ -2101,6 +2118,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 shape = plan_pop.pointer(x, y);
                 plk := plan_pop.hover_key(x, y);
                 if plk != 0 { hkey = 5600 + plk; }
+            } else if bg_pop.open() {
+                shape = bg_pop.pointer(x, y);
+                bgk := bg_pop.hover_key(x, y);
+                hkey = 5700 + bgk;
             } else if picker.open() {
                 shape = picker.pointer(x, y);
                 picker.hover(x, y);
@@ -2114,9 +2135,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 } else {
                     sb_w := if !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER { 0.i64() } else { ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone()) };
                     chat := w.width - sb_w;
-                    if !settings.open && !picker.open() && !goal_pop.open() && !plan_pop.open() && !editing {
+                    if !settings.open && !picker.open() && !goal_pop.open() && !plan_pop.open() && !bg_pop.open() && !editing {
                         ag_r := drafts[draft].hits.team;
-                        in_ag := ag_r.w > 0 && ui_geometry::contains(ag_r, x, y);
+                        in_ag := ag_r.w > 0 && !sidebar.contains(x, y) && ui_geometry::contains(ag_r, x, y);
                         in_pop := team_pop.contains(x, y);
                         in_bridge := team_pop.open() && team_pop.box_r.w > 0 && ag_r.w > 0
                             && x >= ag_r.x - 12 && x <= (ag_r.x + ag_r.w).max(team_pop.box_r.x + team_pop.box_r.w) + 12
@@ -2134,6 +2155,11 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         if team_pop.close_hit(x, y) { shape = .Hand; hkey = 7002; }
                         else if Some(ri) := team_pop.hit_row(x, y) { shape = .Hand; hkey = 7100 + ri; }
                         else { hkey = 7001; }
+                    } else if sidebar.contains(x, y) {
+                        app.set_row_order_frozen(true);
+                        sk := sidebar.hover_key(x, y);
+                        hkey = 40000 + sk;
+                        if sk != 0 { shape = .Hand; }
                     } else if app.active.is_nil() && !app.pending && ui_geometry::contains(new_chat.computer, x, y) {
                         shape = .Hand; hkey = 8007;
                     } else if app.active.is_nil() && !app.pending && ui_geometry::contains(new_chat.project, x, y) {
@@ -2146,17 +2172,16 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         shape = .Hand; hkey = 8002;
                     } else if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, x, y) {
                         shape = .Hand; hkey = 8004;
-                    } else if sidebar.contains(x, y) {
-                        app.set_row_order_frozen(true);
-                        sk := sidebar.hover_key(x, y);
-                        if sk != 0 { shape = .Hand; hkey = 40000 + sk; }
                     } else if chat > 0 && x >= sb_w {
                         app.set_row_order_frozen(false);
+                        in_q := !editing && app.question.active() && app.question.hits.card.w > 0 && ui_geometry::contains(app.question.hits.card, x, y);
                         qk := if !editing && app.question.active() { app.question.hover_key(x, y) } else { 0 };
                         ck := drafts[draft].hover_key(app, x, y);
                         if qk != 0 {
                             shape = .Hand;
                             hkey = 35000 + qk;
+                        } else if in_q {
+                            hkey = 35000;
                         } else if ck != 0 {
                             shape = .Hand;
                             hkey = 9000 + ck;

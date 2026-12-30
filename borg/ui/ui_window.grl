@@ -541,6 +541,7 @@ struct Fade { id: u8, value: f64, at_ns: u64 }
 pub struct Window {
     cells: Atlas = Atlas { .. },
     pointer: Pointer = .Default,
+    pointer_masked: bool = false,
     wl: u64,
     vk: u64,
     pub prefs: ui_preferences::Preferences,
@@ -1010,8 +1011,17 @@ impl Window {
 
     pub fn coordinates(&self, _e: &mut Event) -> bool { true }
 
-    pub fn pointer_pos(&self) -> (f64, f64) {
+    pub fn raw_pointer_pos(&self) -> (f64, f64) {
         unsafe { (gui_wl_pointer_x(self.wl).f64(), gui_wl_pointer_y(self.wl).f64()) }
+    }
+
+    pub fn set_pointer_masked(&mut self, masked: bool) {
+        self.pointer_masked = masked;
+    }
+
+    pub fn pointer_pos(&self) -> (f64, f64) {
+        if self.pointer_masked { return (-1000000.0, -1000000.0); }
+        self.raw_pointer_pos()
     }
 
     pub fn cursor(&mut self, shape: Pointer) {
@@ -2129,6 +2139,7 @@ impl Window {
 
     pub fn begin(&mut self, title: &str) {
         self.layer = 0;
+        self.pointer_masked = false;
         self.text_alpha = 1.0;
         self.fading = false;
         self.activity_visible = false;
@@ -2173,6 +2184,7 @@ impl Window {
     }
 
     pub fn present(&mut self) -> bool {
+        self.pointer_masked = false;
         rc := unsafe { gui_vk_end_frame(self.vk) };
         if rc == 1 {
             self.stale = true;
