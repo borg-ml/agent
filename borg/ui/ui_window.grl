@@ -53,6 +53,7 @@ extern "C" lib "grail_wl" fn gui_wl_clipboard_get(w: u64, out: CMutPtr, cap: u64
 extern "C" lib "grail_wl" fn gui_wl_clipboard_has_image(w: u64) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_clipboard_get_image(w: u64, out: CMutPtr, cap: u64, is_jpeg: CMutPtr) -> u64;
 extern "C" lib "grail_wl" fn gui_wl_clipboard_set(w: u64, utf8: CPtr, len: u64) -> i32;
+extern "C" lib "grail_wl" fn gui_wl_clipboard_set_image(w: u64, img: CPtr, img_len: u64, utf8: CPtr, utf8_len: u64) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_wait_event(w: u64, out: &mut WlEvent, timeout_ms: i32) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_peek_event(w: u64, out: &mut WlEvent) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_open_file_dialog(w: u64) -> i32;
@@ -430,6 +431,16 @@ pub fn clone(text: &[u8]) -> bool {
         wl := gui_wl_active();
         if wl == 0 { return false; }
         gui_wl_clipboard_set(wl, text.cptr(), text.len()) == 0
+    }
+}
+
+pub fn clone_image(img: &[u8], text: &[u8] = b"") -> bool {
+    if img.len() == 0 { return false; }
+    unsafe {
+        wl := gui_wl_active();
+        if wl == 0 { return false; }
+        tp := if text.len() > 0 { text.cptr() } else { CPtr::null() };
+        gui_wl_clipboard_set_image(wl, img.cptr(), img.len(), tp, text.len()) == 0
     }
 }
 
@@ -937,9 +948,11 @@ impl Window {
         unsafe { gui_vk_atlas_clear(self.vk); }
         self.labels = [];
         self.label_buckets.clear();
+        self.label_tombstones = 0;
         self.next = 0;
         self.widths.clear();
         self.width_buckets.clear();
+        self.width_tombstones = 0;
         self.width_next = 0;
         self.clear_cells();
     }

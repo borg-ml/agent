@@ -279,8 +279,10 @@ pub struct Cache {
     click_y: f64 = 0.0,
     local_caption: string = "".to_string(),
     local_path: string = "".to_string(),
+    local_bytes: []u8 = [],
     pub hdr_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub back_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub copy_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub prev_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub next_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub zoom_out_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -339,8 +341,10 @@ impl Cache {
         self.click_ms = 0;
         self.local_caption = "".to_string();
         self.local_path = "".to_string();
+        self.local_bytes.clear();
         self.hdr_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.back_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.copy_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.next_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_out_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
@@ -491,6 +495,30 @@ impl Cache {
     pub fn cached_bytes(&self, blob: [32]u8) -> ([]u8)? {
         if Some(mem) := self.find_mem(blob) { return Some(mem); }
         load_disk(blob)
+    }
+
+    pub fn raw_bytes_for_copy(&self, blob: [32]u8) -> ([]u8)? {
+        if Some(full) := self.cached_bytes(blob) { return Some(full); }
+        load_preview_disk(blob)
+    }
+
+    pub fn copy_current(&self) -> bool {
+        if self.preview == LOCAL_PREVIEW_ID {
+            if self.local_bytes.len() > 0 {
+                return ui_window::clone_image(&self.local_bytes);
+            }
+            @if target.env == .host {
+                if self.local_path.len() > 0 {
+                    if Ok(data) := fs::read(self.local_path.bytes()) {
+                        return ui_window::clone_image(&data);
+                    }
+                }
+            }
+            return false;
+        }
+        if self.preview == 0 { return false; }
+        Some(bytes) := self.raw_bytes_for_copy(self.blob) else { return false; };
+        ui_window::clone_image(&bytes)
     }
 
     // Never block the GUI thread with synchronous fsync() for disposable blob-cache writes.
@@ -846,6 +874,7 @@ impl Cache {
         self.img_px = (img.width, img.height);
         self.size = w.fitted(img);
         self.local_path = "".to_string();
+        self.local_bytes = data.to_vec();
         self.local_caption = if caption.len() > 0 { caption.to_string() } else { "Attached image".to_string() };
         true
     }
@@ -982,6 +1011,7 @@ impl Cache {
     // Desktop hover cursor & repaint key.
     pub fn hover(&self, x: i64, y: i64) -> (ui_window::Pointer, u64) {
         if ui_geometry::contains(self.back_rect, x, y) { return (.Hand, 1); }
+        if ui_geometry::contains(self.copy_rect, x, y) { return (.Hand, 10); }
         if ui_geometry::contains(self.prev_rect, x, y) { return (.Hand, 4); }
         if ui_geometry::contains(self.next_rect, x, y) { return (.Hand, 5); }
         if ui_geometry::contains(self.zoom_out_rect, x, y) { return (.Hand, 6); }
@@ -999,6 +1029,7 @@ impl Cache {
         cx := x.i64();
         cy := y.i64();
         if ui_geometry::contains(self.back_rect, cx, cy) { self.reset(); return 0; }
+        if ui_geometry::contains(self.copy_rect, cx, cy) { return 2; }
         if ui_geometry::contains(self.prev_rect, cx, cy) { return -1; }
         if ui_geometry::contains(self.next_rect, cx, cy) { return 1; }
         if ui_geometry::contains(self.zoom_out_rect, cx, cy) { self.zoom_step(w, false); return 0; }
@@ -1323,6 +1354,7 @@ impl Cache {
         self.zoom_pct_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_in_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_rect = ui_geometry::Rect { x: hdr_r.x + hdr_r.w - 6, y: 18, w: 0, h: 30 };
+        self.copy_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         mut right_edge := self.zoom_rect.x;
         if !ui_window::phone() {
             zoomed_now := self.is_zoomed();
@@ -1371,7 +1403,17 @@ impl Cache {
             w.describe(.Button, &f"Zoom {pct_str}", "", zoomed_now, zpct_r.x, zpct_r.y, zpct_r.w, zpct_r.h);
             w.describe(.Button, "Zoom in", "", false, zin_r.x, zin_r.y, zin_r.w, zin_r.h);
 
-            right_edge = zout_r.x - 4;
+            right_edge = zout_r.x - 6;
+            cpw := (w.label_width("Copy", 13.0, 540.0) ?? 32) + 20;
+            self.copy_rect = ui_geometry::Rect { x: right_edge - cpw, y: 18, w: cpw, h: 30 };
+            hov_cp := has_ptr && ui_geometry::contains(self.copy_rect, px.i64(), py.i64());
+            w.pill(self.copy_rect, 0xffffff, if hov_cp { 0.16 } else { 0.06 },
+                0xffffff, if hov_cp { 0.10 } else { 0.03 },
+                0xffffff, if hov_cp { 0.32 } else { 0.14 });
+            cplw := w.label_width("Copy", 13.0, 540.0) ?? 32;
+            w.label(self.copy_rect.x + (cpw - cplw) / 2, 38, cpw - 8, "Copy", if hov_cp { 0xfaf4f1 } else { 0xcac0c4 }, 13.0, 540.0);
+            w.describe(.Button, "Copy image", "", false, self.copy_rect.x, self.copy_rect.y, self.copy_rect.w, self.copy_rect.h);
+            right_edge = self.copy_rect.x - 4;
         }
 
         self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };

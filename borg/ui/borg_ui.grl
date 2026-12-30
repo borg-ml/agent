@@ -2253,7 +2253,12 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         app.images.retry_lightbox();
                     } else {
                         step := app.images.pointer_down(w, e.x.f64(), e.y.f64());
-                        if step != 0 { app.step_image(step); }
+                        if step == 2 {
+                            if app.images.copy_current() { app.toast("Copied image"); }
+                            else { app.toast("Image still loading…"); }
+                        } else if step != 0 {
+                            app.step_image(step);
+                        }
                     }
                 }
                 app.dirty = true;
@@ -2263,7 +2268,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 mods := e.y.to_bits();
                 allow_rep := (e.code >= 79 && e.code <= 82) || e.code == 45 || e.code == 46 || e.code == 86 || e.code == 87;
                 if e.repeat == 0 || allow_rep {
-                    if e.code == 80 && app.images.navigates_x() { app.step_image(-1); }
+                    if e.code == 6 && (mods & 0xc0) != 0 {
+                        if app.images.copy_current() { app.toast("Copied image"); }
+                        else { app.toast("Image still loading…"); }
+                    } else if e.code == 80 && app.images.navigates_x() { app.step_image(-1); }
                     else if e.code == 79 && app.images.navigates_x() { app.step_image(1); }
                     else { app.images.key(w, e.code, mods); }
                     app.dirty = true;
@@ -3606,13 +3614,28 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 }
                 copy_blk := reader.copy_at(cx, cy);
                 if copy_blk != 0 {
-                    txt := if reader.focused_tool != 0 {
-                        app.transcript.block_text(copy_blk)
+                    if reader.focused_tool != 0 {
+                        txt := app.transcript.block_text(copy_blk);
+                        if txt.len() > 0 && ui_window::clone(&txt) {
+                            app.toast("Copied tool details");
+                        }
+                    } else if Some(blob) := app.transcript.copy_message_image(copy_blk) {
+                        is_img_only := app.transcript.is_image_block(copy_blk);
+                        txt := if is_img_only { []u8() } else { app.transcript.copy_message_text(copy_blk) };
+                        if Some(img_bytes) := app.images.raw_bytes_for_copy(blob) {
+                            if ui_window::clone_image(&img_bytes, &txt) {
+                                app.toast(if !is_img_only && txt.len() > 0 { "Copied message & image" } else { "Copied image" });
+                            }
+                        } else if !is_img_only && txt.len() > 0 && ui_window::clone(&txt) {
+                            app.toast("Copied message (image still loading)");
+                        } else {
+                            app.toast("Image still loading…");
+                        }
                     } else {
-                        app.transcript.copy_message_text(copy_blk)
-                    };
-                    if txt.len() > 0 && ui_window::clone(&txt) {
-                        app.toast(if reader.focused_tool != 0 { "Copied tool details" } else { "Copied message" });
+                        txt := app.transcript.copy_message_text(copy_blk);
+                        if txt.len() > 0 && ui_window::clone(&txt) {
+                            app.toast("Copied message");
+                        }
                     }
                     app.dirty = true;
                     continue;

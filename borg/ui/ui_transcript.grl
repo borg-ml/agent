@@ -1473,6 +1473,12 @@ pub struct Waiting { pub text: string, pub label: string, pub blobs: [][32]u8 = 
 
 const WAITING_ID: u64 = 0xffff_ffff_0000_0000;
 
+
+fn has_blob(b: [32]u8) -> bool {
+    for i in 32 { if b[i] != 0 { return true; } }
+    false
+}
+
 impl Transcript {
     pub fn new() -> Transcript {
         Transcript { rows: []Message(), .. }
@@ -1656,6 +1662,47 @@ impl Transcript {
             return out.bytes().to_vec();
         }
         r.text.bytes().to_vec()
+    }
+
+    // Returns the image blob associated with a copied block: the block itself if it is an image,
+    // any immediately attached user image block for a user turn, or the first image in an
+    // image-only assistant turn.
+    pub fn copy_message_image(&self, id: u64) -> ([32]u8)? {
+        i := self.locate(id);
+        if i >= self.rows.len() || self.rows[i].block_id != id { return None; }
+        m0 := &self.rows[i];
+        if m0.image_rows > 0 && has_blob(m0.blob) { return Some(m0.blob); }
+        limit := self.journal_len();
+        if m0.user {
+            mut j := i + 1;
+            while j < limit {
+                m := &self.rows[j];
+                if m.user || m.image_rows == 0 { break; }
+                if has_blob(m.blob) { return Some(m.blob); }
+                j += 1;
+            }
+            return None;
+        }
+        mut j := i;
+        mut first_img: ([32]u8)? = None;
+        mut has_prose := false;
+        while j < limit {
+            m := &self.rows[j];
+            if j > i && (m.user || m.language == "compaction") { break; }
+            if !m.user && m.language.len() == 0 && m.image_rows == 0 && m.text.bytes().trim().len() > 0 {
+                has_prose = true;
+            }
+            if first_img.is_none() && m.image_rows > 0 && has_blob(m.blob) {
+                first_img = Some(m.blob);
+            }
+            j += 1;
+        }
+        if !has_prose { first_img } else { None }
+    }
+
+    pub fn is_image_block(&self, id: u64) -> bool {
+        i := self.locate(id);
+        i < self.rows.len() && self.rows[i].block_id == id && self.rows[i].image_rows > 0
     }
 
     // Copy text for a transcript message header (`user` copies its prompt; `borg` copies all

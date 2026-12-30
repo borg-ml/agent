@@ -3968,7 +3968,7 @@ impl Reader {
         cx0 := left + ((width - content_w) / 2).max(16);
         line_y := y - 4;
         line_col: u32 = if is_run { ui_palette::RUNNING_PEACH } else if is_fail { ui_palette::ERR_CORAL } else { 0xffffff };
-        line_a: f64 = (if is_run { 0.24 } else if is_fail { 0.24 } else { 0.08 }) * fade;
+        line_a: f64 = (if is_run { 0.24 } else if is_fail { 0.24 } else { 0.024 }) * fade;
         left_w := (cx0 - left - 12).max(0);
         if left_w > 8 {
             w.fill_alpha(ui_geometry::Rect { x: left, y: line_y, w: left_w, h: 1 }, line_col, line_a);
@@ -4003,9 +4003,9 @@ impl Reader {
         if do_sweep { w.clear_sweep(); }
     }
 
-    fn draw_spacer(w: &ui_window::Window, left: i64, top: i64, width: i64, row: &Row) {
+    fn draw_spacer(w: &ui_window::Window, left: i64, top: i64, width: i64, row: &Row, fade: f64) {
         if row.turn_divider {
-            w.fill_alpha(ui_geometry::Rect { x: left, y: top + row.h / 2, w: width, h: 1 }, 0xffffff, 0.024);
+            w.fill_alpha(ui_geometry::Rect { x: left, y: top + row.h / 2, w: width, h: 1 }, 0xffffff, 0.08 * fade);
         }
     }
 
@@ -4810,7 +4810,7 @@ impl Reader {
                 ar := &self.above[ai];
                 ay_top -= ar.h;
                 if ay_top + ar.h <= 0 { break; }
-                if ar.spacer { Reader::draw_spacer(w, left, ay_top, width, ar); continue; }
+                if ar.spacer { Reader::draw_spacer(w, left, ay_top, width, ar, 1.0); continue; }
                 if ar.picture {
                     if ar.block != drawn_pic_blk && count < 12 {
                         drawn_pic_blk = ar.block;
@@ -4890,7 +4890,7 @@ impl Reader {
             row := &self.rows[i];
             row_top := cur_y;
             cur_y += row.h;
-            if row.spacer { Reader::draw_spacer(w, left, row_top, width, row); continue; }
+            if row.spacer { Reader::draw_spacer(w, left, row_top, width, row, 1.0); continue; }
             if row.html_preview {
                 if (i == 0 || row.start == 1) && count < 12 {
                     top := row_top - (row.start.i64() - 1) * 24;
@@ -5089,7 +5089,8 @@ impl Reader {
                         else if row.source { 0xe0d6d4 } else { 0xf27d24 };
                     head_width := if row.preview_header { width.min(640) } else if row.html { width.min(512) } else { width };
                     label: i64 = if !row.preview_header && (row.html || show_action) { w.label_width(action, 12.5, 550.0) ?? 48 } else { 0 };
-                    text_w := if label > 0 { head_width - label - 16 } else { head_width };
+                    img_copy := row.inspect && show_action && !row.preview_header;
+                    text_w := if img_copy && label > 0 { (head_width - label - 68).max(40) } else if label > 0 { head_width - label - 16 } else { head_width };
                     mut active_goal := false;
                     if row.toggle && tint == ui_palette::GOAL_AMBER && app.goal.is_active() {
                         idx := app.transcript.locate(row.block);
@@ -5101,6 +5102,16 @@ impl Reader {
                     if active_goal { w.set_sweep_status(left, (w.label_width(&row.text, 12.5, 600.0) ?? width).min(width), false); }
                     w.label(left, y, text_w, &row.text, tint, 12.5, 600.0);
                     if active_goal { w.clear_sweep(); }
+                    if img_copy && label > 0 {
+                        cr := ui_geometry::Rect { x: left + head_width - label - 54, y: row_top + 3, w: 46, h: 19 };
+                        self.copy_rects.push(cr);
+                        self.copy_blocks.push(row.block);
+                        chov := has_ptr && ui_geometry::contains(cr, ptr_x.i64(), ptr_y.i64());
+                        if row_hov || chov {
+                            w.pill(cr, 0xffffff, if chov { 0.14 } else { 0.06 }, 0xffffff, if chov { 0.09 } else { 0.04 }, 0xffffff, if chov { 0.28 } else { 0.12 });
+                            w.label(cr.x + 9, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
+                        }
+                    }
                     if label > 0 {
                         act_col: u32 = if row.inspect { if row_hov { 0xc8bfc3 } else { 0x8f8489 } } else { 0xf27d24 };
                         w.label(left + head_width - label, y, label, action, act_col, 12.5, 550.0);

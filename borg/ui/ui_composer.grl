@@ -2229,8 +2229,22 @@ impl Composer {
             if code == 55 && shift { app.stop_cell(self.id, app.transcript.running_cell()); }
             if code == 4 { self.editor.select_all(); }
             if code == 6 || code == 27 {
-                if code == 27 { self.widen_selection_for_tokens(); }
-                ok := ui_window::clone(self.editor.selected());
+                self.widen_selection_for_tokens();
+                sel := self.editor.selected();
+                mut copied_img: ([]u8)? = None;
+                for im in &self.images {
+                    if !im.is_image || im.number == 0 || im.bytes.len() == 0 { continue; }
+                    tok := ui_attachment::image_token(im.number);
+                    if find_bytes(sel, tok.bytes()).is_some() {
+                        copied_img = Some(im.bytes.clone());
+                        break;
+                    }
+                }
+                ok := if Some(ib) := copied_img {
+                    ui_window::clone_image(&ib, sel)
+                } else {
+                    ui_window::clone(sel)
+                };
                 if code == 27 && ok {
                     self.editor.delete(&self.lines, true);
                     self.sync_images_with_text();

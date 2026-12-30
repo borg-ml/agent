@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fixed mobile typing crashes: pinned active HarfBuzz font handles during `Shaper` cache eviction, reset HarfBuzz buffer state cleanly, guarded Android JNI null/exception paths and logical viewport bounds, moved dirty GPU atlas uploads ahead of swapchain acquire, hardened Vulkan upload error handling, and reset text-cache tombstone counters on texture teardown.
+- Refined Liquid Glass surfaces (`grail-ui`) to a unified 4-level full-frame Dual-Kawase creamy frost (`σ ≈ 18 px`) with uniform rim-to-center translucency, a sleeker sculpted bevel, and a crisp thin Fresnel rim — eliminating edge text smudging, dark interior banding, and extra blur passes.
+- Fixed copying images in `borg-ui`: clicking `Copy` on messages with attached images, inline image headers, or the image lightbox (and pressing `Ctrl+C` in the lightbox or over image tokens in the composer) now copies real image bytes onto the system clipboard (`gui_wl_clipboard_set_image`).
+- Swapped the line separator opacities between user turns (`0.08`) and completed compaction dividers (`0.024`) in the chat transcript.
+
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
