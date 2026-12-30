@@ -244,6 +244,15 @@ pub fn new_uuid() -> []u8 {
     net_tunnel::uuid_v7()
 }
 
+pub fn derive_session_id(seed: &[u8]) -> []u8 {
+    mut input := b"borg:session-id:v1:".to_vec();
+    input.append(seed);
+    mut out := sha256(&input)[..16].to_vec();
+    out[6] = (out[6] & 0x0f) | 0x40;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    out
+}
+
 fn sid_of(raw: &[u8]) -> SessionId? {
     u := Uuid::from_slice(raw) ?? return None;
     Some(SessionId { uuid: u })
@@ -5131,23 +5140,27 @@ impl Daemon {
         h ^ (h >> 33)
     }
 
+    fn rebuild_session_hash(&mut self) {
+        mut cap: u64 = 64;
+        while cap <= self.sessions.len() * 2 {
+            cap = cap * 2;
+        }
+        self.session_hash = []u64[0; cap];
+        mask := cap - 1;
+        for i in self.sessions.len() {
+            mut slot := Daemon::hash_raw_id(&self.sessions[i].raw) & mask;
+            while self.session_hash[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.session_hash[slot] = i + 1;
+        }
+    }
+
     fn push_session(&mut self, s: Session) -> u64 {
         idx := self.sessions.len();
         self.sessions.push(s);
         if (self.session_hash.len() == 0) || ((self.sessions.len() * 2) >= self.session_hash.len()) {
-            mut cap: u64 = 64;
-            while cap <= self.sessions.len() * 2 {
-                cap = cap * 2;
-            }
-            self.session_hash = []u64[0; cap];
-            mask := cap - 1;
-            for i in self.sessions.len() {
-                mut slot := Daemon::hash_raw_id(&self.sessions[i].raw) & mask;
-                while self.session_hash[slot] != 0 {
-                    slot = (slot + 1) & mask;
-                }
-                self.session_hash[slot] = i + 1;
-            }
+            self.rebuild_session_hash();
         } else {
             mask := self.session_hash.len() - 1;
             mut slot := Daemon::hash_raw_id(&self.sessions[idx].raw) & mask;
@@ -8633,8 +8646,9 @@ impl Daemon {
     fn on_create_session(&mut self, i: u64, lane: u64, p: &[u8]) {
         m := borg_proto::CreateSession::decode(lane, p) ?? return;
         cmd := own(m.client_cmd_id());
-        existed := self.find_session(&cmd).is_some();
-        si := match self.create_session(&cmd, m.cwd_bytes(), m.title_bytes(), m.provider_bytes(), m.model_bytes()) {
+        sid_raw := derive_session_id(&cmd);
+        existed := self.find_session(&sid_raw).is_some();
+        si := match self.create_session(&sid_raw, m.cwd_bytes(), m.title_bytes(), m.provider_bytes(), m.model_bytes()) {
             Ok(x) => x,
             Err(e) => {
                 self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_INTERNAL, e.message.bytes());
@@ -8655,7 +8669,7 @@ impl Daemon {
             self.ensure_warm_acp(&scwd, sfull);
         }
         status := if r.duplicate || existed { borg_proto::ACK_STATUS_DUPLICATE } else { borg_proto::ACK_STATUS_ACCEPTED };
-        self.ack(i, &cmd, status, r.seq.u64(), &cmd, 0, b"");
+        self.ack(i, &cmd, status, r.seq.u64(), &sid_raw, 0, b"");
     }
 
     fn on_configure_session(&mut self, i: u64, lane: u64, p: &[u8]) {
@@ -20548,7 +20562,7 @@ impl Daemon {
         if self.subs[ti].session_of(&path) != None {
             return derr(f"{path} already exists".bytes());
         }
-        raw := new_uuid();
+        raw := derive_session_id(&new_uuid());
         ci := self.create_session_with_parent(&raw, Some(sid), &path, cwd.bytes(), name, &prov, &mdl)?;
         csid := self.sessions[ci].sid;
         match self.subs[ti].spawn(&parent_path, &name.to_text_lossy(), csid) {
@@ -25138,7 +25152,7 @@ impl Daemon {
                 method == b"session.mark_read" || method == b"session.mark_unread" || method == b"session.clear_attention" ||
                 method == b"goal.get" || method == b"plan.get" || method == b"question.get" || method == b"team.roster" ||
                 method == b"shells.list" || method == b"watchers.list" || method == b"project.work";
-            operate := method == b"session.create" || method == b"session.prompt" || method == b"session.compact" ||
+            operate := method == b"session.create" || method == b"session.delete" || method == b"session.prompt" || method == b"session.compact" ||
                 method == b"session.configure" || method == b"goal.control" || method == b"plan.add" || method == b"question.answer" ||
                 method == b"team.broadcast" || method == b"team.promote" || method == b"shells.background" ||
                 method == b"watchers.stop" || method == b"pending.recall";
@@ -25364,9 +25378,77 @@ impl Daemon {
             ]);
         }
         if method == b"session.create" {
-            raw := new_uuid();
+            raw := derive_session_id(&new_uuid());
             si := self.create_session(&raw, jget_str(params, b"cwd").bytes(), jget_str(params, b"title").bytes(), jget_str(params, b"provider").bytes(), jget_str(params, b"model").bytes())?;
             return jobj([]json::Member[jm("ok", jbool(true)), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
+        }
+        if method == b"session.delete" {
+            sid_s := jget_str(params, b"session_id");
+            raw := parse_uuid_text(sid_s.bytes()) ?? return derr(b"invalid session_id");
+            si := self.find_session(&raw) ?? return derr(b"session not found");
+            if !self.sessions[si].archived {
+                return derr(b"archive the session before deleting");
+            }
+            // Collect root + all descendant subagent sessions.
+            mut victim_idxs := []u64[si];
+            mut changed := true;
+            while changed {
+                changed = false;
+                for ci in self.sessions.len() {
+                    if self.sessions[ci].parent.len() == 0 { continue; }
+                    mut already := false;
+                    for vi in &victim_idxs { if vi.* == ci { already = true; break; } }
+                    if already { continue; }
+                    mut is_child := false;
+                    for vi in &victim_idxs {
+                        if self.sessions[ci].parent[..] == self.sessions[vi.*].raw[..] { is_child = true; break; }
+                    }
+                    if is_child {
+                        victim_idxs.push(ci);
+                        changed = true;
+                    }
+                }
+            }
+            for vi in &victim_idxs {
+                if self.sessions[vi.*].turn.active {
+                    return derr(b"stop the running session before deleting");
+                }
+            }
+            root_sid := self.sessions[si].sid;
+            root_key := self.sessions[si].key.to_string();
+            for vi in &victim_idxs {
+                self.close_acp_session(vi.*);
+            }
+            if !self.storage_degraded {
+                match self.store.delete_session(&root_sid) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        if e.kind != .NotFound {
+                            return derr(e.message.bytes());
+                        }
+                    }
+                }
+            }
+            // Remove matching subagent supervisor if any.
+            mut ti := self.subs.len();
+            while ti > 0 {
+                ti -= 1;
+                if Some(rt) := self.subs[ti].session_of("/root") {
+                    if rt.eq(&root_sid) { _ := self.subs.remove(ti); }
+                }
+            }
+            // Remove from self.sessions in descending index order so indices stay valid.
+            victim_idxs.sort_by(|a, b| a > b);
+            for vi in &victim_idxs {
+                _ := self.sessions.remove(vi.*);
+            }
+            for ci in self.conns.len() {
+                self.conns[ci].catalog_rows.clear();
+            }
+            if self.boot_resume_end > self.sessions.len() { self.boot_resume_end = self.sessions.len(); }
+            if self.boot_resume_idx > self.boot_resume_end { self.boot_resume_idx = self.boot_resume_end; }
+            self.rebuild_session_hash();
+            return jobj([]json::Member[jm("ok", jbool(true)), jm("session_id", jstr(root_key.bytes()))]);
         }
         if method == b"pair.create" {
             if jget_bool(params, b"auto_enable") && (self.direct_port() == 0) && (self.cfg.relay_url.len() == 0) {
@@ -25763,7 +25845,7 @@ impl Daemon {
         if rt_peers::is_host_target(m.to_participant.bytes()) {
             cwd := if m.cwd.len() > 0 { m.cwd.bytes().to_vec() } else { self.cfg.workspace.bytes().to_vec() };
             title := trunc_text(m.text.bytes(), 64);
-            raw_new := new_uuid();
+            raw_new := derive_session_id(&new_uuid());
             si = match self.create_session(&raw_new, &cwd, &title, b"", b"") {
                 Ok(idx) => idx,
                 Err(e) => { return false; }

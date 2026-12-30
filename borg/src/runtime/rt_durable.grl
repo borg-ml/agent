@@ -805,6 +805,15 @@ impl DurableStore {
         }
     }
 
+    pub fn delete_session(&self, session: &SessionId) -> BorgError!() {
+        sid := session_cs(session);
+        rc := unsafe { ffi_store::borg_store_delete_session(self.handle, sid.cstr()) };
+        if rc != ffi_store::BORG_OK {
+            return store_error("delete_session", rc);
+        }
+        ()
+    }
+
     pub fn get_session(&self, session: &SessionId) -> BorgError!SessionInfo {
         sid := session_cs(session);
         mut cap := INITIAL_CAP;

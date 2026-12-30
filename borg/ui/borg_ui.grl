@@ -3098,6 +3098,19 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         }
                     } else if res.action == ui_sidebar::ACT_UNARCHIVE {
                         _ := network.archive(app, &res.machine_id, res.id, false);
+                    } else if res.action == ui_sidebar::ACT_DELETE {
+                        if network.delete_session(app, &res.machine_id, res.id) {
+                            was_cur := (res.machine_id.len() == 0 || res.machine_id == app.machine_id) && (res.id.eq(&app.active) || (!app.root_session.is_nil() && res.id.eq(&app.root_session)));
+                            if was_cur {
+                                store.clear_current();
+                                if app.rows.len() > 0 {
+                                    opening_owner = app.machine_id.to_string();
+                                    opening = app.rows[0].id;
+                                } else {
+                                    reading = false;
+                                }
+                            }
+                        }
                     } else if res.action == ui_sidebar::ACT_COPY_ID {
                         if !res.id.is_nil() {
                             tid := res.id.format();

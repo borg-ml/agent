@@ -214,4 +214,10 @@ impl Network {
         app.toast(if archived { "Archived session" } else { "Restored session" });
         true
     }
+
+    pub fn delete_session(&mut self, app: &mut ui_sessions::Browser, host: &str, id: borg_types::Uuid) -> bool {
+        if host.len() == 0 || host == app.machine_id { return app.delete_session(id); }
+        Some(i) := self.index(host) else { return false; };
+        self.others[i].delete_session(id)
+    }
 }

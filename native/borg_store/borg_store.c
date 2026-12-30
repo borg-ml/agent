@@ -2633,6 +2633,51 @@ int32_t borg_store_get_session(BorgStore *st, const char *session_id, uint8_t *o
     return single_record(e, count);
 }
 
+static int32_t op_session_delete(BorgStore *st, void *arg) {
+    const char *sid = (const char *)arg;
+    int32_t e = exec_sql(st, st->wdb,
+        "CREATE TEMP TABLE IF NOT EXISTS _del_sids(id TEXT PRIMARY KEY); DELETE FROM _del_sids;");
+    if (e != BORG_OK) return e;
+    sqlite3_stmt *s = NULL;
+    int rc = sqlite3_prepare_v2(st->wdb,
+        "INSERT OR IGNORE INTO _del_sids(id) "
+        "WITH RECURSIVE tree(id) AS ("
+        " SELECT session_id FROM sessions WHERE session_id=?1 "
+        " UNION ALL "
+        " SELECT s.session_id FROM sessions s JOIN tree t ON s.parent_session_id=t.id"
+        ") SELECT id FROM tree",
+        -1, &s, NULL);
+    if (rc != SQLITE_OK) return map_rc(st, rc);
+    bind_text(s, 1, sid);
+    rc = sqlite3_step(s);
+    e = (rc == SQLITE_DONE) ? BORG_OK : map_rc(st, rc);
+    sqlite3_finalize(s);
+    if (e != BORG_OK) return e;
+    static const char *const STMTS[] = {
+        "DELETE FROM events WHERE session_id IN (SELECT id FROM _del_sids)",
+        "DELETE FROM commands WHERE session_id IN (SELECT id FROM _del_sids)",
+        "DELETE FROM effects WHERE session_id IN (SELECT id FROM _del_sids)",
+        "DELETE FROM undo_checkpoints WHERE session_id IN (SELECT id FROM _del_sids)",
+        "DELETE FROM plan_items WHERE session_id IN (SELECT id FROM _del_sids)",
+        "DELETE FROM session_attention WHERE session_id IN (SELECT id FROM _del_sids)",
+        "UPDATE sessions SET parent_session_id=NULL WHERE session_id IN (SELECT id FROM _del_sids)",
+        "DELETE FROM sessions WHERE session_id IN (SELECT id FROM _del_sids)",
+    };
+    int deleted = 0;
+    for (size_t i = 0; i < sizeof(STMTS) / sizeof(STMTS[0]); i++) {
+        e = exec_sql(st, st->wdb, STMTS[i]);
+        if (e != BORG_OK) return e;
+        if (i == (sizeof(STMTS) / sizeof(STMTS[0])) - 1) deleted = sqlite3_changes(st->wdb);
+    }
+    exec_sql(st, st->wdb, "DELETE FROM _del_sids");
+    return deleted > 0 ? BORG_OK : BORG_ERR_NOT_FOUND;
+}
+
+int32_t borg_store_delete_session(BorgStore *st, const char *session_id) {
+    if (!st || !valid_id(session_id)) return BORG_ERR_INVALID;
+    return submit(st, op_session_delete, NULL, (void *)session_id, 0);
+}
+
 int32_t borg_store_list_sessions(BorgStore *st, uint64_t after_catalog_seq, uint32_t max_rows,
                                  uint8_t *out_buf, size_t out_cap, size_t *out_len,
                                  uint32_t *out_count) {

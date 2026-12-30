@@ -184,6 +184,10 @@ pub extern "C" lib "borg_store" fn borg_store_get_session(
     out_buf: &mut [u8],
     out_len: &mut SizeOut
 ) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_delete_session(
+    st: u64,
+    session_id: CStr
+) -> i32;
 pub extern "C" lib "borg_store" fn borg_store_list_sessions(
     st: u64,
     after_catalog_seq: u64,

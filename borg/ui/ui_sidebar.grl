@@ -27,6 +27,8 @@ pub const ACT_ARCHIVE: u8 = 9;
 pub const ACT_UNARCHIVE: u8 = 10;
 pub const ACT_TOGGLE_ARCHIVED: u8 = 11;
 pub const ACT_COPY_ID: u8 = 12;
+pub const ACT_DELETE: u8 = 13;
+const ACT_ARM_DELETE: u8 = 14;
 
 const HEADER_H: i64 = 88;
 const FOOTER_H: i64 = 34;
@@ -82,6 +84,14 @@ fn plus_icon(w: &ui_window::Window, x: i64, y: i64, rgb: u32) {
 fn copy_icon(w: &ui_window::Window, cx: i64, cy: i64, rgb: u32, alpha: f64) {
     w.card(rect(cx - 5, cy - 6, 8, 10), 2.0, 2.0, 1.2, 0, 0.0, 0, 0.0, rgb, alpha * 0.72);
     w.card(rect(cx - 2, cy - 3, 8, 10), 2.0, 2.0, 1.25, 0x161217, 0.96, 0x161217, 0.96, rgb, alpha);
+}
+
+fn trash_icon(w: &ui_window::Window, cx: i64, cy: i64, rgb: u32, alpha: f64) {
+    w.fill_alpha(rect(cx - 2, cy - 7, 4, 1), rgb, alpha);
+    w.card(rect(cx - 6, cy - 5, 12, 2), 1.0, 2.0, 0.0, rgb, alpha, rgb, alpha, 0, 0.0);
+    w.card(rect(cx - 5, cy - 3, 10, 10), 2.0, 2.0, 1.25, 0, 0.0, 0, 0.0, rgb, alpha);
+    w.fill_alpha(rect(cx - 2, cy - 1, 1, 6), rgb, alpha * 0.78);
+    w.fill_alpha(rect(cx + 1, cy - 1, 1, 6), rgb, alpha * 0.78);
 }
 
 pub fn draw_toggle_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, expanded: bool) {
@@ -198,6 +208,9 @@ pub struct Sidebar {
     last_active: borg_types::Uuid = borg_types::Uuid::nil(),
     last_machine: string = "".to_string(),
     last_tick: u64 = 0,
+    confirm_delete_id: borg_types::Uuid = borg_types::Uuid::nil(),
+    confirm_delete_machine: string = "".to_string(),
+    confirm_delete_until: u64 = 0,
     hits: []HitBox = []
 }
 
@@ -314,12 +327,22 @@ impl Sidebar {
                 act := self.hits[i].action;
                 id := self.hits[i].id;
                 machine_id := self.hits[i].machine_id.to_string();
+                if act == ACT_ARM_DELETE {
+                    self.confirm_delete_id = id;
+                    self.confirm_delete_machine = machine_id;
+                    self.confirm_delete_until = ui_window::ticks() + 4_000_000_000;
+                    return ClickResult { .. };
+                }
+                self.confirm_delete_id = borg_types::Uuid::nil();
+                self.confirm_delete_until = 0;
                 if act == ACT_TOGGLE_ARCHIVED {
                     self.show_archived = !self.show_archived;
                 }
                 return ClickResult { action: act, id, machine_id };
             }
         }
+        self.confirm_delete_id = borg_types::Uuid::nil();
+        self.confirm_delete_until = 0;
         ClickResult { .. }
     }
 
@@ -442,6 +465,10 @@ impl Sidebar {
             w.label(text_x, HEADER_H + 26, right - text_x, if app.online { "No sessions yet" } else { "Connecting…" }, DIM, 12.5, 450.0);
         }
 
+        if self.confirm_delete_until > 0 && ui_window::ticks() >= self.confirm_delete_until {
+            self.confirm_delete_id = borg_types::Uuid::nil();
+            self.confirm_delete_until = 0;
+        }
         for is_arch_row in [false, true] {
             items := if is_arch_row { archived } else { rows };
             pane := if is_arch_row { &self.archived } else { &self.recent };
@@ -459,14 +486,24 @@ impl Sidebar {
                 is_active := current && !app.active.is_nil() &&
                     (app.active.eq(&row.id) || (!app.root_session.is_nil() && app.root_session.eq(&row.id)));
                 hov_t := has_ptr && !self.dragging() && mpx < sb_w - GUTTER && ui_geometry::contains(hit, mpx, mpy);
-                arch_r := rect(rr.x + rr.w - 28, rr.y + (rr.h - 24) / 2, 24, 24);
-                arch_hit := pane.clip(arch_r);
                 can_arch := !row.offline && row.can_operate && (!current || (app.online && app.can_operate));
-                show_arch_btn := can_arch && hov_t && arch_hit.h > 0;
+                can_del := is_arch_row && can_arch && !row.id.is_nil();
+                armed_del := can_del && !self.confirm_delete_id.is_nil() && self.confirm_delete_id.eq(&row.id) && self.confirm_delete_machine == row.machine_id;
+                del_confirm_r := rect(rr.x + rr.w - 62, rr.y + (rr.h - 24) / 2, 58, 24);
+                del_confirm_hit := pane.clip(del_confirm_r);
+                show_del_confirm := armed_del && del_confirm_hit.h > 0;
+                hov_del_confirm := show_del_confirm && ui_geometry::contains(del_confirm_r, mpx, mpy);
+                del_r := rect(rr.x + rr.w - 28, rr.y + (rr.h - 24) / 2, 24, 24);
+                del_hit := pane.clip(del_r);
+                show_del_btn := !show_del_confirm && can_del && hov_t && del_hit.h > 0;
+                hov_del := show_del_btn && ui_geometry::contains(del_r, mpx, mpy);
+                arch_r := if can_del { rect(del_r.x - 26, del_r.y, 24, 24) } else { rect(rr.x + rr.w - 28, rr.y + (rr.h - 24) / 2, 24, 24) };
+                arch_hit := pane.clip(arch_r);
+                show_arch_btn := !show_del_confirm && can_arch && hov_t && arch_hit.h > 0;
                 hov_arch := show_arch_btn && ui_geometry::contains(arch_r, mpx, mpy);
                 copy_r := if can_arch { rect(arch_r.x - 26, arch_r.y, 24, 24) } else { arch_r };
                 copy_hit := pane.clip(copy_r);
-                show_copy_btn := hov_t && copy_hit.h > 0 && !row.id.is_nil();
+                show_copy_btn := !show_del_confirm && hov_t && copy_hit.h > 0 && !row.id.is_nil();
                 hov_copy := show_copy_btn && ui_geometry::contains(copy_r, mpx, mpy);
 
                 // Clean understated selection card — no loud accent bar on the left.
@@ -506,8 +543,19 @@ impl Sidebar {
                     w.label_tabular(icon_x + 4 - width / 2, sy2, width + 2, &label, ui_palette::SUBAGENT_PURPLE, size, 600.0);
                 }
 
-                // Reserve a fixed right slot for the hover Archive/Unarchive icon; make room for Copy ID on hover.
-                right_limit := if show_copy_btn { copy_r.x - 6 } else if can_arch { arch_r.x - 6 } else { rr.x + rr.w - 10 };
+                // Reserve a fixed right slot for the hover Archive/Unarchive icon; make room for hover/confirm controls.
+                right_limit := if show_del_confirm { del_confirm_r.x - 6 } else if show_copy_btn { copy_r.x - 6 } else if can_arch { rr.x + rr.w - 34 } else { rr.x + rr.w - 10 };
+                if show_del_confirm {
+                    w.card(
+                        del_confirm_r, 7.0, 3.0, 1.0,
+                        ERR_RED, if hov_del_confirm { 0.34 } else { 0.22 },
+                        ERR_RED, if hov_del_confirm { 0.24 } else { 0.14 },
+                        ERR_RED, if hov_del_confirm { 0.72 } else { 0.46 }
+                    );
+                    dw := w.label_width("Delete?", 11.5, 600.0) ?? 42;
+                    w.label(del_confirm_r.x + (del_confirm_r.w - dw) / 2, del_confirm_r.y + 16, dw + 2, "Delete?", if hov_del_confirm { 0xffffff } else { 0xffd2d6 }, 11.5, 600.0);
+                    w.describe(.Button, "Confirm delete session", &row.machine_label, false, del_confirm_hit.x, del_confirm_hit.y, del_confirm_hit.w, del_confirm_hit.h);
+                }
                 if show_copy_btn {
                     if hov_copy {
                         w.card(copy_r, 6.5, 3.0, 1.0, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.20);
@@ -521,6 +569,13 @@ impl Sidebar {
                     }
                     w.archive_icon(arch_r.x.f64() + 12.0, arch_r.y.f64() + 12.0, 6.8, if hov_arch { 0xffffff } else { MUTED }, if hov_arch { 0.98 } else { 0.84 }, is_arch_row);
                     w.describe(.Button, if is_arch_row { "Unarchive session" } else { "Archive session" }, &row.machine_label, false, arch_hit.x, arch_hit.y, arch_hit.w, arch_hit.h);
+                }
+                if show_del_btn {
+                    if hov_del {
+                        w.card(del_r, 6.5, 3.0, 1.0, ERR_RED, 0.18, ERR_RED, 0.10, ERR_RED, 0.36);
+                    }
+                    trash_icon(w, del_r.x + 12, del_r.y + 12, if hov_del { ERR_RED } else { MUTED }, if hov_del { 0.98 } else { 0.84 });
+                    w.describe(.Button, "Delete archived session", &row.machine_label, false, del_hit.x, del_hit.y, del_hit.w, del_hit.h);
                 }
 
                 // Keep offline status visible even when the title and metadata are truncated.
@@ -583,23 +638,42 @@ impl Sidebar {
                     machine_id: row.machine_id.to_string(),
                     key: base_key
                 });
-                if show_copy_btn {
+                if show_del_confirm {
                     self.hits.push(HitBox {
-                        rect: copy_hit,
-                        action: ACT_COPY_ID,
+                        rect: del_confirm_hit,
+                        action: ACT_DELETE,
                         id: row.id,
                         machine_id: row.machine_id.to_string(),
-                        key: if is_arch_row { 60000 + i } else { 50000 + i }
+                        key: 80000 + i
                     });
-                }
-                if can_arch && arch_hit.h > 0 {
-                    self.hits.push(HitBox {
-                        rect: arch_hit,
-                        action: if is_arch_row { ACT_UNARCHIVE } else { ACT_ARCHIVE },
-                        id: row.id,
-                        machine_id: row.machine_id.to_string(),
-                        key: if is_arch_row { 40000 + i } else { 30000 + i }
-                    });
+                } else {
+                    if show_copy_btn {
+                        self.hits.push(HitBox {
+                            rect: copy_hit,
+                            action: ACT_COPY_ID,
+                            id: row.id,
+                            machine_id: row.machine_id.to_string(),
+                            key: if is_arch_row { 60000 + i } else { 50000 + i }
+                        });
+                    }
+                    if can_arch && arch_hit.h > 0 {
+                        self.hits.push(HitBox {
+                            rect: arch_hit,
+                            action: if is_arch_row { ACT_UNARCHIVE } else { ACT_ARCHIVE },
+                            id: row.id,
+                            machine_id: row.machine_id.to_string(),
+                            key: if is_arch_row { 40000 + i } else { 30000 + i }
+                        });
+                    }
+                    if show_del_btn {
+                        self.hits.push(HitBox {
+                            rect: del_hit,
+                            action: ACT_ARM_DELETE,
+                            id: row.id,
+                            machine_id: row.machine_id.to_string(),
+                            key: 70000 + i
+                        });
+                    }
                 }
             }
             w.unclip();

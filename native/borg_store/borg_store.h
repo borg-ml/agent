@@ -189,6 +189,8 @@ BORG_STORE_API int32_t borg_store_list_sessions(BorgStore *st, uint64_t after_ca
                                                 uint32_t max_rows, uint8_t *out_buf,
                                                 size_t out_cap, size_t *out_len,
                                                 uint32_t *out_count);
+/* Permanently removes a session and all of its child sessions and journal rows. */
+BORG_STORE_API int32_t borg_store_delete_session(BorgStore *st, const char *session_id);
 
 /* ---- Events ------------------------------------------------------------------------- */
 /* Appends at head_seq + 1. durable_barrier != 0 (implied for COMMAND_COMMIT, EFFECT_INTENT,

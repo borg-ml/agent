@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.33.7)
 
+- **Hash-derived session IDs & archived thread deletion:** derived new session IDs from SHA-256 (`borg:session-id:v1:` over the command/seed UUID, RFC 9562 v4-formatted) so consecutive sessions no longer share identical timestamp prefixes while keeping `CreateSession` retries idempotent; added `borg_store_delete_session` and the `session.delete` daemon RPC (for idle archived threads and their subagent subtrees) along with a trash button and inline `Delete?` confirmation pill on archived rows in the sessions sidebar.
 - **Persist unsent GUI prompts across quit and restart by default:** enabled private `desktop-drafts` persistence by default in `borg-ui` (opt-out with `BORG_UI_DRAFTS=0`), removed the single-window directory lock that silently disabled saving on additional windows or quick restarts, persisted unsent new-chat drafts (keyed by computer and folder) and subagent/director switches, flushed drafts before close and hot-restart, and preserved unsent new-chat drafts across `Restart UI`.
 - **Choose Project computer dropdown & copyable thread ID:** turned the computer indicator in the Choose Project modal into a clickable host dropdown when multiple computers are paired, and added one-click full thread UUID copying from the sessions sidebar (next to the Archive/Unarchive icon) and the `Ctrl+Shift+P` command palette.
 
