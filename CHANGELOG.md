@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.13)
+## Unreleased (since 0.33.14)
+
+## 0.33.14 (2026-12-30)
 
 - **Glass pills, blue working glow & sidebar titles:** Softened the heavy internal bevel/shadow ring on `glass_pill` controls (keeping the Liquid Glass capsule design), restored the blue bottom working/streaming glow (`0x38bdf8` / `0x2563eb`) instead of orange, and stopped reserving 34 px of blank right margin on non-hovered sidebar rows so more of each session title stays visible.
 - **Fix crash opening action/tool inspector:** Replaced trapping `*` with `.wrap_mul()` in `ui_reading::Reader::inspector_signature`, which panicked with `SIGABRT` on `u64` FNV-1a multiplication overflow whenever a tool card was opened.
