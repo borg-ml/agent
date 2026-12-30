@@ -244,6 +244,7 @@ pub struct SettingsState {
     pub show_footer: bool = true,
     pub ui_sidebar: bool = false,
     pub ui_sidebar_layout: u64 = 0,
+    pub daemon_knows_sidebar_layout: bool = false,
     pub key_hints: bool = false,
     pub cursor: u64 = 1,
     pub notifications: u64 = 1,
@@ -2902,6 +2903,28 @@ impl Browser {
         self.apply_status(&doc);
     }
 
+    pub fn load_local_sidebar_layout() -> u64 {
+        p := fs::join(&borg_paths::data_dir(), b"ui_sidebar_layout").bytes;
+        if Ok(raw) := fs::read(&p) {
+            s := raw.to_text_lossy();
+            if s.contains("corner") { return 1; }
+            if s.contains("sidebar") { return 0; }
+        }
+        cfg_p := fs::join(&borg_paths::config_dir(), b"agent.toml").bytes;
+        if Ok(raw) := fs::read(&cfg_p) {
+            s := raw.to_text_lossy();
+            if s.contains("ui_sidebar_layout = \"corner\"") || s.contains("ui_sidebar_layout=\"corner\"") {
+                return 1;
+            }
+        }
+        0
+    }
+
+    pub fn save_local_sidebar_layout(layout: u64) {
+        p := fs::join(&borg_paths::data_dir(), b"ui_sidebar_layout").bytes;
+        fs::write(&p, if layout == 1 { b"corner\n" } else { b"sidebar\n" }) ?? ();
+    }
+
     pub fn apply_global_prefs(cfg: &mut SettingsState, result: &json::Value) {
         if Some(v) := result.get("steer_active") { if Some(b) := v.as_bool() { cfg.steer_active = b; } }
         if Some(v) := result.get("streaming_word") { if Some(b) := v.as_bool() { cfg.streaming_word = b; } }
@@ -2915,7 +2938,12 @@ impl Browser {
         if Some(v) := result.get("animations") { if Some(b) := v.as_bool() { cfg.animations = b; } }
         if Some(v) := result.get("show_footer") { if Some(b) := v.as_bool() { cfg.show_footer = b; } }
         if Some(v) := result.get("ui_sidebar") { if Some(b) := v.as_bool() { cfg.ui_sidebar = b; } }
-        if Some(v) := result.get("ui_sidebar_layout") { if Some(n) := v.as_i64() { cfg.ui_sidebar_layout = n.max(0).min(1).u64(); } }
+        if Some(v) := result.get("ui_sidebar_layout") {
+            if Some(n) := v.as_i64() {
+                cfg.daemon_knows_sidebar_layout = true;
+                cfg.ui_sidebar_layout = n.max(0).min(1).u64();
+            }
+        }
         if Some(v) := result.get("key_hints") { if Some(b) := v.as_bool() { cfg.key_hints = b; } }
         if Some(v) := result.get("cursor") { if Some(n) := v.as_i64() { cfg.cursor = n.max(0).u64(); } }
         if Some(v) := result.get("notifications") { if Some(n) := v.as_i64() { cfg.notifications = n.max(0).u64(); } }

@@ -478,7 +478,15 @@ impl Sidebar {
 
         can_new := app.can_launch() && !app.creating;
         new_r := rect(right - 64, y0 + 14, 66, 28);
-        hov_new := if can_new {
+        hov_new := if floating {
+            h := can_new && has_ptr && ui_geometry::contains(new_r, mpx, mpy);
+            if can_new {
+                w.pill(new_r, 0xf27d24, if h { 0.22 } else { 0.11 }, 0xf27d24, if h { 0.12 } else { 0.05 }, 0xf27d24, if h { 0.50 } else { 0.28 });
+            } else {
+                w.pill(new_r, 0xffffff, 0.04, 0xffffff, 0.02, 0xffffff, 0.08);
+            }
+            h
+        } else if can_new {
             w.glass_pill(new_r, 0xf27d24, 1.0)
         } else {
             w.glass(new_r, 14.0, 2.0, ui_glass::pill(), px, py, 0.0);
@@ -491,7 +499,13 @@ impl Sidebar {
         w.describe(.Button, "New thread", "", false, new_r.x, new_r.y, new_r.w, new_r.h);
 
         find_r := rect(left - 2, y0 + 49, (right - left) + 4, 30);
-        hov_find := w.glass_pill(find_r, 0xffffff, 1.0);
+        hov_find := if floating {
+            h := has_ptr && ui_geometry::contains(find_r, mpx, mpy);
+            w.pill(find_r, 0xffffff, if h { 0.11 } else { 0.055 }, 0xffffff, if h { 0.07 } else { 0.03 }, 0xffffff, if h { 0.22 } else { 0.12 });
+            h
+        } else {
+            w.glass_pill(find_r, 0xffffff, 1.0)
+        };
         find_col: u32 = if hov_find { TEXT } else { 0xb9aeb3 };
         w.card(rect(icon_x - 1, find_r.y + 9, 10, 10), 5.0, 2.0, 1.35, 0, 0.0, 0, 0.0, find_col, 0.92);
         for k in 3 {

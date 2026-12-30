@@ -1054,6 +1054,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     mut swallow_acc_text: bool = false;
     mut sidebar := ui_sidebar::new();
     mut corner_in_tool_override := false;
+    app.cfg.ui_sidebar_layout = ui_sessions::Browser::load_local_sidebar_layout();
     mut file_view := ui_file::new();
     mut sheet_view := ui_sheet::new();
     mut pick_for_open := false;

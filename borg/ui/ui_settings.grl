@@ -581,7 +581,12 @@ impl Settings {
                 app.set_config_key("tool_click", if opt_idx == 1 { "in_place" } else { "fullscreen" });
             } else if id == "ui_sidebar_layout" {
                 app.cfg.ui_sidebar_layout = opt_idx.min(1);
-                app.set_config_key("ui_sidebar_layout", if opt_idx == 1 { "corner" } else { "sidebar" });
+                ui_sessions::Browser::save_local_sidebar_layout(app.cfg.ui_sidebar_layout);
+                if app.cfg.daemon_knows_sidebar_layout {
+                    app.set_config_key("ui_sidebar_layout", if opt_idx == 1 { "corner" } else { "sidebar" });
+                } else {
+                    app.toast("Setting saved");
+                }
                 if !app.cfg.ui_sidebar {
                     app.cfg.ui_sidebar = true;
                     app.set_config_key("ui_sidebar", "true");
