@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.7)
 
+- **Choose Project computer dropdown & copyable thread ID:** turned the computer indicator in the Choose Project modal into a clickable host dropdown when multiple computers are paired, and added one-click full thread UUID copying from the sessions sidebar (next to the Archive/Unarchive icon), the composer footer strip, and the `Ctrl+Shift+P` command palette.
+
 ## 0.33.7 (2026-12-30)
 
 - **Post-compaction continuity across all providers:** capture the immediately preceding visible assistant reply (up to 6 KB, keeping both opening context and closing recommendation/offer) across all ACP compaction paths (Borg `/compact`, agent-initiated `compaction_update` such as Muse, and silent compactions, preserved across double `/compact` and session resume) and prepend it once to the next user prompt; on non-ACP providers (OpenAI/Codex, Claude, and Chat Completions lanes), guard `plan_compaction_split` so a large follow-up prompt still retains the immediately preceding assistant reply verbatim, keep head+tail instead of head-only when truncating assistant replies for compaction transcripts/offline summaries, and instruct compaction prompts to preserve any pending assistant recommendation, options, or question awaiting user reply.

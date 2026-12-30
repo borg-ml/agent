@@ -26,6 +26,7 @@ pub const ACT_SETTINGS: u8 = 7;
 pub const ACT_ARCHIVE: u8 = 9;
 pub const ACT_UNARCHIVE: u8 = 10;
 pub const ACT_TOGGLE_ARCHIVED: u8 = 11;
+pub const ACT_COPY_ID: u8 = 12;
 
 const HEADER_H: i64 = 88;
 const FOOTER_H: i64 = 34;
@@ -76,6 +77,11 @@ fn attention(w: &mut ui_window::Window, x: i64, y: i64) {
 fn plus_icon(w: &ui_window::Window, x: i64, y: i64, rgb: u32) {
     w.card(rect(x - 4, y - 1, 8, 2), 1.0, 2.0, 0.0, rgb, 0.94, rgb, 0.94, 0, 0.0);
     w.card(rect(x - 1, y - 4, 2, 8), 1.0, 2.0, 0.0, rgb, 0.94, rgb, 0.94, 0, 0.0);
+}
+
+fn copy_icon(w: &ui_window::Window, cx: i64, cy: i64, rgb: u32, alpha: f64) {
+    w.card(rect(cx - 5, cy - 6, 8, 10), 2.0, 2.0, 1.2, 0, 0.0, 0, 0.0, rgb, alpha * 0.72);
+    w.card(rect(cx - 2, cy - 3, 8, 10), 2.0, 2.0, 1.25, 0x161217, 0.96, 0x161217, 0.96, rgb, alpha);
 }
 
 pub fn draw_toggle_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, expanded: bool) {
@@ -458,6 +464,10 @@ impl Sidebar {
                 can_arch := !row.offline && row.can_operate && (!current || (app.online && app.can_operate));
                 show_arch_btn := can_arch && hov_t && arch_hit.h > 0;
                 hov_arch := show_arch_btn && ui_geometry::contains(arch_r, mpx, mpy);
+                copy_r := if can_arch { rect(arch_r.x - 26, arch_r.y, 24, 24) } else { arch_r };
+                copy_hit := pane.clip(copy_r);
+                show_copy_btn := hov_t && copy_hit.h > 0 && !row.id.is_nil();
+                hov_copy := show_copy_btn && ui_geometry::contains(copy_r, mpx, mpy);
 
                 // Clean understated selection card — no loud accent bar on the left.
                 if is_active {
@@ -496,8 +506,15 @@ impl Sidebar {
                     w.label_tabular(icon_x + 4 - width / 2, sy2, width + 2, &label, ui_palette::SUBAGENT_PURPLE, size, 600.0);
                 }
 
-                // Reserve a fixed right slot for the hover Archive/Unarchive icon so titles never shift on hover.
-                right_limit := if can_arch { arch_r.x - 6 } else { rr.x + rr.w - 10 };
+                // Reserve a fixed right slot for the hover Archive/Unarchive icon; make room for Copy ID on hover.
+                right_limit := if show_copy_btn { copy_r.x - 6 } else if can_arch { arch_r.x - 6 } else { rr.x + rr.w - 10 };
+                if show_copy_btn {
+                    if hov_copy {
+                        w.card(copy_r, 6.5, 3.0, 1.0, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.20);
+                    }
+                    copy_icon(w, copy_r.x + 12, copy_r.y + 12, if hov_copy { 0xffffff } else { MUTED }, if hov_copy { 0.98 } else { 0.84 });
+                    w.describe(.Button, "Copy thread ID", &row.id.format(), false, copy_hit.x, copy_hit.y, copy_hit.w, copy_hit.h);
+                }
                 if show_arch_btn {
                     if hov_arch {
                         w.card(arch_r, 6.5, 3.0, 1.0, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.20);
@@ -566,6 +583,15 @@ impl Sidebar {
                     machine_id: row.machine_id.to_string(),
                     key: base_key
                 });
+                if show_copy_btn {
+                    self.hits.push(HitBox {
+                        rect: copy_hit,
+                        action: ACT_COPY_ID,
+                        id: row.id,
+                        machine_id: row.machine_id.to_string(),
+                        key: if is_arch_row { 60000 + i } else { 50000 + i }
+                    });
+                }
                 if can_arch && arch_hit.h > 0 {
                     self.hits.push(HitBox {
                         rect: arch_hit,

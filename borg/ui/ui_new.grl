@@ -29,6 +29,7 @@ struct Choice {
 pub struct Picker {
     pub open: bool = false,
     pub target: string = "".to_string(),
+    pub switch_host: string = "".to_string(),
     pub destination: string = "".to_string(),
     pub ready: string? = None,
     pub computer: ui_geometry::Rect = rect(0, 0, 0, 0),
@@ -39,6 +40,11 @@ pub struct Picker {
     owner: string = "".to_string(),
     local: bool = false,
     choices: []Choice = [],
+    hosts: []Choice = [],
+    host_menu: bool = false,
+    host_cursor: u64 = 0,
+    host_btn: ui_geometry::Rect = rect(0, 0, 0, 0),
+    host_menu_rect: ui_geometry::Rect = rect(0, 0, 0, 0),
     recent: []Choice = [],
     directory: string = "",
     scan: thread::Thread<Listing>? = None,
@@ -147,6 +153,10 @@ impl Picker {
     fn begin(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, run_on: bool) {
         self.open = true;
         self.target = "".to_string();
+        self.switch_host = "".to_string();
+        self.host_menu = false;
+        self.host_btn = rect(0, 0, 0, 0);
+        self.host_menu_rect = rect(0, 0, 0, 0);
         self.run_on = run_on;
         self.choices.clear();
         self.recent.clear();
@@ -192,9 +202,39 @@ impl Picker {
         }
     }
 
+    // Sync paired hosts for the inline computer dropdown inside "Choose project".
+    pub fn sync_hosts(&mut self, app: &ui_sessions::Browser) {
+        if app.machines.len() == 0 { return; }
+        prev_id := if self.host_cursor < self.hosts.len() { self.hosts[self.host_cursor].machine_id.to_string() } else { "".to_string() };
+        self.hosts.clear();
+        mut cur_idx := app.machines.len();
+        mut prev_idx := app.machines.len();
+        mut first_en := app.machines.len();
+        for m in &app.machines {
+            label := if m.label.len() > 0 { m.label.to_string() } else { m.id.to_string() };
+            enabled := m.online && m.can_operate;
+            read_only := m.online && !m.can_operate;
+            current := m.id == self.destination;
+            if current { self.owner = label.to_string(); }
+            idx := self.hosts.len();
+            if enabled && first_en == app.machines.len() { first_en = idx; }
+            if enabled && current { cur_idx = idx; }
+            if enabled && prev_id.len() > 0 && m.id == prev_id { prev_idx = idx; }
+            self.hosts.push(Choice { label, machine_id: m.id.to_string(), enabled, read_only, current, .. });
+        }
+        if self.hosts.len() <= 1 { self.host_menu = false; }
+        if prev_idx < self.hosts.len() { self.host_cursor = prev_idx; }
+        else if cur_idx < self.hosts.len() { self.host_cursor = cur_idx; }
+        else { self.host_cursor = first_en; }
+    }
+
     // Keep tap targets fixed, but never offer a host that disconnected mid-dialog.
     pub fn refresh(&mut self, app: &ui_sessions::Browser) {
-        if !self.open || !self.run_on { return; }
+        if !self.open { return; }
+        if !self.run_on {
+            self.sync_hosts(app);
+            return;
+        }
         for i in self.choices.len() {
             self.choices[i].enabled = false;
             self.choices[i].read_only = false;
@@ -221,6 +261,14 @@ impl Picker {
         else if app.host.len() > 0 { app.host.to_string() }
         else { app.machine_id.to_string() };
         self.begin(w, app, false);
+        if app.machines.len() > 0 {
+            self.sync_hosts(app);
+        } else {
+            for i in self.hosts.len() {
+                self.hosts[i].current = self.hosts[i].machine_id == self.destination;
+                if self.hosts[i].current { self.owner = self.hosts[i].label.to_string(); }
+            }
+        }
         self.home_path = app.home.to_string();
         for row in &app.rows {
             if row.cwd == self.home_path { continue; }
@@ -422,6 +470,76 @@ impl Picker {
     }
 
     pub fn input(&mut self, w: &mut ui_window::Window, mut e: ui_window::Event) -> string? {
+        if !self.run_on && self.host_menu {
+            if e.kind == 0x403 || e.kind == 0x302 || e.kind == 0x303 { return None; }
+            if e.kind == 0x400 || e.kind == 0x401 {
+                if !w.coordinates(&mut e) { return None; }
+                x := e.x.i64();
+                y := e.y.i64();
+                click := e.kind == 0x401 && (e.code & 255) == 1;
+                if self.host_btn.w > 0 && ui_geometry::contains(self.host_btn, x, y) {
+                    w.cursor(.Hand);
+                    if click {
+                        self.host_menu = false;
+                        w.typing(true);
+                    }
+                    return None;
+                }
+                if self.host_menu_rect.w > 0 && ui_geometry::contains(self.host_menu_rect, x, y) {
+                    for i in self.hosts.len() {
+                        if self.hosts[i].enabled && ui_geometry::contains(self.hosts[i].box, x, y) {
+                            w.cursor(.Hand);
+                            self.host_cursor = i;
+                            if click {
+                                id := self.hosts[i].machine_id.to_string();
+                                self.host_menu = false;
+                                w.typing(true);
+                                if id != self.destination { self.switch_host = id; }
+                            }
+                            return None;
+                        }
+                    }
+                    w.cursor(.Default);
+                    return None;
+                }
+                w.cursor(.Default);
+                if click {
+                    self.host_menu = false;
+                    w.typing(true);
+                }
+                return None;
+            }
+            if e.kind == 0x300 {
+                code := e.code;
+                if code == 41 && e.repeat == 0 {
+                    self.host_menu = false;
+                    w.typing(true);
+                    return None;
+                }
+                if code == 40 && e.repeat == 0 {
+                    if self.host_cursor < self.hosts.len() && self.hosts[self.host_cursor].enabled {
+                        id := self.hosts[self.host_cursor].machine_id.to_string();
+                        self.host_menu = false;
+                        w.typing(true);
+                        if id != self.destination { self.switch_host = id; }
+                    }
+                    return None;
+                }
+                if code == 81 || code == 82 {
+                    mut next := self.host_cursor;
+                    if next >= self.hosts.len() && code == 81 && self.hosts.len() > 0 {
+                        for i in self.hosts.len() { if self.hosts[i].enabled { self.host_cursor = i; break; } }
+                        return None;
+                    }
+                    while (code == 81 && next + 1 < self.hosts.len()) || (code == 82 && next > 0) {
+                        if code == 81 { next += 1; } else { next -= 1; }
+                        if self.hosts[next].enabled { self.host_cursor = next; break; }
+                    }
+                    return None;
+                }
+            }
+            return None;
+        }
         if e.kind == 0x403 {
             self.scroll += (w.scrolled(&e, 44.0, false) * 44.0).round().i64();
             return None;
@@ -447,6 +565,19 @@ impl Picker {
             }
             if self.path.marked().len() > 0 { return None; }
             if !self.run_on {
+                if self.host_btn.w > 0 && ui_geometry::contains(self.host_btn, x, y) {
+                    w.cursor(.Hand);
+                    if click && self.hosts.len() > 1 {
+                        self.host_menu = true;
+                        w.typing(false);
+                        mut pick := self.hosts.len();
+                        for i in self.hosts.len() {
+                            if self.hosts[i].enabled && (self.hosts[i].current || pick == self.hosts.len()) { pick = i; }
+                        }
+                        self.host_cursor = pick;
+                    }
+                    return None;
+                }
                 if ui_geometry::contains(self.clear, x, y) {
                     w.cursor(.Hand);
                     if click { self.fill_path(""); }
@@ -697,18 +828,47 @@ impl Picker {
         heading := if self.run_on { "Choose computer" } else { "Choose project" };
         w.label(x + 2, y + 35, width - 40, heading, ui_palette::TEXT_BRIGHT, 18.0, 640.0);
         w.describe(.Heading, heading, "", false, x, y + 8, width - 40, 42);
+        self.host_btn = rect(0, 0, 0, 0);
+        self.host_menu_rect = rect(0, 0, 0, 0);
+        eff_mx := if !self.run_on && self.host_menu { -1 } else { mx };
+        eff_my := if !self.run_on && self.host_menu { -1 } else { my };
         if !self.run_on {
             if width > 247 {
-                owner := ui_window::ellipsis(w, &self.owner, width - 210, 12.5, 490.0);
-                ox := x + width - 46 - (w.label_width(&owner, 12.5, 490.0) ?? 0);
-                ink := ui_palette::TEXT_SECONDARY;
-                w.card(rect(ox - 22, y + 22, 15, 11), 2.5, 2.0, 1.25, 0, 0.0, 0, 0.0, ink, 0.94);
-                w.fill_alpha(rect(ox - 15, y + 33, 1, 2), ink, 0.94);
-                w.fill_alpha(rect(ox - 19, y + 35, 9, 1), ink, 0.94);
-                w.label(ox, y + 34, x + width - ox - 40, &owner, ink, 12.5, 490.0);
+                multi := self.hosts.len() > 1;
+                max_lbl := (width - if multi { 236.i64() } else { 210.i64() }).max(48);
+                owner := ui_window::ellipsis(w, &self.owner, max_lbl, 12.5, 490.0);
+                ow := w.label_width(&owner, 12.5, 490.0) ?? 0;
+                if multi {
+                    btn_w := ow + 56;
+                    bx := x + width - 36 - btn_w;
+                    by := y + 15;
+                    self.host_btn = rect(bx, by, btn_w, 28);
+                    hov_host := self.host_menu || ui_geometry::contains(self.host_btn, mx, my);
+                    w.card(
+                        self.host_btn, 14.0, 2.5, 1.0,
+                        0xffffff, if self.host_menu { 0.14 } else if hov_host { 0.11 } else { 0.055 },
+                        0xffffff, if self.host_menu { 0.09 } else if hov_host { 0.07 } else { 0.03 },
+                        if self.host_menu { ui_palette::BORG_ORANGE } else { 0xffffff },
+                        if self.host_menu { 0.55 } else if hov_host { 0.22 } else { 0.11 }
+                    );
+                    ink := if hov_host { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_SECONDARY };
+                    w.card(rect(bx + 10, by + 7, 15, 11), 2.5, 2.0, 1.25, 0, 0.0, 0, 0.0, ink, 0.94);
+                    w.fill_alpha(rect(bx + 17, by + 18, 1, 2), ink, 0.94);
+                    w.fill_alpha(rect(bx + 13, by + 20, 9, 1), ink, 0.94);
+                    w.label(bx + 32, by + 19, ow + 2, &owner, ink, 12.5, 490.0);
+                    w.chevron(bx + 32 + ow + 6, by + 9, if self.host_menu { ui_palette::BORG_ORANGE } else { ink }, 0.80, if self.host_menu { 3.14159 } else { 0.0 });
+                    w.describe(.Button, "Choose computer", &self.owner, self.host_menu, self.host_btn.x, self.host_btn.y, self.host_btn.w, self.host_btn.h);
+                } else {
+                    ox := x + width - 46 - ow;
+                    ink := ui_palette::TEXT_SECONDARY;
+                    w.card(rect(ox - 22, y + 22, 15, 11), 2.5, 2.0, 1.25, 0, 0.0, 0, 0.0, ink, 0.94);
+                    w.fill_alpha(rect(ox - 15, y + 33, 1, 2), ink, 0.94);
+                    w.fill_alpha(rect(ox - 19, y + 35, 9, 1), ink, 0.94);
+                    w.label(ox, y + 34, x + width - ox - 40, &owner, ink, 12.5, 490.0);
+                }
             }
             self.paint_path(w, x, y + 57, width);
-            self.paint_controls(w, mx, my);
+            self.paint_controls(w, eff_mx, eff_my);
         }
         if self.reveal && self.cursor < self.choices.len() {
             r := self.choices[self.cursor].box;
@@ -726,7 +886,7 @@ impl Picker {
             }
             if r.y + r.h <= self.list.y || r.y >= self.list.y + self.list.h { continue; }
             focused := f.enabled && self.cursor == i && self.path.marked().len() == 0;
-            hover := f.enabled && ui_geometry::contains(self.list, mx, my) && ui_geometry::contains(r, mx, my);
+            hover := f.enabled && ui_geometry::contains(self.list, eff_mx, eff_my) && ui_geometry::contains(r, eff_mx, eff_my);
             if focused {
                 w.card(r, 10.0, 3.0, 1.0, 0xf3a358, 0.15, 0xf8964d, 0.10, 0xf9aa68, 0.19);
             } else if hover { w.card(r, 10.0, 3.0, 0.0, 0xffffff, 0.065, 0xffffff, 0.05, 0, 0.0); }
@@ -741,13 +901,52 @@ impl Picker {
                 if w.accessible { w.describe(if f.enabled { .Option } else { .Label }, &f"{f.label}, {status}", "", focused, x, r.y, r.w, r.h); }
                 continue;
             }
-            self.paint_folder(w, r, &f.label, focused, hover && mx >= x + width - 44);
+            self.paint_folder(w, r, &f.label, focused, hover && eff_mx >= x + width - 44);
         }
         w.unclip();
         if top > self.list.h && self.list.h > 0 {
             h := (self.list.h * self.list.h / top).max(16);
             sy := self.list.y + (self.list.h - h) * self.scroll / (top - self.list.h);
             w.pill(rect(x + width + 7, sy, 3, h), 0xffffff, 0.21, 0xffffff, 0.21, 0, 0.0);
+        }
+        if !self.run_on && self.host_menu && self.hosts.len() > 1 && self.host_btn.w > 0 {
+            mut mw: i64 = 216;
+            for i in self.hosts.len() {
+                lw := w.label_width(&self.hosts[i].label, 14.0, 520.0) ?? 120;
+                mw = mw.max(lw + 98);
+            }
+            mw = mw.min(width.min(310));
+            rh: i64 = if phone { 44 } else { 36 };
+            pad: i64 = 6;
+            mh := pad * 2 + self.hosts.len().i64() * rh;
+            mx0 := (self.host_btn.x + self.host_btn.w - mw).max(x);
+            my0 := self.host_btn.y + self.host_btn.h + 6;
+            self.host_menu_rect = rect(mx0, my0, mw, mh);
+            w.card(self.host_menu_rect, 14.0, 3.0, 1.0, 0x1a1419, 0.96, 0x130f13, 0.97, 0xffffff, 0.14);
+            for i in self.hosts.len() {
+                r := rect(mx0 + pad, my0 + pad + i.i64() * rh, mw - pad * 2, rh);
+                self.hosts[i].box = r;
+                f := &self.hosts[i];
+                hov := f.enabled && ui_geometry::contains(r, mx, my);
+                focused := f.enabled && self.host_cursor == i;
+                if hov || focused {
+                    w.card(r, 9.0, 3.0, 1.0, 0xf3a358, 0.16, 0xf8964d, 0.10, 0xf9aa68, 0.24);
+                } else if f.current {
+                    w.card(r, 9.0, 3.0, 0.0, 0xffffff, 0.055, 0xffffff, 0.035, 0, 0.0);
+                }
+                status := if f.read_only { "View only" } else if !f.enabled { "Offline" } else if f.current { "Current" } else { "Online" };
+                sw := w.label_width(status, 12.0, 450.0) ?? 52;
+                lbl_room := (r.w - sw - 28).max(40);
+                lbl := ui_window::ellipsis(w, &f.label, lbl_room, 14.0, if f.current { 560.0 } else { 480.0 });
+                lcol := if f.enabled { ui_palette::TEXT_BRIGHT } else { ui_palette::TEXT_MUTED };
+                scol := if f.current && f.enabled { ui_palette::BORG_ORANGE } else if f.enabled { ui_palette::TEXT_SECONDARY } else { ui_palette::TEXT_MUTED };
+                mid := r.y + r.h / 2;
+                w.label(r.x + 10, mid + 5, lbl_room + 2, &lbl, lcol, 14.0, if f.current { 560.0 } else { 480.0 });
+                w.label(r.x + r.w - 10 - sw, mid + 4, sw + 2, status, scol, 12.0, 450.0);
+                if w.accessible {
+                    w.describe(if f.enabled { .Option } else { .Label }, &f"{f.label}, {status}", "", f.current, r.x, r.y, r.w, r.h);
+                }
+            }
         }
     }
 }

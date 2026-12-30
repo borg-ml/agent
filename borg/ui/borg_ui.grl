@@ -1800,6 +1800,14 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     app.toast("Machine unavailable. Choose another machine.");
                 }
             }
+            if new_chat.switch_host.len() > 0 {
+                target := new_chat.switch_host.to_string();
+                new_chat.switch_host = "".to_string();
+                if !network.browse_computer(w, app, &mut new_chat, &target) {
+                    new_chat.sync_hosts(app);
+                    app.toast("Machine unavailable. Choose another machine.");
+                }
+            }
             if !new_chat.open && new_chat.ready.is_none() { w.typing(reading); w.cursor(.Default); }
             app.dirty = true;
             continue;
@@ -2591,6 +2599,15 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 }
                 continue;
             }
+            if action == Action::CopyId && reading {
+                if !app.active.is_nil() {
+                    tid := app.active.format();
+                    if ui_window::clone(tid.bytes()) { app.toast("Copied thread ID"); }
+                } else {
+                    app.toast("Draft has no thread ID yet");
+                }
+                continue;
+            }
             if action == Action::Attach && reading {
                 reader.target = 0;
                 reader.clear_selection();
@@ -3041,6 +3058,11 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         }
                     } else if res.action == ui_sidebar::ACT_UNARCHIVE {
                         _ := network.archive(app, &res.machine_id, res.id, false);
+                    } else if res.action == ui_sidebar::ACT_COPY_ID {
+                        if !res.id.is_nil() {
+                            tid := res.id.format();
+                            if ui_window::clone(tid.bytes()) { app.toast("Copied thread ID"); }
+                        }
                     } else if res.action == ui_sidebar::ACT_SEARCH {
                         search.begin(app);
                         w.typing(true);
@@ -3297,6 +3319,14 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     if h.attention_clear.w > 0 && ui_geometry::contains(h.attention_clear, cx, cy) {
                         app.clear_attention(app.active);
                         app.toast("Dismissed attention flag");
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.thread_id.w > 0 && ui_geometry::contains(h.thread_id, cx, cy) {
+                        if !app.active.is_nil() {
+                            tid := app.active.format();
+                            if ui_window::clone(tid.bytes()) { app.toast("Copied thread ID"); }
+                        }
                         app.dirty = true;
                         continue;
                     }
