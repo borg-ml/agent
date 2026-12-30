@@ -515,7 +515,7 @@ fn settings_delta(doc: json::Value, params: &json::Value) -> json::Value {
             k == "streaming_word" || k == "diff_expansion" || k == "auto_expand_tools" || k == "auto_expand_thinking" ||
             k == "tool_click_inline" || k == "action_descriptors" || k == "stream_tool_calls" || k == "show_done_at" ||
             k == "user_label" || k == "assistant_label" || k == "ui_language" || k == "cursor" || k == "icons" ||
-            k == "animations" || k == "ui_sidebar" || k == "refresh_fps" || k == "streaming_refresh_fps" ||
+            k == "animations" || k == "ui_sidebar" || k == "ui_sidebar_layout" || k == "refresh_fps" || k == "streaming_refresh_fps" ||
             k == "horizontal_margin" || k == "composer_max_height" || k == "show_footer" || k == "recent_directory_limit" ||
             k == "key_hints" || k == "notifications" || k == "sound" || k == "keep_awake" || k == "auto_copy" ||
             k == "capture" || k == "dictation" || k == "lsp_summary" || k == "mcp_summary" || k == "remote_summary" { prefs.push(m); }
@@ -28712,6 +28712,7 @@ impl Daemon {
             jm("icons", jstr(prefs.icons.bytes())),
             jm("animations", jbool(prefs.animations)),
             jm("ui_sidebar", jbool(prefs.ui_sidebar)),
+            jm("ui_sidebar_layout", jint(prefs.ui_sidebar_layout)),
             jm("refresh_fps", jint(prefs.refresh_fps)),
             jm("streaming_refresh_fps", jint(prefs.streaming_refresh_fps)),
             jm("horizontal_margin", jint(prefs.horizontal_margin)),

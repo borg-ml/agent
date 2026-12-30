@@ -1742,6 +1742,8 @@ pub struct Preferences {
     pub composer_max_height: u64,
     pub show_footer: bool,
     pub ui_sidebar: bool,
+    // 0 left sidebar, 1 top-right card.
+    pub ui_sidebar_layout: u64,
     pub recent_directory_limit: u64,
     pub key_hints: bool,
     // 0 off, 1 when unfocused, 2 always.
@@ -1782,6 +1784,7 @@ impl Preferences {
             composer_max_height: 8,
             show_footer: true,
             ui_sidebar: false,
+            ui_sidebar_layout: 0,
             recent_directory_limit: 5,
             key_hints: true,
             notifications: 1,
@@ -1832,6 +1835,7 @@ impl Preferences {
             composer_max_height: bounded(root, "composer_max_height", d.composer_max_height, 3, 30)?,
             show_footer: flag(root, "", "show_footer", d.show_footer)?,
             ui_sidebar: flag(root, "", "ui_sidebar", d.ui_sidebar)?,
+            ui_sidebar_layout: choice(root, "", "ui_sidebar_layout", &["sidebar", "corner"], d.ui_sidebar_layout)?,
             recent_directory_limit: bounded(root, "recent_directory_limit", d.recent_directory_limit, 0, 20)?,
             key_hints: flag(root, "", "key_hints", d.key_hints)?,
             notifications: choice(root, "", "notifications", &["off", "unfocused", "always"], d.notifications)?,
@@ -2782,6 +2786,7 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrit
         },
         "diff_expansion" => { put(&mut out, "diff_expansion", choice_word(&k, &v, &["expanded", "collapsed", "until_next_action"])?); },
         "cursor" | "composer_cursor" => { put(&mut out, "cursor", choice_word(&k, &v, &["underline", "bar", "block"])?); },
+        "ui_sidebar_layout" => { put(&mut out, "ui_sidebar_layout", choice_word(&k, &v, &["sidebar", "corner"])?); },
         "notifications" | "completion_notifications" => { put(&mut out, "notifications", choice_word(&k, &v, &["off", "unfocused", "always"])?); },
         "sound" | "completion_sound" => { put(&mut out, "sound", choice_word(&k, &v, &["off", "unfocused", "always"])?); },
         "keep_awake" | "prevent_sleep" => { put(&mut out, "keep_awake", choice_word(&k, &v, &["off", "on", "lid"])?); },

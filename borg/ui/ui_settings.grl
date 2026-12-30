@@ -321,8 +321,17 @@ impl Settings {
                 desc: s("Boost glyph alpha contrast across Borg UI (live toggle)."),
                 kind: 0, on: contrast, ..
             });
+            if !ui_window::phone() {
+                self.items.push(SettingItem {
+                    group: s("CHROME & INPUT"),
+                    id: s("ui_sidebar_layout"), title: s("Sessions layout"),
+                    desc: s("Full-height left sidebar or compact top-right floating card."),
+                    kind: 1, selected: st.ui_sidebar_layout.min(1),
+                    opts: []string[s("Left sidebar"), s("Top-right card")], ..
+                });
+            }
             self.items.push(SettingItem {
-                group: s("CHROME & INPUT"),
+                group: if ui_window::phone() { s("CHROME & INPUT") } else { s("") },
                 id: s("show_footer"), title: s("Status footer"),
                 desc: s("Show bottom shortcut hints and status controls."),
                 kind: 0, on: st.show_footer, ..
@@ -570,6 +579,14 @@ impl Settings {
             } else if id == "tool_click" {
                 app.cfg.tool_click_inline = opt_idx == 1;
                 app.set_config_key("tool_click", if opt_idx == 1 { "in_place" } else { "fullscreen" });
+            } else if id == "ui_sidebar_layout" {
+                app.cfg.ui_sidebar_layout = opt_idx.min(1);
+                app.set_config_key("ui_sidebar_layout", if opt_idx == 1 { "corner" } else { "sidebar" });
+                if !app.cfg.ui_sidebar {
+                    app.cfg.ui_sidebar = true;
+                    app.set_config_key("ui_sidebar", "true");
+                    app.refresh_sessions_list_now();
+                }
             } else if id == "composer_cursor" {
                 app.cfg.cursor = opt_idx;
                 v := if opt_idx == 1 { "bar" } else if opt_idx == 2 { "block" } else { "underline" };

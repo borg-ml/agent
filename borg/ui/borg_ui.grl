@@ -140,10 +140,10 @@ fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64, reading: bool) -
 }
 
 struct WorkingGlow {
-    prev_primary: u64 = 0xff2a85,
-    prev_secondary: u64 = 0xb80d68,
-    target_primary: u64 = 0xff2a85,
-    target_secondary: u64 = 0xb80d68,
+    prev_primary: u64 = 0xff5472,
+    prev_secondary: u64 = 0xd4265c,
+    target_primary: u64 = 0xff5472,
+    target_secondary: u64 = 0xd4265c,
     rise: ui_motion::Scalar,
     color_blend: ui_motion::Scalar,
     height_frac: f64 = 0.18
@@ -151,10 +151,10 @@ struct WorkingGlow {
 
 fn working_glow() -> WorkingGlow {
     WorkingGlow {
-        prev_primary: 0xff2a85,
-        prev_secondary: 0xb80d68,
-        target_primary: 0xff2a85,
-        target_secondary: 0xb80d68,
+        prev_primary: 0xff5472,
+        prev_secondary: 0xd4265c,
+        target_primary: 0xff5472,
+        target_secondary: 0xd4265c,
         rise: ui_motion::scalar(0.0, 8.5),
         color_blend: ui_motion::scalar(1.0, 10.0),
         height_frac: 0.18
@@ -163,7 +163,7 @@ fn working_glow() -> WorkingGlow {
 
 fn glow_mode_colors(mode: ui_glass::Mode) -> ui_glass::ModeColors {
     if mode == .Tool || mode == .Streaming {
-        return ui_glass::ModeColors { primary: 0xff2a85, secondary: 0xb80d68, height_frac: 0.18, intensity: 0.48 };
+        return ui_glass::ModeColors { primary: 0xff5472, secondary: 0xd4265c, height_frac: 0.18, intensity: 0.48 };
     }
     ui_glass::mode_colors(mode)
 }
@@ -1053,6 +1053,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     mut settings := ui_settings::new();
     mut swallow_acc_text: bool = false;
     mut sidebar := ui_sidebar::new();
+    mut corner_in_tool_override := false;
     mut file_view := ui_file::new();
     mut sheet_view := ui_sheet::new();
     mut pick_for_open := false;
@@ -1505,9 +1506,21 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     app.dirty = false;
                     continue;
                 }
-                sb_w := ui_sidebar::effective_width(app.cfg.ui_sidebar, width, ui_window::phone());
+                if reader.focused_tool == 0 { corner_in_tool_override = false; }
+                corner_mode := !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER;
+                in_tool := reader.focused_tool != 0;
+                sb_w := if corner_mode { 0.i64() } else { ui_sidebar::effective_width(app.cfg.ui_sidebar, width, ui_window::phone()) };
+                corner_open := corner_mode && app.cfg.ui_sidebar && (!in_tool || corner_in_tool_override);
+                corner_w := if corner_open { ui_sidebar::corner_width(true, width, ui_window::phone()) } else { 0.i64() };
+                corner_r := if corner_w > 0 {
+                    ch := ui_sidebar::corner_height(height, app.listed().len(), app.listed_archived().len(), sidebar.effective_show_archived(true));
+                    rect(width - corner_w - ui_sidebar::CORNER_MARGIN_X, ui_sidebar::CORNER_MARGIN_Y, corner_w, ch)
+                } else {
+                    rect(0, 0, 0, 0)
+                };
                 (sb_px, sb_py) := w.pointer_pos();
-                app.set_row_order_frozen(sb_w > 0 && sb_px > 0.0 && sb_py > 0.0 && sb_px.i64() < sb_w);
+                sb_hover_rect := if sb_w > 0 { rect(0, 0, sb_w, height) } else { corner_r };
+                app.set_row_order_frozen(sb_hover_rect.w > 0 && sb_px > 0.0 && sb_py > 0.0 && ui_geometry::contains(sb_hover_rect, sb_px.i64(), sb_py.i64()));
                 chat := width - sb_w;
                 reader.origin_x = sb_w;
                 drafts[draft].origin_x = sb_w;
@@ -1543,7 +1556,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 // ---- Liquid Glass Pass: minimal floating top-left back pill + floating composer dock ----
                 (px, py) := w.pointer_pos();
                 has_ptr := px > 0.0 && py > 0.0;
-                in_tool := reader.focused_tool != 0;
                 mut pill_title := "".to_string();
                 if in_tool {
                     ti := app.transcript.locate(reader.focused_tool);
@@ -1579,7 +1591,12 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         }
                     }
                 }
-                show_back_pill := sb_w == 0 || in_tool || app.focused_subagent;
+                can_sidebar := ui_sidebar::effective_width(true, width, ui_window::phone()) > 0;
+                show_back_pill := if corner_mode {
+                    in_tool || app.focused_subagent || !can_sidebar
+                } else {
+                    sb_w == 0 || in_tool || app.focused_subagent
+                };
                 back_btn_w: i64 = if in_tool { 72 } else if app.focused_subagent { 92 } else { 36 };
                 mut pill_w: i64 = back_btn_w;
                 mut pill_t_show := "".to_string();
@@ -1589,8 +1606,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     ptw := w.label_width(&pill_t_show, 13.5, 520.0) ?? 0;
                     if ptw > 0 { pill_w = back_btn_w + 10 + ptw + 14; }
                 }
-                can_sidebar := ui_sidebar::effective_width(true, width, ui_window::phone()) > 0;
-                show_sb_toggle := sb_w == 0 && can_sidebar;
+                show_sb_toggle := !corner_mode && sb_w == 0 && can_sidebar;
+                show_corner_toggle := corner_mode && corner_w == 0 && can_sidebar;
                 joined_nav := show_back_pill && show_sb_toggle;
                 // Keep the resting first line outside the lens. Widen it as the transcript scrolls under the title.
                 lens := if pill_t_show.len() > 0 { (reader.header_overlap().f64() / 16.0).clamp(0.0, 1.0) } else { 0.0 };
@@ -1628,10 +1645,14 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     }
                 }
 
-                // ---- Layer 1: Left sidebar + floating top-left navigation pill + transient alert chips ----
+                // ---- Layer 1: Sessions sidebar / top-right card + floating navigation pills + alert chips ----
                 w.set_layer(1);
                 if sb_w > 0 {
-                    sidebar.paint(w, app, sb_w, height, net_tunnel::wall_ms(), ui_switch::hint(keys.find));
+                    sidebar.paint(w, app, rect(0, 0, sb_w, height), false, net_tunnel::wall_ms(), ui_switch::hint(keys.find));
+                } else if corner_w > 0 {
+                    sidebar.paint(w, app, corner_r, true, net_tunnel::wall_ms(), ui_switch::hint(keys.find));
+                } else {
+                    sidebar.clear();
                 }
                 if chat > 0 && !editing && app.question.active() && !team_pop.open() && !picker.open() && !search.open && !app.accounts.open && consent.serial == 0 {
                     has_app := app.first_approval(&app.active).is_some();
@@ -1699,7 +1720,28 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     w.describe(.Button, "Expand sidebar (Ctrl+\\)", "", false, sb_toggle_rect.x, sb_toggle_rect.y, sb_toggle_rect.w, sb_toggle_rect.h);
                 }
 
-                mut right_cursor := width - 16;
+                mut right_cursor := if corner_w > 0 { corner_r.x - 10 } else { width - 16 };
+                if show_corner_toggle {
+                    cnt_n := app.listed().len();
+                    ct_lbl := if cnt_n > 0 { f"Sessions {cnt_n}" } else { "Sessions".to_string() };
+                    ct_lw := w.label_width(&ct_lbl, 12.5, 560.0) ?? 64;
+                    ct_w := ct_lw + 46;
+                    ct_r := rect(width - ui_sidebar::CORNER_MARGIN_X - ct_w, 12, ct_w, 36);
+                    sb_toggle_rect = ct_r;
+                    hov_ct := w.glass_pill(ct_r, 0xffffff, 1.0);
+                    ui_sidebar::draw_corner_toggle_icon(w, ct_r.x + 19, ct_r.y + 18, if hov_ct { 0xffffff } else { 0xeee5e8 }, false);
+                    w.label(ct_r.x + 34, ct_r.y + 23, ct_lw + 4, &ct_lbl, if hov_ct { 0xffffff } else { 0xeee5e8 }, 12.5, 560.0);
+                    (o_attn, o_unrd) := app.other_attention_counts();
+                    if o_attn > 0 {
+                        br := rect(ct_r.x - 4, ct_r.y - 2, 13, 13);
+                        w.pill(br, 0xff6b35, 0.98, 0xff4f24, 0.98, 0xffc8b0, 0.55);
+                        w.label(br.x + 4, br.y + 10, 6, "!", 0xffffff, 10.0, 760.0);
+                    } else if o_unrd > 0 {
+                        w.pill(rect(ct_r.x - 2, ct_r.y + 1, 7, 7), 0xff4d6d, 0.98, 0xff4d6d, 0.98, 0, 0.0);
+                    }
+                    w.describe(.Button, "Expand sessions card (Ctrl+\\)", "", false, ct_r.x, ct_r.y, ct_r.w, ct_r.h);
+                    right_cursor = ct_r.x - 8;
+                }
                 hdr_review_rect = rect(0, 0, 0, 0);
                 hdr_reload_rect = rect(0, 0, 0, 0);
                 hdr_conn_rect = rect(0, 0, 0, 0);
@@ -2069,7 +2111,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     ck := cell.hover_key(app, x, y);
                     if ck != 0 { hkey = 6000 + ck; }
                 } else {
-                    sb_w := ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone());
+                    sb_w := if !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER { 0.i64() } else { ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone()) };
                     chat := w.width - sb_w;
                     if !settings.open && !picker.open() && !goal_pop.open() && !plan_pop.open() && !editing {
                         ag_r := drafts[draft].hits.team;
@@ -2103,7 +2145,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         shape = .Hand; hkey = 8002;
                     } else if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, x, y) {
                         shape = .Hand; hkey = 8004;
-                    } else if sb_w > 0 && x < sb_w {
+                    } else if sidebar.contains(x, y) {
                         app.set_row_order_frozen(true);
                         sk := sidebar.hover_key(x, y);
                         if sk != 0 { shape = .Hand; hkey = 40000 + sk; }
@@ -2742,12 +2784,17 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             }
             if action == Action::Contrast { w.toggle_contrast(); continue; }
             if action == Action::Sidebar {
-                app.cfg.ui_sidebar = !app.cfg.ui_sidebar;
-                app.set_config_key("ui_sidebar", if app.cfg.ui_sidebar { "true" } else { "false" });
-                if app.cfg.ui_sidebar {
-                    app.refresh_sessions_list_now();
-                    if ui_sidebar::effective_width(true, w.width, ui_window::phone()) == 0 {
-                        app.toast("Sidebar enabled (widen window to show)");
+                corner_now := !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER;
+                if corner_now && reader.focused_tool != 0 && app.cfg.ui_sidebar {
+                    corner_in_tool_override = !corner_in_tool_override;
+                } else {
+                    app.cfg.ui_sidebar = !app.cfg.ui_sidebar;
+                    app.set_config_key("ui_sidebar", if app.cfg.ui_sidebar { "true" } else { "false" });
+                    if app.cfg.ui_sidebar {
+                        app.refresh_sessions_list_now();
+                        if ui_sidebar::effective_width(true, w.width, ui_window::phone()) == 0 {
+                            app.toast("Sessions panel enabled (widen window to show)");
+                        }
                     }
                 }
                 last_hover_key = 0;
@@ -2903,7 +2950,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
                 continue;
             }
-            sb_w := ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone());
+            sb_w := if !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER { 0.i64() } else { ui_sidebar::effective_width(app.cfg.ui_sidebar, w.width, ui_window::phone()) };
             chat := w.width - sb_w;
             if e.kind != 0x303 && e.kind != 0x302 { team_eat_text = false; question_eat_text = false; }
             if team_pop.pinned && e.kind == 0x300 && !drafts[draft].composing() {
@@ -3092,7 +3139,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     if team_pop.wheel(td) { app.dirty = true; }
                     continue;
                 }
-                if sb_w > 0 && mpx.i64() < sb_w {
+                if sidebar.contains(mpx.i64(), mpy.i64()) {
                     if sidebar.wheel(mpy.i64(), &e, reduced) { app.dirty = true; }
                     continue;
                 }
@@ -3170,9 +3217,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         app.dirty = true;
                     }
                 }
-                if sb_w > 0 && cx < sb_w {
+                if sidebar.contains(cx, cy) {
                     if app.pending { continue; }
-                    res := sidebar.click(cx, cy, sb_w);
+                    res := sidebar.click(cx, cy);
                     if res.action == ui_sidebar::ACT_SELECT {
                         opening_owner = res.machine_id.to_string();
                         opening = res.id;
@@ -3210,8 +3257,12 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         search.begin(app);
                         w.typing(true);
                     } else if res.action == ui_sidebar::ACT_TOGGLE {
-                        app.cfg.ui_sidebar = false;
-                        app.set_config_key("ui_sidebar", "false");
+                        if !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER && reader.focused_tool != 0 && corner_in_tool_override {
+                            corner_in_tool_override = false;
+                        } else {
+                            app.cfg.ui_sidebar = false;
+                            app.set_config_key("ui_sidebar", "false");
+                        }
                         last_hover_key = 0;
                     } else if res.action == ui_sidebar::ACT_SETTINGS || res.action == ui_sidebar::ACT_CONNECTION {
                         picker.close();
@@ -3238,12 +3289,16 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         continue;
                     }
                 }
-                // 1. Floating top-left navigation pill & sidebar toggle clicks
+                // 1. Floating navigation pill & sessions panel toggle clicks
                 if !app.pending && sb_toggle_rect.w > 0 && ui_geometry::contains(sb_toggle_rect, cx, cy) {
                     picker.close();
                     team_pop.close();
-                    app.cfg.ui_sidebar = true;
-                    app.set_config_key("ui_sidebar", "true");
+                    if !ui_window::phone() && app.cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER && reader.focused_tool != 0 && app.cfg.ui_sidebar {
+                        corner_in_tool_override = true;
+                    } else {
+                        app.cfg.ui_sidebar = true;
+                        app.set_config_key("ui_sidebar", "true");
+                    }
                     app.refresh_sessions_list_now();
                     last_hover_key = 0;
                     app.dirty = true;
@@ -3601,6 +3656,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             }
             if !reading {
                 sb_toggle_rect = rect(0, 0, 0, 0);
+                sidebar.clear();
                 drafts[draft].cancel();
                 w.typing(false);
             }

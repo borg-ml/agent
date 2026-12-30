@@ -1114,6 +1114,11 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(ui_sidebar::effective_width(true, 720, false) == 0, "narrow window hides sidebar below threshold");
     assert_true(ui_sidebar::effective_width(true, 760, false) == ui_sidebar::SIDEBAR_WIDTH, "wide desktop shows 256px sidebar");
     assert_true(ui_sidebar::effective_width(true, 2000, false) == 288, "wide desktop caps sidebar at 288px");
+    assert_true(ui_sidebar::corner_width(true, 760, false) == 268, "corner card starts at 268px on desktop");
+    assert_true(ui_sidebar::corner_width(true, 2000, false) == 304, "corner card caps at 304px on wide desktop");
+    compact_h := ui_sidebar::corner_height(1080, 3, 198, false);
+    expanded_h := ui_sidebar::corner_height(1080, 3, 198, true);
+    assert_true(compact_h < 340 && expanded_h > compact_h && expanded_h <= 600, "corner card shrink-wraps active rows and caps expanded archived height");
     // Guard against Grail trapping on u64 multiply overflow inside inspector_signature().
     mut imsg := ui_transcript::Message { block_id: 42, user: false, text: "".to_string(), streaming: false, tool_input: "print(1)".to_string(), tool_output: "1\n".to_string(), status: borg_proto::TOOL_STATUS_RUNNING, .. };
     sig1 := ui_reading::Reader::inspector_signature(&imsg);
@@ -1202,13 +1207,13 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     ui_sessions::keep_session_order(&rows, &mut next);
     assert_true(next[0].id.eq(&rows[0].id) && next[1].id.eq(&rows[2].id) && next[2].id.bytes[0] == 9 && next[0].unread == 2, "keep_session_order preserves surviving identities while frozen");
 
-    // Global prefs parsing of ui_sidebar
+    // Global prefs parsing of ui_sidebar and ui_sidebar_layout
     mut cfg := ui_sessions::SettingsState { .. };
-    assert_true(!cfg.ui_sidebar, "ui_sidebar defaults to false");
-    if Ok(doc) := json::parse("{\"ui_sidebar\":true}") {
+    assert_true(!cfg.ui_sidebar && cfg.ui_sidebar_layout == 0, "ui_sidebar defaults to false and left sidebar");
+    if Ok(doc) := json::parse("{\"ui_sidebar\":true,\"ui_sidebar_layout\":1}") {
         ui_sessions::Browser::apply_global_prefs(&mut cfg, &doc);
     }
-    assert_true(cfg.ui_sidebar, "apply_global_prefs loads ui_sidebar=true");
+    assert_true(cfg.ui_sidebar && cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER, "apply_global_prefs loads ui_sidebar=true and corner layout");
 
     println("  ok test_sidebar_grouping_collapse_and_responsive_width");
 }

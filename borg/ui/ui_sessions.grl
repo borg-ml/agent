@@ -243,6 +243,7 @@ pub struct SettingsState {
     pub animations: bool = true,
     pub show_footer: bool = true,
     pub ui_sidebar: bool = false,
+    pub ui_sidebar_layout: u64 = 0,
     pub key_hints: bool = false,
     pub cursor: u64 = 1,
     pub notifications: u64 = 1,
@@ -2914,6 +2915,7 @@ impl Browser {
         if Some(v) := result.get("animations") { if Some(b) := v.as_bool() { cfg.animations = b; } }
         if Some(v) := result.get("show_footer") { if Some(b) := v.as_bool() { cfg.show_footer = b; } }
         if Some(v) := result.get("ui_sidebar") { if Some(b) := v.as_bool() { cfg.ui_sidebar = b; } }
+        if Some(v) := result.get("ui_sidebar_layout") { if Some(n) := v.as_i64() { cfg.ui_sidebar_layout = n.max(0).min(1).u64(); } }
         if Some(v) := result.get("key_hints") { if Some(b) := v.as_bool() { cfg.key_hints = b; } }
         if Some(v) := result.get("cursor") { if Some(n) := v.as_i64() { cfg.cursor = n.max(0).u64(); } }
         if Some(v) := result.get("notifications") { if Some(n) := v.as_i64() { cfg.notifications = n.max(0).u64(); } }
