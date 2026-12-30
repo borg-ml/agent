@@ -5,7 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.7)
 
-- **Choose Project computer dropdown & copyable thread ID:** turned the computer indicator in the Choose Project modal into a clickable host dropdown when multiple computers are paired, and added one-click full thread UUID copying from the sessions sidebar (next to the Archive/Unarchive icon), the composer footer strip, and the `Ctrl+Shift+P` command palette.
+- **Persist unsent GUI prompts across quit and restart by default:** enabled private `desktop-drafts` persistence by default in `borg-ui` (opt-out with `BORG_UI_DRAFTS=0`), removed the single-window directory lock that silently disabled saving on additional windows or quick restarts, persisted unsent new-chat drafts (keyed by computer and folder) and subagent/director switches, flushed drafts before close and hot-restart, and preserved unsent new-chat drafts across `Restart UI`.
+- **Choose Project computer dropdown & copyable thread ID:** turned the computer indicator in the Choose Project modal into a clickable host dropdown when multiple computers are paired, and added one-click full thread UUID copying from the sessions sidebar (next to the Archive/Unarchive icon) and the `Ctrl+Shift+P` command palette.
 
 ## 0.33.7 (2026-12-30)
 

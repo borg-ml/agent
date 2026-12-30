@@ -746,6 +746,7 @@ struct HotRestore {
     root_hex: string = "".to_string(),
     subagent: bool = false,
     agent_name: string = "".to_string(),
+    cwd: string = "".to_string(),
     draft: string = "".to_string(),
     image: []u8 = [],
     caret: u64 = 0,
@@ -786,6 +787,7 @@ fn load_hot_restore() -> HotRestore {
     if Some(v) := doc.get("root") { if Some(s) := v.as_str() { out.root_hex = s.to_string(); } }
     if Some(v) := doc.get("subagent") { out.subagent = v.as_bool() ?? false; }
     if Some(v) := doc.get("agent_name") { if Some(s) := v.as_str() { out.agent_name = s.to_string(); } }
+    if Some(v) := doc.get("cwd") { if Some(s) := v.as_str() { out.cwd = s.to_string(); } }
     if Some(v) := doc.get("draft") { if Some(s) := v.as_str() { out.draft = s.to_string(); } }
     if Some(v) := doc.get("caret") { if Some(n) := v.as_i64() { if n > 0 { out.caret = n.u64(); } } }
     if Some(v) := doc.get("settings_open") { out.settings_open = v.as_bool() ?? false; }
@@ -811,6 +813,7 @@ fn save_hot_restore(
         json::Member { key: "root".to_string(), value: json::Value::Str(rt) },
         json::Member { key: "subagent".to_string(), value: json::Value::Bool(app.focused_subagent) },
         json::Member { key: "agent_name".to_string(), value: json::Value::Str(app.focused_agent_name.to_string()) },
+        json::Member { key: "cwd".to_string(), value: json::Value::Str(app.cwd.to_string()) },
         json::Member { key: "draft".to_string(), value: json::Value::Str(draft_text.to_text_lossy()) },
         json::Member { key: "caret".to_string(), value: json::Value::Int(caret.i64()) },
         json::Member { key: "settings_open".to_string(), value: json::Value::Bool(settings_open) },
@@ -1070,8 +1073,31 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         // Apply state-preserving hot-reload restore once the target session's summary arrives
         if restore.pending && ui_window::ticks() >= restore.deadline_ns { restore.pending = false; }
         if restore.pending && network.select(app, &restore.owner, false) {
-            if !restore.reading || restore.root_hex.len() == 0 {
+            if !restore.reading {
                 restore.pending = false;
+                if restore.settings_open { settings.show(app); }
+                app.toast("Borg UI updated");
+                app.dirty = true;
+            } else if restore.root_hex.len() == 0 {
+                restore.pending = false;
+                if restore.cwd.len() > 0 {
+                    app.draft_in(restore.cwd.to_string(), false);
+                    reading = true;
+                    reader = ui_reading::new();
+                    draft = drafts.len();
+                    for i in drafts.len() {
+                        if drafts[i].machine_id == app.machine_id && drafts[i].draft_cwd == app.cwd { draft = i; break; }
+                    }
+                    if draft == drafts.len() { drafts.push(composer_for(app)); }
+                    drafts[draft].draft_cwd = app.cwd.to_string();
+                    _ := store.switch_new(&app.machine_id, &app.cwd, false);
+                    if restore.draft.len() > 0 {
+                        drafts[draft].restore_at(restore.draft.bytes(), restore.caret);
+                        store.observe(drafts[draft].text());
+                    }
+                    if restore.image.len() > 0 { _ := drafts[draft].restore_image_bytes(app, &restore.image); }
+                    w.typing(true);
+                }
                 if restore.settings_open { settings.show(app); }
                 app.toast("Borg UI updated");
                 app.dirty = true;
@@ -1095,6 +1121,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                     _ := store.switch(&app.machine_id, app.active, false);
                     if restore.draft.len() > 0 {
                         drafts[draft].restore_at(restore.draft.bytes(), restore.caret);
+                        store.observe(drafts[draft].text());
                     }
                     if restore.image.len() > 0 { _ := drafts[draft].restore_image_bytes(app, &restore.image); }
                     if restore.team_pinned { team_pop.open_pinned(); }
@@ -1122,6 +1149,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         }
         // Keep this editor (including anything typed since Send) when its session arrives.
         if reading && !app.active.is_nil() && drafts[draft].bind_created(app.active) {
+            store.clear_current();
             _ := store.switch(&app.machine_id, app.active, false);
         }
         if reading && app.first_prompt_ready() { drafts[draft].send_first_prompt(app); }
@@ -1130,7 +1158,10 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             for i in drafts.len() {
                 if drafts[i].machine_id == app.machine_id && drafts[i].matches(&app.active) { draft = i; break; }
             }
-            if draft == drafts.len() { drafts.push(composer_for(app)); }
+            fresh := draft == drafts.len();
+            saved := store.switch(&app.machine_id, app.active, fresh);
+            if fresh { drafts.push(composer_for(app)); }
+            if saved.len() != 0 { drafts[draft].restore(&saved); }
         }
         if ui_window::phone() {
             (dst, dmsg) := w.dictate_poll();
@@ -1231,17 +1262,23 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             plan_pop.close();
             bg_pop.close();
             if moving {
+                store.clear_current();
                 if saved < drafts.len() && saved != draft {
                     drafts.remove(saved);
                     if saved < draft { draft -= 1; }
                 }
                 drafts[draft].machine_id = owner;
+                drafts[draft].draft_cwd = app.cwd.to_string();
+                _ := store.switch_new(&app.machine_id, &app.cwd, false);
+                store.observe(drafts[draft].text());
             } else {
                 draft = saved;
-                if draft == drafts.len() { drafts.push(composer_for(app)); }
+                fresh := draft == drafts.len();
+                kept := store.switch_new(&app.machine_id, &app.cwd, fresh);
+                if fresh { drafts.push(composer_for(app)); }
+                drafts[draft].draft_cwd = app.cwd.to_string();
+                if kept.len() != 0 { drafts[draft].restore(&kept); }
             }
-            drafts[draft].draft_cwd = app.cwd.to_string();
-            _ := store.switch(&app.machine_id, app.active, false);
             w.typing(true);
             w.cursor(.Default);
         }
@@ -1763,6 +1800,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if reading && drafts[draft].sending() { closing = true; app.dirty = true; }
                 continue;
             }
+            if drafts.len() > 0 { store.observe(drafts[draft].text()); }
             return true;
         }
         if (e.kind == 0x300 || e.kind == 0x301) && (e.code == 225 || e.code == 229) {
@@ -2034,10 +2072,12 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             && !terminal.visible && app.images.preview == 0 && !file_view.open && !sheet_view.open && consent.serial == 0 {
             (px, py) := w.pointer_pos();
             if ui_geometry::contains(hdr_reload_rect, px.i64(), py.i64()) {
-                if reading && (drafts[draft].sending() || (app.active.is_nil() && (drafts[draft].text().len() > 0 || drafts[draft].has_image()))) {
+                if reading && drafts[draft].sending() {
                     app.toast("Finish your message before restarting");
                     continue;
                 }
+                if drafts.len() > 0 { store.observe(drafts[draft].text()); }
+                store.flush();
                 mut rpath := "".to_string();
                 if reading && draft < drafts.len() {
                     rpath = save_hot_restore(true, app, drafts[draft].text(), drafts[draft].caret(), false, team_pop.pinned);
@@ -3322,14 +3362,6 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                         app.dirty = true;
                         continue;
                     }
-                    if h.thread_id.w > 0 && ui_geometry::contains(h.thread_id, cx, cy) {
-                        if !app.active.is_nil() {
-                            tid := app.active.format();
-                            if ui_window::clone(tid.bytes()) { app.toast("Copied thread ID"); }
-                        }
-                        app.dirty = true;
-                        continue;
-                    }
                     if h.cwd_path.w > 0 && ui_geometry::contains(h.cwd_path, cx, cy) {
                         if app.cwd.len() > 0 && ui_window::clone(app.cwd.bytes()) {
                             app.toast("Copied workspace path");
@@ -3757,13 +3789,9 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser, offset
 }
 
 fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut ui_terminal::Terminal, startup_open: &str) -> bool {
-    mut store := ui_drafts::new(false);
-    if !ui_drafts::enabled() { return browse(w, app, &mut store, terminal, startup_open); }
-    mut lease := ui_drafts::lock() ?? return browse(w, app, &mut store, terminal, startup_open);
-    store.enabled = lease.lock(true, true) ?? false;
+    mut store := ui_drafts::new(ui_drafts::enabled());
     ok := browse(w, app, &mut store, terminal, startup_open);
     store.flush();
-    lease.close().ignore();
     ok
 }
 

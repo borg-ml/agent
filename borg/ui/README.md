@@ -226,14 +226,15 @@ with the TUI); Page Up/Down still scroll the transcript. The composer accepts up
 1 MiB of UTF-8 text including long multi-line pastes (over 60 KB uploads via
 chunked text blobs automatically). Use Ctrl+A/C/X/V
 for selection and clipboard, Shift+Left/Right to extend, and click to place
-the caret. Chat drafts are per session, kept in memory by default, and clear on acknowledgement.
-Closing the window during a chat send waits for that acknowledgement. If
-delivery fails or is uncertain, the window stays open with your draft.
+the caret. Chat drafts are per session (and per computer/project for unsent new chats),
+persisted atomically in the private `borg/v2/desktop-drafts` directory under XDG
+data home by default, and clear on acknowledgement. Set `BORG_UI_DRAFTS=0` to
+disable disk draft persistence. Closing the window during a chat send waits for
+that acknowledgement. If delivery fails or is uncertain, the window stays open
+with your draft.
 
-Set `BORG_UI_DRAFTS=1` for best-effort recovery of **chat text only** (not
-images, code edits or IME preedit). One local window at a time can save and
-restore plaintext snapshots in the private `borg/v2/desktop-drafts` directory
-under XDG data home. The most recent edits can be lost on a crash. In a
+Disk recovery persists **chat text only** (not images, code edits or IME
+preedit) across normal quits, restarts, and crashes. The most recent edits can be lost on a crash. In a
 terminal, `borg resume SESSION_ID` then `/recover` copies this session's
 saved desktop text into the composer for review. It does not import commands
 starting with `/`, send a prompt, or remove the desktop copy. Clear it from

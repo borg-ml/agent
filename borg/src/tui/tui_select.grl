@@ -1796,7 +1796,7 @@ pub fn desktop_text(path: &[u8]) -> ([]u8)? {
     if !md.is_file() || md.size() == 0 || md.size() > 1048576 { return None; }
     text := fs::read(path) ?? return None;
     if text.len() != md.size() || !text.is_utf8() { return None; }
-    for b in &text { if (b < 32 && b != 10 && b != 9) || b == 127 { return None; } }
+    for b in &text { if (b < 32 && b != 10 && b != 13 && b != 9) || b == 127 { return None; } }
     Some(text)
 }
 

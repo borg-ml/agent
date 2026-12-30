@@ -100,7 +100,6 @@ pub struct StripHits {
     pub context: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub quota: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub attention_clear: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
-    pub thread_id: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub cwd_path: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub settings: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub editor: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -558,9 +557,6 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if app.fast_offered || app.ultrafast_offered || app.fast || app.ultrafast { sw = w.label_width(speed, 13.0, 480.0) ?? 0; }
     mut aw: i64 = 0;
     if app.access >= 0 { aw = w.label_width(access, 13.0, 480.0) ?? 0; }
-    tid_full := if !app.active.is_nil() { app.active.format() } else { "".to_string() };
-    tid_short := if tid_full.len() >= 8 { tid_full.bytes()[..8].to_text_lossy() } else { tid_full.to_string() };
-    mut idw := if tid_short.len() > 0 { w.label_width(&tid_short, 13.0, 480.0) ?? 0 } else { 0 };
     mut pw := w.label_width(&path, 13.0, 480.0) ?? 0;
     mut qw := if q_lbl.len() > 0 { w.label_width(&q_lbl, 13.0, 480.0) ?? 0 } else { 0 };
     xw := w.label_width(&ctx, 13.0, 480.0) ?? 0;
@@ -569,8 +565,7 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     x1 := dock_r.x + dock_r.w - 14;
     room := x1 - x0 - 24;
     mut used: i64 = 0;
-    for iw in [mw, ew, sw, aw, idw, pw, qw, xw] { if iw > 0 { used += iw + gap; } }
-    if used > room && idw > 0 { used -= idw + gap; idw = 0; }
+    for iw in [mw, ew, sw, aw, pw, qw, xw] { if iw > 0 { used += iw + gap; } }
     if used > room && pw > 0 { used -= pw + gap; pw = 0; }
     if used > room && sw > 0 { used -= sw + gap; sw = 0; }
     if used > room && aw > 0 { used -= aw + gap; aw = 0; }
@@ -648,15 +643,6 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
         hits.cwd_path = config_item(w, rx - pw, y, pw, &path, &cwd, ui_palette::TEXT_MUTED);
         rx -= pw;
-        right_has_prev = true;
-    }
-    if idw > 0 {
-        if right_has_prev {
-            rx -= gap;
-            draw_strip_divider(w, rx, y);
-        }
-        hits.thread_id = config_item(w, rx - idw, y, idw, &tid_short, &f"Copy thread ID ({tid_full})", ui_palette::TEXT_MUTED);
-        rx -= idw;
         right_has_prev = true;
     }
     if right_has_prev { rx -= gap; }
@@ -2348,7 +2334,6 @@ impl Composer {
         (h.speed.w > 0 && ui_geometry::contains(h.speed, x, y)) ||
         (h.access.w > 0 && ui_geometry::contains(h.access, x, y)) ||
         (h.context.w > 0 && ui_geometry::contains(h.context, x, y)) ||
-        (h.thread_id.w > 0 && ui_geometry::contains(h.thread_id, x, y)) ||
         (h.cwd_path.w > 0 && ui_geometry::contains(h.cwd_path, x, y)) ||
         (h.settings.w > 0 && ui_geometry::contains(h.settings, x, y)) ||
         (h.attach.w > 0 && ui_geometry::contains(h.attach, x, y)) ||
@@ -2379,7 +2364,6 @@ impl Composer {
         if h.speed.w > 0 && ui_geometry::contains(h.speed, x, y) { return 5; }
         if h.access.w > 0 && ui_geometry::contains(h.access, x, y) { return 6; }
         if h.context.w > 0 && ui_geometry::contains(h.context, x, y) { return 7; }
-        if h.thread_id.w > 0 && ui_geometry::contains(h.thread_id, x, y) { return 25; }
         if h.cwd_path.w > 0 && ui_geometry::contains(h.cwd_path, x, y) { return 23; }
         if h.settings.w > 0 && ui_geometry::contains(h.settings, x, y) { return 24; }
         if h.attach.w > 0 && ui_geometry::contains(h.attach, x, y) { return 8; }

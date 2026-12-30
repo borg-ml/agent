@@ -9,19 +9,21 @@ use ui_window;
     extern "C" lib "c" fn umask(mode: u32) -> u32;
     extern "C" lib "c" fn mkdir(path: CStr, mode: u32) -> i32;
 
-    // Keep recovery files private and don't let two windows race to replace them.
+    // Keep recovery files private (0o700 dir, 0o600 atomic files).
     fn prepare() -> bool {
         dir := tui_select::desktop_drafts();
-        name := f"{dir.to_text_lossy()}\0";
-        unsafe {
-            umask(0o077);
-            mkdir(name.cstr(), 0o700);
+        if dir.len() == 0 { return false; }
+        unsafe { umask(0o077); }
+        if Some(parent) := fs::path(&dir).parent() {
+            fs::create_dir_all(&parent.to_bytes()).ignore();
         }
+        name := f"{dir.to_text_lossy()}\0";
+        unsafe { mkdir(name.cstr(), 0o700); }
         tui_select::private_desktop_dir()
     }
 
     pub fn enabled() -> bool {
-        if host::env("BORG_UI_DRAFTS") != "1" { return false; }
+        if host::env("BORG_UI_DRAFTS") == "0" { return false; }
         base := host::env("XDG_DATA_HOME");
         if base.len() != 0 { return base.starts_with(b"/") && prepare(); }
         host::env("HOME").starts_with(b"/") && prepare()
@@ -36,13 +38,9 @@ use ui_window;
     }
 
     pub fn enabled() -> bool {
-        if host::env("BORG_UI_DRAFTS") != "1" { return false; }
+        if host::env("BORG_UI_DRAFTS") == "0" { return false; }
         (host::env("LOCALAPPDATA").len() > 0 || host::env("USERPROFILE").len() > 0) && prepare()
     }
-}
-
-pub fn lock() -> fs::Error!fs::File {
-    fs::open(&tui_select::desktop_drafts())
 }
 
 pub struct Store {
@@ -58,17 +56,36 @@ pub fn new(enabled: bool) -> Store {
 }
 
 impl Store {
-    pub fn switch(&mut self, machine: &str, id: borg_types::Uuid, restore: bool) -> []u8 {
-        if !self.enabled { return []; }
+    fn open_path(&mut self, path: []u8, restore: bool) -> []u8 {
         self.save();
         self.text.clear();
-        if id.is_nil() { self.path.clear(); return []; }
-        key := if machine == "local" || machine.len() == 0 { id.format() } else { f"{machine}-{id.format()}" };
-        self.path = tui_select::draft_path(&tui_select::desktop_drafts(), key.bytes());
-        if !restore { return []; }
+        self.path = path;
+        if self.path.len() == 0 || !restore { return []; }
         self.files.wait_for(&self.path);
         self.text = tui_select::desktop_text(&self.path) ?? [];
         self.text.clone()
+    }
+
+    pub fn switch(&mut self, machine: &str, id: borg_types::Uuid, restore: bool) -> []u8 {
+        if !self.enabled { return []; }
+        if id.is_nil() { return self.open_path([], false); }
+        key := if machine == "local" || machine.len() == 0 { id.format() } else { f"{machine}-{id.format()}" };
+        self.open_path(tui_select::draft_path(&tui_select::desktop_drafts(), key.bytes()), restore)
+    }
+
+    pub fn switch_new(&mut self, machine: &str, cwd: &str, restore: bool) -> []u8 {
+        if !self.enabled { return []; }
+        if cwd.len() == 0 { return self.open_path([], false); }
+        tag := if machine == "local" || machine.len() == 0 { "new".to_string() } else { f"new-{machine}" };
+        key := tui_select::draft_key(cwd.bytes(), tag.bytes());
+        self.open_path(tui_select::draft_path(&tui_select::desktop_drafts(), &key), restore)
+    }
+
+    pub fn clear_current(&mut self) {
+        if !self.enabled || self.path.len() == 0 { return; }
+        self.due = 0;
+        self.text.clear();
+        self.files.remove(&self.path);
     }
 
     pub fn observe(&mut self, text: &[u8]) {
