@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.11)
+## Unreleased (since 0.33.12)
+
+## 0.33.12 (2026-12-30)
 
 - **Fix mid-turn steer transcript ordering:** finalized deferred `streaming_tools` preview cards when a mid-turn steer preempts a multi-tool step (and across step boundaries and `runtime_exec` argument errors), stopped `on_tool_call_start` from colliding distinct `call_id`s by `index`, scoped `runtime_exec` `say` updates to their own call's `pre_block_id`, and prevented `show_user_text_at` from inserting an assistant message above an already-committed `user_prompt`.
 
