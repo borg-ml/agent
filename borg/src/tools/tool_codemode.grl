@@ -1880,7 +1880,8 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
         }
     }
     for m in props {
-        if (m.key != "action") && !required.contains(&m.key) {
+        // An enumerated action selects an operation, not a free-form UI label.
+        if (m.key != "action" || m.value.get("enum").is_some()) && !required.contains(&m.key) {
             order.push(m.key.to_string());
         }
     }

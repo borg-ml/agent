@@ -993,6 +993,8 @@ fn project_claims(t: &mut Tally, dir: &str) {
     submit := json::parse(b"{\"action\":\"submit\",\"id\":\"P1\",\"expected_revision\":3,\"evidence\":\"run-7\"}").expect("submit");
     verify := json::parse(b"{\"action\":\"verify\",\"id\":\"P1\",\"expected_revision\":4,\"evidence\":\"restore-8\"}").expect("verify");
     _ := rt_projects::execute(dir.bytes(), root.bytes(), &first, &add).expect("add task");
+    missing := json::parse(b"{\"id\":\"P2\"}").expect("lookup");
+    check(t, match rt_projects::execute(dir.bytes(), root.bytes(), &first, &missing) { Ok(_) => false, Err(_) => true }, "project: unknown id cannot return unrelated work");
     _ := rt_projects::execute(dir.bytes(), root.bytes(), &first, &claim).expect("claim task");
     check(t, match rt_projects::execute(dir.bytes(), root.bytes(), &second, &claim) { Ok(_) => false, Err(_) => true }, "project: stale claim refused");
     _ := rt_projects::execute(dir.bytes(), root.bytes(), &first, &handoff).expect("handoff");

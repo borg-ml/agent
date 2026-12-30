@@ -66,7 +66,9 @@ fn dependencies(v: &json::Value) -> project_db::Error![]string {
 }
 
 pub fn action(args: &json::Value) -> string {
-    if args.get("action").is_none() { return "list".to_string(); }
+    if args.get("action").is_none() {
+        return if args.get("id").is_some() { "show".to_string() } else { "list".to_string() };
+    }
     field(args, "action")
 }
 
