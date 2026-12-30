@@ -12308,6 +12308,7 @@ impl Daemon {
                 self.sessions[si].turn.family = family;
                 self.sessions[si].turn.narrated = "".to_string();
                 self.sessions[si].turn.step_usage = prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 };
+                self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED, b"");
                 self.sessions[si].turn.stream.clear();
                 mut stream := prov_router::start_turn(family, http, policy, limits);
                 stream.defer_ms(delay_ms);
@@ -12786,8 +12787,11 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         // Avoid duplicating if the provider emits multiple start events for the same index/id.
         for i in self.sessions[si].turn.streaming_tools.len() {
-            if (self.sessions[si].turn.streaming_tools[i].index == index)
-                || ((id.len() > 0) && (self.sessions[si].turn.streaming_tools[i].call_id.bytes() == id)) {
+            existing_id := self.sessions[si].turn.streaming_tools[i].call_id.bytes();
+            same_id := (id.len() > 0) && (existing_id == id);
+            same_idx := (self.sessions[si].turn.streaming_tools[i].index == index)
+                && ((id.len() == 0) || (existing_id.len() == 0) || (existing_id == id));
+            if same_idx || same_id {
                 if id.len() > 0 {
                     self.sessions[si].turn.streaming_tools[i].call_id = id.to_text_lossy();
                 }
@@ -12921,12 +12925,12 @@ impl Daemon {
         self.block_open(si, turn, card)
     }
 
-    fn finalize_streaming_tools(&mut self, si: u64, status: u16) {
+    fn finalize_streaming_tools(&mut self, si: u64, status: u16, note: &[u8]) {
         while self.sessions[si].turn.streaming_tools.len() > 0 {
             st := self.sessions[si].turn.streaming_tools.remove(0);
             cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
             (summary, preview) := partial_tool_view(&cwd_bytes, st.tool_name.bytes(), st.raw_args.bytes());
-            done := make_tool_card(st.call_id.bytes(), st.tool_name.bytes(), status, summary.bytes(), preview.bytes(), b"", None, None);
+            done := make_tool_card(st.call_id.bytes(), st.tool_name.bytes(), status, summary.bytes(), preview.bytes(), note, None, None);
             self.block_finish(si, st.block_id, done);
         }
     }
@@ -12934,7 +12938,7 @@ impl Daemon {
     fn finish_step(&mut self, si: u64, use_tools: bool, cancelled: bool) {
         self.finalize_acp_tools(si, cancelled);
         if !use_tools {
-            self.finalize_streaming_tools(si, if cancelled { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_FAILED });
+            self.finalize_streaming_tools(si, if cancelled { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_FAILED }, b"");
         }
         self.close_step(si, use_tools);
         self.retire_stream(si);
@@ -13271,7 +13275,7 @@ impl Daemon {
         self.sessions[si].turn.acp_cancelling = false;
         self.sessions[si].turn.acp_cancel_deadline_ms = 0;
         self.finalize_acp_tools(si, true);
-        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED);
+        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED, b"");
         self.close_thinking(si);
         id := self.sessions[si].turn.text_block;
         if id != 0 {
@@ -13871,7 +13875,7 @@ impl Daemon {
 
     fn complete_turn(&mut self, si: u64, state: u16, detail: &[u8]) {
         turn := self.sessions[si].turn.id;
-        self.finalize_streaming_tools(si, if state == borg_proto::TURN_STATE_CANCELLED { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_FAILED });
+        self.finalize_streaming_tools(si, if state == borg_proto::TURN_STATE_CANCELLED { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_FAILED }, b"");
         self.commit_undo(si, turn);
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.active = false;
@@ -14487,6 +14491,7 @@ impl Daemon {
             self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
             k += 1;
         }
+        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED, b"deferred: the user sent a new message");
         self.record_results(si);
     }
 
@@ -14518,7 +14523,7 @@ impl Daemon {
             if now < tool.last_push_ms + self.cfg.provider_idle_timeout_ms.min(15000) { return false; }
         }
         self.sessions[si].turn.steer_after_call = false;
-        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED);
+        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED, b"");
         self.apply_pending_steers(si);
         true
     }
@@ -14587,6 +14592,7 @@ impl Daemon {
             if cut.len() > 0 {
                 parts.push(rt_context::ContextPart::Text(f"<interrupted-reasoning>\nYour reasoning up to when this message arrived. The user has not had it as a reply.\n{cut}\n</interrupted-reasoning>"));
             }
+            self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED, b"");
             self.close_step(si, false);
             self.retire_stream(si);
             self.sessions[si].turn.calls.clear();
@@ -14664,6 +14670,7 @@ impl Daemon {
         for cid in cids {
             self.sessions[si].turn.compact.active_calls.push(cid);
         }
+        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED, b"");
         self.sessions[si].turn.results.clear();
         self.sessions[si].turn.calls.clear();
         self.sessions[si].turn.call_index = 0;
@@ -14775,8 +14782,24 @@ impl Daemon {
         } else {
             (0, 0)
         };
-        self.show_user_text_at(si, msg.bytes(), pre_bid, cap_ms);
+        self.show_user_text_at(si, msg.bytes(), pre_bid, cap_ms, b"");
         ToolResult { id: c.id.bytes().to_text_lossy(), content: "Message delivered to user.".to_string(), is_error: false }
+    }
+
+    fn block_crosses_user_prompt(&self, si: u64, block_id: u64) -> bool {
+        if block_id == 0 {
+            return false;
+        }
+        mut i := self.sessions[si].blocks.len();
+        while (i > 0) && (self.sessions[si].blocks[i - 1].block_id > block_id) {
+            i -= 1;
+            if Block::Notice(nb) := &self.sessions[si].blocks[i].block {
+                if nb.code == "user_prompt" {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     // Commits text the model addressed to the user (`say`, `send_user_message`) as an assistant
@@ -14787,7 +14810,7 @@ impl Daemon {
     // update (no streamed preamble there) gets its own block, and an exact repeat of the block
     // above is dropped too. Either way: a progress update.
     fn show_user_text(&mut self, si: u64, text: &[u8]) {
-        self.show_user_text_at(si, text, 0, 0);
+        self.show_user_text_at(si, text, 0, 0, b"");
     }
 
     pub fn show_acp_tool_say(&mut self, si: u64, acp_bid: u64, text: &[u8]) {
@@ -14799,10 +14822,10 @@ impl Daemon {
         } else {
             (0, 0)
         };
-        self.show_user_text_at(si, text, pre_bid, cap_ms);
+        self.show_user_text_at(si, text, pre_bid, cap_ms, b"");
     }
 
-    fn show_user_text_at(&mut self, si: u64, text: &[u8], explicit_id: u64, created_ms_cap: u64) {
+    fn show_user_text_at(&mut self, si: u64, text: &[u8], explicit_id: u64, created_ms_cap: u64, call_id: &[u8]) {
         if text.trim().len() == 0 {
             return;
         }
@@ -14810,6 +14833,11 @@ impl Daemon {
         self.reset_visible_update_clock(si);
         turn := self.sessions[si].turn.id;
         mut eff_id := explicit_id;
+        mut eff_cap := created_ms_cap;
+        if self.block_crosses_user_prompt(si, eff_id) {
+            eff_id = 0;
+            eff_cap = 0;
+        }
         mut ins := self.sessions[si].blocks.len();
         if eff_id != 0 {
             while (ins > 0) && (self.sessions[si].blocks[ins - 1].block_id > eff_id) {
@@ -14849,8 +14877,10 @@ impl Daemon {
         }
         if eff_id == 0 {
             for k in self.sessions[si].turn.streaming_tools.len() {
-                if self.sessions[si].turn.streaming_tools[k].pre_block_id != 0 {
-                    eff_id = self.sessions[si].turn.streaming_tools[k].pre_block_id;
+                cand := self.sessions[si].turn.streaming_tools[k].pre_block_id;
+                matches_call := (call_id.len() == 0) || (self.sessions[si].turn.streaming_tools[k].call_id.bytes() == call_id);
+                if matches_call && (cand != 0) && !self.block_crosses_user_prompt(si, cand) {
+                    eff_id = cand;
                     self.sessions[si].turn.streaming_tools[k].pre_block_id = 0;
                     break;
                 }
@@ -14858,7 +14888,7 @@ impl Daemon {
         }
         meta := self.frozen_turn_meta(si);
         self.sessions[si].turn.meta_stamped = true;
-        self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.to_text_lossy(), meta }), eff_id, created_ms_cap);
+        self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.to_text_lossy(), meta }), eff_id, eff_cap);
         self.push_live_reply(si, text, false);
         if self.sessions[si].turn.phase == Phase::Acp {
             self.record(si, rt_context::ContextMessage::text(.Assistant, &text.to_text_lossy()));
@@ -15337,11 +15367,15 @@ impl Daemon {
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj([]json::Member());
         ra := tool_codemode::parse_runtime_exec(&args);
         if ra.error.len() > 0 {
+            if Some(bid) := self.take_streaming_tool_block(si, c.id.bytes()) {
+                done := make_tool_card(c.id.bytes(), tname.bytes(), borg_proto::TOOL_STATUS_FAILED, b"", b"", ra.error.bytes(), None, Some(0));
+                self.block_finish(si, bid, done);
+            }
             self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().to_text_lossy(), content: ra.error, is_error: true });
             self.sessions[si].turn.call_index += 1;
             return;
         }
-        self.show_user_text(si, ra.say.bytes());
+        self.show_user_text_at(si, ra.say.bytes(), 0, 0, c.id.bytes());
         started := mono_ms();
         cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
         (def_summary, inp) := tool_start_view(&cwd_bytes, tname.bytes(), &args, c.arguments.bytes());
