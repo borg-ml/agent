@@ -519,6 +519,10 @@ impl Link {
         false
     }
 
+    pub fn has_readable(&self) -> bool {
+        self.has_conn && self.conn.fd() >= 0 && net_tunnel::wait_fd(self.conn.fd(), net_tunnel::POLLIN, 0)
+    }
+
     pub fn is_establishing(&self) -> bool {
         if !self.has_conn || self.transport_up { return false; }
         true

@@ -24,7 +24,9 @@ const REMOTE_RANGE_LEN: u64 = 262144;
 const AUTO_LIMIT: u64 = 64 * 1024;
 const PREVIEW_MAX_BYTES: u64 = 1024 * 1024;
 const STALL_MS: u64 = 12000;
+const LOCAL_STALL_MS: u64 = 3000;
 const RETRY_COOLDOWN_MS: u64 = 2000;
+const LOCAL_RETRY_COOLDOWN_MS: u64 = 500;
 const MAX_LIGHTBOX_RETRIES: u32 = 3;
 
 pub const ZOOM_MIN: f64 = 1.0;
@@ -420,15 +422,26 @@ impl Cache {
         false
     }
 
+    fn stall_ms(&self) -> u64 {
+        if self.remote { STALL_MS } else { LOCAL_STALL_MS }
+    }
+
+    fn retry_cooldown_ms(&self) -> u64 {
+        if self.remote { RETRY_COOLDOWN_MS } else { LOCAL_RETRY_COOLDOWN_MS }
+    }
+
+    pub fn is_remote(&self) -> bool { self.remote }
+
     fn mark_retry(&mut self, blob: [32]u8, now: u64) {
+        cd := self.retry_cooldown_ms();
         for i in self.retries.len() {
             if self.retries[i].blob == blob {
-                self.retries[i].until_ms = now + RETRY_COOLDOWN_MS;
+                self.retries[i].until_ms = now + cd;
                 return;
             }
         }
         if self.retries.len() >= 16 { _ := self.retries.remove(0); }
-        self.retries.push(RetryWait { blob, until_ms: now + RETRY_COOLDOWN_MS });
+        self.retries.push(RetryWait { blob, until_ms: now + cd });
     }
 
     fn range_len(&self) -> u64 {
@@ -448,7 +461,7 @@ impl Cache {
         raw_off := offset & ~borg_catalog::PREVIEW_OFFSET_FLAG;
         self.range_end = raw_off + len;
         now := net_tunnel::now_ms();
-        self.deadline = now + STALL_MS;
+        self.deadline = now + self.stall_ms();
         self.progress_ms = now;
         self.range_tx_needed = true;
         true
@@ -623,7 +636,7 @@ impl Cache {
         n := part.total_len();
         now := net_tunnel::now_ms();
         // Progress-based deadline: every chunk extends the stall window.
-        self.deadline = now + STALL_MS;
+        self.deadline = now + self.stall_ms();
         if n == 0 || n > self.request_limit {
             self.data.clear();
             self.permanent_miss = true;

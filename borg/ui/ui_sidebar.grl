@@ -11,6 +11,7 @@ use ui_rows;
 use ui_scroll;
 use ui_sessions;
 use ui_palette;
+use ui_transcript;
 use ui_window;
 
 pub const SIDEBAR_WIDTH: i64 = 256;
@@ -109,6 +110,20 @@ pub fn draw_toggle_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, expan
 
 pub fn effective_width(enabled: bool, window_w: i64, touch: bool) -> i64 {
     if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { (window_w / 5).clamp(SIDEBAR_WIDTH, 288) } else { 0 }
+}
+
+pub fn row_details(model: &str, machine: &str, age: &str) -> string {
+    mut out := "".to_string();
+    if model.len() > 0 { out.append(model); }
+    if machine.len() > 0 {
+        if out.len() > 0 { out.append(" · "); }
+        out.append(machine);
+    }
+    if age.len() > 0 {
+        if out.len() > 0 { out.append(" · "); }
+        out.append(age);
+    }
+    out
 }
 
 pub fn row_meta(folder: &str, details: &str) -> string {
@@ -603,13 +618,20 @@ impl Sidebar {
                 w.label(text_x, sy1 + 4, tw + 2, &t_show, t_col, 13.0, t_wt);
 
                 folder := folder_tag(&row.cwd);
+                model := ui_transcript::pretty_model(&row.model);
                 machine := if row.machine_id == "local" { "This PC" } else { &row.machine_label };
                 age := short_age(now_ms, row.updated_ms);
-                details := if machine.len() > 0 { f"{machine} · {age}" } else { age };
+                full_details := row_details(&model, machine, &age);
+                mut details := full_details.to_string();
                 mw := (right_limit - text_x).max(0);
                 if mw > 0 {
-                    // Shorten a long project before it crowds out the computer and age.
-                    folder_w := if machine.len() > 0 {
+                    // On local threads, drop redundant "This PC" before truncating the model name.
+                    if model.len() > 0 && row.machine_id == "local" &&
+                        (w.label_width(&row_meta(&folder, &details), 11.5, 450.0) ?? 0) > mw {
+                        details = row_details(&model, "", &age);
+                    }
+                    // Shorten a long project before it crowds out the model, computer and age.
+                    folder_w := if details.len() > 0 {
                         (mw - (w.label_width(&f" · {details}", 11.5, 450.0) ?? 0)).max(mw / 3)
                     } else { mw };
                     project := ui_window::ellipsis(w, &folder, folder_w, 11.5, 450.0);
@@ -625,7 +647,7 @@ impl Sidebar {
                 }
 
                 if w.accessible {
-                    mut meta := row_meta(&folder, &details);
+                    mut meta := row_meta(&folder, &full_details);
                     if row.offline { meta.append(", Offline"); }
                     w.describe(.Option, &title, &f"{meta}{agent_description(row)}", is_active, hit.x, hit.y, hit.w, hit.h);
                 }

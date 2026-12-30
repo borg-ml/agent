@@ -4113,10 +4113,13 @@ impl Browser {
     // Wake promptly for active sockets/hedges/DNS without burning CPU at 500Hz when idle or syncing.
     pub fn wait_ms(&self) -> i32 {
         if self.pending_alert.is_some() || self.images.has_pending_decode() || self.events_pending || self.link.has_pending() { return 0; }
+        if self.images.fetching() && self.link.has_readable() { return 0; }
         now := net_tunnel::now_ms();
         mut cap: i32 = 80;
         if !self.online {
             cap = if self.link.is_establishing() { 10 } else { 25 };
+        } else if self.images.fetching() && !self.images.is_remote() {
+            cap = 2;
         } else if self.pending || self.images.fetching() || (self.detail_visible() && !self.live) {
             cap = 10;
         } else if self.accounts.open && self.account_waiting {
@@ -4407,7 +4410,20 @@ impl Browser {
                     self.transcript.update(&e);
                     if e.type == ffi_client::BorgEventType::RenderBlockCommit.u32() {
                         row := self.transcript.locate(e.block_id);
-                        if row < self.transcript.len() && self.transcript.view(row).expanded { self.load_tool_detail(e.block_id); }
+                        if row < self.transcript.len() {
+                            (exp, prefetch_blob) := {
+                                mv := self.transcript.view(row);
+                                can_pf := !ui_window::phone() && self.machine_id == "local" && mv.image_rows > 0 && mv.language != "preview" &&
+                                    mv.blob != [0; 32] && mv.blob_bytes > 0 && mv.blob_bytes <= ui_transcript::IMAGE_LIMIT;
+                                (mv.expanded, if can_pf { Some(mv.blob) } else { None })
+                            };
+                            if exp { self.load_tool_detail(e.block_id); }
+                            if Some(pb) := prefetch_blob {
+                                if self.images.preview == 0 && !self.images.fetching() && !self.images.has_pending_decode() && !self.images.has_cached(pb) {
+                                    self.fetch_image(pb);
+                                }
+                            }
+                        }
                     }
                     if self.echo.is_some() && self.transcript.user_after(self.echo_after) { self.echo = None; self.show_waiting(); }
                     if before != self.transcript.revision {

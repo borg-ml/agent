@@ -1376,8 +1376,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         }
 
         if app.dirty {
-            showing := showing_chat || (app.images.preview != 0 && w.foreground());
-            app.images.begin_frame(showing, !reduced && app.cfg.animations, ui_window::phone() || app.machine_id != "local", app.image_previews, app.online && app.live);
+            on_screen := !ui_window::phone() || w.foreground();
+            showing := (visible || app.images.preview != 0) && on_screen;
+            app.images.begin_frame(showing, !reduced && app.cfg.animations && w.foreground(), ui_window::phone() || app.machine_id != "local", app.image_previews, app.online && app.live);
         }
         if app.dirty && new_chat.open && ui_window::phone() {
             w.begin("Borg new chat");

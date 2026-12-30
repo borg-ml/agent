@@ -1117,6 +1117,9 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(ui_sidebar::row_meta("abundance", "now") == "abundance · now", "project row combines folder and age");
     assert_true(ui_sidebar::row_meta("~", "now") == "now", "home directory row omits lone tilde subtitle");
     assert_true(ui_sidebar::row_meta("", "2m") == "2m", "empty folder falls back cleanly to age");
+    assert_true(ui_sidebar::row_details("Opus 5.6", "This PC", "now") == "Opus 5.6 · This PC · now", "sidebar details include director model, machine, and age");
+    assert_true(ui_sidebar::row_details("GPT-6.3 Astra", "", "now") == "GPT-6.3 Astra · now", "sidebar details drop machine cleanly when narrow");
+    assert_true(ui_sidebar::row_details("", "This PC", "2m") == "This PC · 2m", "sidebar details fall back cleanly when model is unset");
 
     // 2. Recency, hover-paused ordering and opening a chat from either list.
     r0 := ui_sessions::Row {

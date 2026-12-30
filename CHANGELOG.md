@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.33.12)
 
+- **Fast local image loading:** Desktop `borg-ui` now fetches and decodes visible images even when unfocused, prefetches newly committed local `ImageRef` blobs immediately, wakes immediately when bytes are readable on the socket, and uses tighter local stall/retry timeouts (3s/0.5s vs 12s/2s remote); `borgd` raises local IPC `L3_BULK` feeding and TX backlog headroom from 16 KiB to 256 KiB while keeping 16 KiB on remote/relay links.
+
+- **Session sidebar model badge:** Desktop sidebar session rows now display the lead/director model name (e.g. `Opus 5.6`, `GPT-6.3 Astra`) in the metadata subtitle, dropping the redundant `This PC` tag on local threads before truncating the model name.
+
 - **Interrupts:** The desktop only stops a turn from controls shown for that turn. A click on Send with a whitespace draft no longer interrupts, stale or unfocused stop keys are ignored, and Escape clears a transcript selection first. Stop notices describe the client request rather than attributing intent.
 
 - **Project work:** `get_project_work(id=…)` returns that task, not the board. The tool catalog now shows the optional `list`, `show` and `history` operations.

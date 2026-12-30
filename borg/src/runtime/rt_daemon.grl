@@ -92,6 +92,7 @@ const DIRECT_INITIAL_CREDIT: u64 = 262144;
 const RELAY_INITIAL_CREDIT: u64 = 131072;
 const BLOB_LOWAT_BYTES: u64 = 32768;
 const BLOB_FEED_CAP: u64 = 16384;
+const LOCAL_BLOB_FEED_CAP: u64 = 262144;
 const PREVIEW_MAX_DIM: u32 = 800;
 const PREVIEW_JPEG_QUALITY: i32 = 78;
 const PREVIEW_MIN_SOURCE: u64 = 65536;
@@ -5914,10 +5915,14 @@ impl Daemon {
         false
     }
 
+    fn peer_tx_limit(&self, i: u64) -> u64 {
+        if self.conns[i].wire == Wire::Local { LOCAL_BLOB_FEED_CAP } else { net_tunnel::DEFAULT_TX_BACKLOG }
+    }
+
     fn peer_can_seal(&self, i: u64) -> bool {
         (ok, backlog, tx_ready) := self.peer_tx_state(i);
         if !ok { return false; }
-        limit := net_tunnel::DEFAULT_TX_BACKLOG;
+        limit := self.peer_tx_limit(i);
         if (backlog < limit) && tx_ready {
             return true;
         }
@@ -5956,7 +5961,7 @@ impl Daemon {
         }
         (ok, backlog, tx_ready) := self.peer_tx_state(i);
         if !ok { return false; }
-        limit := net_tunnel::DEFAULT_TX_BACKLOG;
+        limit := self.peer_tx_limit(i);
         if (backlog < 2 * limit) && self.peer_has_l0_queued(i) {
             return true;
         }
@@ -5972,7 +5977,7 @@ impl Daemon {
             return false;
         }
         (ok, backlog, tx_ready) := self.peer_tx_state(i);
-        ok && (backlog < net_tunnel::DEFAULT_TX_BACKLOG) && !tx_ready && self.peer_has_pending_non_l0(i)
+        ok && (backlog < self.peer_tx_limit(i)) && !tx_ready && self.peer_has_pending_non_l0(i)
     }
 
     // ---- the poll(2) loop ----------------------------------------------------------------------
@@ -7044,7 +7049,8 @@ impl Daemon {
                 l3_queued += o.payload.len();
             }
         }
-        while (self.conns[i].blob_streams.len() > 0) && (l3_queued < BLOB_FEED_CAP) {
+        feed_cap := if self.conns[i].wire == Wire::Local { LOCAL_BLOB_FEED_CAP } else { BLOB_FEED_CAP };
+        while (self.conns[i].blob_streams.len() > 0) && (l3_queued < feed_cap) {
             n := (self.conns[i].blob_streams[0].end - self.conns[i].blob_streams[0].off).min(net_tunnel::BLOB_CHUNK_DATA);
             off := self.conns[i].blob_streams[0].off;
             total := self.conns[i].blob_streams[0].total;
