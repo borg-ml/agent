@@ -1114,8 +1114,8 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
     assert_true(ui_sidebar::effective_width(true, 720, false) == 0, "narrow window hides sidebar below threshold");
     assert_true(ui_sidebar::effective_width(true, 760, false) == ui_sidebar::SIDEBAR_WIDTH, "wide desktop shows 256px sidebar");
     assert_true(ui_sidebar::effective_width(true, 2000, false) == 288, "wide desktop caps sidebar at 288px");
-    assert_true(ui_sidebar::corner_width(true, 760, false) == 268, "corner card starts at 268px on desktop");
-    assert_true(ui_sidebar::corner_width(true, 2000, false) == 304, "corner card caps at 304px on wide desktop");
+    assert_true(ui_sidebar::corner_width(true, 760, false) == 284, "corner card starts at 284px on desktop");
+    assert_true(ui_sidebar::corner_width(true, 2000, false) == 320, "corner card caps at 320px on wide desktop");
     compact_h := ui_sidebar::corner_height(1080, 3, 198, false);
     expanded_h := ui_sidebar::corner_height(1080, 3, 198, true);
     assert_true(compact_h < 340 && expanded_h > compact_h && expanded_h <= 600, "corner card shrink-wraps active rows and caps expanded archived height");

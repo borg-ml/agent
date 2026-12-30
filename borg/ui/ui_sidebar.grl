@@ -131,7 +131,7 @@ pub fn effective_width(enabled: bool, window_w: i64, touch: bool) -> i64 {
 }
 
 pub fn corner_width(enabled: bool, window_w: i64, touch: bool) -> i64 {
-    if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { (window_w / 5).clamp(268, 304) } else { 0 }
+    if enabled && !touch && window_w >= SIDEBAR_MIN_WINDOW { (window_w / 5).clamp(284, 320) } else { 0 }
 }
 
 pub fn corner_height(window_h: i64, recent_count: u64, archived_count: u64, show_archived: bool) -> i64 {
@@ -435,16 +435,17 @@ impl Sidebar {
         mpy := py.i64();
 
         if floating {
-            // Pure Liquid Glass floating card matching the composer dock (no opaque fill painted over it).
+            // Full optical Liquid Glass floating card: crystal curved 27px meniscus rim + silky 3-level frost body.
             mut card_mat := ui_glass::dock();
-            card_mat.bevel_px = 16.0;
-            card_mat.refraction_px = 12.0;
-            card_mat.dispersion = 0.15;
-            card_mat.tint_alpha = 0.44;
-            card_mat.rim_strength = 0.36;
+            card_mat.bevel_px = 27.0;
+            card_mat.refraction_px = 18.0;
+            card_mat.dispersion = 0.22;
+            card_mat.vibrancy = 1.35;
+            card_mat.tint_alpha = 0.50;
+            card_mat.rim_strength = 0.42;
             lx := frame.x.f64() + frame.w.f64() * 0.5 + (px - (frame.x.f64() + frame.w.f64() * 0.5)) * 0.35;
             ly := frame.y.f64() + frame.h.f64() * 0.5 + (py - (frame.y.f64() + frame.h.f64() * 0.5)) * 0.35;
-            w.glass(frame, 20.0, 4.0, card_mat, lx, ly, if has_ptr { 0.36 } else { 0.0 });
+            w.glass(frame, 22.0, 4.0, card_mat, lx, ly, if has_ptr { 0.40 } else { 0.0 });
             w.set_layer(1);
         } else {
             // The rail is the glass backdrop, not an overlay that dims its highlights.
@@ -454,8 +455,9 @@ impl Sidebar {
             w.fill_alpha(rect(x0 + sb_w - 1, y0, 1, height), 0xffffff, 0.08);
         }
 
-        left: i64 = x0 + 10;
-        right := x0 + sb_w - 11;
+        pad_x: i64 = if floating { 14 } else { 10 };
+        left: i64 = x0 + pad_x;
+        right := x0 + sb_w - (if floating { 14.i64() } else { 11.i64() });
         icon_x := left + 8;
         text_x := left + 24;
 
