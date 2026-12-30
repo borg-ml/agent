@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.10)
+## Unreleased (since 0.33.11)
+
+## 0.33.11 (2026-12-30)
 
 - **Fix startup hang/crash in `borg-ui` on desktop and mobile (`grail-ui` `1b47510`):** stopped `gui_vk_end_frame()` from overwriting `r->last_submit` with `gr_queue_present_damaged()`'s unsignaled software counter (which caused `gr_fence_wait()` to deadlock permanently on Frame 2 across Linux, macOS, Windows, Android, and iOS), synchronized prior-frame completion before `gui_vk_resize()`, guarded Vulkan 1.1 drivers lacking core `vkWaitSemaphores` (with `vkWaitSemaphoresKHR` / `vkQueueWaitIdle` fallback) and fixed the `signal_values` stack array length in `grail_graphics_crossplatform.patch`, and moved Android's inset listener staging state out of `phone_window` with atomic `platform` publication so `onCreate` cannot race `android_main`.
 
