@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.16)
+## Unreleased (since 0.33.17)
+
+## 0.33.17 (2026-12-30)
 
 - Deepened smoked Liquid Glass absorption and soft-shoulder contrast (`grail-ui`) and tuned main window translucency (`WINDOW_ALPHA = 0.81`) to eliminate bright milky wash over text, aurora, and bright wallpapers while keeping the silky 18 px frost and crisp thin Fresnel rim.
 - Blocked hover highlights and animations from bleeding through behind the floating Sessions card and other overlays in `borg-ui` (masking occluded layers in `Window::pointer_pos()` and prioritizing overlay hit-testing on pointer motion).

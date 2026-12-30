@@ -39,7 +39,7 @@ use vecs;
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
 
-const VERSION: string = "0.33.16";
+const VERSION: string = "0.33.17";
 
 fn help() {
     println(f"borg {VERSION} - Borg Agent (GUI & TUI)
