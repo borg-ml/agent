@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.33.6)
+## Unreleased (since 0.33.7)
+
+## 0.33.7 (2026-12-30)
 
 - **Post-compaction continuity across all providers:** capture the immediately preceding visible assistant reply (up to 6 KB, keeping both opening context and closing recommendation/offer) across all ACP compaction paths (Borg `/compact`, agent-initiated `compaction_update` such as Muse, and silent compactions, preserved across double `/compact` and session resume) and prepend it once to the next user prompt; on non-ACP providers (OpenAI/Codex, Claude, and Chat Completions lanes), guard `plan_compaction_split` so a large follow-up prompt still retains the immediately preceding assistant reply verbatim, keep head+tail instead of head-only when truncating assistant replies for compaction transcripts/offline summaries, and instruct compaction prompts to preserve any pending assistant recommendation, options, or question awaiting user reply.
 ## 0.33.6 (2026-12-29)
