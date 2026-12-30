@@ -2216,6 +2216,7 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
     mut truncated := false;
     mut has_more := false;
     mut last_seq: u64 = 0;
+    mut last_scanned: u64 = 0;
 
     for sid in &target_sessions {
         after := if exact_seq > 0 {
@@ -2248,11 +2249,14 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
                 continue;
             }
             if scanned >= scan_limit {
+                // Sparse searches must advance even if the whole page was filtered out.
+                if !q.all_sessions { last_seq = last_scanned; }
                 truncated = true;
                 has_more = true;
                 break;
             }
             scanned += 1;
+            last_scanned = ev.seq;
             Some(entry) := h_decode_event(sid, ev) else {
                 continue;
             };

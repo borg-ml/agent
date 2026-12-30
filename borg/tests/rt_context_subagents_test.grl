@@ -810,6 +810,17 @@ fn history_query_and_index(t: &mut Tally, dir: &str) {
     check(t, (h1.and_then(|v| v.get("actor")).and_then(|v| v.as_str()) ?? "") == "tool", "hist: tool output actor=tool");
     check(t, (h1.and_then(|v| v.get("sequence")).and_then(|v| v.as_i64()) ?? 0) == s3.i64(), "hist: tool output sequence matches");
 
+    // A nonmatching page between the two user prompts must not send readers back to zero.
+    mut sparse := rt_context::HistoryQuery::default();
+    sparse.actors.push("user".to_string());
+    sparse.start_sequence = s1 + 1;
+    sparse.scan_limit = 2;
+    page := rt_context::query_history(store, sid1, &sparse).expect("sparse page");
+    check(t, (page.get("has_more").and_then(|v| v.as_bool()) ?? false) && (page.get("next_after_sequence").and_then(|v| v.as_i64()) ?? 0) == s3.i64(), "hist: resume after last scanned event even without hits");
+    sparse.start_sequence = s3 + 1;
+    next := rt_context::query_history(store, sid1, &sparse).expect("resume sparse page");
+    check(t, (next.get("returned").and_then(|v| v.as_i64()) ?? 0) == 1, "hist: reached second user message");
+
     // Regex + prefilter lookup.
     mut q2 := rt_context::HistoryQuery::default();
     q2.mode = "regex".to_string();

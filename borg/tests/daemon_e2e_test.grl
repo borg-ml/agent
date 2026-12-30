@@ -3454,6 +3454,10 @@ fn test_acp_resume_and_history_tools(t: &mut Tally, mock: &str) {
     check(t, !contains(&log2, b"Borg canonical provider context v2"), "acp_resume_e2e: skipped lossy portable handoff on resume");
     check(t, contains(&log2, b"UNIQUE_TURN_TWO_MARKER"), "acp_resume_e2e: delivered turn 2 prompt");
 
+    (role_ok, role_error) := d2.dispatch_tool(si2, b"query_history", b"{\"role\":\"user\"}");
+    (type_ok, _) := d2.dispatch_tool(si2, b"query_history", b"{\"actors\":\"user\"}");
+    check(t, !role_ok && contains(role_error.bytes(), b"actors=['user']") && !type_ok, "history: never silently ignore a malformed actor filter");
+
     // Verify Code Mode `borg.history(...)`, `borg.query_history(...)`, and `borg.history_index(...)` live on the daemon.
     (cm_ok, cm_out) := d2.dispatch_tool(
         si2,
