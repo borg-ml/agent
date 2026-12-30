@@ -386,14 +386,14 @@ impl SettingsValues {
             pinned_models: [][]u8(),
             fallback_chain: [][]u8(),
             fallback_editable: true,
-            streaming_word: false,
+            streaming_word: true,
             diff_expansion: 2,
             auto_expand_tools: false,
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
             stream_tool_calls: false,
-            show_done_at: false,
+            show_done_at: true,
             user_label: "user".bytes().to_vec(),
             assistant_label: "borg".bytes().to_vec(),
             ui_language: 0,
@@ -408,7 +408,7 @@ impl SettingsValues {
             recent_directory_limit: 5,
             key_hints: true,
             notifications: 1,
-            sound: 0,
+            sound: 1,
             capture: CaptureValues {
                 target_workspace: []u8(),
                 mode: 0,
@@ -426,8 +426,8 @@ impl SettingsValues {
                 context_file: []u8(),
                 context_command: []u8()
             },
-            keep_awake: 0,
-            auto_copy: false,
+            keep_awake: 2,
+            auto_copy: true,
             lsp_summary: []u8(),
             mcp_summary: []u8(),
             remote_summary: []u8(),
@@ -1224,7 +1224,7 @@ fn setting_rows(v: &SettingsValues) -> []SettingRow {
     rows.push(row(.Access, SECTION_AGENT, "Access", "How much Borg may do before it asks you first.", choice(&["Full access", "Auto approvals", "Manual approvals"], v.access)));
     rows.push(row(.ResponseLanguage, SECTION_AGENT, "Reply language", "The language Borg replies and drafts in.", choice_of(response_languages(), v.response_language)));
     rows.push(row(.ActiveMessages, SECTION_AGENT, "Messages while working", "A message sent while Borg works can redirect it right away, or wait until the turn ends.", choice(&["Send right away", "Wait until done"], if v.steer_active { 0 } else { 1 })));
-    rows.push(row(.Streaming, SECTION_TRANSCRIPT, "Replies appear", "Show replies a paragraph at a time, or word by word as they arrive.", choice(&["By paragraph", "Word by word"], if v.streaming_word { 1 } else { 0 })));
+    rows.push(row(.Streaming, SECTION_TRANSCRIPT, "Replies appear", "Show replies token by token as they arrive, or a paragraph at a time.", choice(&["By paragraph", "Token by token"], if v.streaming_word { 1 } else { 0 })));
     rows.push(row(.EditDiffs, SECTION_TRANSCRIPT, "File edits", "How file changes appear. \"Until next action\" keeps the latest edit open until Borg moves on.", choice(&["Expanded", "Collapsed", "Until next action"], v.diff_expansion)));
     rows.push(row(.ToolDetails, SECTION_TRANSCRIPT, "Open tool details", "Expand the details of every tool call automatically, not just edits.", toggle(v.auto_expand_tools)));
     rows.push(row(.Thinking, SECTION_TRANSCRIPT, "Show thinking", "Keep the model's reasoning expanded while it streams.", toggle(v.auto_expand_thinking)));

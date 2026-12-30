@@ -1764,14 +1764,14 @@ impl Preferences {
             response_language: "auto".to_string(),
             steer_active: true,
             pinned_models: [],
-            streaming_word: false,
+            streaming_word: true,
             diff_expansion: 2,
             auto_expand_tools: false,
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
             stream_tool_calls: false,
-            show_done_at: false,
+            show_done_at: true,
             user_label: "user".to_string(),
             assistant_label: "borg".to_string(),
             ui_language: "auto".to_string(),
@@ -1783,14 +1783,14 @@ impl Preferences {
             horizontal_margin: 0,
             composer_max_height: 8,
             show_footer: true,
-            ui_sidebar: false,
-            ui_sidebar_layout: 0,
+            ui_sidebar: true,
+            ui_sidebar_layout: 1,
             recent_directory_limit: 5,
             key_hints: true,
             notifications: 1,
-            sound: 0,
-            keep_awake: 0,
-            auto_copy: false
+            sound: 1,
+            keep_awake: 2,
+            auto_copy: true
         }
     }
 

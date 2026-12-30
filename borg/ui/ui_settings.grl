@@ -267,9 +267,9 @@ impl Settings {
             self.items.push(SettingItem {
                 group: s("STREAMING & EXPANSION"),
                 id: s("response_streaming"), title: s("Replies appear"),
-                desc: s("Stream replies word by word as tokens arrive, or by paragraph."),
+                desc: s("Stream replies token by token as they arrive, or by paragraph."),
                 kind: 1, selected: if st.streaming_word { 1 } else { 0 },
-                opts: []string[s("By paragraph"), s("Word by word")], ..
+                opts: []string[s("By paragraph"), s("Token by token")], ..
             });
             self.items.push(SettingItem {
                 id: s("diff_expansion"), title: s("File edits"),

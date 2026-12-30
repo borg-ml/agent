@@ -263,7 +263,7 @@ fn write_fails(path: &str, key: &str, value: &str) -> bool {
 
 fn settings_checks(t: &mut Tally) {
     d := BorgConfig::defaults();
-    check(t, d.prefs.steer_active && d.prefs.icons == "unicode" && d.prefs.refresh_fps == 120 && !d.dictation.enabled && d.lsp.enabled && d.lsp.idle_timeout_secs == 600 && d.mcp_servers.len() == 0, "settings: defaults match the settings screen's");
+    check(t, d.prefs.steer_active && d.prefs.icons == "unicode" && d.prefs.streaming_word && d.prefs.ui_sidebar && d.prefs.ui_sidebar_layout == 1 && d.prefs.show_done_at && d.prefs.sound == 1 && d.prefs.keep_awake == 2 && d.prefs.auto_copy && d.prefs.refresh_fps == 120 && !d.dictation.enabled && d.lsp.enabled && d.lsp.idle_timeout_secs == 600 && d.mcp_servers.len() == 0, "settings: defaults match the settings screen's");
 
     text := "effort = \"high\"
 fast = true

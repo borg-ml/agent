@@ -239,18 +239,18 @@ pub struct SettingsState {
     pub tool_click_inline: bool = true,
     pub action_descriptors: bool = true,
     pub stream_tool_calls: bool = false,
-    pub show_done_at: bool = false,
+    pub show_done_at: bool = true,
     pub animations: bool = true,
     pub show_footer: bool = true,
-    pub ui_sidebar: bool = false,
-    pub ui_sidebar_layout: u64 = 0,
+    pub ui_sidebar: bool = true,
+    pub ui_sidebar_layout: u64 = 1,
     pub daemon_knows_sidebar_layout: bool = false,
     pub key_hints: bool = false,
     pub cursor: u64 = 1,
     pub notifications: u64 = 1,
-    pub sound: u64 = 0,
-    pub keep_awake: u64 = 0,
-    pub auto_copy: bool = false,
+    pub sound: u64 = 1,
+    pub keep_awake: u64 = 2,
+    pub auto_copy: bool = true,
     pub capture_mode: u64 = 0,
     pub capture_hold_button: u64 = 0,
     pub capture_region_confirm: bool = false,
@@ -2913,11 +2913,14 @@ impl Browser {
         cfg_p := fs::join(&borg_paths::config_dir(), b"agent.toml").bytes;
         if Ok(raw) := fs::read(&cfg_p) {
             s := raw.to_text_lossy();
+            if s.contains("ui_sidebar_layout = \"sidebar\"") || s.contains("ui_sidebar_layout=\"sidebar\"") {
+                return 0;
+            }
             if s.contains("ui_sidebar_layout = \"corner\"") || s.contains("ui_sidebar_layout=\"corner\"") {
                 return 1;
             }
         }
-        0
+        1
     }
 
     pub fn save_local_sidebar_layout(layout: u64) {

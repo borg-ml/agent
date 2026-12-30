@@ -333,11 +333,11 @@ fn mouse(st: &mut Stats) {
     click(&mut s, hit(&s, .Section(tui_settings::SECTION_TRANSCRIPT)), 1000);
     check(st, "a section click opens it", s.section() == tui_settings::SECTION_TRANSCRIPT);
     draw(&mut s, 120, 40, None, 1000);
-    word := hit(&s, .Option(tui_settings::OptionAt { row: 0, option: 1 }));
-    acts := click(&mut s, word, 1000);
-    check(st, "a segment click applies its choice", has_config(&acts, "response_streaming", "token"));
+    para := hit(&s, .Option(tui_settings::OptionAt { row: 0, option: 0 }));
+    acts := click(&mut s, para, 1000);
+    check(st, "a segment click applies its choice", has_config(&acts, "response_streaming", "paragraph"));
     g := draw(&mut s, 120, 40, None, 1500);
-    r := s.hits[(hit(&s, .Option(tui_settings::OptionAt { row: 0, option: 1 })) ?? 0).u64()].rect;
+    r := s.hits[(hit(&s, .Option(tui_settings::OptionAt { row: 0, option: 0 })) ?? 0).u64()].rect;
     check(st, "the choice shows as applied before the host confirms", g.get(r.x + 1, r.y).bg == tui_term::BORG_ORANGE);
     later := draw(&mut s, 120, 40, None, 1000 + tui_settings::PENDING_TTL_MS + 1);
     check(st, "an unconfirmed choice reverts after 3 s", later.get(r.x + 1, r.y).bg == tui_term::SETTINGS_SEGMENT);
