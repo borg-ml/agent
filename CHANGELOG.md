@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.33.14)
 
+- **Deep vibrant pink bottom working glow:** Updated the active working/streaming bottom glow in `borg-ui` to deep vibrant pink (`#ff2a85` -> `#b80d68`).
+
 ## 0.33.14 (2026-12-30)
 
 - **Glass pills, blue working glow & sidebar titles:** Softened the heavy internal bevel/shadow ring on `glass_pill` controls (keeping the Liquid Glass capsule design), restored the blue bottom working/streaming glow (`0x38bdf8` / `0x2563eb`) instead of orange, and stopped reserving 34 px of blank right margin on non-hovered sidebar rows so more of each session title stays visible.

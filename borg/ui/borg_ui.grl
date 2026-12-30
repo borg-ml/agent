@@ -15,6 +15,7 @@ use mem;
 use ui_motion;
 use ui_window;
 use ui_glass;
+use ui_paint;
 use ui_type;
 use ui_edit;
 use ui_geometry;
@@ -136,6 +137,77 @@ fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64, reading: bool) -
     }
     if app.running || app.pending { return .Thinking; }
     .Ready
+}
+
+struct WorkingGlow {
+    prev_primary: u64 = 0xff2a85,
+    prev_secondary: u64 = 0xb80d68,
+    target_primary: u64 = 0xff2a85,
+    target_secondary: u64 = 0xb80d68,
+    rise: ui_motion::Scalar,
+    color_blend: ui_motion::Scalar,
+    height_frac: f64 = 0.18
+}
+
+fn working_glow() -> WorkingGlow {
+    WorkingGlow {
+        prev_primary: 0xff2a85,
+        prev_secondary: 0xb80d68,
+        target_primary: 0xff2a85,
+        target_secondary: 0xb80d68,
+        rise: ui_motion::scalar(0.0, 8.5),
+        color_blend: ui_motion::scalar(1.0, 10.0),
+        height_frac: 0.18
+    }
+}
+
+fn glow_mode_colors(mode: ui_glass::Mode) -> ui_glass::ModeColors {
+    if mode == .Tool || mode == .Streaming {
+        return ui_glass::ModeColors { primary: 0xff2a85, secondary: 0xb80d68, height_frac: 0.18, intensity: 0.48 };
+    }
+    ui_glass::mode_colors(mode)
+}
+
+impl WorkingGlow {
+    fn active(&self) -> bool { self.rise.active() || self.color_blend.active() }
+
+    fn set_mode(&mut self, mode: ui_glass::Mode) {
+        c := glow_mode_colors(mode);
+        if c.intensity > 0.01 {
+            cur_p := ui_paint::mix(self.prev_primary, self.target_primary, self.color_blend.value);
+            cur_s := ui_paint::mix(self.prev_secondary, self.target_secondary, self.color_blend.value);
+            if self.rise.value < 0.02 {
+                self.prev_primary = c.primary;
+                self.prev_secondary = c.secondary;
+                self.target_primary = c.primary;
+                self.target_secondary = c.secondary;
+                self.color_blend.snap(1.0);
+            } else if c.primary != self.target_primary || c.secondary != self.target_secondary {
+                self.prev_primary = cur_p;
+                self.prev_secondary = cur_s;
+                self.target_primary = c.primary;
+                self.target_secondary = c.secondary;
+                self.color_blend.snap(0.0);
+                self.color_blend.set(1.0);
+            }
+            self.height_frac = c.height_frac;
+            self.rise.set(c.intensity);
+        } else {
+            self.rise.set(0.0);
+        }
+    }
+
+    fn advance(&mut self, seconds: f64, reduced: bool) -> ui_glass::GlowState {
+        k := self.rise.advance(seconds, reduced).clamp(0.0, 1.0);
+        b := self.color_blend.advance(seconds, reduced).clamp(0.0, 1.0);
+        ui_glass::GlowState {
+            primary_rgb: ui_paint::mix(self.prev_primary, self.target_primary, b),
+            secondary_rgb: ui_paint::mix(self.prev_secondary, self.target_secondary, b),
+            intensity: k,
+            height_frac: self.height_frac * k,
+            rim_strength: (k * 1.15).clamp(0.0, 1.0)
+        }
+    }
 }
 
 // Mode-tinted translucent glass button palette (top_rgb, bot_rgb, caret_rgb, brd_rgb)
@@ -1036,7 +1108,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     // Where a finger has scrolled the list to.
     mut pane := ui_motion::pane();
-    mut mode_glow := ui_glass::mode_glow();
+    mut mode_glow := working_glow();
     mut last_glow_ns := ui_window::ticks();
     mut glow_state := mode_glow.advance(0.0, true);
     mut list_sel_y: f64 = -1.0;
@@ -1331,8 +1403,8 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         if reading && reader.near_start { app.load_older(); }
         if terminal.pump() { app.dirty = true; }
         cur_mode := detect_mode(app, consent.serial, reading);
-        // Working uses the blue glow, whether it writes or runs a tool.
-        mode_glow.set_mode(if cur_mode == .Streaming { .Tool } else { cur_mode });
+        // Working uses a deep vibrant pink glow, whether it writes or runs a tool.
+        mode_glow.set_mode(cur_mode);
         now_ns := ui_window::ticks();
         dt := ((now_ns - last_glow_ns).f64() / 1_000_000_000.0).clamp(0.0, 0.05);
         last_glow_ns = now_ns;
