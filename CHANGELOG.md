@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.34.1)
+## Unreleased (since 0.34.2)
+
+## 0.34.2 (2026-12-31)
 
 - Fixed Android phone app crashes (`SIGBUS` Bus error during typing and background GC) by keeping mobile draft writes (`borg/src/tui/tui_select.grl`) off Grail `thread::spawn` so Android ART's `userfaultfd` Mark-Compact GC `SIGBUS` handler is never overwritten, and updated `grail-ui` (`7995882`) to save/restore ART's `SIGSEGV`/`SIGBUS` handlers and `sigaltstack`, replace emoji-aborting `NewStringUTF` JNI calls with UTF-16 `NewString`, and enable missing Vulkan shader capability features (`shaderStorageBufferArrayNonUniformIndexing`, `shaderDemoteToHelperInvocation`).
 
