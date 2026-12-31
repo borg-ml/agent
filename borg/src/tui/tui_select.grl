@@ -2186,16 +2186,23 @@ impl FileWriter {
     }
 
     fn push(&mut self, job: FileJob) {
-        if !self.started && !self.failed {
-            self.start();
-        }
-        if self.failed {
+        @if target.env != .host {
+            // Mobile draft writes are small local-flash files; avoid spawning a Grail OS thread
+            // whose runtime stack-guard setup overwrites Android ART's SIGBUS/SIGSEGV handlers.
             run_file_jobs(&[]FileJob[job]);
-            return;
         }
-        s := self.shared.get();
-        s.queue.lock([move job] |q| queue_file_job(q, job));
-        s.wake.notify_all();
+        @if target.env == .host {
+            if !self.started && !self.failed {
+                self.start();
+            }
+            if self.failed {
+                run_file_jobs(&[]FileJob[job]);
+                return;
+            }
+            s := self.shared.get();
+            s.queue.lock([move job] |q| queue_file_job(q, job));
+            s.wake.notify_all();
+        }
     }
 
     pub fn write(&mut self, path: &[u8], data: &[u8]) {

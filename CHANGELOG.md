@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.1)
 
+- Fixed Android phone app crashes (`SIGBUS` Bus error during typing and background GC) by keeping mobile draft writes (`borg/src/tui/tui_select.grl`) off Grail `thread::spawn` so Android ART's `userfaultfd` Mark-Compact GC `SIGBUS` handler is never overwritten, and updated `grail-ui` (`7995882`) to save/restore ART's `SIGSEGV`/`SIGBUS` handlers and `sigaltstack`, replace emoji-aborting `NewStringUTF` JNI calls with UTF-16 `NewString`, and enable missing Vulkan shader capability features (`shaderStorageBufferArrayNonUniformIndexing`, `shaderDemoteToHelperInvocation`).
+
 ## 0.34.1 (2026-12-31)
 
 - Fixed frequent Android phone app crashes while typing by updating `grail-ui` (`d587721`) and hardening mobile window/IME handling (`borg/ui/ui_window.grl`, `borg/phone/android/dictate.patch`): implemented real Vulkan `device_retire`/`device_collect` VRAM and bindless slot reclamation, replaced mobile timeline-semaphore host waits with a 4-slot `VkFence` ring, created swapchain `render_finished` semaphores for all actual Android SurfaceFlinger images, fixed `GrailActivity` dead-key/combining-accent and Android 14+ `replaceText` IME crashes with `stderr.log` exception capture, removed mid-frame `phone_pump` from `gui_wl_peek_event`, pinned emoji fonts in `ui_type::Shaper`, stopped spurious IME restarts in `Window::typing`, and guarded transient null-surface resizes/presents.
