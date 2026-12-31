@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.0)
 
+- Fixed frequent Android phone app crashes while typing by updating `grail-ui` (`d587721`) and hardening mobile window/IME handling (`borg/ui/ui_window.grl`, `borg/phone/android/dictate.patch`): implemented real Vulkan `device_retire`/`device_collect` VRAM and bindless slot reclamation, replaced mobile timeline-semaphore host waits with a 4-slot `VkFence` ring, created swapchain `render_finished` semaphores for all actual Android SurfaceFlinger images, fixed `GrailActivity` dead-key/combining-accent and Android 14+ `replaceText` IME crashes with `stderr.log` exception capture, removed mid-frame `phone_pump` from `gui_wl_peek_event`, pinned emoji fonts in `ui_type::Shaper`, stopped spurious IME restarts in `Window::typing`, and guarded transient null-surface resizes/presents.
+
 ## 0.34.0 (2026-12-30)
 
 - Unified the entire `borg-ui` card and surface system onto the floating Sessions Liquid Glass standard (`ui_glass::card()` / `Window::glass_card`): removed opaque fullscreen `w.fill()` walls and opaque `94–100%` flat cards across Settings, Accounts, File Viewer, Spreadsheet Viewer, Terminal, Pairing, Sessions list, and all 14 floating popovers/modals (`Subagents`, `Goal`, `Plan`, `Watchers`, `Picker`, `Question`, `Project`, `New session`, `Connections`, `Approval bar`, attachment preview, and reading hint bar); softened inner inputs, segmented tracks, toggles, and viewer grids into translucent glass wells; and standardized close pills, dividers, and modal backdrop dimming.

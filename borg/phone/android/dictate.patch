@@ -4,14 +4,14 @@
 +    private long lastRmsNs;
 @@ -125,0 +127 @@
 +    private static native void dictateRms(float db);
-@@ -816,0 +819 @@
+@@ -817,0 +820 @@
 +            dictateRms(Float.NaN);
-@@ -866,0 +870,2 @@
+@@ -867,0 +871,2 @@
 +        lastRmsNs = 0L;
 +        dictateRms(Float.NaN);
-@@ -901,0 +907 @@
+@@ -902,0 +908 @@
 +        SpeechRecognizer source = recognizer;
-@@ -923 +929,6 @@
+@@ -924 +930,6 @@
 -            @Override public void onRmsChanged(float rmsdB) {}
 +            @Override public void onRmsChanged(float rmsdB) {
 +                if (recognizer == source && dictating && !stoppingDictate) {
@@ -19,9 +19,9 @@
 +                    dictateRms(rmsdB);
 +                }
 +            }
-@@ -927,0 +939 @@
+@@ -928,0 +940 @@
 +                    dictateRms(Float.NaN);
-@@ -933 +945,8 @@
+@@ -934 +946,8 @@
 -                if (!s.isEmpty()) lastPartial = s;
 +                if (!s.isEmpty()) {
 +                    boolean grew = !s.equals(lastPartial);

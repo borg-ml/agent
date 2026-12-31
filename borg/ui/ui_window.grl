@@ -883,10 +883,19 @@ impl Window {
 
     pub fn typing(&mut self, on: bool) {
         self.typing_on = on;
-        @if target.env != .host { self.keyboard_on = self.keyboard_on && on; }
-        up := if phone() { self.keyboard_on } else { on };
-        unsafe {
-            gui_wl_set_text_input(self.wl, if up { 1 } else { 0 }, 0, 0, 0, 0);
+        @if target.env != .host {
+            // Only dismiss the phone keyboard when editing turns off; never re-trigger
+            // typing(true)/restartInput mid-typing (tapped() handles opening the keyboard).
+            self.keyboard_on = self.keyboard_on && on;
+            if !self.keyboard_on {
+                unsafe { gui_wl_set_text_input(self.wl, 0, 0, 0, 0, 0); }
+            }
+        }
+        @if target.env == .host {
+            up := if phone() { self.keyboard_on } else { on };
+            unsafe {
+                gui_wl_set_text_input(self.wl, if up { 1 } else { 0 }, 0, 0, 0, 0);
+            }
         }
     }
 
@@ -919,15 +928,22 @@ impl Window {
             self.height = lh;
             self.scale = scale;
             @if target.env != .host {
+                // A transient teardown leaves no native window; wait until the next surface arrives.
+                surf := gui_wl_surface(self.wl);
+                if surf == 0 { return; }
                 // The surface went with the app's last visit to the foreground; so did its renderer.
                 generation := gui_wl_generation(self.wl);
-                if generation != self.generation {
+                if generation != self.generation || self.vk == 0 {
                     self.pixels = (pw, ph);
-                    self.generation = generation;
                     self.forget_textures();
-                    gui_vk_destroy(self.vk);
-                    self.vk = gui_vk_create_wayland(gui_wl_display(self.wl), gui_wl_surface(self.wl), pw, ph, 0, 1, CPtr::null());
-                    if self.vk == 0 { panic("cannot create a renderer for the new surface"); }
+                    if self.vk != 0 { gui_vk_destroy(self.vk); self.vk = 0; }
+                    self.vk = gui_vk_create_wayland(gui_wl_display(self.wl), surf, pw, ph, 0, 1, CPtr::null());
+                    if self.vk != 0 {
+                        self.generation = generation;
+                        self.stale = false;
+                    } else {
+                        self.stale = true;
+                    }
                     return;
                 }
             }
@@ -935,7 +951,9 @@ impl Window {
             if self.stale || pw != self.pixels.0 || ph != self.pixels.1 {
                 self.stale = false;
                 self.pixels = (pw, ph);
-                gui_vk_resize(self.vk, pw, ph);
+                if self.vk != 0 && gui_vk_resize(self.vk, pw, ph) != 0 {
+                    self.stale = true;
+                }
             }
         }
     }
@@ -975,7 +993,9 @@ impl Window {
     // Draws what follows `dy` logical pixels lower, to the screen's pixel. 0 ends it.
     pub fn nudge(&self, dy: f64) {
         @if target.env != .host {
-            unsafe { gui_vk_set_origin(self.vk, gui_wl_origin_x(self.wl), gui_wl_origin_y(self.wl) + (dy * self.scale).round().f32()); }
+            if self.vk != 0 {
+                unsafe { gui_vk_set_origin(self.vk, gui_wl_origin_x(self.wl), gui_wl_origin_y(self.wl) + (dy * self.scale).round().f32()); }
+            }
         }
     }
 
@@ -1539,6 +1559,7 @@ impl Window {
         unsafe { gui_vk_atlas_clear(self.vk); }
         self.labels = [];
         self.label_buckets.clear();
+        self.label_tombstones = 0;
         self.next = 0;
         self.clear_cells();
     }
@@ -2169,7 +2190,7 @@ impl Window {
         ca: f32 = if self.transparent_window { ui_glass::WINDOW_ALPHA.f32() } else { 1.0 };
         unsafe {
             gui_vk_begin_frame(self.vk, 0.066, 0.055, 0.061, ca);
-            @if target.env != .host { gui_vk_set_origin(self.vk, gui_wl_origin_x(self.wl), gui_wl_origin_y(self.wl)); }
+            @if target.env != .host { if self.vk != 0 { gui_vk_set_origin(self.vk, gui_wl_origin_x(self.wl), gui_wl_origin_y(self.wl)); } }
         }
         if Some(b) := &mut self.access {
             self.accessible = b.begin(title, unsafe { gui_wl_focused(self.wl) != 0 });
@@ -2204,10 +2225,17 @@ impl Window {
 
     pub fn present(&mut self) -> bool {
         self.pointer_masked = false;
+        if self.vk == 0 {
+            self.stale = true;
+            self.resize();
+            return false;
+        }
         rc := unsafe { gui_vk_end_frame(self.vk) };
         if rc == 1 {
             self.stale = true;
             self.resize();
+        } else if rc < 0 {
+            self.stale = true;
         }
         if self.accessible {
             if Some(b) := &mut self.access { b.finish(); }
