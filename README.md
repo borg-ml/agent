@@ -22,6 +22,9 @@ Both installers verify SHA-256 checksums, unpack the runtime automatically, and 
 
 ### Connect another computer (Tailscale / LAN / Relay)
 
+**Android or iOS:** Run `borg pair` on the computer and scan the QR code with your phone’s
+camera to open [Borg](borg/phone/README.md). The app doesn’t read Taildrop invitations.
+
 **Two of your computers on the same Tailscale account:** to control `laptop` from `desktop`,
 use the device names from `tailscale status`. On the computer **granting access**, run
 `borg pair --to desktop`. On the computer **receiving access**, run `borg connect laptop`.

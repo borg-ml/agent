@@ -66,9 +66,9 @@ Usage:
   borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
   borg down [--json]              disable remote access on this host
   borg connect [HOST|URI] [OPTIONS]  accept an invite, reconnect, or enable this host if omitted
-  borg pair --to <device>         invite one of your Tailscale devices without copying a secret
+  borg pair --to <computer>       send a Taildrop invite to a computer running `borg connect`
   borg service <cmd> [--json]     background service: install, status, restart, uninstall
-  borg pair [--json]              enable direct remote if off, create pairing URI & QR code
+  borg pair [--json]              enable direct remote if off, show pairing URI and QR code for phones or computers
   borg pair --decode <uri> [--json]   show what a pairing URI contains
   borg share SESSION_ID [--chat]  invite one browser guest; --stop ends sharing
   borg remote <command> [--json]  remote access: status, enroll, run, sync, pair, peers, unpair
@@ -1420,10 +1420,16 @@ Options:
 // in the user's clipboard or in a temporary file. The ordinary pairing handshake
 // still has to prove the host identity before the receiver reports success.
 fn same_device(ep: &net_endpoints::DetectedEndpoints, target: &[u8]) -> string? {
-    if Some(ip) := net_endpoints::device_ip(ep, target) { return Some(ip); }
-    println("Borg: choose an online device on your own Tailscale account. If names repeat, use the IP.");
+    if Some(peer) := net_endpoints::device_peer(ep, target) {
+        if peer.mobile() {
+            println("Borg: Taildrop pairing needs two computers. Run `borg pair` here and scan the QR code with your phone’s camera to open Borg.");
+            return None;
+        }
+        return Some(peer.ip.to_string());
+    }
+    println("Borg: choose an online computer on your own Tailscale account. If names repeat, use the IP.");
     for p in &ep.tailscale_peers {
-        if p.same_owner && p.online && net_endpoints::is_tailscale_ipv4(p.ip.bytes()) {
+        if p.same_owner && p.online && !p.mobile() && net_endpoints::is_tailscale_ipv4(p.ip.bytes()) {
             label := device_label(&p.dns_name, &p.ip);
             println(f"  {label}   {p.ip}");
         }
@@ -1589,7 +1595,7 @@ fn by_device(target: &[u8], name: &[u8], wait_secs: u64, json_out: bool) -> u64 
     if stored.len() > 0 { return verify_peer(&stored, &alias, wait_secs, json_out, ""); }
     (uri, invited, file) := receive_invite(&ep, &ip, wait_secs, json_out) ?? return 1;
     check := net_endpoints::detect();
-    if (check.tailscale_ip != ep.tailscale_ip) || ((net_endpoints::device_ip(&check, target) ?? return 1) != ip) { return 1; }
+    if (check.tailscale_ip != ep.tailscale_ip) || ((net_endpoints::device_peer(&check, target) ?? return 1).ip != ip) { return 1; }
     (pinned, _) := known_peer(name, &ip, &invited) ?? return 1;
     if pinned.len() != 0 {
         println("borg connect: that host or name is already enrolled. Check `borg remote peers`.");

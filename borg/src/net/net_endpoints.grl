@@ -19,6 +19,13 @@ pub struct TailscalePeer {
     pub same_owner: bool
 }
 
+impl TailscalePeer {
+    pub fn mobile(&self) -> bool {
+        os := ascii_lower(self.os.bytes());
+        os == "android" || os == "ios"
+    }
+}
+
 pub struct DetectedEndpoints {
     pub tailscale_online: bool,
     pub tailscale_ip: string,
@@ -387,22 +394,21 @@ fn run_small(argv: &[[]u8]) -> ([]u8)? {
 
 // A name is never sufficient authorization. Taildrop additionally restricts transfers to
 // the user's own devices. Treat colliding names (including offline peers) as ambiguous.
-pub fn device_ip(ep: &DetectedEndpoints, name: &[u8]) -> string? {
+pub fn device_peer<a>(ep: &a DetectedEndpoints, name: &[u8]) -> (&a TailscalePeer)? {
     if !ep.tailscale_online || !is_tailscale_ipv4(ep.tailscale_ip.bytes()) || (name.len() == 0) { return None; }
     wanted := ascii_lower(trim_dot(name).bytes());
     if wanted.len() == 0 { return None; }
     own_dns := ascii_lower(ep.tailscale_dns.bytes());
     if (wanted == own_dns) || (wanted == own_dns[..own_dns.find(".") ?? own_dns.len()]) || (wanted == ep.tailscale_ip.bytes()) { return None; }
-    mut found := "".to_string();
-    for p in &ep.tailscale_peers {
+    mut found: u64? = None;
+    for i, p in &ep.tailscale_peers {
         dns := ascii_lower(p.dns_name.bytes());
         end := dns.find(".") ?? dns.len();
         if (wanted != p.ip.bytes()) && (wanted != ascii_lower(p.hostname.bytes())) && (wanted != dns) && (wanted != dns[..end]) { continue; }
-        if (found.len() != 0) || !p.same_owner || !p.online || !is_tailscale_ipv4(p.ip.bytes()) || (p.ip == ep.tailscale_ip) { return None; }
-        found = p.ip.bytes().to_text_lossy();
+        if found.is_some() || !p.same_owner || !p.online || !is_tailscale_ipv4(p.ip.bytes()) || (p.ip == ep.tailscale_ip) { return None; }
+        found = Some(i);
     }
-    if found.len() == 0 { return None; }
-    Some(found)
+    Some(&ep.tailscale_peers[found ?? return None])
 }
 
 fn detect_tailscale(ep: &mut DetectedEndpoints) {

@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.34.2)
 
+- `borg pair --to` now recognizes Android and iOS devices and explains how to pair by QR code instead of creating a Taildrop invitation the phone app can’t open.
 - Fixed `borg-ui` Liquid Glass panels (`Window::glass`, `glass_card`, `glass_pill`) ignoring `origin_x`, which drew Accounts sign-in, API-key, and custom-provider cards across the Settings sidebar, and ellipsis-truncated long sign-in status lines to stay within the card.
 - Fixed sending the first prompt in a new `borg-ui` session failing with `Enter non-empty text without NUL` and leaving the optimistic `Sending / Not sent yet` echo stuck after session IDs switched to hash-derived UUIDs (`Composer::bind_created` now matches `CreateSession`'s command ID instead of the returned session ID).
 - Fixed pressing Up arrow while typing in the `borg-ui` composer losing the in-progress draft on Down arrow and `Ctrl+Z` (history recall now uses an undoable `Buffer::replace_all` instead of wiping the undo stack via `set_text`, restores stashed attachments on `Ctrl+Z`, and ignores empty Wayland IME preedit-clear `0x302` events when keeping history navigation state).
