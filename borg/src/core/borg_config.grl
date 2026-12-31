@@ -1742,7 +1742,7 @@ pub struct Preferences {
     pub composer_max_height: u64,
     pub show_footer: bool,
     pub ui_sidebar: bool,
-    // 0 left sidebar, 1 top-right card.
+    // 0 left sidebar, 1 floating card.
     pub ui_sidebar_layout: u64,
     pub recent_directory_limit: u64,
     pub key_hints: bool,

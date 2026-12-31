@@ -325,9 +325,9 @@ impl Settings {
                 self.items.push(SettingItem {
                     group: s("CHROME & INPUT"),
                     id: s("ui_sidebar_layout"), title: s("Sessions layout"),
-                    desc: s("Full-height left sidebar or compact top-right floating card."),
+                    desc: s("The floating card sits below short chats and moves to the top as they grow."),
                     kind: 1, selected: st.ui_sidebar_layout.min(1),
-                    opts: []string[s("Left sidebar"), s("Top-right card")], ..
+                    opts: []string[s("Left sidebar"), s("Floating card")], ..
                 });
             }
             self.items.push(SettingItem {

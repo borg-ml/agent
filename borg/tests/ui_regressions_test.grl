@@ -1222,7 +1222,7 @@ fn test_sidebar_grouping_collapse_and_responsive_width() {
 
     // Global prefs parsing of ui_sidebar and ui_sidebar_layout
     mut cfg := ui_sessions::SettingsState { .. };
-    assert_true(cfg.ui_sidebar && cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER, "ui_sidebar defaults to true and top-right corner card");
+    assert_true(cfg.ui_sidebar && cfg.ui_sidebar_layout == ui_sidebar::LAYOUT_CORNER, "ui_sidebar defaults to true and floating corner card");
     if Ok(doc) := json::parse("{\"ui_sidebar\":false,\"ui_sidebar_layout\":0}") {
         ui_sessions::Browser::apply_global_prefs(&mut cfg, &doc);
     }

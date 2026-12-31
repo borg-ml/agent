@@ -321,6 +321,17 @@ impl Sidebar {
         self.bounds.w > 0 && self.bounds.h > 0 && ui_geometry::contains(self.bounds, x, y)
     }
 
+    pub fn corner_y(&self, height: i64, bottom: i64, content_end: i64, hovered: bool) -> i64 {
+        low := bottom - CORNER_MARGIN_Y - height;
+        if low < CORNER_MARGIN_Y { return CORNER_MARGIN_Y; }
+        // Don't switch ends under the pointer. Leave a row of slack before returning down.
+        if self.last_floating && self.bounds.w > 0 {
+            if hovered || self.dragging() { return if self.bounds.y == CORNER_MARGIN_Y { CORNER_MARGIN_Y } else { low }; }
+            if self.bounds.y == CORNER_MARGIN_Y && low < content_end + CORNER_MARGIN_Y + THREAD_H { return CORNER_MARGIN_Y; }
+        }
+        if low >= content_end + CORNER_MARGIN_Y { low } else { CORNER_MARGIN_Y }
+    }
+
     pub fn effective_show_archived(&self, floating: bool) -> bool {
         if self.archived_toggled { self.show_archived } else { !floating }
     }

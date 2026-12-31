@@ -4533,12 +4533,9 @@ impl Reader {
         if online && !auto { w.describe(.Button, &label, "", false, r.x, r.y, r.w, r.h); }
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64, span: i64) {
+    pub fn prepare(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, bottom: i64, span: i64) {
         width := (span - 64).max(240);
-        left := self.origin_x + (span - width) / 2;
         height := bottom - TOP_Y;
-        app.previews.begin(w, bottom, &mut app.images);
-        app.images.prepare(w);
         t := &app.transcript;
         // Fast-path sub-row AND intra-buffer scrolling without re-shaping paragraphs!
         if self.step == 0 && self.px_delta != 0 && self.revision == t.revision &&
@@ -4593,6 +4590,20 @@ impl Reader {
         if self.layout_dirty || self.groups_dirty || self.step != 0 || self.px_delta != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
             self.rebuild(w, t, width, height);
         }
+    }
+
+    pub fn content_bottom(&self) -> i64 {
+        if !self.follow || self.above.len() > 0 || self.shift > 0 { return self.bottom(); }
+        mut y := TOP_Y;
+        for row in &self.rows { y += row.h; }
+        y
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64, span: i64) {
+        width := self.width;
+        left := self.origin_x + (span - width) / 2;
+        app.previews.begin(w, bottom, &mut app.images);
+        app.images.prepare(w);
         forward := before(self.fixed, self.head);
         a := if forward { self.fixed } else { self.head };
         b := if forward { self.head } else { self.fixed };
