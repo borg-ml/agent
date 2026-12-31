@@ -45,6 +45,24 @@ impl Network {
         for i in self.others.len() { self.others[i].woke_ex(kind, bg_ms, reason); }
     }
 
+    pub fn retry_all(&mut self, app: &mut ui_sessions::Browser) {
+        app.retry_now();
+        for i in self.others.len() { self.others[i].retry_now(); }
+    }
+
+    pub fn select_online(&mut self, app: &mut ui_sessions::Browser) -> bool {
+        if app.online || app.pending || app.creating { return false; }
+        mut target := "".to_string();
+        for i in self.others.len() {
+            if self.others[i].online && !self.others[i].auth_blocked {
+                target = self.others[i].machine_id.to_string();
+                break;
+            }
+        }
+        if target.len() == 0 { return false; }
+        self.select(app, &target, false)
+    }
+
     fn index(&self, id: &str) -> u64? {
         for i in self.others.len() { if self.others[i].machine_id == id { return Some(i); } }
         None

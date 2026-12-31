@@ -1138,6 +1138,9 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         if !app.pump() { return false; }
         network.pump(w, app);
         if network.detached { return false; }
+        if ui_window::phone() && !reading && !app.online && !conn_sheet && !settings.open && !new_chat.open {
+            _ := network.select_online(app);
+        }
         if new_chat.poll() { app.dirty = true; }
         if app.dirty { new_chat.refresh(app); }
         if app.html_previews.poll(w) || app.previews.tick() { app.dirty = true; }
@@ -1229,7 +1232,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             }
         }
         // Keep this editor (including anything typed since Send) when its session arrives.
-        if reading && !app.active.is_nil() && drafts[draft].bind_created(app.active) {
+        if reading && !app.active.is_nil() && drafts[draft].bind_created(app) {
             store.clear_current();
             _ := store.switch(&app.machine_id, app.active, false);
         }
@@ -2028,7 +2031,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 if ui_geometry::contains(conn_hits.close, cx, cy) || !ui_geometry::contains(conn_hits.card, cx, cy) {
                     conn_sheet = false;
                 } else if ui_geometry::contains(conn_hits.retry, cx, cy) {
-                    app.retry_now();
+                    network.retry_all(app);
                     app.toast("Retrying connection…");
                 } else if ui_geometry::contains(conn_hits.copy, cx, cy) {
                     diag := app.diagnostics_text();
@@ -3964,8 +3967,13 @@ fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser, offset
         for h in &app.machines {
             row := rect(x, y, width, 32);
             if h.active { w.pill(row, 0xf27d24, 0.18, 0xdc6418, 0.10, 0xffb570, 0.3); }
-            name := ui_window::ellipsis(w, &h.label, width - 24, 13.0, 520.0);
-            w.label(x + 12, y + 21, width - 20, &name, if h.active { TEXT } else { MUTED }, 13.0, 520.0);
+            dot_col: u32 = if h.online { 0x65d69a } else { 0xff7b88 };
+            w.pill(rect(x + 12, y + 13, 6, 6), dot_col, 0.95, dot_col, 0.95, 0, 0.0);
+            hst := if h.online { "online" } else { "offline" };
+            hw := w.label_width(hst, 11.5, 480.0) ?? 38;
+            name := ui_window::ellipsis(w, &h.label, width - hw - 40, 13.0, 520.0);
+            w.label(x + 24, y + 21, width - hw - 36, &name, if h.active { TEXT } else { MUTED }, 13.0, 520.0);
+            w.label(x + width - hw - 12, y + 20, hw + 4, hst, dot_col, 11.5, 480.0);
             lo := y.max(top);
             hi := (y + row.h).min(top + room);
             if !h.active && hi > lo { hosts.push(ConnHostHit { id: h.id.to_string(), box: rect(x, lo, width, hi - lo) }); }

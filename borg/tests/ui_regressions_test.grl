@@ -547,6 +547,19 @@ fn test_composer_prompt_history() {
     assert_true(c.text() == b"unsent draft", "stashed draft restored");
     assert_true(!c.history_next(), "down outside history returns false");
 
+    // Empty IME preedit clear (0x302) must not wipe history navigation, and Ctrl+Z must restore the stashed draft.
+    assert_true(c.history_prev_loaded(), "up recalls prompt while draft exists");
+    assert_true(c.text() == b"first prompt", "recalled prompt shown");
+    c.apply_input(true, b"", ui_window::Preedit { .. });
+    assert_true(c.history_next(), "down still restores draft after empty IME preedit");
+    assert_true(c.text() == b"unsent draft", "draft preserved across empty IME preedit");
+    assert_true(c.history_prev_loaded(), "up recalls prompt before undo");
+    mut app_hist := make_stub_browser();
+    c.key(&mut app_hist, 29, 0x40); // Ctrl+Z
+    assert_true(c.text() == b"unsent draft", "Ctrl+Z restores stashed draft after Up arrow");
+    assert_true(!c.history_next(), "undo back to stashed draft exits history navigation");
+    app_hist.close();
+
     // Recalling a pending prompt replaces an empty draft and appends cleanly to a non-empty draft.
     mut c_empty := ui_composer::new(borg_types::Uuid::nil());
     c_empty.apply_recalled("recalled steer", []ui_attachment::Image());

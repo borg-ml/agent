@@ -208,6 +208,37 @@ impl Buffer {
         self.insert(bytes)
     }
 
+    // Replaces the whole buffer as one undoable revision so Ctrl+Z restores the prior draft.
+    pub fn replace_all(&mut self, bytes: &[u8]) -> bool {
+        if self.preview.len() == 0 && self.bytes[..] == bytes[..] {
+            self.set_caret(self.bytes.len());
+            return true;
+        }
+        old_fixed := self.fixed;
+        old_head := self.head;
+        self.fixed = 0;
+        self.head = self.bytes.len();
+        if bytes.len() == 0 {
+            self.replace_op(b"", old_fixed, old_head, 0);
+            return true;
+        }
+        ok := if self.multiline {
+            norm := normalize_multiline(bytes);
+            if self.accepts_clean(&norm) {
+                self.replace_op(&norm, old_fixed, old_head, 0);
+                true
+            } else { false }
+        } else if self.accepts_clean(bytes) {
+            self.replace_op(bytes, old_fixed, old_head, 0);
+            true
+        } else { false };
+        if !ok {
+            self.fixed = old_fixed;
+            self.head = old_head;
+        }
+        ok
+    }
+
     fn accepts_clean(&self, bytes: &[u8]) -> bool {
         avail := self.max_bytes.saturating_sub(self.bytes.len() - self.selected().len());
         if bytes.len() > avail || !bytes.is_utf8() {

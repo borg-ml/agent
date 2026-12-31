@@ -1120,7 +1120,7 @@ impl Window {
         if r.w <= 0 || r.h <= 0 { return; }
         (px, py) := self.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
-        cx := r.x.f64() + r.w.f64() * 0.5;
+        cx := (r.x + self.origin_x).f64() + r.w.f64() * 0.5;
         cy := r.y.f64() + r.h.f64() * 0.5;
         lx := cx + (px - cx) * 0.35;
         ly := cy + (py - cy) * 0.35;
@@ -1136,7 +1136,8 @@ impl Window {
     // state colour, and the same hover light. Leaves layer 1 set for its label.
     pub fn glass_pill(&mut self, r: ui_geometry::Rect, accent: u32, shown: f64) -> bool {
         (px, py) := self.pointer_pos();
-        hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+        real := ui_geometry::Rect { x: r.x + self.origin_x, y: r.y, w: r.w, h: r.h };
+        hov := px > 0.0 && py > 0.0 && ui_geometry::contains(real, px.i64(), py.i64());
         self.glass_opacity = shown.f32();
         mut mat := ui_glass::pill();
         mat.bevel_px = 10.0;
@@ -1430,7 +1431,7 @@ impl Window {
         s := self.scale.f32();
         (cx, cy, cw, ch) := self.active_clip();
         mut desc := VkGlassDesc {
-            x: rect.x.f32() * s, y: rect.y.f32() * s, w: rect.w.f32() * s, h: rect.h.f32() * s,
+            x: (rect.x + self.origin_x).f32() * s, y: rect.y.f32() * s, w: rect.w.f32() * s, h: rect.h.f32() * s,
             cx, cy, cw, ch,
             radius: (radius * self.scale).f32(),
             squircle_n: squircle_n.f32(),

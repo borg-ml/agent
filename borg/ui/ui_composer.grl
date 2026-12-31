@@ -1317,15 +1317,16 @@ impl Composer {
 
     pub fn sending(&self) -> bool { self.sent }
 
-    pub fn bind_created(&mut self, id: borg_types::Uuid) -> bool {
-        if !self.sent || self.create_id[..] != id.as_slice() { return false; }
-        self.id = id;
+    pub fn bind_created(&mut self, app: &ui_sessions::Browser) -> bool {
+        if !self.sent || !app.created_for(&self.create_id) { return false; }
+        self.id = app.active;
         self.draft_cwd = "".to_string();
         self.create_id.clear();
         true
     }
 
     pub fn send_first_prompt(&mut self, app: &mut ui_sessions::Browser) {
+        if !self.sent { app.drop_echo(); return; }
         _ := app.send(self.id, &self.out_text[..].to_text_lossy(), &self.out_images);
     }
 
@@ -1931,15 +1932,21 @@ impl Composer {
     }
 
     pub fn input(&mut self, e: ui_window::Event) {
-        self.reset_history_nav();
         marked := e.kind == 0x302;
         data := ui_window::input(e);
+        self.apply_input(marked, &data.bytes, data.clause);
+    }
+
+    pub fn apply_input(&mut self, marked: bool, bytes: &[u8], clause: ui_window::Preedit) {
         if marked {
-            self.rejected = !self.editor.mark(&data.bytes);
-            if !self.rejected { self.clause = data.clause; }
+            if bytes.len() > 0 { self.reset_history_nav(); }
+            self.rejected = !self.editor.mark(bytes);
+            if !self.rejected { self.clause = clause; }
         } else {
+            if bytes.len() == 0 { return; }
+            self.reset_history_nav();
             self.widen_selection_for_tokens();
-            self.rejected = !self.editor.insert(&data.bytes);
+            self.rejected = !self.editor.insert(bytes);
             self.sync_images_with_text();
         }
     }
@@ -1992,8 +1999,17 @@ impl Composer {
     }
 
     pub fn history_prev(&mut self, app: &ui_sessions::Browser) -> bool {
-        self.seed_history(app);
+        if self.history_index.is_none() { self.seed_history(app); }
         self.history_prev_loaded()
+    }
+
+    fn replace_history_text(&mut self, bytes: &[u8]) {
+        self.editor.max_bytes = bytes.len().max(ui_buffer::CHAT_MAX_BYTES);
+        _ := self.editor.replace_all(bytes);
+        self.editor.max_bytes = ui_buffer::CHAT_MAX_BYTES;
+        end_pos := self.editor.text().len();
+        self.editor.set_caret(end_pos);
+        self.rejected = false;
     }
 
     pub fn history_prev_loaded(&mut self) -> bool {
@@ -2015,10 +2031,7 @@ impl Composer {
         }
         self.history_index = Some(next_idx);
         entry := self.prompt_history[next_idx].clone();
-        _ := self.editor.set_text(&entry);
-        end_pos := self.editor.text().len();
-        self.editor.set_caret(end_pos);
-        self.rejected = false;
+        self.replace_history_text(&entry);
         true
     }
 
@@ -2028,10 +2041,7 @@ impl Composer {
             next_idx := cur + 1;
             self.history_index = Some(next_idx);
             entry := self.prompt_history[next_idx].clone();
-            _ := self.editor.set_text(&entry);
-            end_pos := self.editor.text().len();
-            self.editor.set_caret(end_pos);
-            self.rejected = false;
+            self.replace_history_text(&entry);
             return true;
         }
         self.history_index = None;
@@ -2041,18 +2051,20 @@ impl Composer {
         self.next_image = self.history_stash_next_image;
         self.history_stash_next_image = 1;
         self.reset_preview();
-        _ := self.editor.set_text(&stash);
-        end_pos := self.editor.text().len();
-        self.editor.set_caret(end_pos);
-        self.rejected = false;
+        self.replace_history_text(&stash);
         true
     }
 
     fn reset_history_nav(&mut self) {
         self.history_index = None;
         self.history_stash = [];
-        self.history_stash_images = []ui_attachment::Image();
+        stashed := mem::replace(&mut self.history_stash_images, []ui_attachment::Image());
+        for im in stashed {
+            self.removed_images.push(im);
+            while self.removed_images.len() > 32 { _ := self.removed_images.remove(0); }
+        }
         self.history_stash_removed = []ui_attachment::Image();
+        if self.next_image < self.history_stash_next_image { self.next_image = self.history_stash_next_image; }
         self.history_stash_next_image = 1;
     }
 
@@ -2195,8 +2207,17 @@ impl Composer {
         }
         if ctrl {
             if !alt && (code == 29 || code == 28) {
-                if code == 29 && !shift { _ := self.editor.undo(); }
-                else { _ := self.editor.redo(); }
+                if code == 29 && !shift {
+                    if self.editor.undo() && self.history_index.is_some() && self.editor.text() == self.history_stash[..] {
+                        self.history_index = None;
+                        self.history_stash = [];
+                        self.images = mem::replace(&mut self.history_stash_images, []ui_attachment::Image());
+                        self.removed_images = mem::replace(&mut self.history_stash_removed, []ui_attachment::Image());
+                        self.next_image = self.history_stash_next_image;
+                        self.history_stash_next_image = 1;
+                        self.reset_preview();
+                    }
+                } else { _ := self.editor.redo(); }
                 self.sync_images_with_text();
                 self.rejected = false;
                 return;

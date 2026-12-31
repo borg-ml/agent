@@ -2689,7 +2689,8 @@ impl Accounts {
             if w.accessible { w.describe(.Heading, "Sign in with browser", "", true, 40, y - 18, width - 80, 30); }
             y += 28;
             status := f"{self.signin.label}   ·   {self.signin.status}";
-            w.label(40, y, width - 80, &status, ACCENT, 13.5, 480.0);
+            short_status := ui_window::ellipsis(w, &status, width - 80, 13.5, 480.0);
+            w.label(40, y, width - 80, &short_status, ACCENT, 13.5, 480.0);
             if w.accessible { w.describe(.Status, "Sign-in status", &status, false, 40, y - 18, width - 80, 26); }
             if has_url {
                 y += 24;

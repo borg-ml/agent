@@ -2446,6 +2446,10 @@ impl Browser {
         true
     }
 
+    pub fn created_for(&self, cmd: &[u8]) -> bool {
+        self.creating && !self.active.is_nil() && cmd.len() == 16 && self.command[..] == cmd[..]
+    }
+
     // Keep the command slot reserved through subscription; a create ACK is not a prompt receipt.
     pub fn first_prompt_ready(&mut self) -> bool {
         if !self.creating || self.active.is_nil() || !self.online { return false; }

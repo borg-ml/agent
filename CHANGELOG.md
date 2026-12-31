@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.34.2)
 
+- Fixed `borg-ui` Liquid Glass panels (`Window::glass`, `glass_card`, `glass_pill`) ignoring `origin_x`, which drew Accounts sign-in, API-key, and custom-provider cards across the Settings sidebar, and ellipsis-truncated long sign-in status lines to stay within the card.
+- Fixed sending the first prompt in a new `borg-ui` session failing with `Enter non-empty text without NUL` and leaving the optimistic `Sending / Not sent yet` echo stuck after session IDs switched to hash-derived UUIDs (`Composer::bind_created` now matches `CreateSession`'s command ID instead of the returned session ID).
+- Fixed pressing Up arrow while typing in the `borg-ui` composer losing the in-progress draft on Down arrow and `Ctrl+Z` (history recall now uses an undoable `Buffer::replace_all` instead of wiping the undo stack via `set_text`, restores stashed attachments on `Ctrl+Z`, and ignores empty Wayland IME preedit-clear `0x302` events when keeping history navigation state).
+- Improved multi-host phone failover in `borg-ui`: when the active paired host is offline and another paired host is online, the Sessions screen automatically switches to the online host, `Retry now` retries all paired hosts, and the Connection sheet shows online/offline status per paired host.
+
 ## 0.34.2 (2026-12-31)
 
 - Fixed Android phone app crashes (`SIGBUS` Bus error during typing and background GC) by keeping mobile draft writes (`borg/src/tui/tui_select.grl`) off Grail `thread::spawn` so Android ART's `userfaultfd` Mark-Compact GC `SIGBUS` handler is never overwritten, and updated `grail-ui` (`7995882`) to save/restore ART's `SIGSEGV`/`SIGBUS` handlers and `sigaltstack`, replace emoji-aborting `NewStringUTF` JNI calls with UTF-16 `NewString`, and enable missing Vulkan shader capability features (`shaderStorageBufferArrayNonUniformIndexing`, `shaderDemoteToHelperInvocation`).
