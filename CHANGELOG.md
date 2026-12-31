@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.34.0)
+## Unreleased (since 0.34.1)
+
+## 0.34.1 (2026-12-31)
 
 - Fixed frequent Android phone app crashes while typing by updating `grail-ui` (`d587721`) and hardening mobile window/IME handling (`borg/ui/ui_window.grl`, `borg/phone/android/dictate.patch`): implemented real Vulkan `device_retire`/`device_collect` VRAM and bindless slot reclamation, replaced mobile timeline-semaphore host waits with a 4-slot `VkFence` ring, created swapchain `render_finished` semaphores for all actual Android SurfaceFlinger images, fixed `GrailActivity` dead-key/combining-accent and Android 14+ `replaceText` IME crashes with `stderr.log` exception capture, removed mid-frame `phone_pump` from `gui_wl_peek_event`, pinned emoji fonts in `ui_type::Shaper`, stopped spurious IME restarts in `Window::typing`, and guarded transient null-surface resizes/presents.
 
