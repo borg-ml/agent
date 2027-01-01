@@ -234,7 +234,8 @@ and `.last()` need no import. For text, use `.get(start..end)` for a checked sub
 `.bytes().get(i)` for a byte.
 
 ```bash
-# Build and atomically install Borg GUI (`borg-ui`) into ~/.local/bin (hot-reloads running windows)
+# Build and atomically install Borg GUI (`borg-ui`) into ~/.local/bin.
+# Click Restart UI in each open window to load the update and restore the thread and draft.
 just gui
 
 # Install Borg GUI (`borg-ui`), TUI (`borg-tui`), daemon, and tools into ~/.local/bin (borgd upgrades when idle)

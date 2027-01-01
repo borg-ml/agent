@@ -64,9 +64,10 @@ release version="":
 release-minor version="":
     ./scripts/release.sh --minor {{ quote(version) }}
 
-# Build and atomically install the Borg GUI (`borg-ui`) + launcher/icon into ~/.local (hot-reloads running windows).
+# Install the GUI and launcher into ~/.local. Click Restart UI in each open window to update it.
 gui:
     ./borg/tools/build.sh gui --release
+    @echo 'In each open Borg window, click Restart UI to use the new build.'
 
 alias ui := gui
 
