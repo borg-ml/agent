@@ -20092,7 +20092,8 @@ impl Daemon {
             self.sync_wait_state(si);
         } else if pq.wait_kind == QuestionWaitKind::Detached {
             if !cancelled && (from_chat_text.len() == 0) && (summary.len() > 0) {
-                self.submit_prompt_with_blobs(si, summary.bytes(), false, &[]string(), true);
+                // A live answer steers the current turn; only an idle session needs a new one.
+                self.submit_prompt(si, summary.bytes(), true);
             }
         }
         jobj([]json::Member[

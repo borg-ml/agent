@@ -3063,13 +3063,19 @@ fn test_human_priority_over_subagent_traffic(t: &mut Tally) {
         f"hprio4: subagent message neither backgrounds bridge exec nor injects before human reply ({b_reply.to_text_lossy()})");
 
     // Human steer arrives while subagent reports are buffered: MCP return delivers ONLY the human steer first.
-    d.submit_prompt(ai, b"ACP_HUMAN_STEER", true);
     mut rpc_m := rpc_open(&f"{root}/run/borgd.sock");
-    lf_res := rpc_call(&mut rpc_m, &mut c, &mut d, 402, "agent_mcp.call",
-        prov_types::parse_json(f"{{\"session_id\":\"{akey.to_text_lossy()}\",\"name\":\"list_files\",\"arguments\":{{}}}}".bytes()) ?? json::Value::Null);
-    lf_txt := json::to_text(&lf_res);
-    check(t, contains(lf_txt.bytes(), b"ACP_HUMAN_STEER") && contains(lf_txt.bytes(), b"NEW MESSAGE FROM USER") && !contains(lf_txt.bytes(), b"ACP_SUB_REPORT_1"),
-        f"hprio4: ACP MCP return delivers human steer alone before subagent reports ({lf_txt})");
+    // Use the same quick-pick route as the phone. The provider is still held
+    // at gate_file, so a reply queued for the next turn cannot pass here.
+    _ := rpc_call(&mut rpc_m, &mut c, &mut d, 404, "agent_mcp.call",
+        prov_types::parse_json(f"{{\"session_id\":\"{akey.to_text_lossy()}\",\"name\":\"ask_user\",\"arguments\":{{\"question\":\"Next step?\",\"options\":[\"ACP_HUMAN_STEER\",\"Later\"]}}}}".bytes()) ?? json::Value::Null);
+    answer := rpc_call(&mut rpc_m, &mut c, &mut d, 405, "question.answer",
+        prov_types::parse_json(f"{{\"session_id\":\"{akey.to_text_lossy()}\",\"answers\":[{{\"index\":0}}]}}".bytes()) ?? json::Value::Null);
+    check(t, contains(json::to_text(&answer).bytes(), b"ACP_HUMAN_STEER"), "hprio4: detached choice accepted while turn is active");
+    plan_reply := rpc_call(&mut rpc_m, &mut c, &mut d, 402, "agent_mcp.call",
+        prov_types::parse_json(f"{{\"session_id\":\"{akey.to_text_lossy()}\",\"name\":\"get_plan\",\"arguments\":{{}}}}".bytes()) ?? json::Value::Null);
+    plan_text := json::to_text(&plan_reply);
+    check(t, !contains(plan_text.bytes(), b"\"is_error\":true") && contains(plan_text.bytes(), b"ACP_HUMAN_STEER") && contains(plan_text.bytes(), b"NEW MESSAGE FROM USER") && !contains(plan_text.bytes(), b"ACP_SUB_REPORT_1"),
+        f"hprio4: ACP MCP return delivers human steer alone before subagent reports ({plan_text})");
 
     // Once the model replies via send_user_message, buffered subagent reports deliver cleanly.
     sm_res := rpc_call(&mut rpc_m, &mut c, &mut d, 403, "agent_mcp.call",
