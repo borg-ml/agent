@@ -45,7 +45,11 @@ ASAN="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-
         -o "$OUT/libborg_client.a" \
         "$BORG_SRC/client/borg_client.grl"
 
+    # Grail's section bounds belong to each linked image. If the shared library
+    # exports its copy, lld resolves the debug executable's references here.
+    printf '%s\n' '{ local: __start_grail_*; __stop_grail_*; };' > "$OUT/grail-local.map"
     $CC -shared -Wl,-Bsymbolic -Wl,-soname,libborg_client.so -Wl,--no-undefined -o "$OUT/libborg_client.so" \
+        -Wl,--version-script="$OUT/grail-local.map" \
         -Wl,--whole-archive "$OUT/libborg_client.a" -Wl,--no-whole-archive \
         "$OUT/borg_proto.o" "$OUT/borg_crypto.o" $DEPS_LIBS -lpthread
 
