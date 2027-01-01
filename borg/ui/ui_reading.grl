@@ -602,9 +602,6 @@ impl Pool {
     // `append`, from the pool when it holds the part. Shaping text is most of a frame.
     fn append(&mut self, rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], expanded: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
         msg := t.view(idx);
-        // A waiting block ID can be reused for a different prompt of the same length.
-        // Earlier finalized parts of a streaming prose message never change once index_tail() cuts past them.
-        plain := idx < t.journal_len() && msg.language.len() == 0 && msg.detail.len() == 0 && msg.image_rows == 0 && (!msg.streaming || part < msg.last_part());
         prev := if idx > 0 { t.view(idx - 1).block_id } else { 0 };
         part_end := if part < msg.cuts.len() { msg.cuts[part] } else { msg.text.len() };
         stamp := (prev << 32) ^ (part_end << 8) ^ msg.tool_meta.len();
@@ -618,6 +615,9 @@ impl Pool {
                 break;
             }
         }
+        // A waiting block ID can be reused for a different prompt of the same length.
+        plain := idx < t.journal_len() && msg.language.len() == 0 && msg.detail.len() == 0 && msg.image_rows == 0 &&
+            (!msg.streaming || (part < msg.last_part() && !table_can_grow(msg.text.bytes(), part_end)));
         start_n := rows.len();
         append(rows, w, t, idx, part, width, collapsed, expanded, scrolls, tool_scrolls, stream_tools);
         for k in start_n..rows.len() {
@@ -1608,6 +1608,19 @@ fn prev_line_start(b: &[u8], line_start: u64) -> u64? {
     if p > 0 && b[p] == 10 && b[p - 1] == 13 { p -= 1; }
     while p > 0 && b[p - 1] != 10 && b[p - 1] != 13 { p -= 1; }
     Some(p)
+}
+
+// A cut freezes the bytes, not the column widths. A header or row at the cut can
+// still join the unfinished line until a complete non-table line separates them.
+fn table_can_grow(b: &[u8], part_end: u64) -> bool {
+    mut at := prev_line_start(b, part_end) ?? return false;
+    while at < b.len() {
+        (_, stop) := line_bounds_at(b, at);
+        if stop == b.len() { break; }
+        if !line_has_unescaped_pipe(b[at..stop]) { return false; }
+        at = next_line_start(b, stop);
+    }
+    true
 }
 
 // Find the full contiguous Markdown table `(tbl_start, tbl_end)` in message buffer `b` containing line `at`.

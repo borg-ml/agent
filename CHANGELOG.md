@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.34.2)
 
+- Fixed Markdown tables in chat shifting columns or drawing past the right border when a longer row arrives during streaming. Earlier rows now resize and wrap with the rest of the table.
 - On desktop, the floating Sessions card sits above the composer while there’s room below the first messages. It returns to the top right as the chat grows, without switching corners during hover or drag.
 - `borg pair --to` now recognizes Android and iOS devices and explains how to pair by QR code instead of creating a Taildrop invitation the phone app can’t open.
 - Fixed `borg-ui` Liquid Glass panels (`Window::glass`, `glass_card`, `glass_pill`) ignoring `origin_x`, which drew Accounts sign-in, API-key, and custom-provider cards across the Settings sidebar, and ellipsis-truncated long sign-in status lines to stay within the card.
