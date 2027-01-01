@@ -1,11 +1,8 @@
 module ui_picker;
 use ui_geometry;
-use ui_glass;
 use ui_sessions;
 use ui_window;
-use strings;
 use tui_chrome;
-use tui_models;
 
 $copy pub enum Kind: u8 { None = 0, Model = 1, Effort = 2, Access = 3, Speed = 4, Context = 5 }
 
@@ -240,9 +237,11 @@ impl Picker {
         ease := if w.prefs.reduced { 1.0 } else { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) };
         b := self.box;
         (px, py) := w.pointer_pos();
-        w.set_layer(0);
-        w.fill_alpha(rect(0, 0, w.width, w.height), 0x090708, 0.42 * ease);
-        w.glass_card(b, ease);
+        // Glass is composited before foreground labels, including the destination
+        // selectors and draft. Cover those labels even during the opening fade.
+        w.set_layer(1);
+        w.fill_alpha(rect(0, 0, w.width, w.height), 0x090708, 0.60 * ease);
+        w.card(b, 22.0, 4.0, 1.0, 0x191619, 1.0, 0x100e10, 1.0, 0xffffff, 0.12);
         w.set_text_alpha(ease);
         w.label(b.x + 22, b.y + 32, b.w - 90, "Choose model", 0xf2e9e7, 16.0, 620.0);
         if w.accessible { w.describe(.Heading, "Choose model", "", false, b.x, b.y, b.w, 44); }
@@ -251,9 +250,10 @@ impl Picker {
         w.label(self.close_rect.x + 9, self.close_rect.y + 18, 12, "×", 0xd4c8cc, 14.0, 560.0);
         inp := rect(b.x + 14, b.y + 48, b.w - 28, 36);
         w.card(inp, 12.0, 4.0, 1.0, 0x000000, 0.28 * ease, 0x000000, 0.24 * ease, 0xf2a15f, 0.36 * ease);
+        w.set_editor_rect(inp);
         q := m.filter.to_text_lossy();
         if q.len() == 0 {
-            w.label(inp.x + 16, inp.y + 23, inp.w - 28, "Type to filter models or providers…", 0x867b80, 13.5, 420.0);
+            w.label(inp.x + 16, inp.y + 23, inp.w - 28, "Filter models or providers…", 0x867b80, 13.5, 420.0);
             w.fill_alpha(rect(inp.x + 12, inp.y + 10, 2, 17), 0xf27d24, 0.9 * ease);
         } else {
             w.label(inp.x + 13, inp.y + 23, inp.w - 28, &q, 0xf2e9e7, 13.5, 500.0);
@@ -322,7 +322,8 @@ impl Picker {
         count := if q.trim().len() > 0 { f"{m.filtered.len()} of {m.options.len()}" } else { f"{m.options.len()} models" };
         cw := w.label_width(&count, 12.0, 450.0) ?? 60;
         w.label(b.x + b.w - 22 - cw, fy + 25, cw + 2, &count, 0x95878b, 12.0, 450.0);
-        w.label(b.x + 22, fy + 25, b.w - 60 - cw, "↑↓ move  ·  Enter choose  ·  Esc close", 0x95878b, 12.0, 450.0);
+        hint := if ui_window::phone() { "Tap a model to choose" } else { "↑↓ move  ·  Enter choose  ·  Esc close" };
+        w.label(b.x + 22, fy + 25, b.w - 60 - cw, hint, 0x95878b, 12.0, 450.0);
         w.set_text_alpha(1.0);
     }
 

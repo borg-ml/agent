@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.2)
 
+- The model picker now covers the Computer and Project selectors and the message draft. On phones, tap the filter to open the keyboard.
+
 - Answers to quick-pick questions now reach the running agent instead of waiting for the entire turn to finish.
 
 - `just gui` now reminds you to click **Restart UI** in open windows after installing an update.
