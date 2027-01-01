@@ -2686,6 +2686,14 @@ fn test_images_and_background_steer(t: &mut Tally) {
     }
     check(t, fb_meta_ok, "img_bg: [models] fallback stamps live 'gemini-4-neon high' meta onto reply");
 
+    // Same failing mock provider, but the parent explicitly commissioned this model.
+    (named, _) := d.spawn_agent(fb_si, b"pinned", b"only this model", b"glm", b"glm-5.3").expect("explicit child");
+    check(t, spin_until_idle(&mut c, &mut d, named, 15000), "img_bg: named child settled");
+    (found, info) := d.dispatch_tool(fb_si, b"inspect_agent", b"{\"target\":\"pinned\"}");
+    child := prov_types::parse_json(info.bytes()) ?? json::Value::Null;
+    check(t, found && rt_daemon::jget_str(&child, b"model") == "glm-5.3"
+        && rt_daemon::jget_str(&child, b"status") == "failed", "img_bg: named child reports provider error without switching models");
+
     c.free();
     d.shutdown();
     prov.close(2000);

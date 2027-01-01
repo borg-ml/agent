@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.3)
 
+- Subagents assigned a specific model now report an error rather than switching models when that provider runs out of quota. Inherited routes still use your configured fallback list.
+
 ## 0.34.3 (2027-01-01)
 
 - Fixed Linux debug builds of the UI failing to link against the shared client library.

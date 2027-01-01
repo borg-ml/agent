@@ -2372,6 +2372,8 @@ struct Session {
     restart_bg_notice: string,
     // Read-only bounded exploration subagent (`scout`).
     is_scout: bool,
+    // An explicit subagent model is a constraint, not a first choice.
+    named_model: bool,
     // Suppresses redundant parent report when cancelled directly via `interrupt_agent`.
     interrupted_by_parent: bool,
     // Last completed/failed/cancelled turn state and detail (for rich `list_agents`/`wait_agent`).
@@ -4720,6 +4722,7 @@ impl Daemon {
         mut last_detail := "".to_string();
         mut interrupted_parent := false;
         mut scout := false;
+        mut named_model := false;
         mut goal_active_ms: u64 = 0;
         mut goal_resumed_ms: u64 = 0;
         mut restart_resume_count: u64 = 0;
@@ -4751,6 +4754,7 @@ impl Daemon {
                 last_detail = jget_str(&v, b"last_turn_detail");
                 interrupted_parent = jget_bool(&v, b"interrupted_by_parent");
                 scout = jget_bool(&v, b"is_scout");
+                named_model = jget_bool(&v, b"named_model");
                 goal_active_ms = jget_u64(&v, b"goal_active_ms", 0);
                 goal_resumed_ms = jget_u64(&v, b"goal_resumed_ms", 0);
                 restart_resume_count = jget_u64(&v, b"restart_resume_count", 0);
@@ -4907,6 +4911,7 @@ impl Daemon {
             pending_bg_notes: saved_bg_notes,
             restart_bg_notice,
             is_scout: scout,
+            named_model,
             interrupted_by_parent: interrupted_parent,
             last_turn_state: last_state,
             last_turn_detail: last_detail,
@@ -5019,6 +5024,7 @@ impl Daemon {
             jm("last_turn_state", jint(s.last_turn_state.u64())),
             jm("last_turn_detail", jstr(s.last_turn_detail.bytes())),
             jm("is_scout", jbool(s.is_scout)),
+            jm("named_model", jbool(s.named_model)),
             jm("interrupted_by_parent", jbool(s.interrupted_by_parent)),
             jm("goal_active_ms", jint(s.goal_active_ms)),
             jm("goal_resumed_ms", jint(s.goal_resumed_ms)),
@@ -13609,7 +13615,7 @@ impl Daemon {
     }
 
     fn fallback_route(&mut self, si: u64, why: &[u8]) -> bool {
-        if self.sessions[si].is_scout {
+        if self.sessions[si].is_scout || self.sessions[si].named_model {
             return false;
         }
         routes := self.settings.resolve_fallback() ?? return false;
@@ -20715,6 +20721,7 @@ impl Daemon {
         self.sessions[ci].agent = path.bytes().to_text_lossy();
         self.sessions[ci].parent = self.sessions[si].raw.clone();
         self.sessions[ci].is_scout = is_scout;
+        self.sessions[ci].named_model = model.trim().len() > 0;
         if is_scout {
             self.sessions[ci].effort = eff.to_text_lossy();
             self.sessions[ci].fast = self.sessions[si].fast;
@@ -20837,6 +20844,9 @@ impl Daemon {
             }
             if validate_model {
                 self.validate_subagent_model(&prov, &mdl)?;
+            }
+            if self.sessions[ti].parent.len() > 0 && model_in.trim().len() > 0 {
+                self.sessions[ti].named_model = true;
             }
             self.sessions[ti].provider = prov.to_text_lossy();
             self.sessions[ti].model = mdl.to_text_lossy();
