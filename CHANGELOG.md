@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.34.2)
+## Unreleased (since 0.34.3)
+
+## 0.34.3 (2027-01-01)
 
 - Fixed Linux debug builds of the UI failing to link against the shared client library.
 
