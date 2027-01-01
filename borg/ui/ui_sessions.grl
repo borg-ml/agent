@@ -20,6 +20,7 @@ use ffi_client;
 use ffi_sys;
 use net_tunnel;
 use net_endpoints;
+use sha256;
 use time;
 use process;
 use ui_transcript;
@@ -2431,7 +2432,22 @@ impl Browser {
         false
     }
 
-    // The creation UUID also names the session. Replaying a lost ACK must not create another one.
+    pub fn derived_session_id(seed: &[u8]) -> [16]u8 {
+        mut input := b"borg:session-id:v1:".to_vec();
+        input.append(seed);
+        digest := input.sha256_digest();
+        mut out: [16]u8 = [0; 16];
+        for i in 16 { out[i] = digest[i]; }
+        out[6] = (out[6] & 0x0f) | 0x40;
+        out[8] = (out[8] & 0x3f) | 0x80;
+        out
+    }
+
+    fn is_creating_session(&self, id: &borg_types::Uuid) -> bool {
+        self.creating && (id.eq(&self.active) || id.bytes == self.command || id.bytes == Browser::derived_session_id(&self.command[..]))
+    }
+
+    // The creation UUID derives the session ID on borgd. Replaying a lost ACK returns the same session.
     pub fn start_chat(&mut self, cmd: &[u8]) -> bool {
         if !self.can_operate { return self.fail("This device cannot start sessions on this machine"); }
         if self.pending || !self.viewing || !self.active.is_nil() || self.cwd.len() == 0 { return false; }
@@ -3833,7 +3849,7 @@ impl Browser {
                     }
                 }
                 // Sessions opened and never used say nothing in the list, including while offline or reconnecting.
-                if is_unused_session_row(&item, id.eq(&self.active), self.creating && (id.bytes == self.command || id.eq(&self.active))) { continue; }
+                if is_unused_session_row(&item, id.eq(&self.active), self.is_creating_session(&id)) { continue; }
                 if item.unread > 0 && self.is_locally_read(id, item.updated_ms) {
                     item.unread = 0;
                 }
@@ -3888,7 +3904,7 @@ impl Browser {
             if item.prompt.len() == 0 && self.archived_rows[i].prompt.len() > 0 { item.prompt = self.archived_rows[i].prompt.to_string(); }
             if item.response.len() == 0 && self.archived_rows[i].response.len() > 0 { item.response = self.archived_rows[i].response.to_string(); }
         }
-        unused := is_unused_session_row(&item, id.eq(&self.active), self.creating && (id.bytes == self.command || id.eq(&self.active)));
+        unused := is_unused_session_row(&item, id.eq(&self.active), self.is_creating_session(&id));
         if item.unread > 0 && self.is_locally_read(id, item.updated_ms) { item.unread = 0; }
         if id.eq(&self.active) {
             if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }

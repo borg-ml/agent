@@ -708,6 +708,20 @@ fn test_first_prompt_requires_draft_access() {
     app.link.conn.failed = true;
     assert_true(!app.first_prompt_ready() && !app.pending && !app.delivered && app.error.len() > 0,
         "do not send the first prompt under unconfirmed permissions");
+
+    // Hash-derived session IDs differ from CreateSession's command UUID; verify RFC 9562 v4 derivation
+    // and that send_first_prompt on an unbound composer never emits empty-text NUL errors or stale echoes.
+    cmd: [16]u8 = [0x01, 0x91, 0x22, 0x33, 0x44, 0x55, 0x76, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    derived := ui_sessions::Browser::derived_session_id(&cmd[..]);
+    assert_true(derived != cmd && (derived[6] & 0xf0) == 0x40 && (derived[8] & 0xc0) == 0x80,
+        "derived_session_id produces an RFC 9562 v4 UUID distinct from the command UUID");
+    app.error = "".to_string();
+    app.echo_sent("move the game to projector", &[]);
+    mut fresh := ui_composer::new(borg_types::Uuid { bytes: derived });
+    fresh.send_first_prompt(&mut app);
+    assert_true(app.error.len() == 0 && app.transcript.len() == 0,
+        "unbound composer send_first_prompt drops echo instead of sending empty text");
+
     app.close();
     println("  ok test_first_prompt_requires_draft_access");
 }
