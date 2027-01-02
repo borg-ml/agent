@@ -17,6 +17,9 @@ or `typescript`; the defaults are `python` and `javascript` respectively.
 source, not a screenshot. Each accepts up to 48 KiB of UTF-8 without control
 characters other than tabs and line breaks. Source is part of shared session
 history. Do not publish credentials. This does not turn Markdown into live code.
+The embedded HTML viewer disables media and Web Audio, including inline data
+URLs. For playable sound or video, publish the media file directly with
+`borg.show_preview(path)`; the viewer starts playback only on **Play**.
 
 ## Previewing self-contained HTML (optional Linux helper)
 

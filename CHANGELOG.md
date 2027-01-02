@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.4)
 
+- HTML publication now reports the viewer’s media restriction and directs audio and video samples to the native Play control.
+
 ## 0.34.4 (2027-01-02)
 
 - The `borg-ui` Subagents popover now displays nested subagent hierarchies visually as an indented tree with rounded connector lines, keeps parents of active subagents in place above their children, shows elapsed durations alongside status, and preserves full parent/child paths in the composer target indicator.

@@ -16705,6 +16705,9 @@ impl Daemon {
             turn := self.sessions[si].turn.id;
             seq := self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, source.bytes(), marker.bytes());
             if seq == 0 { return Some((false, "Displayed but not saved: journal write failed".to_string(), no_images)); }
+            if html {
+                return Some((true, "Published HTML source without execution. Media playback is disabled in HTML previews; use borg.show_preview(path) for audio or video files.".to_string(), no_images));
+            }
             return Some((true, "Published source without execution".to_string(), no_images));
         }
         if name == "show_image" {
