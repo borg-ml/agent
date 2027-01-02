@@ -339,7 +339,7 @@ pub fn collect_tree(root: &[u8]) -> string!TreePlan {
     norm := normalize_slashes(root);
     md := match fs::metadata(&norm) {
         Ok(m) => m,
-        Err(e) => { return f"cannot stat `{norm.to_text_lossy()}`: {e.show()}"; }
+        Err(e) => { return Err(f"cannot stat `{norm.to_text_lossy()}`: {e.show()}"); }
     };
     rname := base_name(&norm);
     if md.is_file() {
@@ -348,7 +348,7 @@ pub fn collect_tree(root: &[u8]) -> string!TreePlan {
         return TreePlan { is_dir: false, root_name: rname, dirs: [][]u8(), files, total_bytes: md.size };
     }
     if !md.is_dir() {
-        return f"`{norm.to_text_lossy()}` is neither a regular file nor a directory";
+        return Err(f"`{norm.to_text_lossy()}` is neither a regular file nor a directory");
     }
     mut dirs := [][]u8();
     mut files := []TreeFile();
@@ -429,7 +429,7 @@ impl ServerTransfer {
     pub fn start(id: string, mode_push: bool, base_path: &[u8], resume: bool, token: &[u8], bind_addr: &[u8], tls_ctx: u64, now_ms: u64) -> string!(ServerTransfer, u64) {
         l := match net_tunnel::TcpListener::bind(bind_addr) {
             Ok(x) => x,
-            Err(e) => { return f"cannot bind transfer listener on {bind_addr.to_text_lossy()}"; }
+            Err(e) => { return Err(f"cannot bind transfer listener on {bind_addr.to_text_lossy()}"); }
         };
         port := l.port;
         mut listeners := []net_tunnel::TcpListener();
@@ -1064,7 +1064,7 @@ impl ClientConn {
                 kind := self.rx[self.rx_off];
                 plen := get_u32(&self.rx, self.rx_off + 1);
                 if plen > MAX_FRAME_LEN {
-                    return "remote sent oversized transfer frame".to_string();
+                    return Err("remote sent oversized transfer frame".to_string());
                 }
                 if avail >= (5 + plen) {
                     payload := self.rx[self.rx_off + 5..self.rx_off + 5 + plen].to_vec();
@@ -1088,7 +1088,7 @@ impl ClientConn {
             } else if r.st == .WantWrite {
                 self.wait_io(true, 5000);
             } else {
-                return "transfer connection closed unexpectedly".to_string();
+                return Err("transfer connection closed unexpectedly".to_string());
             }
         }
     }
@@ -1096,10 +1096,10 @@ impl ClientConn {
 
 fn connect_pinned(addrs: &[string], cert_pem: &[u8], sni: &[u8], token: &[u8]) -> string!ClientConn {
     if addrs.len() == 0 {
-        return "peer returned no reachable transfer addresses".to_string();
+        return Err("peer returned no reachable transfer addresses".to_string());
     }
     if cert_pem.len() == 0 {
-        return "peer returned no TLS certificate for transfer".to_string();
+        return Err("peer returned no TLS certificate for transfer".to_string());
     }
     // Pin exact PQC-delivered ML-DSA-65 certificate via a short-lived temp CA file.
     mut rnd := []u8[0; 8];
@@ -1110,13 +1110,13 @@ fn connect_pinned(addrs: &[string], cert_pem: &[u8], sni: &[u8], token: &[u8]) -
     ca_path := f"{tmp_dir}/borg-xfer-ca-{rhex}.pem";
     match fs::write(ca_path.bytes(), cert_pem) {
         Ok(()) => {},
-        Err(e) => { return f"cannot write temp CA file `{ca_path}`: {e.show()}"; }
+        Err(e) => { return Err(f"cannot write temp CA file `{ca_path}`: {e.show()}"); }
     }
     ctx_res := net_tunnel::tls_client_ctx(ca_path.bytes(), b"");
     fs::remove_file(ca_path.bytes()).ignore();
     ctx := match ctx_res {
         Ok(c) => c,
-        Err(e) => { return "failed to initialize pinned TLS 1.3 client context".to_string(); }
+        Err(e) => { return Err("failed to initialize pinned TLS 1.3 client context".to_string()); }
     };
     mut last_err := "connection failed".to_string();
     for idx, addr in addrs {
@@ -1168,7 +1168,7 @@ fn connect_pinned(addrs: &[string], cert_pem: &[u8], sni: &[u8], token: &[u8]) -
         mut conn := ClientConn { tls, ctx, rx: []u8(), rx_off: 0, addr: addr.bytes().to_text_lossy(), cipher };
         if !conn.send_frame(XFER_AUTH, token) {
             conn.close();
-            return f"{addr}: failed to send transfer auth token";
+            return Err(f"{addr}: failed to send transfer auth token");
         }
         match conn.read_frame() {
             Ok(x) => {
@@ -1178,19 +1178,19 @@ fn connect_pinned(addrs: &[string], cert_pem: &[u8], sni: &[u8], token: &[u8]) -
                 }
                 if k == XFER_ERR {
                     conn.close();
-                    return p.to_text_lossy();
+                    return Err(p.to_text_lossy());
                 }
                 conn.close();
-                return "peer rejected transfer token".to_string();
+                return Err("peer rejected transfer token".to_string());
             },
             Err(e) => {
                 conn.close();
-                return f"{addr}: auth failed ({e})";
+                return Err(f"{addr}: auth failed ({e})");
             }
         }
     }
     net_tunnel::tls_client_ctx_free(ctx);
-    f"could not connect to transfer listener ({last_err})"
+    Err(f"could not connect to transfer listener ({last_err})")
 }
 
 pub fn fmt_bytes(b: u64) -> string {

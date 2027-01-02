@@ -127,7 +127,7 @@ fn has_uuid(v: &(borg_types::Uuid?), w: borg_types::Uuid) -> bool {
 
 fn watch_of(v: &(borg_types::WatchId?)) -> borg_types::WatchId {
     match v {
-        Some(x) => { return x.*; },
+        Some(x) => { return x; },
         None => { return borg_types::WatchId { uuid: borg_types::Uuid::nil() }; }
     }
 }

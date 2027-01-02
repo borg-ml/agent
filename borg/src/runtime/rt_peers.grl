@@ -432,7 +432,7 @@ pub fn peer_from_pair_uri(uri: &[u8], now_wall_ms: u64) -> PeerError!PeerRecord 
     mut info: ffi_push::BorgPairInfo;
     rc := unsafe { ffi_push::borg_pair_decode_uri(uri, &mut info) };
     if rc != ffi_push::BORG_PUSH_OK {
-        return perr("not a borg-pair://v2/ URI");
+        return Err(perr("not a borg-pair://v2/ URI"));
     }
     rec := PeerRecord {
         host_id_hex: net_tunnel::hex(&info.host_id).to_text_lossy(),
@@ -451,7 +451,7 @@ pub fn peer_from_pair_uri(uri: &[u8], now_wall_ms: u64) -> PeerError!PeerRecord 
         ffi_push::borg_pair_info_wipe(&mut info);
     }
     if expires < now_wall_ms {
-        return perr("the pairing URI has expired");
+        return Err(perr("the pairing URI has expired"));
     }
     rec
 }
@@ -533,7 +533,7 @@ impl PeerStore {
         z := net_tunnel::cz(sql);
         rc := unsafe { client_sqlite::sqlite3_exec(self.entries.db, z.cstr(), 0, 0, 0) };
         if rc != 0 {
-            return perr("peers.db statement failed");
+            return Err(perr("peers.db statement failed"));
         }
         ()
     }
@@ -875,7 +875,7 @@ pub struct InstanceFilter {
 impl InstanceFilter {
     pub fn parse(args: &json::Value) -> PeerError!InstanceFilter {
         mut f := InstanceFilter { query: "".to_string(), host_id: "".to_string(), limit: DEFAULT_INSTANCE_LIMIT, include_stale: false, live: false, running: false, attached: false, cwd: "".to_string(), include_exited: false };
-        members := args.as_object() ?? return perr("list_instances arguments must be an object");
+        members := args.as_object() ?? return Err(perr("list_instances arguments must be an object"));
         for m in members {
             k := m.key.bytes();
             v := &m.value;
@@ -883,7 +883,7 @@ impl InstanceFilter {
                 continue;
             }
             if (k == b"query") || (k == b"host_id") || (k == b"cwd") {
-                s := v.as_str() ?? return perr(f"{m.key} must be a string");
+                s := v.as_str() ?? return Err(perr(f"{m.key} must be a string"));
                 t := s.trim().to_string();
                 if k == b"query" {
                     f.query = t.to_lower();
@@ -893,14 +893,14 @@ impl InstanceFilter {
                     f.host_id = t.to_lower();
                 }
             } else if k == b"limit" {
-                n := v.as_i64() ?? return perr("limit must be an integer");
+                n := v.as_i64() ?? return Err(perr("limit must be an integer"));
                 if n < 1 {
                     f.limit = 1;
                 } else {
                     f.limit = n.u64();
                 }
             } else if (k == b"include_stale") || (k == b"live") || (k == b"running") || (k == b"attached") || (k == b"include_exited") {
-                b := v.as_bool() ?? return perr(f"{m.key} must be a boolean");
+                b := v.as_bool() ?? return Err(perr(f"{m.key} must be a boolean"));
                 if k == b"include_stale" {
                     f.include_stale = b;
                 } else if k == b"live" {
@@ -913,7 +913,7 @@ impl InstanceFilter {
                     f.include_exited = b;
                 }
             } else {
-                return perr(f"unknown list_instances field {m.key}");
+                return Err(perr(f"unknown list_instances field {m.key}"));
             }
         }
         f
@@ -1380,7 +1380,7 @@ impl PeerManager {
     // Opens `<data_dir>/peers.db`; `identity` (borrowed) signs DPoP tokens and the tunnel
     // handshakes; `relay_ca` (may be empty) verifies wss:// relays (and direct TLS when set).
     pub fn open(data_dir: &[u8], identity: u64, relay_ca: &[u8], now_ms: u64) -> PeerError!PeerManager {
-        fs::create_dir_all(data_dir) ?? return perr("cannot create the peers data directory");
+        fs::create_dir_all(data_dir) ?? return Err(perr("cannot create the peers data directory"));
         mut path := net_tunnel::own(data_dir);
         path.append(b"/peers.db");
         store := PeerStore::open(path[..])?;
@@ -1427,15 +1427,15 @@ impl PeerManager {
     // Stores a peer (pairing on first contact when `server_public_hex` is empty) and dials it.
     pub fn add_peer(&mut self, rec: PeerRecord, now_ms: u64) -> PeerError!() {
         if !is_host_hex(rec.host_id_hex.bytes()) || (rec.host_id_hex == self.host_hex) {
-            return perr("peer host id must be 32 hex digits naming another host");
+            return Err(perr("peer host id must be 32 hex digits naming another host"));
         }
         psk := net_tunnel::unhex(rec.psk_hex.bytes()) ?? []u8();
         root := net_tunnel::unhex(rec.root_sha256_hex.bytes()) ?? []u8();
         if (psk.len() != 32) || (root.len() != 32) {
-            return perr("peer needs a 32-byte PSK and root digest");
+            return Err(perr("peer needs a 32-byte PSK and root digest"));
         }
         if (rec.relay_url.len() == 0) && (rec.direct_addr.len() == 0) && (rec.tailscale_addr.len() == 0) {
-            return perr("peer needs a Tailscale, LAN direct, or relay address");
+            return Err(perr("peer needs a Tailscale, LAN direct, or relay address"));
         }
         self.store.put_peer(&rec)?;
         if Some(i) := self.link_index(rec.host_id_hex.bytes()) {
@@ -1620,27 +1620,27 @@ impl PeerManager {
     }
 
     pub fn queue_message_opts(&mut self, from_participant: &[u8], to_participant: &[u8], text: &[u8], delivery: &[u8], wake: bool, reply_to: &[u8], cwd: &[u8], now_ms: u64) -> PeerError!PeerReceipt {
-        from := participant_id(from_participant) ?? return perr("from_participant must be a session id");
+        from := participant_id(from_participant) ?? return Err(perr("from_participant must be a session id"));
         mut to := "".to_string();
         mut host := "".to_string();
         if to_participant.trim().starts_with(b"host:") {
-            host = self.resolve_peer_host(to_participant) ?? return perr("unknown paired peer host (check `borg remote peers`)");
+            host = self.resolve_peer_host(to_participant) ?? return Err(perr("unknown paired peer host (check `borg remote peers`)"));
             to = f"host:{host}";
         } else {
-            to = participant_id(to_participant) ?? return perr("to_participant must be a session id or host:<peer>");
-            host = self.directory.host_of(to.bytes()) ?? return perr("no paired peer host reports that participant");
+            to = participant_id(to_participant) ?? return Err(perr("to_participant must be a session id or host:<peer>"));
+            host = self.directory.host_of(to.bytes()) ?? return Err(perr("no paired peer host reports that participant"));
         }
-        li := self.link_index(host.bytes()) ?? return perr("the target host is not a paired peer");
+        li := self.link_index(host.bytes()) ?? return Err(perr("the target host is not a paired peer"));
         if (delivery != b"steer") && (delivery != b"queue") {
-            return perr("delivery must be steer or queue");
+            return Err(perr("delivery must be steer or queue"));
         }
         mut reply := "".to_string();
         if reply_to.len() > 0 {
-            reply = participant_id(reply_to) ?? return perr("reply_to must be a message id");
+            reply = participant_id(reply_to) ?? return Err(perr("reply_to must be a message id"));
         }
         body_text := text.to_text_lossy();
         if body_text.trim().len() == 0 {
-            return perr("message must not be empty");
+            return Err(perr("message must not be empty"));
         }
         msg_id := uuid_text(net_tunnel::uuid_v7()[..]);
         mut fields := []json::Member[
@@ -1659,7 +1659,7 @@ impl PeerManager {
         body := json::Value::Object(fields);
         payload := json::to_text(&body);
         if payload.len() > MAX_PEER_PAYLOAD {
-            return perr("message is too large for a peer frame (16 KiB)");
+            return Err(perr("message is too large for a peer frame (16 KiB)"));
         }
         wall := net_tunnel::wall_ms();
         row := OutboxRow { msg_id: msg_id.bytes().to_text_lossy(), from_participant: from, to_participant: to, peer_host_hex: host.bytes().to_text_lossy(), payload_json: payload, delivery: delivery.to_text_lossy(), wake, reply_to: reply, state: DeliveryState::Pending.name().to_string(), attempts: 0, next_retry_ms: 0, created_at_ms: wall, updated_at_ms: wall, last_error: "".to_string() };
@@ -1789,7 +1789,7 @@ impl PeerManager {
 
     // v1-shaped delivery status of an outbound message.
     pub fn get_message_status(&self, msg_id: &[u8], include_message: bool, text_offset_chars: u64, text_limit_chars: u64) -> PeerError!json::Value {
-        row := self.store.outbox(msg_id)? ?? return perr("unknown message id");
+        row := self.store.outbox(msg_id)? ?? return Err(perr("unknown message id"));
         state := DeliveryState::parse(row.state.bytes()) ?? DeliveryState::Pending;
         s := state.u8();
         admitted := (s == 2) || (s == 3);
@@ -1842,7 +1842,7 @@ impl PeerManager {
             text := field_text(&body, b"text", MAX_PEER_PAYLOAD) ?? "".to_string();
             total := text.char_count();
             if text_offset_chars > total {
-                return perr("text_offset_chars exceeds message text");
+                return Err(perr("text_offset_chars exceeds message text"));
             }
             limit := text_limit_chars.max(1).min(MAX_STATUS_TEXT_CHARS);
             page := char_page(&text, text_offset_chars, limit);
@@ -2073,7 +2073,7 @@ impl PeerManager {
     // The tunnel came up: verify a first pairing, announce ourselves and replay the outbox.
     fn on_established(&mut self, li: u64, now_ms: u64) -> PeerError!() {
         if self.links[li].peer.server_public_hex.len() == 0 {
-            server_public := self.links[li].verified_pairing() ?? return perr("peer root certificate did not verify");
+            server_public := self.links[li].verified_pairing() ?? return Err(perr("peer root certificate did not verify"));
             self.links[li].peer.server_public_hex = net_tunnel::hex(server_public[..]).to_text_lossy();
             self.store.put_peer(&self.links[li].peer)?;
         }

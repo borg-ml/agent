@@ -38,20 +38,20 @@ fn own(s: &[u8]) -> []u8 {
 // Seals `payload` for one device; returns the 118-character base64url blob.
 pub fn seal_wake(psk: &[u8], device_id: &[u8], payload: ffi_push::BorgPushWakePayload) -> PushError![]u8 {
     if (psk.len() != 32) || (device_id.len() != 16) {
-        return PushError::Seal;
+        return Err(PushError::Seal);
     }
     mut blob := []u8[0; ffi_push::BORG_WAKE_BLOB_LEN];
     mut n := ffi_push::SizeOut { val: 0 };
     mut rc := unsafe { ffi_push::borg_push_seal_wake(psk.cptr(), device_id.cptr(), payload, &mut blob, &mut n) };
     if (rc != 0) || (n.val != ffi_push::BORG_WAKE_BLOB_LEN) {
-        return PushError::Seal;
+        return Err(PushError::Seal);
     }
     mut text := []u8[0; ffi_push::BORG_WAKE_B64_LEN + 1];
     unsafe {
         rc = ffi_push::borg_b64url_encode(&blob, &mut text, &mut n);
     }
     if (rc != 0) || (n.val != ffi_push::BORG_WAKE_B64_LEN) {
-        return PushError::Seal;
+        return Err(PushError::Seal);
     }
     text.truncate(n.val);
     text
@@ -59,14 +59,14 @@ pub fn seal_wake(psk: &[u8], device_id: &[u8], payload: ffi_push::BorgPushWakePa
 
 // Opens a base64url `borg_wake` blob (the device side).
 pub fn open_wake(psk: &[u8], device_id: &[u8], b64: &[u8]) -> PushError!ffi_push::BorgPushWakePayload {
-    blob := net_tunnel::unb64url(b64) ?? return PushError::Format;
+    blob := net_tunnel::unb64url(b64) ?? return Err(PushError::Format);
     if (blob.len() != ffi_push::BORG_WAKE_BLOB_LEN) || (psk.len() != 32) || (device_id.len() != 16) {
-        return PushError::Format;
+        return Err(PushError::Format);
     }
     mut out: ffi_push::BorgPushWakePayload;
     rc := unsafe { ffi_push::borg_push_open_wake(psk.cptr(), device_id.cptr(), &blob, &mut out) };
     if rc != 0 {
-        return PushError::Seal;
+        return Err(PushError::Seal);
     }
     out
 }
@@ -145,7 +145,7 @@ impl ApnsSigner {
         mut n := ffi_push::SizeOut { val: 0 };
         rc := unsafe { ffi_push::borg_jwt_sign_apns_es256(&self.cfg.key_pem, team.cstr(), kid.cstr(), now_sec, &mut out, &mut n) };
         if rc != 0 {
-            return PushError::Sign;
+            return Err(PushError::Sign);
         }
         self.jwt = own(out[..n.val]);
         self.iat_sec = now_sec;
@@ -172,7 +172,7 @@ fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError![]u8 {
     mut n := ffi_push::SizeOut { val: 0 };
     rc := unsafe { ffi_push::borg_jwt_sign_fcm_rs256(&cfg.key_pem, email.cstr(), aud.cstr(), scope.cstr(), now_sec, now_sec + 3600, &mut out, &mut n) };
     if rc != 0 {
-        return PushError::Sign;
+        return Err(PushError::Sign);
     }
     own(out[..n.val])
 }
@@ -681,11 +681,11 @@ impl HttpsJob {
         if h2 {
             alpn = b"h2";
         }
-        ctx := net_tunnel::tls_client_ctx(ep.ca_file[..], alpn) ?? return PushError::Tls;
+        ctx := net_tunnel::tls_client_ctx(ep.ca_file[..], alpn) ?? return Err(PushError::Tls);
         conn := match net_tunnel::Conn::open_async(ep.addr[..], ctx, ep.sni[..]) {
             Err(_) => {
                 net_tunnel::tls_client_ctx_free(ctx);
-                return PushError::Connect;
+                return Err(PushError::Connect);
             },
             Ok(c) => c
         };
@@ -856,13 +856,13 @@ fn fcm_send_request(ep: &Endpoint, path: &[u8], access_token: &[u8], body: &[u8]
         net_http::Header::new(b"Content-Type", b"application/json"),
         net_http::Header::new(b"Connection", b"close")
     ];
-    net_http::write_request(b"POST", path, ep.authority[..], &hs, body) ?? return PushError::Format
+    net_http::write_request(b"POST", path, ep.authority[..], &hs, body) ?? return Err(PushError::Format)
 }
 
 impl PushJob {
     pub fn apns(signer: &mut ApnsSigner, device_token: &[u8], wake_b64: &[u8], high_priority: bool, now_sec: u64, timeout_ms: u64) -> PushError!PushJob {
         if !valid_token(device_token) || (wake_b64.len() != ffi_push::BORG_WAKE_B64_LEN) {
-            return PushError::Format;
+            return Err(PushError::Format);
         }
         jwt := signer.bearer(now_sec)?;
         req := apns_request(signer.cfg.endpoint.authority[..], device_token, jwt[..], signer.cfg.topic[..], high_priority, wake_b64);
@@ -872,7 +872,7 @@ impl PushJob {
 
     pub fn fcm(client: &FcmClient, device_token: &[u8], wake_b64: &[u8], now_sec: u64, timeout_ms: u64) -> PushError!PushJob {
         if !valid_token(device_token) || (wake_b64.len() != ffi_push::BORG_WAKE_B64_LEN) || !valid_token(client.cfg.project[..]) {
-            return PushError::Format;
+            return Err(PushError::Format);
         }
         cfg := &client.cfg;
         mut path := own(b"/v1/projects/");
@@ -891,7 +891,7 @@ impl PushJob {
             net_http::Header::new(b"Content-Type", b"application/x-www-form-urlencoded"),
             net_http::Header::new(b"Connection", b"close")
         ];
-        req := net_http::write_request(b"POST", cfg.token_path[..], cfg.token_endpoint.authority[..], &hs, form[..]) ?? return PushError::Format;
+        req := net_http::write_request(b"POST", cfg.token_path[..], cfg.token_endpoint.authority[..], &hs, form[..]) ?? return Err(PushError::Format);
         job := HttpsJob::start(&cfg.token_endpoint, false, req, timeout_ms)?;
         PushJob { provider: .Fcm, job, token_stage: true, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms, done: false, ok: false, status: 0, body: []u8(), access_token: []u8(), access_expires_sec: 0 }
     }

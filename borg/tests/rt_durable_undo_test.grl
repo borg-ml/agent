@@ -667,12 +667,12 @@ fn effects_happy(t: &mut Tally, st: &DurableStore) -> BorgError!() {
 fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!() {
     s := sid(6);
     st.upsert_session(&s, None, "/root/crash", "/tmp", "claude", "opus")?;
-    proc := spawn_sleep() ?? return BorgError::new(.Internal, "spawn /bin/sleep failed");
+    proc := spawn_sleep() ?? return Err(BorgError::new(.Internal, "spawn /bin/sleep failed"));
     pid := proc.id.pid.i32();
-    live := rt_durable::process_identity(pid) ?? return BorgError::new(
+    live := rt_durable::process_identity(pid) ?? return Err(BorgError::new(
         .Internal,
         "child identity unavailable"
-    );
+    ));
     check(
         t,
         live.start_ticks == proc.id.start_ticks && live.boot_id.len() == 36,
@@ -751,7 +751,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
     alive := rt_durable::reconcile_inflight(st, &s)?;
     check(t, alive.len() == 5, "five effects in flight");
     for id in ["eff-idem", "eff-comp", "eff-nonidem"] {
-        i := find(&alive, id) ?? return BorgError::new(.NotFound, id);
+        i := find(&alive, id) ?? return Err(BorgError::new(.NotFound, id));
         r := &alive[i];
         mut matches := false;
         match &r.live {
@@ -766,7 +766,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
             f"{id}: live child is StillRunning"
         );
     }
-    i := find(&alive, "eff-forged") ?? return BorgError::new(.NotFound, "eff-forged");
+    i := find(&alive, "eff-forged") ?? return Err(BorgError::new(.NotFound, "eff-forged"));
     check(
         t,
         alive[i].action
@@ -775,7 +775,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
             && present(&alive[i].live),
         "PID reuse: wrong start_ticks is not StillRunning"
     );
-    i2 := find(&alive, "eff-intent") ?? return BorgError::new(.NotFound, "eff-intent");
+    i2 := find(&alive, "eff-intent") ?? return Err(BorgError::new(.NotFound, "eff-intent"));
     check(
         t,
         alive[i2].action == .AutoRetry && hint_is(&alive[i2].handle.state, .NeverStarted),
@@ -789,7 +789,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
 
     mut rs := rt_durable::reconcile_inflight(st, &s)?;
     check(t, rs.len() == 5, "five effects in flight after restart");
-    a := find(&rs, "eff-idem") ?? return BorgError::new(.NotFound, "eff-idem");
+    a := find(&rs, "eff-idem") ?? return Err(BorgError::new(.NotFound, "eff-idem"));
     check(
         t,
         rs[a].action
@@ -798,7 +798,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
             && !present(&rs[a].live),
         "idempotent: AutoRetry"
     );
-    b := find(&rs, "eff-comp") ?? return BorgError::new(.NotFound, "eff-comp");
+    b := find(&rs, "eff-comp") ?? return Err(BorgError::new(.NotFound, "eff-comp"));
     check(
         t,
         rs[b].action
@@ -807,19 +807,19 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
             && same(&rs[b].pre_snapshot, b"compensation-snapshot"),
         "compensatable: CompensateAndRetry with its snapshot"
     );
-    c := find(&rs, "eff-nonidem") ?? return BorgError::new(.NotFound, "eff-nonidem");
+    c := find(&rs, "eff-nonidem") ?? return Err(BorgError::new(.NotFound, "eff-nonidem"));
     check(
         t,
         rs[c].action == .RequireHumanDecision && hint_is(&rs[c].handle.state, .Ambiguous),
         "non-idempotent: RequireHumanDecision"
     );
-    d := find(&rs, "eff-intent") ?? return BorgError::new(.NotFound, "eff-intent");
+    d := find(&rs, "eff-intent") ?? return Err(BorgError::new(.NotFound, "eff-intent"));
     check(
         t,
         rs[d].action == .AutoRetry && hint_is(&rs[d].handle.state, .NeverStarted),
         "intent-only: AutoRetry after restart"
     );
-    e := find(&rs, "eff-forged") ?? return BorgError::new(.NotFound, "eff-forged");
+    e := find(&rs, "eff-forged") ?? return Err(BorgError::new(.NotFound, "eff-forged"));
     check(
         t,
         rs[e].action == .RequireHumanDecision && !rs[e].store_alive,
@@ -872,7 +872,7 @@ fn is_nothing(o: &UndoOutcome) -> bool {
 
 fn undo_redo(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!() {
     work := f"{dir}/work";
-    fs::create_dir_all(work.bytes()) ?? return BorgError::new(.Io, "mkdir work");
+    fs::create_dir_all(work.bytes()) ?? return Err(BorgError::new(.Io, "mkdir work"));
     a := f"{work}/a.txt";
     b := f"{work}/b.txt";
     c := f"{work}/c.sh";
@@ -896,14 +896,14 @@ fn undo_redo(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!() {
     eng.capture_pre_bytes(st, &b, true, b_orig, 416)?;
     eng.capture_pre_bytes(st, &b, true, b"intermediate", 420)?;
     check(t, file_is(&a, b"a created\n", 384) && file_is(&b, b"b modified\n", 420), "capture kept published files");
-    fs::remove_file(c.bytes()) ?? return BorgError::new(.Io, "rm c");
+    fs::remove_file(c.bytes()) ?? return Err(BorgError::new(.Io, "rm c"));
     eng.capture_post(st, &a)?;
     eng.capture_post(st, &b)?;
     eng.capture_post(st, &c)?;
-    id := eng.commit_checkpoint(st, &s, TurnId(1), Seq(1))? ?? return BorgError::new(
+    id := eng.commit_checkpoint(st, &s, TurnId(1), Seq(1))? ?? return Err(BorgError::new(
         .Internal,
         "no checkpoint"
-    );
+    ));
     cps := rt_undo::list_checkpoints(st, &s)?;
     check(
         t,
@@ -1030,10 +1030,10 @@ fn undo_redo(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!() {
     eng.capture_pre(st, &b)?;
     check(t, write_file(&b, b"b turn three\n", 416), "turn three edit");
     eng.capture_post(st, &b)?;
-    id3 := eng.commit_checkpoint(st, &s, TurnId(3), Seq(3))? ?? return BorgError::new(
+    id3 := eng.commit_checkpoint(st, &s, TurnId(3), Seq(3))? ?? return Err(BorgError::new(
         .Internal,
         "no checkpoint"
-    );
+    ));
     remaining := rt_undo::list_checkpoints(st, &s)?;
     check(
         t,

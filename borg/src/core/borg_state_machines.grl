@@ -160,12 +160,12 @@ impl TurnPhase {
         match ev {
             .Start(t) => {
                 if self.is_active() {
-                    return reject(.Turn, state, event, .Illegal);
+                    return Err(reject(.Turn, state, event, .Illegal));
                 }
                 match self.turn() {
                     Some(prev) => {
                         if t.u64() <= prev.u64() {
-                            return reject(.Turn, state, event, .StaleToken);
+                            return Err(reject(.Turn, state, event, .StaleToken));
                         }
                     },
                     None => {}
@@ -188,13 +188,13 @@ impl TurnPhase {
             },
             .Cancel => {
                 if self.is_active() {
-                    turn := self.turn() ?? return reject(.Turn, state, event, .Illegal);
+                    turn := self.turn() ?? return Err(reject(.Turn, state, event, .Illegal));
                     return TurnPhase::Cancelled(turn);
                 }
             },
             .Fail(kind) => {
                 if self.is_active() {
-                    turn := self.turn() ?? return reject(.Turn, state, event, .Illegal);
+                    turn := self.turn() ?? return Err(reject(.Turn, state, event, .Illegal));
                     return TurnPhase::Failed(TurnFailure { turn, kind });
                 }
             },
@@ -208,7 +208,7 @@ impl TurnPhase {
                 match self {
                     .Streaming(t) => {
                         if n == 0 {
-                            return reject(.Turn, state, event, .Empty);
+                            return Err(reject(.Turn, state, event, .Empty));
                         }
                         return TurnPhase::ExecutingTools(ToolBatch { turn: t, pending: n });
                     },
@@ -224,7 +224,7 @@ impl TurnPhase {
             .ApprovalNeeded(a) => {
                 match self {
                     .ExecutingTools(b) => {
-                        return TurnPhase::WaitingApproval(ApprovalWait { turn: b.turn, pending: b.pending, approval: a.* });
+                        return TurnPhase::WaitingApproval(ApprovalWait { turn: b.turn, pending: b.pending, approval: a });
                     },
                     _ => {}
                 }
@@ -233,7 +233,7 @@ impl TurnPhase {
                 match self {
                     .WaitingApproval(w) => {
                         if !w.approval.eq(&a) {
-                            return reject(.Turn, state, event, .Mismatch);
+                            return Err(reject(.Turn, state, event, .Mismatch));
                         }
                         return TurnPhase::ExecutingTools(ToolBatch { turn: w.turn, pending: w.pending });
                     },
@@ -260,7 +260,7 @@ impl TurnPhase {
                 }
             }
         }
-        reject(.Turn, state, event, .Illegal)
+        Err(reject(.Turn, state, event, .Illegal))
     }
 }
 
@@ -313,13 +313,6 @@ $copy pub enum EffectEvent {
     Reconcile(bool)
 }
 
-fn copy_proc(proc: &(borg_types::ProcId?)) -> borg_types::ProcId? {
-    match proc {
-        Some(id) => Some(id),
-        None => None,
-    }
-}
-
 impl EffectEvent {
     pub fn tag(&self) -> u8 {
         match self {
@@ -358,7 +351,7 @@ impl EffectState {
         match self {
             .IntentLogged(_) => {
                 match ev {
-                    .Begin(proc) => { return EffectState::Executing(EffectRun { key, proc: copy_proc(proc) }); },
+                    .Begin(proc) => { return EffectState::Executing(EffectRun { key, proc }); },
                     .Crash => { return EffectState::Interrupted(Interruption { key, hint: .NeverStarted }); },
                     _ => {}
                 }
@@ -387,7 +380,7 @@ impl EffectState {
                 match ev {
                     .Retry => {
                         if i.hint == .Ambiguous {
-                            return reject(.Effect, state, event, .AmbiguousSideEffect);
+                            return Err(reject(.Effect, state, event, .AmbiguousSideEffect));
                         }
                         return EffectState::IntentLogged(key);
                     },
@@ -397,7 +390,7 @@ impl EffectState {
                 }
             }
         }
-        reject(.Effect, state, event, .Illegal)
+        Err(reject(.Effect, state, event, .Illegal))
     }
 }
 
@@ -509,7 +502,7 @@ impl UndoPointState {
             },
             .Superseded => {}
         }
-        reject(.Undo, state, event, .Illegal)
+        Err(reject(.Undo, state, event, .Illegal))
     }
 }
 
@@ -598,7 +591,7 @@ impl StreamFsm {
         state := self.tag();
         event := ev.tag();
         if state >= 4 {
-            return reject(.Stream, state, event, .Illegal);
+            return Err(reject(.Stream, state, event, .Illegal));
         }
         match ev {
             .FatalError(kind) => { return StreamFsm::Fatal(kind); },
@@ -607,14 +600,14 @@ impl StreamFsm {
         match self {
             .Connecting(b) => {
                 match ev {
-                    .Connected => { return StreamFsm::Streaming(BlockState { budget: b.*, blocks: 0 }); },
+                    .Connected => { return StreamFsm::Streaming(BlockState { budget: b, blocks: 0 }); },
                     .Unauthorized => {
                         if b.auth_refreshes >= MAX_AUTH_REFRESHES {
                             return StreamFsm::Fatal(.Unauthorized);
                         }
                         return StreamFsm::RefreshingAuth(StreamBudget { auth_refreshes: b.auth_refreshes + 1, retries: b.retries });
                     },
-                    .Retryable(delay) => { return back_off(b.*, delay); },
+                    .Retryable(delay) => { return back_off(b, delay); },
                     _ => {}
                 }
             },
@@ -634,7 +627,7 @@ impl StreamFsm {
             },
             .RefreshingAuth(b) => {
                 match ev {
-                    .AuthRefreshed => { return StreamFsm::Connecting(b.*); },
+                    .AuthRefreshed => { return StreamFsm::Connecting(b); },
                     .AuthFailed => { return StreamFsm::Fatal(.NeedsLogin); },
                     _ => {}
                 }
@@ -647,7 +640,7 @@ impl StreamFsm {
             },
             _ => {}
         }
-        reject(.Stream, state, event, .Illegal)
+        Err(reject(.Stream, state, event, .Illegal))
     }
 }
 
@@ -816,7 +809,7 @@ impl WorkerFsm {
                 }
             }
         }
-        reject(.Worker, state, event, .Illegal)
+        Err(reject(.Worker, state, event, .Illegal))
     }
 }
 
@@ -889,7 +882,7 @@ impl SubagentPhase {
         state := self.tag();
         event := ev.tag();
         if state == 6 {
-            return reject(.Subagent, state, event, .Illegal);
+            return Err(reject(.Subagent, state, event, .Illegal));
         }
         match ev {
             .Exit(reason) => { return SubagentPhase::Exited(reason); },
@@ -917,7 +910,7 @@ impl SubagentPhase {
             .Park(watchers) => {
                 if state == 1 {
                     if watchers.len() == 0 {
-                        return reject(.Subagent, state, event, .Empty);
+                        return Err(reject(.Subagent, state, event, .Empty));
                     }
                     mut held: []borg_types::WatchId = [];
                     for w in watchers {
@@ -939,7 +932,7 @@ impl SubagentPhase {
                             }
                         }
                         if !found {
-                            return reject(.Subagent, state, event, .Mismatch);
+                            return Err(reject(.Subagent, state, event, .Mismatch));
                         }
                         if rest.len() == 0 {
                             return SubagentPhase::IdleReady;
@@ -951,7 +944,7 @@ impl SubagentPhase {
             },
             .NeedApproval(a) => {
                 match self {
-                    .Running(turn) => { return SubagentPhase::AwaitingApproval(ApprovalPause { turn, approval: a.* }); },
+                    .Running(turn) => { return SubagentPhase::AwaitingApproval(ApprovalPause { turn, approval: a }); },
                     _ => {}
                 }
             },
@@ -959,7 +952,7 @@ impl SubagentPhase {
                 match self {
                     .AwaitingApproval(p) => {
                         if !p.approval.eq(&a) {
-                            return reject(.Subagent, state, event, .Mismatch);
+                            return Err(reject(.Subagent, state, event, .Mismatch));
                         }
                         return SubagentPhase::Running(p.turn);
                     },
@@ -967,7 +960,7 @@ impl SubagentPhase {
                 }
             }
         }
-        reject(.Subagent, state, event, .Illegal)
+        Err(reject(.Subagent, state, event, .Illegal))
     }
 }
 
@@ -986,23 +979,23 @@ impl HeldLease {
     // `fence` is the highest token previously observed for `key`.
     pub fn acquire(key: &str, token: borg_types::LeaseToken, fence: borg_types::LeaseToken, now_ms: i64, ttl_ms: i64) -> TransitionError!HeldLease {
         if token.u64() <= fence.u64() {
-            return reject(.Lease, 0, 0, .StaleToken);
+            return Err(reject(.Lease, 0, 0, .StaleToken));
         }
         if ttl_ms <= 0 {
-            return reject(.Lease, 0, 0, .OutOfRange);
+            return Err(reject(.Lease, 0, 0, .OutOfRange));
         }
         HeldLease { key: key.to_string(), token, expires_ms: now_ms + ttl_ms }
     }
 
     pub fn renew(self, token: borg_types::LeaseToken, now_ms: i64, ttl_ms: i64) -> TransitionError!HeldLease {
         if now_ms >= self.expires_ms {
-            return reject(.Lease, 1, 1, .Expired);
+            return Err(reject(.Lease, 1, 1, .Expired));
         }
         if token.u64() < self.token.u64() {
-            return reject(.Lease, 1, 1, .StaleToken);
+            return Err(reject(.Lease, 1, 1, .StaleToken));
         }
         if ttl_ms <= 0 {
-            return reject(.Lease, 1, 1, .OutOfRange);
+            return Err(reject(.Lease, 1, 1, .OutOfRange));
         }
         HeldLease { key: self.key, token, expires_ms: now_ms + ttl_ms }
     }
@@ -1010,10 +1003,10 @@ impl HeldLease {
     // Guards a fenced write: the lease is unexpired and the store still names this token.
     pub fn check(&self, store_token: borg_types::LeaseToken, now_ms: i64) -> TransitionError!() {
         if now_ms >= self.expires_ms {
-            return reject(.Lease, 1, 2, .Expired);
+            return Err(reject(.Lease, 1, 2, .Expired));
         }
         if store_token.u64() != self.token.u64() {
-            return reject(.Lease, 1, 2, .StaleToken);
+            return Err(reject(.Lease, 1, 2, .StaleToken));
         }
         ()
     }
@@ -1103,7 +1096,7 @@ impl TunnelState {
                 match ev {
                     .RekeyDone(fresh) => {
                         if fresh.u64() <= epoch.u64() {
-                            return reject(.Tunnel, state, event, .EpochRegression);
+                            return Err(reject(.Tunnel, state, event, .EpochRegression));
                         }
                         return TunnelState::Established(fresh);
                     },
@@ -1113,7 +1106,7 @@ impl TunnelState {
             },
             .Closed => {}
         }
-        reject(.Tunnel, state, event, .Illegal)
+        Err(reject(.Tunnel, state, event, .Illegal))
     }
 }
 
@@ -1265,7 +1258,7 @@ impl RouteState {
 
     pub fn next(self, to: RouteState) -> TransitionError!RouteState {
         if !link_transition_allowed(self.u8().u32(), to.u8().u32()) {
-            return reject(.Route, self.u8(), to.u8(), .Illegal);
+            return Err(reject(.Route, self.u8(), to.u8(), .Illegal));
         }
         to
     }
@@ -1284,7 +1277,7 @@ impl SyncState {
 
     pub fn next(self, to: SyncState) -> TransitionError!SyncState {
         if !sync_transition_allowed(self.u8().u32(), to.u8().u32()) {
-            return reject(.Sync, self.u8(), to.u8(), .Illegal);
+            return Err(reject(.Sync, self.u8(), to.u8(), .Illegal));
         }
         to
     }
@@ -1300,7 +1293,7 @@ $copy pub struct SyncCursor {
 impl SyncCursor {
     pub fn on_delta(&self, seq: borg_types::Seq) -> TransitionError!SyncCursor {
         if self.state != .Live {
-            return reject(.Sync, self.state.u8(), SyncState::Live.u8(), .Illegal);
+            return Err(reject(.Sync, self.state.u8(), SyncState::Live.u8(), .Illegal));
         }
         if seq.u64() != self.last_seq.u64() + 1 {
             return SyncCursor { state: .NeedsResync, last_seq: self.last_seq };
@@ -1395,7 +1388,7 @@ impl DictationState {
                 }
             }
         }
-        reject(.Dictation, state, event, .Illegal)
+        Err(reject(.Dictation, state, event, .Illegal))
     }
 }
 
@@ -1480,9 +1473,9 @@ impl AuthState {
                         if current != g.method {
                             // Discovering an API key never replaces a subscription login.
                             if current == .Subscription && g.method.bills_api() {
-                                return reject(.Auth, state, event, .BillingFallback);
+                                return Err(reject(.Auth, state, event, .BillingFallback));
                             }
-                            return reject(.Auth, state, event, .Illegal);
+                            return Err(reject(.Auth, state, event, .Illegal));
                         }
                         // Re-discovery adopts a sibling's rotation or a fresh login, but cannot
                         // lift a usage limit.
@@ -1533,7 +1526,7 @@ impl AuthState {
                 match self {
                     .Exhausted(x) => {
                         if now < x.resets_at_ms {
-                            return reject(.Auth, state, event, .NotYet);
+                            return Err(reject(.Auth, state, event, .NotYet));
                         }
                         return AuthState::Ready(AuthGrant { method: x.grant.method, expires_ms: x.grant.expires_ms });
                     },
@@ -1541,7 +1534,7 @@ impl AuthState {
                 }
             }
         }
-        reject(.Auth, state, event, .Illegal)
+        Err(reject(.Auth, state, event, .Illegal))
     }
 }
 
@@ -1617,7 +1610,7 @@ impl CompactionState {
                 match self {
                     .Running(before) => {
                         if after >= before {
-                            return reject(.Compaction, state, event, .NoProgress);
+                            return Err(reject(.Compaction, state, event, .NoProgress));
                         }
                         return CompactionState::Completed(CompactionResult { before_tokens: before, after_tokens: after });
                     },
@@ -1635,7 +1628,7 @@ impl CompactionState {
                 }
             }
         }
-        reject(.Compaction, state, event, .Illegal)
+        Err(reject(.Compaction, state, event, .Illegal))
     }
 }
 
@@ -1752,7 +1745,7 @@ impl CaptureState {
                         // Any other burst keeps what it captured; a single frame previews as a
                         // single-frame image instead of being dropped or failing.
                         if b.frames == 0 {
-                            return reject(.Capture, state, event, .Empty);
+                            return Err(reject(.Capture, state, event, .Empty));
                         }
                         return CaptureState::Preview(Shot { frames: b.frames, multiframe: b.frames >= 2 });
                     },
@@ -1777,6 +1770,6 @@ impl CaptureState {
             },
             .Dismissed => {}
         }
-        reject(.Capture, state, event, .Illegal)
+        Err(reject(.Capture, state, event, .Illegal))
     }
 }

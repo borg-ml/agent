@@ -114,13 +114,13 @@ pub fn hex_encode(bytes: &[u8]) -> string {
 pub fn hex_decode(text: &str) -> ParseError![]u8 {
     raw := text.bytes();
     if (raw.len() % 2) != 0 {
-        return fault(.Length, raw.len());
+        return Err(fault(.Length, raw.len()));
     }
     mut out: []u8 = [];
     mut i: u64 = 0;
     while i < raw.len() {
-        hi := hex_value(raw[i]) ?? return fault(.Digit, i);
-        lo := hex_value(raw[i + 1]) ?? return fault(.Digit, i + 1);
+        hi := hex_value(raw[i]) ?? return Err(fault(.Digit, i));
+        lo := hex_value(raw[i + 1]) ?? return Err(fault(.Digit, i + 1));
         out.push((hi << 4) | lo);
         i += 2;
     }
@@ -225,7 +225,7 @@ impl Uuid {
     pub fn parse(text: &str) -> ParseError!Uuid {
         raw := text.bytes();
         if raw.len() != 36 {
-            return fault(.Length, raw.len());
+            return Err(fault(.Length, raw.len()));
         }
         mut bytes: [16]u8 = [0; 16];
         mut at: u64 = 0;
@@ -233,13 +233,13 @@ impl Uuid {
         while i < 36 {
             if i == 8 || i == 13 || i == 18 || i == 23 {
                 if raw[i] != b'-' {
-                    return fault(.Separator, i);
+                    return Err(fault(.Separator, i));
                 }
                 i += 1;
                 continue;
             }
-            hi := hex_value(raw[i]) ?? return fault(.Digit, i);
-            lo := hex_value(raw[i + 1]) ?? return fault(.Digit, i + 1);
+            hi := hex_value(raw[i]) ?? return Err(fault(.Digit, i));
+            lo := hex_value(raw[i + 1]) ?? return Err(fault(.Digit, i + 1));
             bytes[at] = (hi << 4) | lo;
             at += 1;
             i += 2;
@@ -250,10 +250,10 @@ impl Uuid {
     pub fn parse_v7(text: &str) -> ParseError!Uuid {
         id := Uuid::parse(text)?;
         if id.version() != 7 {
-            return fault(.Version, 14);
+            return Err(fault(.Version, 14));
         }
         if (id.bytes[8] & 192) != 128 {
-            return fault(.Variant, 19);
+            return Err(fault(.Variant, 19));
         }
         id
     }
@@ -341,7 +341,7 @@ impl Digest {
     pub fn from_hex(text: &str) -> ParseError!Digest {
         raw := hex_decode(text)?;
         if raw.len() != 32 {
-            return fault(.Length, text.len());
+            return Err(fault(.Length, text.len()));
         }
         mut bytes: [32]u8 = [0; 32];
         for i in 32 {
@@ -834,7 +834,7 @@ impl Block {
                 w.set_code(b, trunc_utf8(n.code.bytes(), 64))?;
             },
             .Opaque(_) => {
-                return borg_proto::Status::ERR_KIND;
+                return Err(borg_proto::Status::ERR_KIND);
             }
         }
         ()

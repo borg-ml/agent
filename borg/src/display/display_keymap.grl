@@ -57,11 +57,11 @@ fn create_memfd_with_bytes(data: &[u8]) -> KeymapErr!KeymapBlob {
     name := ffi_display::cstring(b"borg-xkb-keymap");
     fd := unsafe { ffi_display::c_memfd_create(name.cstr(), MFD_CLOEXEC) };
     if fd < 0 {
-        return KeymapErr { msg: "memfd_create failed for xkb keymap".to_string() };
+        return Err(KeymapErr { msg: "memfd_create failed for xkb keymap".to_string() });
     }
     if unsafe { ffi_display::c_ftruncate(fd, data.len().i64()) } != 0 {
         unsafe { ffi_display::c_close(fd); }
-        return KeymapErr { msg: "ftruncate failed for xkb keymap".to_string() };
+        return Err(KeymapErr { msg: "ftruncate failed for xkb keymap".to_string() });
     }
     mut written: u64 = 0;
     while written < data.len() {
@@ -69,7 +69,7 @@ fn create_memfd_with_bytes(data: &[u8]) -> KeymapErr!KeymapBlob {
         n := unsafe { ffi_display::c_write(fd, slice) };
         if n <= 0 {
             unsafe { ffi_display::c_close(fd); }
-            return KeymapErr { msg: "write failed for xkb keymap".to_string() };
+            return Err(KeymapErr { msg: "write failed for xkb keymap".to_string() });
         }
         written += n.u64();
     }
@@ -80,7 +80,7 @@ fn create_memfd_with_bytes(data: &[u8]) -> KeymapErr!KeymapBlob {
 fn serialize_keymap_to_memfd(keymap: u64) -> KeymapErr!KeymapBlob {
     raw_ptr := unsafe { ffi_display::xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1) };
     if raw_ptr.is_null() {
-        return KeymapErr { msg: "xkb_keymap_get_as_string failed".to_string() };
+        return Err(KeymapErr { msg: "xkb_keymap_get_as_string failed".to_string() });
     }
     len := unsafe { ffi_display::c_strlen(raw_ptr) };
     // Wayland WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 expects the NUL terminator included in size.
@@ -186,12 +186,12 @@ pub fn build_temporary_keymap_str(keys: &[u32]) -> KeymapErr!string {
         } else {
             sym := unsafe { ffi_display::xkb_utf32_to_keysym(cp) };
             if sym == 0 {
-                return KeymapErr { msg: f"no keysym can type U+{cp:x}" };
+                return Err(KeymapErr { msg: f"no keysym can type U+{cp:x}" });
             }
             mut name_buf := ffi_display::zero_bytes(64);
             n := unsafe { ffi_display::xkb_keysym_get_name(sym, name_buf.cptr_mut(), 64) };
             if n <= 0 {
-                return KeymapErr { msg: f"no keysym name for U+{cp:x}" };
+                return Err(KeymapErr { msg: f"no keysym name for U+{cp:x}" });
             }
             sym_name = ffi_display::cbuf_to_string(&name_buf);
         }
@@ -207,12 +207,12 @@ impl XkbManager {
     pub fn new_default() -> KeymapErr!XkbManager {
         ctx := unsafe { ffi_display::xkb_context_new(0) };
         if ctx == 0 {
-            return KeymapErr { msg: "xkb_context_new failed".to_string() };
+            return Err(KeymapErr { msg: "xkb_context_new failed".to_string() });
         }
         keymap := unsafe { ffi_display::xkb_keymap_new_from_names(ctx, CPtr::null(), 0) };
         if keymap == 0 {
             unsafe { ffi_display::xkb_context_unref(ctx); }
-            return KeymapErr { msg: "loading the default keyboard layout failed".to_string() };
+            return Err(KeymapErr { msg: "loading the default keyboard layout failed".to_string() });
         }
         state := unsafe { ffi_display::xkb_state_new(keymap) };
         if state == 0 {
@@ -220,7 +220,7 @@ impl XkbManager {
                 ffi_display::xkb_keymap_unref(keymap);
                 ffi_display::xkb_context_unref(ctx);
             }
-            return KeymapErr { msg: "xkb_state_new failed".to_string() };
+            return Err(KeymapErr { msg: "xkb_state_new failed".to_string() });
         }
         blob := match serialize_keymap_to_memfd(keymap) {
             Ok(b) => b,
@@ -230,7 +230,7 @@ impl XkbManager {
                     ffi_display::xkb_keymap_unref(keymap);
                     ffi_display::xkb_context_unref(ctx);
                 }
-                return e;
+                return Err(e);
             }
         };
         layout := scan_layout(keymap);
@@ -259,12 +259,12 @@ impl XkbManager {
             ffi_display::xkb_keymap_new_from_string(self.ctx, cstr.cstr(), XKB_KEYMAP_FORMAT_TEXT_V1, 0)
         };
         if km == 0 {
-            return KeymapErr { msg: "uploading a temporary keymap failed".to_string() };
+            return Err(KeymapErr { msg: "uploading a temporary keymap failed".to_string() });
         }
         st := unsafe { ffi_display::xkb_state_new(km) };
         if st == 0 {
             unsafe { ffi_display::xkb_keymap_unref(km); }
-            return KeymapErr { msg: "xkb_state_new failed for temporary keymap".to_string() };
+            return Err(KeymapErr { msg: "xkb_state_new failed for temporary keymap".to_string() });
         }
         blob := match serialize_keymap_to_memfd(km) {
             Ok(b) => b,
@@ -273,7 +273,7 @@ impl XkbManager {
                     ffi_display::xkb_state_unref(st);
                     ffi_display::xkb_keymap_unref(km);
                 }
-                return e;
+                return Err(e);
             }
         };
         unsafe {
@@ -293,12 +293,12 @@ impl XkbManager {
     pub fn restore_default(&mut self) -> KeymapErr!() {
         km := unsafe { ffi_display::xkb_keymap_new_from_names(self.ctx, CPtr::null(), 0) };
         if km == 0 {
-            return KeymapErr { msg: "restoring the keyboard layout failed".to_string() };
+            return Err(KeymapErr { msg: "restoring the keyboard layout failed".to_string() });
         }
         st := unsafe { ffi_display::xkb_state_new(km) };
         if st == 0 {
             unsafe { ffi_display::xkb_keymap_unref(km); }
-            return KeymapErr { msg: "restoring the keyboard state failed".to_string() };
+            return Err(KeymapErr { msg: "restoring the keyboard state failed".to_string() });
         }
         blob := match serialize_keymap_to_memfd(km) {
             Ok(b) => b,
@@ -307,7 +307,7 @@ impl XkbManager {
                     ffi_display::xkb_state_unref(st);
                     ffi_display::xkb_keymap_unref(km);
                 }
-                return e;
+                return Err(e);
             }
         };
         unsafe {

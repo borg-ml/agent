@@ -500,7 +500,7 @@ pub struct ConfirmationVerifier {
 impl ConfirmationVerifier {
     pub fn new(secret: &[u8]) -> ConfirmError!ConfirmationVerifier {
         if secret.len() < MIN_SECRET_LEN {
-            return ConfirmError::ShortSecret;
+            return Err(ConfirmError::ShortSecret);
         }
         ConfirmationVerifier { secret: secret.to_vec(), confirmed: [:] }
     }
@@ -536,7 +536,7 @@ pub fn action_hash(
     canonical_args: &[u8]
 ) -> ConfirmError![32]u8 {
     if (session_id.len() == 0) || (call_id.len() == 0) || (op.len() == 0) {
-        return ConfirmError::InvalidAction;
+        return Err(ConfirmError::InvalidAction);
     }
     mut h := sha256::Sha256::new();
     hash_field(&mut h, "borg.cua.confirm.v1".bytes());
@@ -594,15 +594,15 @@ pub fn verify_human_approval(
     ttl_ms: i64
 ) -> ConfirmError!HumanConfirmationToken {
     if (ttl_ms <= 0) || (ttl_ms > MAX_CONFIRM_TTL_MS) {
-        return ConfirmError::BadTtl;
+        return Err(ConfirmError::BadTtl);
     }
     expect := hmac_sha256(&verifier.secret, action_hash);
     if !ct_eq32(&expect, mac) {
-        return ConfirmError::BadMac;
+        return Err(ConfirmError::BadMac);
     }
     key := sha256::hex(action_hash);
     if verifier.confirmed.contains(&key) {
-        return ConfirmError::Replayed;
+        return Err(ConfirmError::Replayed);
     }
     expires := now_ms + ttl_ms;
     verifier.confirmed.insert(key, expires);
@@ -621,10 +621,10 @@ pub fn consume_confirmation(
     now_ms: i64
 ) -> ConfirmError![16]u8 {
     if !ct_eq32(&tok.action_hash, expected_action_hash) {
-        return ConfirmError::WrongAction;
+        return Err(ConfirmError::WrongAction);
     }
     if now_ms >= tok.expires_ms {
-        return ConfirmError::Expired;
+        return Err(ConfirmError::Expired);
     }
     tok.nonce
 }
@@ -717,13 +717,13 @@ impl ToolRegistry {
     }
     pub fn register(&mut self, def: ToolDef) -> RegistryError!() {
         if !valid_tool_name(&def.name) {
-            return RegistryError::InvalidName(def.name);
+            return Err(RegistryError::InvalidName(def.name));
         }
         if !namespace_ok(&def.name, &def.source) {
-            return RegistryError::ReservedPrefix(def.name);
+            return Err(RegistryError::ReservedPrefix(def.name));
         }
         if self.index.contains(&def.name) {
-            return RegistryError::Collision(def.name);
+            return Err(RegistryError::Collision(def.name));
         }
         self.index.insert(def.name.to_string(), self.tools.len());
         self.tools.push(def);

@@ -1066,7 +1066,7 @@ pub fn workspace_report_project(report: &json::Value, borg_home: &[u8]) -> LspEr
         }
     }
     if rc != 0 {
-        return lsp_error(f"cannot write the full diagnostics report to {path} (errno {0 - rc})".bytes());
+        return Err(lsp_error(f"cannot write the full diagnostics report to {path} (errno {0 - rc})".bytes()));
     }
     mut t := Tally { documents: 0, counts: [0; 5], samples: []json::Value() };
     mut servers := []json::Member();

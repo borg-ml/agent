@@ -189,28 +189,28 @@ impl Reader {
             self.pos += 2;
             return ();
         }
-        self.fail(.UnexpectedByte)
+        Err(self.fail(.UnexpectedByte))
     }
 
     fn string(&mut self) -> TomlError!string {
         quote := self.text[self.pos];
         if self.pos + 2 < self.text.len() && self.text[self.pos + 1] == quote && self.text[self.pos + 2] == quote {
-            return self.fail(.Unsupported);
+            return Err(self.fail(.Unsupported));
         }
         self.pos += 1;
         mut out: []u8 = [];
         loop {
-            c := self.peek() ?? return self.fail(.UnexpectedEnd);
+            c := self.peek() ?? return Err(self.fail(.UnexpectedEnd));
             if c == quote {
                 self.pos += 1;
                 return out.to_text_lossy();
             }
             if c == b'\n' || c == b'\r' {
-                return self.fail(.InvalidString);
+                return Err(self.fail(.InvalidString));
             }
             if c == b'\\' && quote == b'"' {
                 self.pos += 1;
-                e := self.peek() ?? return self.fail(.UnexpectedEnd);
+                e := self.peek() ?? return Err(self.fail(.UnexpectedEnd));
                 self.pos += 1;
                 match e {
                     b'b' => out.push(8),
@@ -223,7 +223,7 @@ impl Reader {
                     b'u' => self.unicode(&mut out, 4)?,
                     b'U' => self.unicode(&mut out, 8)?,
                     _ => {
-                        return self.fail(.InvalidString);
+                        return Err(self.fail(.InvalidString));
                     }
                 }
                 continue;
@@ -235,15 +235,15 @@ impl Reader {
 
     fn unicode(&mut self, out: &mut []u8, digits: u64) -> TomlError!() {
         if self.pos + digits > self.text.len() {
-            return self.fail(.UnexpectedEnd);
+            return Err(self.fail(.UnexpectedEnd));
         }
         mut code: u64 = 0;
         for i in digits {
-            d := hex_digit(self.text[self.pos + i]) ?? return self.fail(.InvalidString);
+            d := hex_digit(self.text[self.pos + i]) ?? return Err(self.fail(.InvalidString));
             code = code * 16 + d;
         }
         if code > 1114111 || (code >= 55296 && code <= 57343) {
-            return self.fail(.InvalidString);
+            return Err(self.fail(.InvalidString));
         }
         self.pos += digits;
         out.push_char(code.char());
@@ -252,7 +252,7 @@ impl Reader {
 
     fn key_segment(&mut self) -> TomlError!string {
         self.skip_spaces();
-        c := self.peek() ?? return self.fail(.UnexpectedEnd);
+        c := self.peek() ?? return Err(self.fail(.UnexpectedEnd));
         if c == b'"' || c == b'\'' {
             return self.string();
         }
@@ -261,7 +261,7 @@ impl Reader {
             self.pos += 1;
         }
         if self.pos == start {
-            return self.fail(.InvalidKey);
+            return Err(self.fail(.InvalidKey));
         }
         mut out: []u8 = [];
         out.append(self.text[start..self.pos]);
@@ -295,7 +295,7 @@ impl Reader {
             prefix := self.text[self.pos + 1];
             if prefix == 120 || prefix == 111 || prefix == 98 {
                 if start != self.pos {
-                    return self.fail(.InvalidNumber);
+                    return Err(self.fail(.InvalidNumber));
                 }
                 if prefix == 120 {
                     base = 16;
@@ -314,7 +314,7 @@ impl Reader {
             d := self.text[self.pos];
             if d == b'_' {
                 if self.pos == digits_start || last_underscore {
-                    return self.fail(.InvalidNumber);
+                    return Err(self.fail(.InvalidNumber));
                 }
                 last_underscore = true;
                 self.pos += 1;
@@ -325,22 +325,22 @@ impl Reader {
                 break;
             }
             if value > (9223372036854775808 - digit) / base {
-                return self.fail(.InvalidNumber);
+                return Err(self.fail(.InvalidNumber));
             }
             value = value * base + digit;
             last_underscore = false;
             self.pos += 1;
         }
         if self.pos == digits_start || last_underscore {
-            return self.fail(.InvalidNumber);
+            return Err(self.fail(.InvalidNumber));
         }
         if base == 10 && self.pos - digits_start > 1 && self.text[digits_start] == b'0' {
-            return self.fail(.InvalidNumber);
+            return Err(self.fail(.InvalidNumber));
         }
         // Floats, exponents, dates and times continue with one of `.eE:-`.
         next := self.peek() ?? 0;
         if next == b'.' || next == b'e' || next == b'E' || next == b':' || next == b'-' {
-            return self.fail(.Unsupported);
+            return Err(self.fail(.Unsupported));
         }
         if negative {
             if value == 9223372036854775808 {
@@ -349,7 +349,7 @@ impl Reader {
             return Toml::Int(0 - value.i64());
         }
         if value == 9223372036854775808 {
-            return self.fail(.InvalidNumber);
+            return Err(self.fail(.InvalidNumber));
         }
         Toml::Int(value.i64())
     }
@@ -374,7 +374,7 @@ impl Reader {
 
     fn value(&mut self) -> TomlError!Toml {
         self.skip_spaces();
-        c := self.peek() ?? return self.fail(.UnexpectedEnd);
+        c := self.peek() ?? return Err(self.fail(.UnexpectedEnd));
         if c == b'"' || c == b'\'' {
             return Toml::Str(self.string()?);
         }
@@ -385,7 +385,7 @@ impl Reader {
             if self.word("false") {
                 return Toml::Bool(false);
             }
-            return self.fail(.UnexpectedByte);
+            return Err(self.fail(.UnexpectedByte));
         }
         if c == b'[' {
             return self.array();
@@ -397,9 +397,9 @@ impl Reader {
             return self.integer();
         }
         if self.word("inf") || self.word("nan") {
-            return self.fail(.Unsupported);
+            return Err(self.fail(.Unsupported));
         }
-        self.fail(.UnexpectedByte)
+        Err(self.fail(.UnexpectedByte))
     }
 
     fn array(&mut self) -> TomlError!Toml {
@@ -407,18 +407,18 @@ impl Reader {
         mut items: []Toml = [];
         loop {
             self.skip_gaps();
-            c := self.peek() ?? return self.fail(.UnexpectedEnd);
+            c := self.peek() ?? return Err(self.fail(.UnexpectedEnd));
             if c == b']' {
                 self.pos += 1;
                 return Toml::Arr(items);
             }
             items.push(self.value()?);
             self.skip_gaps();
-            d := self.peek() ?? return self.fail(.UnexpectedEnd);
+            d := self.peek() ?? return Err(self.fail(.UnexpectedEnd));
             if d == b',' {
                 self.pos += 1;
             } else if d != b']' {
-                return self.fail(.UnexpectedByte);
+                return Err(self.fail(.UnexpectedByte));
             }
         }
     }
@@ -436,22 +436,22 @@ impl Reader {
             path := self.key_path()?;
             self.skip_spaces();
             if self.peek() != Some(61) {
-                return self.fail(.UnexpectedByte);
+                return Err(self.fail(.UnexpectedByte));
             }
             self.pos += 1;
             v := self.value()?;
             if conflicts(&flats, &path, false) {
-                return TomlError { fault: .DuplicateKey, offset: at };
+                return Err(TomlError { fault: .DuplicateKey, offset: at });
             }
             flats.push(Flat { path, value: v, header: false });
             self.skip_spaces();
-            c := self.peek() ?? return self.fail(.UnexpectedEnd);
+            c := self.peek() ?? return Err(self.fail(.UnexpectedEnd));
             if c == b'}' {
                 self.pos += 1;
                 return assemble(&flats, &[]);
             }
             if c != b',' {
-                return self.fail(.UnexpectedByte);
+                return Err(self.fail(.UnexpectedByte));
             }
             self.pos += 1;
         }
@@ -520,17 +520,17 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
         if c == b'[' {
             r.pos += 1;
             if r.peek() == Some(91) {
-                return r.fail(.Unsupported);
+                return Err(r.fail(.Unsupported));
             }
             path := r.key_path()?;
             r.skip_spaces();
             if r.peek() != Some(93) {
-                return r.fail(.UnexpectedByte);
+                return Err(r.fail(.UnexpectedByte));
             }
             r.pos += 1;
             r.end_line()?;
             if conflicts(&flats, &path, true) {
-                return TomlError { fault: .DuplicateKey, offset: at };
+                return Err(TomlError { fault: .DuplicateKey, offset: at });
             }
             mut copy: []string = [];
             for seg in &path {
@@ -543,7 +543,7 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
         key := r.key_path()?;
         r.skip_spaces();
         if r.peek() != Some(61) {
-            return r.fail(.UnexpectedByte);
+            return Err(r.fail(.UnexpectedByte));
         }
         r.pos += 1;
         v := r.value()?;
@@ -556,7 +556,7 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
             path.push(seg.bytes().to_text_lossy());
         }
         if conflicts(&flats, &path, false) {
-            return TomlError { fault: .DuplicateKey, offset: at };
+            return Err(TomlError { fault: .DuplicateKey, offset: at });
         }
         flats.push(Flat { path, value: v, header: false });
     }
@@ -670,11 +670,11 @@ fn compaction_budgets_from_toml(root: &Toml) -> borg_types::BorgError![]Compacti
                                     context_window_tokens: count(&e.value, "", "context_window_tokens", 0)?
                                 });
                             },
-                            _ => { return wrong_type(&f"compaction.budgets.{e.key}", "a table"); }
+                            _ => { return Err(wrong_type(&f"compaction.budgets.{e.key}", "a table")); }
                         }
                     }
                 },
-                _ => { return wrong_type("compaction.budgets", "a table"); }
+                _ => { return Err(wrong_type("compaction.budgets", "a table")); }
             }
         },
         None => {}
@@ -778,7 +778,7 @@ fn section_check(root: &Toml, name: &str) -> borg_types::BorgError!() {
         Some(node) => {
             match node {
                 .Table(_) => {},
-                _ => { return wrong_type(name, "a table"); }
+                _ => { return Err(wrong_type(name, "a table")); }
             }
         },
         None => {}
@@ -809,7 +809,7 @@ fn flag(root: &Toml, section: &str, key: &str, fallback: bool) -> borg_types::Bo
                 .Bool(b) => { return b; },
                 _ => {
                     path := path_of(section, key);
-                    return wrong_type(&path, "a boolean");
+                    return Err(wrong_type(&path, "a boolean"));
                 }
             }
         },
@@ -829,7 +829,7 @@ fn count(root: &Toml, section: &str, key: &str, fallback: u64) -> borg_types::Bo
                 _ => {}
             }
             path := path_of(section, key);
-            return wrong_type(&path, "a non-negative integer");
+            return Err(wrong_type(&path, "a non-negative integer"));
         },
         None => { return fallback; }
     }
@@ -843,7 +843,7 @@ fn text_value(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!st
                 .Str(s) => { out = Some(owned(s.bytes())); },
                 _ => {
                     path := path_of(section, key);
-                    return wrong_type(&path, "a string");
+                    return Err(wrong_type(&path, "a string"));
                 }
             }
         },
@@ -872,27 +872,27 @@ fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError![]RouteEntry 
                 match item {
                     .Str(spec) => { out.push(RouteEntry { spec: trimmed(spec), allow_api_billing: false }); },
                     .Table(_) => {
-                        route := item.get("route") ?? return wrong_type(path, "route tables with `route`");
+                        route := item.get("route") ?? return Err(wrong_type(path, "route tables with `route`"));
                         mut allow := false;
                         match item.get("allow_api_billing") {
                             Some(flag) => {
                                 match flag {
                                     .Bool(b) => { allow = b; },
-                                    _ => { return wrong_type(path, "a boolean `allow_api_billing`"); }
+                                    _ => { return Err(wrong_type(path, "a boolean `allow_api_billing`")); }
                                 }
                             },
                             None => {}
                         }
                         match route {
                             .Str(spec) => { out.push(RouteEntry { spec: trimmed(spec), allow_api_billing: allow }); },
-                            _ => { return wrong_type(path, "a string `route`"); }
+                            _ => { return Err(wrong_type(path, "a string `route`")); }
                         }
                     },
-                    _ => { return wrong_type(path, "route specs or route tables"); }
+                    _ => { return Err(wrong_type(path, "route specs or route tables")); }
                 }
             }
         },
-        _ => { return wrong_type(path, "an array of routes"); }
+        _ => { return Err(wrong_type(path, "an array of routes")); }
     }
     out
 }
@@ -1101,7 +1101,7 @@ fn access_level_from_toml(root: &Toml, key: &str, fallback: &str) -> borg_types:
                 return v;
             }
             path := path_of("extensions", key);
-            return wrong_type(&path, "sandboxed, trusted or native");
+            return Err(wrong_type(&path, "sandboxed, trusted or native"));
         },
         None => { return fallback.to_string(); }
     }
@@ -1114,7 +1114,7 @@ fn native_access_from_toml(root: &Toml, fallback: &str) -> borg_types::BorgError
             if (v == "deny") || (v == "prompt") || (v == "allow") {
                 return v;
             }
-            return wrong_type("extensions.native_access", "deny, prompt or allow");
+            return Err(wrong_type("extensions.native_access", "deny, prompt or allow"));
         },
         None => { return fallback.to_string(); }
     }
@@ -1128,21 +1128,21 @@ fn aliases_from_toml(root: &Toml) -> borg_types::BorgError![]KeyValue {
         .Table(entries) => {
             for e in entries {
                 if !valid_alias_name(&e.key) {
-                    return wrong_type(&f"commands.aliases.{e.key}", "a valid alias identifier (a-z, 0-9, -, _)");
+                    return Err(wrong_type(&f"commands.aliases.{e.key}", "a valid alias identifier (a-z, 0-9, -, _)"));
                 }
                 match &e.value {
                     .Str(s) => {
                         t := trimmed(s);
                         if !t.starts_with("/") {
-                            return wrong_type(&f"commands.aliases.{e.key}", "a slash command starting with `/`");
+                            return Err(wrong_type(&f"commands.aliases.{e.key}", "a slash command starting with `/`"));
                         }
                         out.push(KeyValue { key: e.key.bytes().to_text_lossy(), value: t });
                     },
-                    _ => { return wrong_type(&f"commands.aliases.{e.key}", "a slash command string"); }
+                    _ => { return Err(wrong_type(&f"commands.aliases.{e.key}", "a slash command string")); }
                 }
             }
         },
-        _ => { return wrong_type("commands.aliases", "a table"); }
+        _ => { return Err(wrong_type("commands.aliases", "a table")); }
     }
     out
 }
@@ -1154,14 +1154,14 @@ fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError![]KeybindingEntry
         .Table(entries) => {
             for e in entries {
                 if !valid_alias_name(&e.key) {
-                    return wrong_type(&f"keybindings.{e.key}", "a valid keybinding action name");
+                    return Err(wrong_type(&f"keybindings.{e.key}", "a valid keybinding action name"));
                 }
                 mut chords: []string = [];
                 match &e.value {
                     .Str(s) => {
                         t := lowered(&trimmed(s));
                         if t.len() == 0 {
-                            return wrong_type(&f"keybindings.{e.key}", "a non-empty key chord");
+                            return Err(wrong_type(&f"keybindings.{e.key}", "a non-empty key chord"));
                         }
                         chords.push(t);
                     },
@@ -1171,20 +1171,20 @@ fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError![]KeybindingEntry
                                 .Str(s) => {
                                     t := lowered(&trimmed(s));
                                     if t.len() == 0 {
-                                        return wrong_type(&f"keybindings.{e.key}", "non-empty key chords");
+                                        return Err(wrong_type(&f"keybindings.{e.key}", "non-empty key chords"));
                                     }
                                     chords.push(t);
                                 },
-                                _ => { return wrong_type(&f"keybindings.{e.key}", "an array of key chord strings"); }
+                                _ => { return Err(wrong_type(&f"keybindings.{e.key}", "an array of key chord strings")); }
                             }
                         }
                     },
-                    _ => { return wrong_type(&f"keybindings.{e.key}", "a key chord string or array of strings"); }
+                    _ => { return Err(wrong_type(&f"keybindings.{e.key}", "a key chord string or array of strings")); }
                 }
                 out.push(KeybindingEntry { action: e.key.bytes().to_text_lossy(), chords });
             }
         },
-        _ => { return wrong_type("keybindings", "a table"); }
+        _ => { return Err(wrong_type("keybindings", "a table")); }
     }
     out
 }
@@ -1198,34 +1198,34 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError![]HookConfig {
                 base := f"hooks.{e.key}";
                 match &e.value {
                     .Table(_) => {},
-                    _ => { return wrong_type(&base, "a table"); }
+                    _ => { return Err(wrong_type(&base, "a table")); }
                 }
                 ev_raw := match e.value.get("event") {
                     Some(node) => match node {
                         .Str(s) => lowered(&trimmed(s)),
-                        _ => { return wrong_type(&f"{base}.event", "a string"); }
+                        _ => { return Err(wrong_type(&f"{base}.event", "a string")); }
                     },
-                    None => { return wrong_type(&f"{base}.event", "a lifecycle event name"); }
+                    None => { return Err(wrong_type(&f"{base}.event", "a lifecycle event name")); }
                 };
                 if !hook_event_known(&ev_raw) {
-                    return wrong_type(&f"{base}.event", "a known lifecycle event");
+                    return Err(wrong_type(&f"{base}.event", "a known lifecycle event"));
                 }
                 mut enabled := true;
                 if Some(en) := e.value.get("enabled") {
                     match en {
                         .Bool(b) => { enabled = b; },
-                        _ => { return wrong_type(&f"{base}.enabled", "a boolean"); }
+                        _ => { return Err(wrong_type(&f"{base}.enabled", "a boolean")); }
                     }
                 }
                 cmd_raw := match e.value.get("command") {
                     Some(node) => match node {
                         .Str(s) => trimmed(s),
-                        _ => { return wrong_type(&f"{base}.command", "a string"); }
+                        _ => { return Err(wrong_type(&f"{base}.command", "a string")); }
                     },
                     None => "".to_string()
                 };
                 if enabled && (cmd_raw.len() == 0) {
-                    return wrong_type(&f"{base}.command", "a non-empty command");
+                    return Err(wrong_type(&f"{base}.command", "a non-empty command"));
                 }
                 mut matcher := "*".to_string();
                 if Some(mnode) := e.value.get("matcher") {
@@ -1236,13 +1236,13 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError![]HookConfig {
                                 matcher = ms;
                             }
                         },
-                        _ => { return wrong_type(&f"{base}.matcher", "a string"); }
+                        _ => { return Err(wrong_type(&f"{base}.matcher", "a string")); }
                     }
                 }
                 mut args: []string = [];
                 if Some(anode) := e.value.get("args") {
                     if !strings_of(anode, &mut args) {
-                        return wrong_type(&f"{base}.args", "an array of strings");
+                        return Err(wrong_type(&f"{base}.args", "an array of strings"));
                     }
                 }
                 mut timeout_ms: u64 = 10000;
@@ -1250,11 +1250,11 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError![]HookConfig {
                     match tnode {
                         .Int(n) => {
                             if (n <= 0) || (n > 60000) {
-                                return wrong_type(&f"{base}.timeout_ms", "an integer between 1 and 60000");
+                                return Err(wrong_type(&f"{base}.timeout_ms", "an integer between 1 and 60000"));
                             }
                             timeout_ms = n.u64();
                         },
-                        _ => { return wrong_type(&f"{base}.timeout_ms", "an integer between 1 and 60000"); }
+                        _ => { return Err(wrong_type(&f"{base}.timeout_ms", "an integer between 1 and 60000")); }
                     }
                 }
                 out.push(HookConfig {
@@ -1268,7 +1268,7 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError![]HookConfig {
                 });
             }
         },
-        _ => { return wrong_type("hooks", "a table"); }
+        _ => { return Err(wrong_type("hooks", "a table")); }
     }
     out
 }
@@ -1306,7 +1306,7 @@ impl BorgConfig {
         match parse_toml(text) {
             Ok(doc) => { return BorgConfig::from_toml(&doc); },
             Err(err) => {
-                return borg_types::BorgError::about(.Config, "agent.toml", f"TOML error {err.fault.u8()} at byte {err.offset}");
+                return Err(borg_types::BorgError::about(.Config, "agent.toml", f"TOML error {err.fault.u8()} at byte {err.offset}"));
             }
         }
     }
@@ -1314,7 +1314,7 @@ impl BorgConfig {
     pub fn from_toml(root: &Toml) -> borg_types::BorgError!BorgConfig {
         match root {
             .Table(_) => {},
-            _ => { return wrong_type("$", "a table"); }
+            _ => { return Err(wrong_type("$", "a table")); }
         }
         for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "commands", "keybindings", "shell", "git", "team", "hooks", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
             section_check(root, name)?;
@@ -1335,7 +1335,7 @@ impl BorgConfig {
         mut warming_mode := d.warming;
         match text_value(root, "warming", "mode")? {
             Some(mode) => {
-                warming_mode = WarmingMode::parse(&mode) ?? return wrong_type("warming.mode", "off, streaming or idle");
+                warming_mode = WarmingMode::parse(&mode) ?? return Err(wrong_type("warming.mode", "off, streaming or idle"));
             },
             None => {}
         }
@@ -1355,7 +1355,7 @@ impl BorgConfig {
                             chains.push(RouteChain { name: e.key.bytes().to_text_lossy(), routes: route_entries(&e.value, &path)? });
                         }
                     },
-                    _ => { return wrong_type("models.chains", "a table"); }
+                    _ => { return Err(wrong_type("models.chains", "a table")); }
                 }
             },
             None => {}
@@ -1380,11 +1380,11 @@ impl BorgConfig {
         git_id := text_value(root, "git", "identity")? ?? "".to_string();
         git_id_trim := trimmed(&git_id);
         if !valid_git_identity(&git_id_trim) {
-            return wrong_type("git.identity", "a `Name <email>` identity");
+            return Err(wrong_type("git.identity", "a `Name <email>` identity"));
         }
         worker_conc := count(root, "team", "worker_concurrency", d.team.worker_concurrency)?;
         if worker_conc == 0 {
-            return wrong_type("team.worker_concurrency", "a positive integer");
+            return Err(wrong_type("team.worker_concurrency", "a positive integer"));
         }
         team_preset := text_value(root, "team", "preset")? ?? "".to_string();
         prompt_append_file := text_value(root, "prompt", "append_file")? ?? "".to_string();
@@ -1405,7 +1405,7 @@ impl BorgConfig {
             compaction: {
                 bg_pct := count(root, "compaction", "background_threshold_percent", d.compaction.background_threshold_percent)?;
                 if (bg_pct == 0) || (bg_pct >= 100) {
-                    return wrong_type("compaction.background_threshold_percent", "an integer between 1 and 99");
+                    return Err(wrong_type("compaction.background_threshold_percent", "an integer between 1 and 99"));
                 }
                 CompactionConfig {
                     background: flag(root, "compaction", "background", d.compaction.background)?,
@@ -1474,7 +1474,7 @@ impl BorgConfig {
                 for o in open {
                     if o == name {
                         path := f"models.chains.{name}";
-                        return borg_types::BorgError::about(.Config, &path, "includes itself");
+                        return Err(borg_types::BorgError::about(.Config, &path, "includes itself"));
                     }
                 }
                 mut found: (&RouteChain)? = None;
@@ -1483,7 +1483,7 @@ impl BorgConfig {
                         found = Some(c);
                     }
                 }
-                chain := found ?? return borg_types::BorgError::about(.Config, "models", f"unknown chain `{name}`");
+                chain := found ?? return Err(borg_types::BorgError::about(.Config, "models", f"unknown chain `{name}`"));
                 open.push(owned(name.bytes()));
                 self.expand(&chain.routes, open, out)?;
                 open.pop();
@@ -1623,7 +1623,7 @@ fn choice(root: &Toml, section: &str, key: &str, words: &[&str], fallback: u64) 
                 _ => {}
             }
             path := path_of(section, key);
-            return wrong_type(&path, &f"one of {join_words(words)}");
+            return Err(wrong_type(&path, &f"one of {join_words(words)}"));
         },
         None => { return fallback; }
     }
@@ -1657,7 +1657,7 @@ fn string_list(root: &Toml, section: &str, key: &str) -> borg_types::BorgError![
         Some(node) => {
             if !strings_of(node, &mut out) {
                 path := path_of(section, key);
-                return wrong_type(&path, "an array of strings");
+                return Err(wrong_type(&path, "an array of strings"));
             }
         },
         None => {}
@@ -1695,7 +1695,7 @@ fn language(root: &Toml, key: &str, ui: bool) -> borg_types::BorgError!string {
                 },
                 _ => {}
             }
-            return wrong_type(key, "a known language code");
+            return Err(wrong_type(key, "a known language code"));
         },
         None => { return "auto".to_string(); }
     }
@@ -1704,7 +1704,7 @@ fn language(root: &Toml, key: &str, ui: bool) -> borg_types::BorgError!string {
 fn bounded(root: &Toml, key: &str, fallback: u64, low: u64, high: u64) -> borg_types::BorgError!u64 {
     n := count(root, "", key, fallback)?;
     if n < low || n > high {
-        return wrong_type(key, &f"an integer in {low}..{high}");
+        return Err(wrong_type(key, &f"an integer in {low}..{high}"));
     }
     n
 }
@@ -1798,14 +1798,14 @@ impl Preferences {
         d := Preferences::defaults();
         mut access := text_or(root, "", "permission_mode", "")?;
         if access.len() > 0 {
-            i := word_index(&["full_access", "auto", "manual"], &access) ?? return wrong_type("permission_mode", "full_access, auto or manual");
+            i := word_index(&["full_access", "auto", "manual"], &access) ?? return Err(wrong_type("permission_mode", "full_access, auto or manual"));
             access = access_word(i).to_string();
         }
         mut icons := lowered(&text_or(root, "", "icons", "unicode")?);
         if icons == "nerd_font" {
             icons = "nerd".to_string();
         }
-        i := word_index(&["unicode", "ascii", "nerd"], &icons) ?? return wrong_type("icons", "unicode, ascii or nerd");
+        i := word_index(&["unicode", "ascii", "nerd"], &icons) ?? return Err(wrong_type("icons", "unicode, ascii or nerd"));
         icons = icon_word(i).to_string();
         Preferences {
             effort: lowered(&text_or(root, "", "effort", "")?),
@@ -2273,9 +2273,9 @@ pub fn valid_provider_id(id: &str) -> bool {
 fn custom_model(node: &Toml, base: &str) -> borg_types::BorgError!CustomModel {
     match node {
         .Table(_) => {},
-        _ => { return wrong_type(base, "a model table"); }
+        _ => { return Err(wrong_type(base, "a model table")); }
     }
-    id := text_value(node, "", "id")? ?? return wrong_type(base, "a model with an `id`");
+    id := text_value(node, "", "id")? ?? return Err(wrong_type(base, "a model with an `id`"));
     mut name := text_value(node, "", "name")? ?? "".to_string();
     if name.len() == 0 {
         name = owned(id.bytes());
@@ -2293,15 +2293,15 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
     base := f"custom_providers.{id}";
     match node {
         .Table(_) => {},
-        _ => { return wrong_type(&base, "a table"); }
+        _ => { return Err(wrong_type(&base, "a table")); }
     }
     if !valid_provider_id(id) {
-        return wrong_type(&base, "an id of [a-z0-9_-]");
+        return Err(wrong_type(&base, "an id of [a-z0-9_-]"));
     }
     mut format := lowered(&text_or(node, "", "api_format", "openai")?);
     if format != "openai" && format != "anthropic" {
         path := f"{base}.api_format";
-        return wrong_type(&path, "openai or anthropic");
+        return Err(wrong_type(&path, "openai or anthropic"));
     }
     base_url := text_value(node, "", "base_url")? ?? "".to_string();
     mut keys: []string = [];
@@ -2309,7 +2309,7 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
         Some(k) => {
             if !strings_of(k, &mut keys) {
                 path := f"{base}.keys";
-                return wrong_type(&path, "an array of key names");
+                return Err(wrong_type(&path, "an array of key names"));
             }
         },
         None => {}
@@ -2326,7 +2326,7 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
                 },
                 _ => {
                     path := f"{base}.models";
-                    return wrong_type(&path, "an array of model tables");
+                    return Err(wrong_type(&path, "an array of model tables"));
                 }
             }
         },
@@ -2629,12 +2629,12 @@ pub fn load_toml_file(path: &str) -> borg_types::BorgError!Toml {
     }
     raw := match fs::read(path.bytes()) {
         Ok(b) => b,
-        Err(e) => { return borg_types::BorgError::about(.Io, path, "cannot read"); }
+        Err(e) => { return Err(borg_types::BorgError::about(.Io, path, "cannot read")); }
     };
     match parse_toml(&raw.to_text_lossy()) {
         Ok(doc) => { return doc; },
         Err(err) => {
-            return borg_types::BorgError::about(.Config, path, f"TOML error {err.fault.u8()} at byte {err.offset}");
+            return Err(borg_types::BorgError::about(.Config, path, f"TOML error {err.fault.u8()} at byte {err.offset}"));
         }
     }
 }
@@ -2645,14 +2645,14 @@ fn save_toml(path: &str, doc: &Toml) -> borg_types::BorgError!() {
     text := toml_to_text(doc);
     match parse_toml(&text) {
         Ok(d) => {},
-        Err(err) => { return borg_types::BorgError::about(.Internal, path, "serialized TOML does not parse back"); }
+        Err(err) => { return Err(borg_types::BorgError::about(.Internal, path, "serialized TOML does not parse back")); }
     }
     dir := parent_dir(path);
     if dir.len() > 0 {
         fs::create_dir_all(dir.bytes()) ?? ();
     }
     match fs::write_atomic(path.bytes(), text.bytes()) {
-        Err(e) => { return borg_types::BorgError::about(.Io, path, "cannot write"); },
+        Err(e) => { return Err(borg_types::BorgError::about(.Io, path, "cannot write")); },
         _ => {}
     }
     ()
@@ -2686,19 +2686,19 @@ fn bad_value(key: &str, want: &str) -> borg_types::BorgError {
 }
 
 fn switch_of(key: &str, value: &str) -> borg_types::BorgError!bool {
-    b := parse_switch(value) ?? return bad_value(key, "true or false");
+    b := parse_switch(value) ?? return Err(bad_value(key, "true or false"));
     b
 }
 
 fn choice_word(key: &str, value: &str, words: &[&str]) -> borg_types::BorgError!Toml {
-    i := word_index(words, value) ?? return bad_value(key, &f"one of {join_words(words)}");
+    i := word_index(words, value) ?? return Err(bad_value(key, &f"one of {join_words(words)}"));
     Toml::Str(owned(words[i].bytes()))
 }
 
 fn number_in(key: &str, value: &str, low: u64, high: u64) -> borg_types::BorgError!Toml {
-    n := value.bytes().trim().parse_u64() ?? return bad_value(key, &f"an integer in {low}..{high}");
+    n := value.bytes().trim().parse_u64() ?? return Err(bad_value(key, &f"an integer in {low}..{high}"));
     if n < low || n > high {
-        return bad_value(key, &f"an integer in {low}..{high}");
+        return Err(bad_value(key, &f"an integer in {low}..{high}"));
     }
     Toml::Int(n.i64())
 }
@@ -2750,7 +2750,7 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrit
             }
         },
         "speed" => {
-            i := word_index(&["standard", "fast", "ultrafast"], &v) ?? return bad_value("speed", "standard, fast or ultrafast");
+            i := word_index(&["standard", "fast", "ultrafast"], &v) ?? return Err(bad_value("speed", "standard, fast or ultrafast"));
             put(&mut out, "fast", Toml::Bool(i == 1));
             put(&mut out, "ultrafast", Toml::Bool(i == 2));
         },
@@ -2761,11 +2761,11 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrit
         "running_sweeps" => { put(&mut out, "animations", Toml::Bool(switch_of(&k, &v)?)); },
         "show_action_done_at" => { put(&mut out, "show_done_at", Toml::Bool(switch_of(&k, &v)?)); },
         "response_streaming" => {
-            i := word_index(&["paragraph", "token"], &v) ?? return bad_value(&k, "token or paragraph");
+            i := word_index(&["paragraph", "token"], &v) ?? return Err(bad_value(&k, "token or paragraph"));
             put(&mut out, "streaming_word", Toml::Bool(i == 1));
         },
         "tool_click" => {
-            i := word_index(&["fullscreen", "inline"], &v) ?? return bad_value(&k, "inline or fullscreen");
+            i := word_index(&["fullscreen", "inline"], &v) ?? return Err(bad_value(&k, "inline or fullscreen"));
             put(&mut out, "tool_click_inline", Toml::Bool(i == 1));
         },
         "access" | "permission_mode" => {
@@ -2773,15 +2773,15 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrit
             if text == "full" || text == "full-access" {
                 text = "full_access".to_string();
             }
-            i := word_index(&["full_access", "auto", "manual"], &text) ?? return bad_value(&k, "full_access, auto or manual");
+            i := word_index(&["full_access", "auto", "manual"], &text) ?? return Err(bad_value(&k, "full_access, auto or manual"));
             put(&mut out, "permission_mode", Toml::Str(access_word(i).to_string()));
         },
         "response_language" => {
-            i := language_index(&v, false) ?? return bad_value(&k, "a known language code");
+            i := language_index(&v, false) ?? return Err(bad_value(&k, "a known language code"));
             put(&mut out, "response_language", Toml::Str(response_language_code(i).to_string()));
         },
         "ui_language" => {
-            i := language_index(&v, true) ?? return bad_value(&k, "a known language code");
+            i := language_index(&v, true) ?? return Err(bad_value(&k, "a known language code"));
             put(&mut out, "ui_language", Toml::Str(ui_language_code(i).to_string()));
         },
         "diff_expansion" => { put(&mut out, "diff_expansion", choice_word(&k, &v, &["expanded", "collapsed", "until_next_action"])?); },
@@ -2817,7 +2817,7 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrit
         _ => {
             kv: &str = &k;
             if !kv.starts_with("capture.") || k.len() <= 8 {
-                return borg_types::BorgError::about(.Invalid, &k, "unknown setting");
+                return Err(borg_types::BorgError::about(.Invalid, &k, "unknown setting"));
             }
             // Other capture preferences keep the type their text names.
             if v.len() == 0 {

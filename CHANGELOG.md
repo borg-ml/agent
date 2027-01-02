@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.3)
 
+- Pinned Grail `6aa2f835f40e`: write failures as `Err(...)` in Borg and its protocol generator, and use copied pattern values directly.
+
 - Subagents assigned a specific model now report an error rather than switching models when that provider runs out of quota. Inherited routes still use your configured fallback list.
 
 ## 0.34.3 (2027-01-01)

@@ -379,7 +379,7 @@ pub fn encode_wav(pcm: &[u8]) -> DictError![]u8 {
     mut buf: ffi_media::BorgBuf;
     rc := unsafe { ffi_media::borg_audio_wav_encode_i16(pcm.cptr(), pcm.len() / 2, SAMPLE_RATE, &mut buf) };
     if rc != ffi_media::BORG_OK {
-        return DictError::Media(f"encoding WAV: {status_text(rc)}");
+        return Err(DictError::Media(f"encoding WAV: {status_text(rc)}"));
     }
     ffi_media::take_buf(&mut buf)
 }
@@ -396,10 +396,10 @@ pub fn decode_wav(wav: &[u8]) -> DictError!WavAudio {
     mut info: ffi_media::BorgWavInfo;
     rc := unsafe { ffi_media::borg_audio_wav_parse(wav, &mut info) };
     if rc != ffi_media::BORG_OK {
-        return DictError::Format(status_text(rc));
+        return Err(DictError::Format(status_text(rc)));
     }
     if info.data_offset + info.data_len > wav.len() {
-        return DictError::Format("data chunk runs past the end".to_string());
+        return Err(DictError::Format("data chunk runs past the end".to_string()));
     }
     WavAudio {
         format: info.format,
@@ -730,18 +730,18 @@ impl Dictation {
         if rc != ffi_media::BORG_OK {
             if body.len() > 0 {
                 if status != 0 {
-                    return DictError::Media(
+                    return Err(DictError::Media(
                         f"transcription failed (HTTP {status}): {body.to_text_lossy()}"
-                    );
+                    ));
                 }
-                return DictError::Media(f"transcription failed: {body.to_text_lossy()}");
+                return Err(DictError::Media(f"transcription failed: {body.to_text_lossy()}"));
             }
             if status != 0 {
-                return DictError::Media(
+                return Err(DictError::Media(
                     f"transcription failed (HTTP {status}): {status_text(rc)}"
-                );
+                ));
             }
-            return DictError::Media(f"transcription failed: {status_text(rc)}");
+            return Err(DictError::Media(f"transcription failed: {status_text(rc)}"));
         }
         body.to_text_lossy()
     }

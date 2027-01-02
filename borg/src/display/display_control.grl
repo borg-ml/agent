@@ -44,36 +44,36 @@ fn is_finite(v: f64) -> bool {
 fn req_str(obj: &[json::Member], key: &[u8], err: &str) -> CtrlErr!string {
     v := match obj_get(obj, key) {
         Some(x) => x,
-        None => { return CtrlErr { msg: err.to_string() }; }
+        None => { return Err(CtrlErr { msg: err.to_string() }); }
     };
     match v {
         json::Value::Str(s) => { return s.bytes().to_text_lossy(); },
-        _ => { return CtrlErr { msg: err.to_string() }; }
+        _ => { return Err(CtrlErr { msg: err.to_string() }); }
     }
 }
 
 fn req_u64(obj: &[json::Member], key: &[u8], err: &str) -> CtrlErr!u64 {
     v := match obj_get(obj, key) {
         Some(x) => x,
-        None => { return CtrlErr { msg: err.to_string() }; }
+        None => { return Err(CtrlErr { msg: err.to_string() }); }
     };
     match v {
         json::Value::Int(n) => {
-            if n < 0 { return CtrlErr { msg: err.to_string() }; }
+            if n < 0 { return Err(CtrlErr { msg: err.to_string() }); }
             return n.u64();
         },
-        _ => { return CtrlErr { msg: err.to_string() }; }
+        _ => { return Err(CtrlErr { msg: err.to_string() }); }
     }
 }
 
 fn req_bool(obj: &[json::Member], key: &[u8], err: &str) -> CtrlErr!bool {
     v := match obj_get(obj, key) {
         Some(x) => x,
-        None => { return CtrlErr { msg: err.to_string() }; }
+        None => { return Err(CtrlErr { msg: err.to_string() }); }
     };
     match v {
         json::Value::Bool(b) => { return b; },
-        _ => { return CtrlErr { msg: err.to_string() }; }
+        _ => { return Err(CtrlErr { msg: err.to_string() }); }
     }
 }
 
@@ -92,15 +92,15 @@ fn opt_bool(obj: &[json::Member], key: &[u8]) -> bool {
 fn req_finite_f64(obj: &[json::Member], key: &[u8], key_name: &str) -> CtrlErr!f64 {
     v := match obj_get(obj, key) {
         Some(x) => x,
-        None => { return CtrlErr { msg: f"{key_name} must be a finite number" }; }
+        None => { return Err(CtrlErr { msg: f"{key_name} must be a finite number" }); }
     };
     val := match v {
         json::Value::Float(f) => f,
         json::Value::Int(n) => n.f64(),
-        _ => { return CtrlErr { msg: f"{key_name} must be a finite number" }; }
+        _ => { return Err(CtrlErr { msg: f"{key_name} must be a finite number" }); }
     };
     if !is_finite(val) {
-        return CtrlErr { msg: f"{key_name} must be a finite number" };
+        return Err(CtrlErr { msg: f"{key_name} must be a finite number" });
     }
     return val;
 }
@@ -237,7 +237,7 @@ pub fn handle_request_obj(
     if op_b == b"focus" {
         wid := req_u64(obj, b"window", "window must be a window id from windows")?;
         if !state.focus_window_by_id(wid) {
-            return CtrlErr { msg: "unknown or closed window; list windows again".to_string() };
+            return Err(CtrlErr { msg: "unknown or closed window; list windows again".to_string() });
         }
         return json::Value::Object([]json::Member[
             mem("focused", json::Value::Int(wid.i64()))
@@ -247,7 +247,7 @@ pub fn handle_request_obj(
     if op_b == b"close" {
         wid := req_u64(obj, b"window", "window must be a window id from windows")?;
         if !state.close_window_by_id(wid) {
-            return CtrlErr { msg: "unknown or closed window; list windows again".to_string() };
+            return Err(CtrlErr { msg: "unknown or closed window; list windows again".to_string() });
         }
         return json::Value::Object([]json::Member[
             mem("closing", json::Value::Int(wid.i64()))
@@ -259,7 +259,7 @@ pub fn handle_request_obj(
             dx := opt_f64(obj, b"dx");
             dy := opt_f64(obj, b"dy");
             if !is_finite(dx) || !is_finite(dy) {
-                return CtrlErr { msg: "dx and dy must be finite".to_string() };
+                return Err(CtrlErr { msg: "dx and dy must be finite".to_string() });
             }
             state.pointer_move_rel(dx, dy);
         } else {
@@ -267,7 +267,7 @@ pub fn handle_request_obj(
             y := req_finite_f64(obj, b"y", "y")?;
             match state.pointer_move_abs(x, y) {
                 Ok(_) => {},
-                Err(e) => { return CtrlErr { msg: e.msg }; }
+                Err(e) => { return Err(CtrlErr { msg: e.msg }); }
             }
         }
         return json::Value::Object([]json::Member[
@@ -290,7 +290,7 @@ pub fn handle_request_obj(
         dx := opt_i64(obj, b"dx");
         dy := opt_i64(obj, b"dy");
         if dx < -1000 || dx > 1000 || dy < -1000 || dy > 1000 {
-            return CtrlErr { msg: "at most 1000 notches".to_string() };
+            return Err(CtrlErr { msg: "at most 1000 notches".to_string() });
         }
         state.pointer_axis(dx.i32(), dy.i32());
         return json::Value::Object([]json::Member());
@@ -307,7 +307,7 @@ pub fn handle_request_obj(
         text := req_str(obj, b"text", "text must be a string")?;
         count := match state.type_text(&text) {
             Ok(n) => n,
-            Err(e) => { return CtrlErr { msg: e.msg }; }
+            Err(e) => { return Err(CtrlErr { msg: e.msg }); }
         };
         return json::Value::Object([]json::Member[
             mem("typed", json::Value::Int(count.i64()))
@@ -317,7 +317,7 @@ pub fn handle_request_obj(
     if op_b == b"screenshot" {
         match state.gpu.check_reset() {
             Ok(_) => {},
-            Err(e) => { return CtrlErr { msg: e.msg }; }
+            Err(e) => { return Err(CtrlErr { msg: e.msg }); }
         }
         path := req_str(obj, b"path", "path is required")?;
         mut win_opt: u64? = None;
@@ -328,7 +328,7 @@ pub fn handle_request_obj(
         cursor := opt_bool(obj, b"cursor");
         shot := match state.render_screenshot(win_opt, &path, cursor) {
             Ok(s) => s,
-            Err(e) => { return CtrlErr { msg: e.msg }; }
+            Err(e) => { return Err(CtrlErr { msg: e.msg }); }
         };
         mut fields := []json::Member[
             mem("path", jstr(path.bytes())),
@@ -347,7 +347,7 @@ pub fn handle_request_obj(
         return json::Value::Object(fields);
     }
 
-    return CtrlErr { msg: f"unsupported op {op}" };
+    return Err(CtrlErr { msg: f"unsupported op {op}" });
 }
 
 pub fn handle_request_line(state: &mut display_compositor::CompositorState, line: &[u8]) -> string {

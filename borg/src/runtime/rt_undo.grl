@@ -155,7 +155,7 @@ fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, []FileEntry) {
     turn_seq := r.uint(8);
     count := r.uint(4);
     if r.bad || magic != MANIFEST_MAGIC {
-        return BorgError::about(.Internal, "undo manifest", "bad magic");
+        return Err(BorgError::about(.Internal, "undo manifest", "bad magic"));
     }
     mut files: []FileEntry = [];
     for _ in count {
@@ -165,7 +165,7 @@ fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, []FileEntry) {
         files.push(FileEntry { path, pre, post });
     }
     if r.bad || r.pos != bytes.len() {
-        return BorgError::about(.Internal, "undo manifest", "truncated or trailing bytes");
+        return Err(BorgError::about(.Internal, "undo manifest", "truncated or trailing bytes"));
     }
     (Seq(turn_seq), files)
 }
@@ -266,11 +266,11 @@ impl UndoEngine {
                 at = Some(i);
             }
         }
-        i := at ?? return BorgError::about(
+        i := at ?? return Err(BorgError::about(
             .Invalid,
             path,
             "capture_post without capture_pre in this turn"
-        );
+        ));
         img := store.snapshot_file(path)?;
         match &self.pending[i].post {
             Some(old) => {
@@ -309,11 +309,11 @@ impl UndoEngine {
                     }
                 },
                 None => {
-                    return BorgError::about(
+                    return Err(BorgError::about(
                         .Invalid,
                         &p.path,
                         "capture_post missing before commit_checkpoint"
-                    );
+                    ));
                 }
             }
         }
@@ -366,7 +366,7 @@ fn transition(state: &UndoPointState, ev: &UndoEvent) -> BorgError!UndoPointStat
             return s;
         },
         Err(e) => {
-            return rt_durable::transition_error(&e);
+            return Err(rt_durable::transition_error(&e));
         }
     }
 }
@@ -445,7 +445,7 @@ fn apply(
             force
         )?;
         if !probe.matches {
-            return BorgError::about(.Conflict, &f.path, "file changed during undo/redo");
+            return Err(BorgError::about(.Conflict, &f.path, "file changed during undo/redo"));
         }
     }
     zero := digest_of("");

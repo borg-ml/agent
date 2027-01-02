@@ -791,11 +791,11 @@ pub fn has_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8]) -> 
 
 pub fn save_oauth_token(borg_home: &[u8], server: &[u8], tok: &McpOAuthToken) -> McpError!() {
     if borg_home.len() == 0 {
-        return failed(b"borg_home is not configured for MCP OAuth token storage");
+        return Err(failed(b"borg_home is not configured for MCP OAuth token storage"));
     }
     lock := match prov_auth::lock_file(mcp_oauth_lock_path(borg_home).bytes(), prov_auth::LOCK_TIMEOUT_MS) {
         Ok(l) => l,
-        Err(e) => { return failed(e.message().bytes()); }
+        Err(e) => { return Err(failed(e.message().bytes())); }
     };
     defer lock.release();
     path := mcp_oauth_store_path(borg_home);
@@ -813,7 +813,7 @@ pub fn save_oauth_token(borg_home: &[u8], server: &[u8], tok: &McpOAuthToken) ->
     }
     doc := jobj([]json::Member[jm("servers", jobj(entries))]);
     match prov_auth::write_secret_file(path.bytes(), json::to_text(&doc).bytes()) {
-        Err(e) => failed(e.message().bytes()),
+        Err(e) => Err(failed(e.message().bytes())),
         _ => ()
     }
 }
@@ -824,7 +824,7 @@ pub fn delete_oauth_token(borg_home: &[u8], server: &[u8]) -> McpError!bool {
     }
     lock := match prov_auth::lock_file(mcp_oauth_lock_path(borg_home).bytes(), prov_auth::LOCK_TIMEOUT_MS) {
         Ok(l) => l,
-        Err(e) => { return failed(e.message().bytes()); }
+        Err(e) => { return Err(failed(e.message().bytes())); }
     };
     defer lock.release();
     path := mcp_oauth_store_path(borg_home);
@@ -843,7 +843,7 @@ pub fn delete_oauth_token(borg_home: &[u8], server: &[u8]) -> McpError!bool {
     }
     doc := jobj([]json::Member[jm("servers", jobj(kept))]);
     match prov_auth::write_secret_file(path.bytes(), json::to_text(&doc).bytes()) {
-        Err(e) => failed(e.message().bytes()),
+        Err(e) => Err(failed(e.message().bytes())),
         _ => true
     }
 }
@@ -989,10 +989,10 @@ fn fetch_oauth_http(method: &[u8], url: &[u8], headers: []prov_types::Header, bo
             conn.close();
             match data {
                 Ok(d) => (status, d),
-                Err(e) => failed(f"{what.to_text_lossy()} response failed ({e.code}): {e.message}".bytes())
+                Err(e) => Err(failed(f"{what.to_text_lossy()} response failed ({e.code}): {e.message}".bytes()))
             }
         },
-        Err(e) => failed(f"{what.to_text_lossy()} connection failed ({e.code}): {e.message}".bytes())
+        Err(e) => Err(failed(f"{what.to_text_lossy()} connection failed ({e.code}): {e.message}".bytes()))
     }
 }
 
@@ -1037,7 +1037,7 @@ pub fn discover_oauth(spec: &McpServerSpec, resource_metadata_hint: &[u8], scope
     if (auth_url.len() == 0) || (tok_url.len() == 0) {
         (origin, path) := origin_and_path(spec.url.bytes());
         if origin.len() == 0 {
-            return failed(f"MCP server `{spec.name}` has invalid URL `{spec.url}`".bytes());
+            return Err(failed(f"MCP server `{spec.name}` has invalid URL `{spec.url}`".bytes()));
         }
         mut prm_candidates := []string();
         if (resource_metadata_hint.len() > 0) && safe_oauth_url(resource_metadata_hint) {
@@ -1100,10 +1100,10 @@ pub fn discover_oauth(spec: &McpServerSpec, resource_metadata_hint: &[u8], scope
     }
 
     if (auth_url.len() == 0) || (tok_url.len() == 0) {
-        return failed(f"MCP server `{spec.name}` did not advertise OAuth authorization/token endpoints; configure [mcp.{spec.name}.oauth]".bytes());
+        return Err(failed(f"MCP server `{spec.name}` did not advertise OAuth authorization/token endpoints; configure [mcp.{spec.name}.oauth]".bytes()));
     }
     if !safe_oauth_url(auth_url.bytes()) || !safe_oauth_url(tok_url.bytes()) {
-        return failed(f"MCP server `{spec.name}` OAuth endpoints must use https:// (or loopback http://)".bytes());
+        return Err(failed(f"MCP server `{spec.name}` OAuth endpoints must use https:// (or loopback http://)".bytes()));
     }
     if (reg_url.len() > 0) && !safe_oauth_url(reg_url.bytes()) {
         reg_url = "".to_string();
@@ -1133,12 +1133,12 @@ fn register_oauth_client(reg_url: &[u8], redirect_uri: &[u8], server: &[u8]) -> 
     ];
     (status, data) := fetch_oauth_http(b"POST", reg_url, headers, json::to_text(&body).bytes(), b"MCP OAuth dynamic client registration")?;
     if (status < 200) || (status > 299) {
-        return failed(f"MCP server `{server.to_text_lossy()}` dynamic client registration failed (HTTP {status})".bytes());
+        return Err(failed(f"MCP server `{server.to_text_lossy()}` dynamic client registration failed (HTTP {status})".bytes()));
     }
-    doc := prov_types::parse_json(&data) ?? return failed(b"MCP OAuth dynamic client registration returned invalid JSON");
+    doc := prov_types::parse_json(&data) ?? return Err(failed(b"MCP OAuth dynamic client registration returned invalid JSON"));
     cid := get_str(&doc, b"client_id");
     if cid.len() == 0 {
-        return failed(b"MCP OAuth dynamic client registration omitted client_id");
+        return Err(failed(b"MCP OAuth dynamic client registration omitted client_id"));
     }
     csec := get_str(&doc, b"client_secret");
     (cid, csec)
@@ -1156,10 +1156,10 @@ fn parse_oauth_token_reply(
     fallback_scope: &[u8],
     now_ms: u64
 ) -> McpError!McpOAuthToken {
-    doc := prov_types::parse_json(data) ?? return failed(b"OAuth token endpoint returned invalid JSON");
+    doc := prov_types::parse_json(data) ?? return Err(failed(b"OAuth token endpoint returned invalid JSON"));
     access := get_str(&doc, b"access_token");
     if access.len() == 0 {
-        return failed(b"OAuth token endpoint omitted access_token");
+        return Err(failed(b"OAuth token endpoint omitted access_token"));
     }
     mut refresh := get_str(&doc, b"refresh_token");
     if refresh.len() == 0 {
@@ -1192,15 +1192,15 @@ fn parse_oauth_token_reply(
 
 fn refresh_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8], posted_refresh: &[u8], now_ms: u64) -> McpError!McpOAuthToken {
     if borg_home.len() == 0 {
-        return failed(b"borg_home is not configured for MCP OAuth refresh");
+        return Err(failed(b"borg_home is not configured for MCP OAuth refresh"));
     }
     lock := match prov_auth::lock_file(mcp_oauth_lock_path(borg_home).bytes(), prov_auth::LOCK_TIMEOUT_MS) {
         Ok(l) => l,
-        Err(e) => { return failed(e.message().bytes()); }
+        Err(e) => { return Err(failed(e.message().bytes())); }
     };
     defer lock.release();
     Some(stored) := load_oauth_token(borg_home, server, expected_url) else {
-        return auth_required_err(f"MCP server `{server.to_text_lossy()}` requires OAuth sign-in".bytes(), b"", b"");
+        return Err(auth_required_err(f"MCP server `{server.to_text_lossy()}` requires OAuth sign-in".bytes(), b"", b""));
     };
     // Compare-and-swap: adopt a sibling's already-rotated or freshly extended token.
     if (posted_refresh.len() > 0) && (stored.refresh_token.bytes() != posted_refresh) && (stored.access_token.len() > 0) {
@@ -1209,10 +1209,10 @@ fn refresh_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8], pos
         }
     }
     if (stored.refresh_token.len() == 0) || (stored.token_url.len() == 0) {
-        return auth_required_err(f"MCP server `{server.to_text_lossy()}` OAuth token expired; run /mcp login {server.to_text_lossy()}".bytes(), b"", stored.scope.bytes());
+        return Err(auth_required_err(f"MCP server `{server.to_text_lossy()}` OAuth token expired; run /mcp login {server.to_text_lossy()}".bytes(), b"", stored.scope.bytes()));
     }
     if !safe_oauth_url(stored.token_url.bytes()) {
-        return failed(f"MCP server `{server.to_text_lossy()}` stored token_url is invalid".bytes());
+        return Err(failed(f"MCP server `{server.to_text_lossy()}` stored token_url is invalid".bytes()));
     }
     mut form := f"grant_type=refresh_token&refresh_token={prov_login::form_encode(stored.refresh_token.bytes())}";
     if stored.client_id.len() > 0 {
@@ -1230,10 +1230,10 @@ fn refresh_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8], pos
     ];
     (status, data) := fetch_oauth_http(b"POST", stored.token_url.bytes(), headers, form.bytes(), b"MCP OAuth refresh")?;
     if (status == 400) || (status == 401) || (status == 403) {
-        return auth_required_err(f"MCP server `{server.to_text_lossy()}` OAuth refresh rejected (HTTP {status}); run /mcp login {server.to_text_lossy()}".bytes(), b"", stored.scope.bytes());
+        return Err(auth_required_err(f"MCP server `{server.to_text_lossy()}` OAuth refresh rejected (HTTP {status}); run /mcp login {server.to_text_lossy()}".bytes(), b"", stored.scope.bytes()));
     }
     if (status < 200) || (status > 299) {
-        return failed(f"MCP server `{server.to_text_lossy()}` OAuth refresh failed (HTTP {status})".bytes());
+        return Err(failed(f"MCP server `{server.to_text_lossy()}` OAuth refresh failed (HTTP {status})".bytes()));
     }
     fresh := parse_oauth_token_reply(
         &data,
@@ -1263,7 +1263,7 @@ fn refresh_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8], pos
     }
     doc := jobj([]json::Member[jm("servers", jobj(entries))]);
     match prov_auth::write_secret_file(path.bytes(), json::to_text(&doc).bytes()) {
-        Err(e) => { return failed(e.message().bytes()); },
+        Err(e) => { return Err(failed(e.message().bytes())); },
         _ => {}
     }
     fresh
@@ -1302,10 +1302,10 @@ impl McpOAuthFlow {
         now_ms: u64
     ) -> McpError!McpOAuthFlow {
         if !is_http_spec(spec) {
-            return failed(f"MCP server `{spec.name}` is not an HTTP server".bytes());
+            return Err(failed(f"MCP server `{spec.name}` is not an HTTP server".bytes()));
         }
         if spec.url.len() == 0 {
-            return failed(f"MCP server `{spec.name}` has no URL".bytes());
+            return Err(failed(f"MCP server `{spec.name}` has no URL".bytes()));
         }
         disc := discover_oauth(spec, resource_metadata_hint, scope_hint)?;
         mut loopback := []prov_login::LoopbackListener();
@@ -1313,7 +1313,7 @@ impl McpOAuthFlow {
         if redirect.len() == 0 {
             l := match prov_login::LoopbackListener::bind() {
                 Ok(b) => b,
-                Err(e) => { return failed(e.message().bytes()); }
+                Err(e) => { return Err(failed(e.message().bytes())); }
             };
             redirect = f"http://127.0.0.1:{l.port}/callback";
             loopback.push(l);
@@ -1328,7 +1328,7 @@ impl McpOAuthFlow {
                 for l in mem::replace(&mut loopback, []prov_login::LoopbackListener()) {
                     l.close();
                 }
-                return failed(f"MCP server `{spec.name}` requires oauth.client_id (dynamic client registration is not advertised)".bytes());
+                return Err(failed(f"MCP server `{spec.name}` requires oauth.client_id (dynamic client registration is not advertised)".bytes()));
             }
             match register_oauth_client(disc.registration_url.bytes(), redirect.bytes(), spec.name.bytes()) {
                 Ok(pair) => {
@@ -1341,7 +1341,7 @@ impl McpOAuthFlow {
                     for l in mem::replace(&mut loopback, []prov_login::LoopbackListener()) {
                         l.close();
                     }
-                    return e;
+                    return Err(e);
                 }
             }
         }
@@ -1349,14 +1349,14 @@ impl McpOAuthFlow {
             Ok(v) => v,
             Err(e) => {
                 for l in mem::replace(&mut loopback, []prov_login::LoopbackListener()) { l.close(); }
-                return failed(e.message().bytes());
+                return Err(failed(e.message().bytes()));
             }
         };
         state := match prov_login::random_token() {
             Ok(st) => st,
             Err(e) => {
                 for l in mem::replace(&mut loopback, []prov_login::LoopbackListener()) { l.close(); }
-                return failed(e.message().bytes());
+                return Err(failed(e.message().bytes()));
             }
         };
         challenge := prov_login::pkce_challenge(verifier.bytes());
@@ -1486,7 +1486,7 @@ fn push_word(out: &mut []u8, w: u64) {
 // or extend this process's environment.
 pub fn spawn_stdio(argv: &[string], cwd: &[u8], env_keys: &[string], env_vals: &[string], pipe_stderr: bool) -> McpError!ffi_sys::BorgProc {
     if argv.len() == 0 {
-        return failed(b"empty command");
+        return Err(failed(b"empty command"));
     }
     mut cargs := [][]u8();
     for a in argv {
@@ -1550,7 +1550,7 @@ pub fn spawn_stdio(argv: &[string], cwd: &[u8], env_keys: &[string], env_vals: &
         rc = ffi_sys::borg_proc_spawn(opts, &mut proc);
     }
     if rc != 0 {
-        return failed(f"cannot start `{argv[0]}` (errno {0 - rc})".bytes());
+        return Err(failed(f"cannot start `{argv[0]}` (errno {0 - rc})".bytes()));
     }
     proc
 }
@@ -1658,7 +1658,7 @@ impl McpServerConn {
                 c.proc = p;
             },
             Err(e) => {
-                return failed(f"failed to start MCP server `{spec.name}` with executable `{spec.command}`: {e.message}".bytes());
+                return Err(failed(f"failed to start MCP server `{spec.name}` with executable `{spec.command}`: {e.message}".bytes()));
             }
         }
         c.running = true;
@@ -1768,17 +1768,17 @@ impl McpServerConn {
 
     pub fn write_line(&mut self, line: &[u8]) -> McpError!() {
         if line.len() > MAX_MESSAGE_BYTES + 1 {
-            return failed(f"outgoing MCP message exceeded {MAX_MESSAGE_BYTES} bytes".bytes());
+            return Err(failed(f"outgoing MCP message exceeded {MAX_MESSAGE_BYTES} bytes".bytes()));
         }
         if !self.running {
-            return make_err(McpFault::Closed, f"MCP server `{self.name}` is not running".bytes());
+            return Err(make_err(McpFault::Closed, f"MCP server `{self.name}` is not running".bytes()));
         }
         if !tool_builtins::write_all_fd(self.proc.stdin_fd, line) {
             (exited, diag) := self.exit_diagnostics();
             if exited {
-                return make_err(McpFault::Closed, f"MCP server `{self.name}` closed its stdout{diag}".bytes());
+                return Err(make_err(McpFault::Closed, f"MCP server `{self.name}` closed its stdout{diag}".bytes()));
             }
-            return make_err(McpFault::Closed, f"failed writing to MCP server `{self.name}`{diag}".bytes());
+            return Err(make_err(McpFault::Closed, f"failed writing to MCP server `{self.name}`{diag}".bytes()));
         }
         ()
     }
@@ -1822,13 +1822,13 @@ impl McpServerConn {
                         },
                         .Ignored => {},
                         .Invalid(why) => {
-                            return failed(f"MCP server `{self.name}` emitted {why}".bytes());
+                            return Err(failed(f"MCP server `{self.name}` emitted {why}".bytes()));
                         }
                     }
                     continue;
                 },
                 .Overflow => {
-                    return failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes());
+                    return Err(failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes()));
                 },
                 .Waiting => {}
             }
@@ -1836,23 +1836,23 @@ impl McpServerConn {
                 line := self.proto.cancelled(id);
                 self.write_line(&line) ?? ();
                 self.close();
-                return make_err(McpFault::Cancelled, b"MCP request cancelled");
+                return Err(make_err(McpFault::Cancelled, b"MCP request cancelled"));
             }
             mut dropped: u64 = 0;
             open := tool_builtins::drain_fd(self.proc.stdout_fd, &mut self.out_buf, 2 * MAX_MESSAGE_BYTES + 65536, &mut dropped);
             self.drain_stderr();
             if dropped != 0 {
-                return failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes());
+                return Err(failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes()));
             }
             if !open {
                 if self.out_buf.contains(b"\n") {
                     continue;
                 }
-                return self.closed_error();
+                return Err(self.closed_error());
             }
             now := tool_builtins::now_ms();
             if now >= deadline {
-                return make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.to_text_lossy()}`".bytes());
+                return Err(make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.to_text_lossy()}`".bytes()));
             }
             tool_builtins::wait_fds(&[self.proc.stdout_fd, self.proc.stderr_fd], 1, (deadline - now).min(50));
         }
@@ -1877,7 +1877,7 @@ impl McpServerConn {
         if self.http_bearer_token_env.len() > 0 {
             val := (env::var(&self.http_bearer_token_env) ?? "".to_string()).bytes().trim().to_text_lossy();
             if val.len() == 0 {
-                return failed(f"MCP server `{self.name}` requires env var `{self.http_bearer_token_env}`".bytes());
+                return Err(failed(f"MCP server `{self.name}` requires env var `{self.http_bearer_token_env}`".bytes()));
             }
             return (f"Bearer {val}", false, "".to_string());
         }
@@ -1923,7 +1923,7 @@ impl McpServerConn {
         loop {
             if cancel() {
                 conn.close();
-                return make_err(McpFault::Cancelled, b"MCP request cancelled");
+                return Err(make_err(McpFault::Cancelled, b"MCP request cancelled"));
             }
             match conn.read_chunk_nowait() {
                 Ok(p) => {
@@ -1931,7 +1931,7 @@ impl McpServerConn {
                         .Data(d) => {
                             if body.len() + d.len() > MAX_MESSAGE_BYTES {
                                 conn.close();
-                                return failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes());
+                                return Err(failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes()));
                             }
                             body.append(&d);
                         },
@@ -1942,7 +1942,7 @@ impl McpServerConn {
                             now := tool_builtins::now_ms();
                             if now >= deadline {
                                 conn.close();
-                                return make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.to_text_lossy()}`".bytes());
+                                return Err(make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.to_text_lossy()}`".bytes()));
                             }
                             conn.wait_readable((deadline - now).min(50));
                         }
@@ -1950,7 +1950,7 @@ impl McpServerConn {
                 },
                 Err(e) => {
                     conn.close();
-                    return failed(f"MCP server `{self.name}` failed reading `{method.to_text_lossy()}` ({e.code}): {scrub_secrets(e.message.bytes())}".bytes());
+                    return Err(failed(f"MCP server `{self.name}` failed reading `{method.to_text_lossy()}` ({e.code}): {scrub_secrets(e.message.bytes())}".bytes()));
                 }
             }
         }
@@ -1982,7 +1982,7 @@ impl McpServerConn {
         loop {
             if cancel() {
                 conn.close();
-                return make_err(McpFault::Cancelled, b"MCP request cancelled");
+                return Err(make_err(McpFault::Cancelled, b"MCP request cancelled"));
             }
             while Some(ev) := sse.next() {
                 data := ev.data.trim();
@@ -2011,7 +2011,7 @@ impl McpServerConn {
                                 Err(e) => {
                                     _ := e;
                                     conn.close();
-                                    return failed(f"MCP server `{self.name}` emitted malformed SSE stream".bytes());
+                                    return Err(failed(f"MCP server `{self.name}` emitted malformed SSE stream".bytes()));
                                 },
                                 _ => {}
                             }
@@ -2035,13 +2035,13 @@ impl McpServerConn {
                                 }
                             }
                             conn.close();
-                            return failed(f"MCP server `{self.name}` SSE stream ended without a response to `{method.to_text_lossy()}`".bytes());
+                            return Err(failed(f"MCP server `{self.name}` SSE stream ended without a response to `{method.to_text_lossy()}`".bytes()));
                         },
                         .WouldBlock => {
                             now := tool_builtins::now_ms();
                             if now >= deadline {
                                 conn.close();
-                                return make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.to_text_lossy()}`".bytes());
+                                return Err(make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.to_text_lossy()}`".bytes()));
                             }
                             conn.wait_readable((deadline - now).min(50));
                         }
@@ -2049,7 +2049,7 @@ impl McpServerConn {
                 },
                 Err(e) => {
                     conn.close();
-                    return failed(f"MCP server `{self.name}` SSE read failed for `{method.to_text_lossy()}` ({e.code}): {scrub_secrets(e.message.bytes())}".bytes());
+                    return Err(failed(f"MCP server `{self.name}` SSE read failed for `{method.to_text_lossy()}` ({e.code}): {scrub_secrets(e.message.bytes())}".bytes()));
                 }
             }
         }
@@ -2058,12 +2058,12 @@ impl McpServerConn {
     fn parse_http_json_response(&self, body: &[u8], expected_id: u64, method: &[u8]) -> McpError!McpResponse {
         trimmed := body.trim();
         if trimmed.len() == 0 {
-            return failed(f"MCP server `{self.name}` returned an empty body for `{method.to_text_lossy()}`".bytes());
+            return Err(failed(f"MCP server `{self.name}` returned an empty body for `{method.to_text_lossy()}`".bytes()));
         }
         if trimmed[0] == '[' {
-            arr := json::parse(trimmed) ?? return failed(f"MCP server `{self.name}` emitted invalid JSON".bytes());
+            arr := json::parse(trimmed) ?? return Err(failed(f"MCP server `{self.name}` emitted invalid JSON".bytes()));
             Some(items) := arr.as_array() else {
-                return failed(f"MCP server `{self.name}` emitted invalid JSON batch".bytes());
+                return Err(failed(f"MCP server `{self.name}` emitted invalid JSON batch".bytes()));
             };
             for it in items {
                 line := json::to_text(it);
@@ -2076,24 +2076,24 @@ impl McpServerConn {
                     _ => {}
                 }
             }
-            return failed(f"MCP server `{self.name}` batch response omitted id {expected_id}".bytes());
+            return Err(failed(f"MCP server `{self.name}` batch response omitted id {expected_id}".bytes()));
         }
         match self.proto.on_line(trimmed) {
             .Response(r) => {
                 if r.id == expected_id {
                     return r;
                 }
-                failed(f"MCP server `{self.name}` answered with mismatched id {r.id}".bytes())
+                Err(failed(f"MCP server `{self.name}` answered with mismatched id {r.id}".bytes()))
             },
-            .Invalid(why) => failed(f"MCP server `{self.name}` emitted {why}".bytes()),
-            _ => failed(f"MCP server `{self.name}` returned no JSON-RPC response for `{method.to_text_lossy()}`".bytes())
+            .Invalid(why) => Err(failed(f"MCP server `{self.name}` emitted {why}".bytes())),
+            _ => Err(failed(f"MCP server `{self.name}` returned no JSON-RPC response for `{method.to_text_lossy()}`".bytes()))
         }
     }
 
     // One Streamable HTTP POST exchange. Returns `(status, www_authenticate, response_opt)`.
     fn http_exchange_once<F: FnMut() -> bool>(&mut self, has_id: bool, expected_id: u64, payload: &[u8], method: &[u8], timeout_ms: u64, auth_val: &[u8], cancel: &mut F) -> McpError!(u64, string, McpResponse?) {
         if cancel() {
-            return make_err(McpFault::Cancelled, b"MCP request cancelled");
+            return Err(make_err(McpFault::Cancelled, b"MCP request cancelled"));
         }
         req := prov_types::HttpRequest {
             method: "POST".to_string(),
@@ -2108,7 +2108,7 @@ impl McpServerConn {
         mut conn := match prov_router::send(&req, &limits) {
             Ok(c) => c,
             Err(e) => {
-                return failed(f"MCP server `{self.name}` HTTP request `{method.to_text_lossy()}` failed ({e.code}): {scrub_secrets(e.message.bytes())}".bytes());
+                return Err(failed(f"MCP server `{self.name}` HTTP request `{method.to_text_lossy()}` failed ({e.code}): {scrub_secrets(e.message.bytes())}".bytes()));
             }
         };
         status := conn.status();
@@ -2134,9 +2134,9 @@ impl McpServerConn {
             conn.close();
             snippet := scrub_secrets(truncate_text(&err_body, 512).bytes());
             if snippet.len() > 0 {
-                return failed(f"MCP server `{self.name}` returned HTTP {status} for `{method.to_text_lossy()}`: {snippet}".bytes());
+                return Err(failed(f"MCP server `{self.name}` returned HTTP {status} for `{method.to_text_lossy()}`: {snippet}".bytes()));
             }
-            return failed(f"MCP server `{self.name}` returned HTTP {status} for `{method.to_text_lossy()}`".bytes());
+            return Err(failed(f"MCP server `{self.name}` returned HTTP {status} for `{method.to_text_lossy()}`".bytes()));
         }
         if !has_id {
             conn.close();
@@ -2171,22 +2171,22 @@ impl McpServerConn {
         }
         if status == 401 {
             (res_meta, scope, _) := parse_www_authenticate(www_auth.bytes());
-            return auth_required_err(
+            return Err(auth_required_err(
                 f"MCP server `{self.name}` requires authentication; run /mcp login {self.name}".bytes(),
                 res_meta.bytes(),
                 scope.bytes()
-            );
+            ));
         }
         if status == 403 {
             (res_meta, scope, err_code) := parse_www_authenticate(www_auth.bytes());
             if (err_code == "insufficient_scope") || (res_meta.len() > 0) || (scope.len() > 0) {
-                return auth_required_err(
+                return Err(auth_required_err(
                     f"MCP server `{self.name}` requires additional OAuth scopes; run /mcp login {self.name}".bytes(),
                     res_meta.bytes(),
                     scope.bytes()
-                );
+                ));
             }
-            return failed(f"MCP server `{self.name}` denied access (HTTP 403) for `{method.to_text_lossy()}`".bytes());
+            return Err(failed(f"MCP server `{self.name}` denied access (HTTP 403) for `{method.to_text_lossy()}`".bytes()));
         }
         (status, resp)
     }
@@ -2207,13 +2207,13 @@ impl McpServerConn {
         timeout := if self.http_timeout_ms > 0 { self.http_timeout_ms } else { REQUEST_TIMEOUT_MS };
         (status, resp_opt) := self.http_post_auth(true, id, &line, b"initialize", timeout, &mut never)?;
         if status == 404 {
-            return failed(f"MCP server `{self.name}` endpoint `{self.http_url}` returned HTTP 404".bytes());
+            return Err(failed(f"MCP server `{self.name}` endpoint `{self.http_url}` returned HTTP 404".bytes()));
         }
         Some(r) := resp_opt else {
-            return failed(f"MCP server `{self.name}` returned no initialize response".bytes());
+            return Err(failed(f"MCP server `{self.name}` returned no initialize response".bytes()));
         };
         if Some(e) := r.error.as_ref() {
-            return failed(f"MCP server `{self.name}` returned an error for initialize: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes());
+            return Err(failed(f"MCP server `{self.name}` returned an error for initialize: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes()));
         }
         mut ver := HTTP_PROTOCOL_VERSION.bytes().to_text_lossy();
         if Some(res) := r.result.as_ref() {
@@ -2245,18 +2245,18 @@ impl McpServerConn {
             resp_opt = retry.1;
         }
         if status == 404 {
-            return failed(f"MCP server `{self.name}` endpoint returned HTTP 404 for `{method}`".bytes());
+            return Err(failed(f"MCP server `{self.name}` endpoint returned HTTP 404 for `{method}`".bytes()));
         }
         Some(r) := resp_opt else {
-            return failed(f"MCP server `{self.name}` returned no JSON-RPC response for `{method}`".bytes());
+            return Err(failed(f"MCP server `{self.name}` returned no JSON-RPC response for `{method}`".bytes()));
         };
         if Some(e) := r.error.as_ref() {
             text := json::to_text(e);
-            return failed(f"MCP server `{self.name}` returned an error for {method}: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes());
+            return Err(failed(f"MCP server `{self.name}` returned an error for {method}: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes()));
         }
         match r.result {
             Some(v) => v,
-            None => failed(b"MCP response is missing result")
+            None => Err(failed(b"MCP response is missing result"))
         }
     }
 
@@ -2271,11 +2271,11 @@ impl McpServerConn {
         r := self.await_response(id, method.bytes(), tool_builtins::now_ms() + timeout_ms, cancel)?;
         if Some(e) := r.error.as_ref() {
             text := json::to_text(e);
-            return failed(f"MCP server `{self.name}` returned an error for {method}: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes());
+            return Err(failed(f"MCP server `{self.name}` returned an error for {method}: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes()));
         }
         match r.result {
             Some(v) => v,
-            None => failed(b"MCP response is missing result")
+            None => Err(failed(b"MCP response is missing result"))
         }
     }
 
@@ -2374,7 +2374,7 @@ fn start_legacy(spec: &McpServerSpec) -> McpError!McpServerConn {
     }
     if problem.len() != 0 {
         conn.close();
-        return make_err(fault, f"failed to initialize MCP server `{spec.name}`: {problem}".bytes());
+        return Err(make_err(fault, f"failed to initialize MCP server `{spec.name}`: {problem}".bytes()));
     }
     note := conn.proto.notify("notifications/initialized", jobj([]json::Member()));
     conn.write_line(&note)?;
@@ -2383,7 +2383,7 @@ fn start_legacy(spec: &McpServerSpec) -> McpError!McpServerConn {
 
 fn start_http_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerConn {
     if spec.url.len() == 0 {
-        return failed(f"MCP server `{spec.name}` is missing a url".bytes());
+        return Err(failed(f"MCP server `{spec.name}` is missing a url".bytes()));
     }
     mut conn := McpServerConn::http(spec, borg_home);
     conn.http_initialize()?;
@@ -2393,7 +2393,7 @@ fn start_http_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServ
 // Launches and handshakes one server (see the module comment for the negotiation).
 fn start_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerConn {
     if spec.config_error.len() != 0 {
-        return failed(f"MCP server `{spec.name}` is misconfigured: {spec.config_error}".bytes());
+        return Err(failed(f"MCP server `{spec.name}` is misconfigured: {spec.config_error}".bytes()));
     }
     if is_http_spec(spec) {
         return start_http_server(spec, borg_home);
@@ -2403,7 +2403,7 @@ fn start_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerCon
             return start_legacy(spec);
         }
         if mode != "auto" {
-            return failed(f"MCP server `{spec.name}` has invalid BORG_MCP_PROTOCOL `{mode}`; expected auto or legacy".bytes());
+            return Err(failed(f"MCP server `{spec.name}` has invalid BORG_MCP_PROTOCOL `{mode}`; expected auto or legacy".bytes()));
         }
     }
     mut never := || false;
@@ -2416,7 +2416,7 @@ fn start_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerCon
         .Unsupported(supported) => {
             Some(version) := select_modern_version(&supported) else {
                 conn.close();
-                return failed(f"MCP server `{spec.name}` supports no mutually compatible modern protocol version".bytes());
+                return Err(failed(f"MCP server `{spec.name}` supports no mutually compatible modern protocol version".bytes()));
             };
             match probe(&mut conn, version.bytes(), &mut never) {
                 .Ready(v) => {
@@ -2425,7 +2425,7 @@ fn start_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerCon
                 },
                 _ => {
                     conn.close();
-                    return failed(f"MCP server `{spec.name}` rejected the negotiated protocol version `{version}`".bytes());
+                    return Err(failed(f"MCP server `{spec.name}` rejected the negotiated protocol version `{version}`".bytes()));
                 }
             }
         },
@@ -2438,12 +2438,12 @@ fn start_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerCon
 
 // Appends one `tools/list` page; answers its `nextCursor` ("" on the last page).
 fn tools_page(result: &json::Value, tools: &mut []ListedTool) -> McpError!string {
-    list := result.get("tools") ?? return failed(b"MCP tools/list response is missing tools");
-    items := list.as_array() ?? return failed(b"MCP tools/list response is missing tools");
+    list := result.get("tools") ?? return Err(failed(b"MCP tools/list response is missing tools"));
+    items := list.as_array() ?? return Err(failed(b"MCP tools/list response is missing tools"));
     for t in items {
         name := get_str(t, b"name");
         if name.bytes().trim().len() == 0 {
-            return failed(b"MCP tool is missing a nonempty name");
+            return Err(failed(b"MCP tool is missing a nonempty name"));
         }
         mut schema := jobj([]json::Member[jm("type", jstr(b"object")), jm("properties", jobj([]json::Member()))]);
         if Some(s) := t.get("inputSchema") {
@@ -2457,9 +2457,9 @@ fn tools_page(result: &json::Value, tools: &mut []ListedTool) -> McpError!string
     if next.is_null() {
         return "".to_string();
     }
-    c := next.as_str() ?? return failed(b"MCP tools/list returned an invalid pagination cursor");
+    c := next.as_str() ?? return Err(failed(b"MCP tools/list returned an invalid pagination cursor"));
     if c.len() == 0 {
-        return failed(b"MCP tools/list returned an invalid pagination cursor");
+        return Err(failed(b"MCP tools/list returned an invalid pagination cursor"));
     }
     c.to_text_lossy()
 }
@@ -2475,7 +2475,7 @@ fn list_tools(conn: &mut McpServerConn) -> McpError![]ListedTool {
     for page in MAX_TOOL_PAGES {
         now := tool_builtins::now_ms();
         if now >= deadline {
-            return make_err(McpFault::Timeout, b"MCP tool discovery timed out");
+            return Err(make_err(McpFault::Timeout, b"MCP tool discovery timed out"));
         }
         result := if conn.is_http {
             mut params := []json::Member();
@@ -2488,11 +2488,11 @@ fn list_tools(conn: &mut McpServerConn) -> McpError![]ListedTool {
             conn.write_line(&line)?;
             r := conn.await_response(id, b"tools/list", deadline, &mut never)?;
             if Some(e) := r.error.as_ref() {
-                return failed(f"MCP server `{conn.name}` returned an error for tools/list: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes());
+                return Err(failed(f"MCP server `{conn.name}` returned an error for tools/list: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes()));
             }
             match r.result {
                 Some(res) => res,
-                None => { return failed(b"MCP response is missing result"); }
+                None => { return Err(failed(b"MCP response is missing result")); }
             }
         };
         next := tools_page(&result, &mut tools)?;
@@ -2500,12 +2500,12 @@ fn list_tools(conn: &mut McpServerConn) -> McpError![]ListedTool {
             return tools;
         }
         if cursors.contains(&next) {
-            return failed(b"MCP tools/list repeated a pagination cursor");
+            return Err(failed(b"MCP tools/list repeated a pagination cursor"));
         }
         cursors.push(next.to_text_lossy());
         cursor = next;
     }
-    failed(b"MCP tools/list exceeded 100 pages")
+    Err(failed(b"MCP tools/list exceeded 100 pages"))
 }
 
 // ---------- runtime ----------
@@ -2781,7 +2781,7 @@ impl McpRuntime {
                 }
             }
             if duplicate {
-                return failed(f"duplicate MCP tool name `{full}`".bytes());
+                return Err(failed(f"duplicate MCP tool name `{full}`".bytes()));
             }
             added.push(McpTool { full_name: full, wire_name: t.name, server: i, description: t.description, input_schema: t.input_schema });
         }

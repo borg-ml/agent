@@ -367,30 +367,30 @@ fn resolve<a>(buf: &a [u8], seg: u64, idx: u64) -> Status!Resolved {
     sid := hi;
     pad := lo >> 3;
     if sid >= seg_count(buf) {
-        return Status::ERR_BOUNDS;
+        return Err(Status::ERR_BOUNDS);
     }
     sbase := seg_base(buf, sid);
     if (lo & 4) == 0 {
         if pad + 1 > seg_words(buf, sid) {
-            return Status::ERR_BOUNDS;
+            return Err(Status::ERR_BOUNDS);
         }
         qlo := rd32(buf, sbase + pad * 8);
         if (qlo & 3) == 2 {
-            return Status::ERR_FORMAT;
+            return Err(Status::ERR_FORMAT);
         }
         return Resolved { seg: sid, lo: qlo, hi: rd32(buf, sbase + pad * 8 + 4), at: (pad + 1).i64() + ptr_off(qlo) };
     }
     if pad + 2 > seg_words(buf, sid) {
-        return Status::ERR_BOUNDS;
+        return Err(Status::ERR_BOUNDS);
     }
     llo := rd32(buf, sbase + pad * 8);
     tlo := rd32(buf, sbase + pad * 8 + 8);
     if ((llo & 7) != 2) || ((tlo & 3) == 2) {
-        return Status::ERR_FORMAT;
+        return Err(Status::ERR_FORMAT);
     }
     sid2 := rd32(buf, sbase + pad * 8 + 4);
     if sid2 >= seg_count(buf) {
-        return Status::ERR_BOUNDS;
+        return Err(Status::ERR_BOUNDS);
     }
     return Resolved { seg: sid2, lo: tlo, hi: rd32(buf, sbase + pad * 8 + 12), at: (llo >> 3).i64() };
 }
@@ -431,19 +431,19 @@ fn list_info<a>(buf: &a [u8], r: Resolved) -> Status!ListInfo {
     base := seg_base(buf, r.seg);
     if es == 7 {
         if !in_bounds(buf, r.seg, r.at, count + 1) {
-            return Status::ERR_BOUNDS;
+            return Err(Status::ERR_BOUNDS);
         }
         at := r.at.u64();
         tlo := rd32(buf, base + at * 8);
         thi := rd32(buf, base + at * 8 + 4);
         if (tlo & 3) != 0 {
-            return Status::ERR_FORMAT;
+            return Err(Status::ERR_FORMAT);
         }
         n := tlo >> 2;
         dw := thi & 65535;
         pc := thi >> 16;
         if n * (dw + pc) > count {
-            return Status::ERR_BOUNDS;
+            return Err(Status::ERR_BOUNDS);
         }
         return ListInfo { seg: r.seg, base: base, at: at + 1, count: n, words: count, es: es, dw: dw, pc: pc };
     }
@@ -454,7 +454,7 @@ fn list_info<a>(buf: &a [u8], r: Resolved) -> Status!ListInfo {
         pc = 0;
     }
     if !in_bounds(buf, r.seg, r.at, words) {
-        return Status::ERR_BOUNDS;
+        return Err(Status::ERR_BOUNDS);
     }
     return ListInfo { seg: r.seg, base: base, at: r.at.u64(), count: count, words: words, es: es, dw: 0, pc: pc };
 }
@@ -550,18 +550,18 @@ fn blob_required(f: FieldDesc) -> bool {
 fn check_blob<a>(f: FieldDesc, b: &a [u8], text: bool) -> Status!() {
     n := b.len();
     if (f.max_len != 0) && (n > f.max_len) {
-        return Status::ERR_LIMIT;
+        return Err(Status::ERR_LIMIT);
     }
     if (n < f.min_len) || ((f.fixed_len != 0) && (n != f.fixed_len)) {
-        return Status::ERR_VALUE;
+        return Err(Status::ERR_VALUE);
     }
     if (f.flags & F_UUID_V7) != 0 {
         if (n != 16) || ((b[6].u64() >> 4) != 7) || ((b[8].u64() & 192) != 128) {
-            return Status::ERR_VALUE;
+            return Err(Status::ERR_VALUE);
         }
     }
     if text && !utf8_ok(b) {
-        return Status::ERR_UTF8;
+        return Err(Status::ERR_UTF8);
     }
     return ();
 }
@@ -576,29 +576,29 @@ pub struct Message<a> {
 fn validate_header(buf: &[u8]) -> Status!() {
     n := buf.len();
     if n < 8 {
-        return Status::ERR_TRUNCATED;
+        return Err(Status::ERR_TRUNCATED);
     }
     count := rd32(buf, 0) + 1;
     if count > MAX_SEGMENTS {
-        return Status::ERR_LIMIT;
+        return Err(Status::ERR_LIMIT);
     }
     header := (4 * (count + 1) + 7) / 8 * 8;
     if n < header {
-        return Status::ERR_TRUNCATED;
+        return Err(Status::ERR_TRUNCATED);
     }
     mut total: u64 = header;
     for i in count {
         words := rd32(buf, 4 + 4 * i);
         if total + words * 8 > n {
-            return Status::ERR_TRUNCATED;
+            return Err(Status::ERR_TRUNCATED);
         }
         total += words * 8;
     }
     if total != n {
-        return Status::ERR_FORMAT;
+        return Err(Status::ERR_FORMAT);
     }
     if rd32(buf, 4) == 0 {
-        return Status::ERR_BOUNDS;
+        return Err(Status::ERR_BOUNDS);
     }
     return ();
 }
@@ -639,7 +639,7 @@ struct Walk<a> {
 impl<a> Walk<a> {
     fn spend(&mut self, words: u64) -> Status!() {
         if words > self.left {
-            return Status::ERR_TRAVERSAL;
+            return Err(Status::ERR_TRAVERSAL);
         }
         self.left -= words;
         return ();
@@ -650,7 +650,7 @@ impl<a> Walk<a> {
             return ();
         }
         if depth >= self.nesting {
-            return Status::ERR_NESTING;
+            return Err(Status::ERR_NESTING);
         }
         r := resolve(self.buf, seg, idx)?;
         kind := r.lo & 3;
@@ -658,7 +658,7 @@ impl<a> Walk<a> {
             dw := r.hi & 65535;
             pc := r.hi >> 16;
             if !in_bounds(self.buf, r.seg, r.at, dw + pc) {
-                return Status::ERR_BOUNDS;
+                return Err(Status::ERR_BOUNDS);
             }
             self.spend(dw + pc)?;
             at := r.at.u64();
@@ -668,7 +668,7 @@ impl<a> Walk<a> {
             return ();
         }
         if kind != 1 {
-            return Status::ERR_FORMAT;
+            return Err(Status::ERR_FORMAT);
         }
         li := list_info(self.buf, r)?;
         per := li.dw + li.pc;
@@ -699,16 +699,16 @@ impl<a> Walk<a> {
                 return ();
             }
             if blob_required(f) {
-                return Status::ERR_VALUE;
+                return Err(Status::ERR_VALUE);
             }
             return ();
         }
         if depth >= self.nesting {
-            return Status::ERR_NESTING;
+            return Err(Status::ERR_NESTING);
         }
         r := resolve(self.buf, seg, idx)?;
         if ((r.lo & 3) != 1) || ((r.hi & 7) != 2) {
-            return Status::ERR_FORMAT;
+            return Err(Status::ERR_FORMAT);
         }
         li := list_info(self.buf, r)?;
         self.spend(li.words)?;
@@ -716,7 +716,7 @@ impl<a> Walk<a> {
         mut end: u64 = start + li.count;
         if text {
             if (li.count == 0) || (self.buf[end - 1] != 0) {
-                return Status::ERR_FORMAT;
+                return Err(Status::ERR_FORMAT);
             }
             end -= 1;
         }
@@ -728,16 +728,16 @@ impl<a> Walk<a> {
             return self.body(0, 0, 0, 0, d, depth);
         }
         if depth >= self.nesting {
-            return Status::ERR_NESTING;
+            return Err(Status::ERR_NESTING);
         }
         r := resolve(self.buf, seg, idx)?;
         if (r.lo & 3) != 0 {
-            return Status::ERR_FORMAT;
+            return Err(Status::ERR_FORMAT);
         }
         dw := r.hi & 65535;
         pc := r.hi >> 16;
         if !in_bounds(self.buf, r.seg, r.at, dw + pc) {
-            return Status::ERR_BOUNDS;
+            return Err(Status::ERR_BOUNDS);
         }
         self.spend(dw + pc)?;
         return self.body(r.seg, r.at.u64(), dw, pc, d, depth + 1);
@@ -748,11 +748,11 @@ impl<a> Walk<a> {
             return ();
         }
         if depth >= self.nesting {
-            return Status::ERR_NESTING;
+            return Err(Status::ERR_NESTING);
         }
         r := resolve(self.buf, seg, idx)?;
         if (r.lo & 3) != 1 {
-            return Status::ERR_FORMAT;
+            return Err(Status::ERR_FORMAT);
         }
         es := r.hi & 7;
         mut want: u64 = 6;
@@ -760,11 +760,11 @@ impl<a> Walk<a> {
             want = 7;
         }
         if es != want {
-            return Status::ERR_FORMAT;
+            return Err(Status::ERR_FORMAT);
         }
         li := list_info(self.buf, r)?;
         if li.count > f.max_count {
-            return Status::ERR_LIMIT;
+            return Err(Status::ERR_LIMIT);
         }
         per := li.dw + li.pc;
         mut cost: u64 = li.words;
@@ -800,14 +800,14 @@ impl<a> Walk<a> {
             }
             if f.kind == K_ENUM {
                 if s.read_u16(2 * f.slot) >= f.enum_count {
-                    return Status::ERR_VALUE;
+                    return Err(Status::ERR_VALUE);
                 }
                 continue;
             }
             if f.slot >= pc {
                 if (f.kind == K_TEXT) || (f.kind == K_DATA) {
                     if ((f.flags & F_OPTIONAL) == 0) && blob_required(f) {
-                        return Status::ERR_VALUE;
+                        return Err(Status::ERR_VALUE);
                     }
                 } else if f.kind == K_STRUCT {
                     self.body(0, 0, 0, 0, f.sub, depth)?;
@@ -990,15 +990,15 @@ impl<a> List<a> {
 // ---- Frames -------------------------------------------------------------------------------
 
 pub fn frame_check(kind: u64, lane: u64, len: u64) -> Status!() {
-    info := message_info(kind) ?? return Status::ERR_KIND;
+    info := message_info(kind) ?? return Err(Status::ERR_KIND);
     if lane != info.lane.u8().u64() {
-        return Status::ERR_LANE;
+        return Err(Status::ERR_LANE);
     }
     if len > MAX_FRAME_PAYLOAD {
-        return Status::ERR_LIMIT;
+        return Err(Status::ERR_LIMIT);
     }
     if (lane == BULK_LANE) && (len > BULK_MAX_PAYLOAD) {
-        return Status::ERR_LIMIT;
+        return Err(Status::ERR_LIMIT);
     }
     return ();
 }
@@ -1012,7 +1012,7 @@ fn check_message(bytes: &[u8], desc: u64) -> Status!() {
 // Checks kind/lane/size, parses and validates a frame body; returns the zero-copy message.
 pub fn decode_frame<a>(kind: u64, lane: u64, bytes: &a [u8]) -> Status!Message<a> {
     frame_check(kind, lane, bytes.len())?;
-    info := message_info(kind) ?? return Status::ERR_KIND;
+    info := message_info(kind) ?? return Err(Status::ERR_KIND);
     m := Message::parse(bytes)?;
     m.validate(info.desc)?;
     return m;
@@ -1022,7 +1022,7 @@ pub fn decode_frame<a>(kind: u64, lane: u64, bytes: &a [u8]) -> Status!Message<a
 // the validated unpacked bytes; view them with `Message::parse` (or `S::root`).
 pub fn decode_frame_packed<a>(kind: u64, lane: u64, packed: &a [u8], max_unpacked: u64) -> Status![]u8 {
     frame_check(kind, lane, packed.len())?;
-    info := message_info(kind) ?? return Status::ERR_KIND;
+    info := message_info(kind) ?? return Err(Status::ERR_KIND);
     out := unpack(packed, max_unpacked)?;
     check_message(out[..], info.desc)?;
     return out;
@@ -1042,7 +1042,7 @@ fn zero_word<a>(b: &a [u8], i: u64) -> bool {
 pub fn pack<a>(input: &a [u8]) -> Status![]u8 {
     n := input.len();
     if (n % 8) != 0 {
-        return Status::ERR_ARG;
+        return Err(Status::ERR_ARG);
     }
     mut out := []u8();
     mut i: u64 = 0;
@@ -1099,12 +1099,12 @@ pub fn unpack<a>(input: &a [u8], max_len: u64) -> Status![]u8 {
         tag := input[i].u64();
         i += 1;
         if out.len() + 8 > max_len {
-            return Status::ERR_LIMIT;
+            return Err(Status::ERR_LIMIT);
         }
         for k in 8 {
             if ((tag >> k) & 1) != 0 {
                 if i >= n {
-                    return Status::ERR_PACKED;
+                    return Err(Status::ERR_PACKED);
                 }
                 out.push(input[i]);
                 i += 1;
@@ -1114,12 +1114,12 @@ pub fn unpack<a>(input: &a [u8], max_len: u64) -> Status![]u8 {
         }
         if (tag == 0) || (tag == 255) {
             if i >= n {
-                return Status::ERR_PACKED;
+                return Err(Status::ERR_PACKED);
             }
             run := input[i].u64() * 8;
             i += 1;
             if out.len() + run > max_len {
-                return Status::ERR_LIMIT;
+                return Err(Status::ERR_LIMIT);
             }
             if tag == 0 {
                 for k in run {
@@ -1127,7 +1127,7 @@ pub fn unpack<a>(input: &a [u8], max_len: u64) -> Status![]u8 {
                 }
             } else {
                 if n - i < run {
-                    return Status::ERR_PACKED;
+                    return Err(Status::ERR_PACKED);
                 }
                 for k in run {
                     out.push(input[i + k]);
@@ -1159,7 +1159,7 @@ impl Builder {
     // Allocates zeroed words; returns their segment word index.
     pub fn alloc(&mut self, words: u64) -> Status!u64 {
         if words > 536870911 {
-            return Status::ERR_BUFFER;
+            return Err(Status::ERR_BUFFER);
         }
         need := self.used + words * 8;
         if need > self.buf.len() {
@@ -1206,7 +1206,7 @@ impl Builder {
 
     pub fn root(&mut self, data_words: u64, ptr_count: u64) -> Status!StructBuilder {
         if self.used != 8 {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         self.alloc(1)?;
         top := StructBuilder { data: 0, ptrs: 0, data_words: 0, ptr_count: 1 };
@@ -1215,18 +1215,18 @@ impl Builder {
 
     // Writes the segment table and validates the message as `kind`; then `bytes()` is the frame.
     pub fn finish(&mut self, kind: u64) -> Status!() {
-        info := message_info(kind) ?? return Status::ERR_KIND;
+        info := message_info(kind) ?? return Err(Status::ERR_KIND);
         if self.used <= 8 {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         self.put32(0, 0);
         self.put32(4, (self.used - 8) / 8);
         check_message(self.buf[0..self.used], info.desc)?;
         if self.used > MAX_FRAME_PAYLOAD {
-            return Status::ERR_LIMIT;
+            return Err(Status::ERR_LIMIT);
         }
         if (info.lane.u8().u64() == BULK_LANE) && (self.used > BULK_MAX_PAYLOAD) {
-            return Status::ERR_LIMIT;
+            return Err(Status::ERR_LIMIT);
         }
         return ();
     }
@@ -1248,7 +1248,7 @@ $copy pub struct StructBuilder {
 impl StructBuilder {
     fn off(&self, off: u64, n: u64) -> Status!u64 {
         if off + n > self.data_words * 8 {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         return 8 + self.data * 8 + off;
     }
@@ -1285,7 +1285,7 @@ impl StructBuilder {
     }
     fn check_ptr(&self, idx: u64) -> Status!() {
         if idx >= self.ptr_count {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         return ();
     }
@@ -1322,11 +1322,11 @@ impl StructBuilder {
     pub fn init_struct_list(&self, b: &mut Builder, idx: u64, n: u64, data_words: u64, ptr_count: u64) -> Status!ListBuilder {
         self.check_ptr(idx)?;
         if n > 536870911 {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         words := n * (data_words + ptr_count);
         if words > 536870911 {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         at := b.alloc(words + 1)?;
         b.put32(8 + at * 8, n << 2);
@@ -1337,7 +1337,7 @@ impl StructBuilder {
     pub fn init_ptr_list(&self, b: &mut Builder, idx: u64, n: u64) -> Status!ListBuilder {
         self.check_ptr(idx)?;
         if n > 536870911 {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         at := b.alloc(n)?;
         b.set_ptr(self.ptrs + idx, at, n * 8 + 6, 1);
@@ -1359,7 +1359,7 @@ impl ListBuilder {
     }
     pub fn elem(&self, i: u64) -> Status!StructBuilder {
         if i >= self.length {
-            return Status::ERR_ARG;
+            return Err(Status::ERR_ARG);
         }
         at := self.start + i * self.step;
         return StructBuilder { data: at, ptrs: at + self.data_words, data_words: self.data_words, ptr_count: self.ptr_count };

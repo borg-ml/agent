@@ -78,7 +78,7 @@ pub fn run(args: &[[]u8]) -> u64 {
                 id = info.id.to_string();
             },
             .TextDelta(text) => { result.append(text); },
-            .UsageUpdate(u) => { usage = u.*; },
+            .UsageUpdate(u) => { usage = u; },
             .TurnDone(reason) => { done = reason.u8() == prov_types::StopReason::EndTurn.u8(); },
             .ProviderError(_) | .RateLimited(_) => { println(f"Listening request failed (HTTP {stream.status}); not retrying"); return 1; },
             _ => {}

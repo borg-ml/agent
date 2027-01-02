@@ -48,7 +48,7 @@ pub fn parse_slash(raw: &[u8]) -> string!Command {
             if c == quote { quote = 0; continue; }
             if quote == 0 && (c == b'\'' || c == b'"') { quote = c; continue; }
             if c == b'\\' && quote != b'\'' {
-                if i == raw.len() { return "unfinished escape".to_string(); }
+                if i == raw.len() { return Err("unfinished escape".to_string()); }
                 if raw[i] == b'"' || raw[i] == b'\\' || (quote == 0 && (raw[i] == b'\'' || raw[i] <= b' ')) {
                     word.push(raw[i]);
                     i += 1;
@@ -57,7 +57,7 @@ pub fn parse_slash(raw: &[u8]) -> string!Command {
             }
             word.push(c);
         }
-        if quote != 0 { return "unterminated quote".to_string(); }
+        if quote != 0 { return Err("unterminated quote".to_string()); }
         args.push(word);
     }
     parse_args(&args, true)
@@ -67,22 +67,22 @@ fn value_for(key: &str, raw: &str) -> string!json::Value {
     s := raw.trim();
     match key {
         "priority" | "rev" | "offset" | "limit" => {
-            n := s.bytes().parse_i64() ?? return f"--{key} needs an integer";
-            if key == "priority" && (n < 0 || n > 3) { return "--priority must be 0..3".to_string(); }
-            if key == "limit" && (n < 1 || n > 100) { return "--limit must be 1..100".to_string(); }
-            if key == "rev" && n < 1 { return "--rev must be positive".to_string(); }
-            if n < 0 { return "--offset must not be negative".to_string(); }
+            n := s.bytes().parse_i64() ?? return Err(f"--{key} needs an integer");
+            if key == "priority" && (n < 0 || n > 3) { return Err("--priority must be 0..3".to_string()); }
+            if key == "limit" && (n < 1 || n > 100) { return Err("--limit must be 1..100".to_string()); }
+            if key == "rev" && n < 1 { return Err("--rev must be positive".to_string()); }
+            if n < 0 { return Err("--offset must not be negative".to_string()); }
             return json::Value::Int(n);
         },
         "ready" => {
-            if s != "true" && s != "false" { return "--ready expects true or false".to_string(); }
+            if s != "true" && s != "false" { return Err("--ready expects true or false".to_string()); }
             return json::Value::Bool(s == "true");
         },
         "depends-on" => {
             mut ids := []json::Value();
             if s.len() > 0 {
                 for id in s.split(",") {
-                    if id.trim().len() == 0 { return "empty dependency ID".to_string(); }
+                    if id.trim().len() == 0 { return Err("empty dependency ID".to_string()); }
                     ids.push(json::Value::Str(id.trim().to_string()));
                 }
             }
@@ -90,7 +90,7 @@ fn value_for(key: &str, raw: &str) -> string!json::Value {
         },
         _ => {}
     }
-    if s.len() == 0 && key != "area" && key != "acceptance" { return f"{key} must not be empty"; }
+    if s.len() == 0 && key != "area" && key != "acceptance" { return Err(f"{key} must not be empty"); }
     json::Value::Str(s.to_string())
 }
 
@@ -109,7 +109,7 @@ pub fn parse_args(args: &[[]u8], slash: bool) -> string!Command {
         if a == "--" { literal = true; continue; }
         if a == "--help" || a == "-h" { words = ["help".to_string()]; break; }
         if !slash && a == "--json" { json_out = true; continue; }
-        if !a.starts_with("--") { return f"unknown option {a}"; }
+        if !a.starts_with("--") { return Err(f"unknown option {a}"); }
         end := a.find("=") ?? a.len();
         key := a[2..end].to_string();
         mut value := "".to_string();
@@ -118,12 +118,12 @@ pub fn parse_args(args: &[[]u8], slash: bool) -> string!Command {
         } else if key == "ready" && (i == args.len() || (args[i] != "false" && args[i] != "true")) {
             value = "true".to_string();
         } else {
-            if i == args.len() || args[i] == "-h" || args[i].starts_with("--") { return f"--{key} needs a value"; }
+            if i == args.len() || args[i] == "-h" || args[i].starts_with("--") { return Err(f"--{key} needs a value"); }
             value = args[i].to_text_lossy();
             i += 1;
         }
         if !slash && key == "data-dir" {
-            if data_dir.len() > 0 || value.trim().len() == 0 { return "specify one nonempty --data-dir".to_string(); }
+            if data_dir.len() > 0 || value.trim().len() == 0 { return Err("specify one nonempty --data-dir".to_string()); }
             data_dir = value.bytes().to_vec();
             continue;
         }
@@ -136,13 +136,13 @@ pub fn parse_args(args: &[[]u8], slash: bool) -> string!Command {
         "list" | "show" | "history" | "add" | "edit" | "claim" | "release" | "note" | "block" |
         "submit" | "verify" | "reopen" | "retire" | "recover" => {},
         "bind" | "unbind" => {
-            if !slash { return f"{action} is only available in /project"; }
-            if action == "bind" && words.len() != 2 { return "bind needs a project directory".to_string(); }
+            if !slash { return Err(f"{action} is only available in /project"); }
+            if action == "bind" && words.len() != 2 { return Err("bind needs a project directory".to_string()); }
         },
-        _ => { return f"unknown project action: {action}"; }
+        _ => { return Err(f"unknown project action: {action}"); }
     }
     if words.len() > 2 || (words.len() == 2 && (action == "list" || action == "unbind")) {
-        return f"unexpected argument for {action}; quote multiword values";
+        return Err(f"unexpected argument for {action}; quote multiword values");
     }
     if words.len() == 2 {
         key := if action == "add" { "title" } else if action == "bind" { "project" } else { "id" };
@@ -165,8 +165,8 @@ pub fn parse_args(args: &[[]u8], slash: bool) -> string!Command {
             "evidence" => action == "submit" || action == "verify",
             _ => false
         };
-        if !allowed { return f"unexpected option --{key} for {action}"; }
-        if keys[..index].contains(key) { return f"duplicate --{key}"; }
+        if !allowed { return Err(f"unexpected option --{key} for {action}"); }
+        if keys[..index].contains(key) { return Err(f"duplicate --{key}"); }
         wire := match key {
             "rev" => "expected_revision".to_string(),
             "depends-on" => "depends_on".to_string(),
@@ -175,19 +175,19 @@ pub fn parse_args(args: &[[]u8], slash: bool) -> string!Command {
         val := value_for(key, &values[index])?;
         params.push(json::Member { key: wire, value: val });
     }
-    if existing && !keys.contains("id") { return f"{action} needs an ID"; }
-    if change && !keys.contains("rev") { return f"{action} needs --rev N (current revision)"; }
-    if action == "add" && !keys.contains("title") { return "add needs a title".to_string(); }
+    if existing && !keys.contains("id") { return Err(f"{action} needs an ID"); }
+    if change && !keys.contains("rev") { return Err(f"{action} needs --rev N (current revision)"); }
+    if action == "add" && !keys.contains("title") { return Err("add needs a title".to_string()); }
     if action == "edit" && !keys.contains("title") && !keys.contains("area") && !keys.contains("priority")
         && !keys.contains("acceptance") && !keys.contains("depends-on") {
-        return "edit needs --title, --area, --priority, --acceptance or --depends-on".to_string();
+        return Err("edit needs --title, --area, --priority, --acceptance or --depends-on".to_string());
     }
-    if action == "verify" && !keys.contains("evidence") { return "verify needs --evidence TEXT".to_string(); }
+    if action == "verify" && !keys.contains("evidence") { return Err("verify needs --evidence TEXT".to_string()); }
     if !keys.contains("note") {
         match &action {
-            "note" | "block" | "recover" | "reopen" | "retire" => { return f"{action} needs --note TEXT"; },
+            "note" | "block" | "recover" | "reopen" | "retire" => { return Err(f"{action} needs --note TEXT"); },
             "submit" => {
-                if !keys.contains("evidence") { return "submit needs --note or --evidence".to_string(); }
+                if !keys.contains("evidence") { return Err("submit needs --note or --evidence".to_string()); }
             },
             _ => {}
         }

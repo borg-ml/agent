@@ -26,18 +26,18 @@ impl Drop for Db {
 
 pub fn open(path: &[u8], write: bool) -> Error!Db {
     if !fs::path(path).is_absolute() {
-        return Error { message: "project database path must be absolute" };
+        return Err(Error { message: "project database path must be absolute" });
     }
-    z := path.to_cstring() ?? return Error { message: "invalid project database path" };
+    z := path.to_cstring() ?? return Err(Error { message: "invalid project database path" });
     flags := if write {
         client_sqlite::SQLITE_OPEN_READWRITE | client_sqlite::SQLITE_OPEN_CREATE
     } else { SQLITE_OPEN_READONLY };
     mut out := client_sqlite::PtrOut { val: 0 };
     rc := unsafe { client_sqlite::sqlite3_open_v2(z.bytes().data_addr(), &mut out, flags, 0) };
     db := Db { h: out.val };
-    if rc != client_sqlite::SQLITE_OK { return failed("open", rc); }
+    if rc != client_sqlite::SQLITE_OK { return Err(failed("open", rc)); }
     timeout := unsafe { client_sqlite::sqlite3_busy_timeout(db.h, 1000) };
-    if timeout != client_sqlite::SQLITE_OK { return failed("busy timeout", timeout); }
+    if timeout != client_sqlite::SQLITE_OK { return Err(failed("busy timeout", timeout)); }
     if write {
         db.exec("BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS task_revisions(
@@ -55,14 +55,14 @@ pub fn open(path: &[u8], write: bool) -> Error!Db {
 impl Db {
     fn exec(&self, sql: CStr) -> Error!() {
         rc := unsafe { client_sqlite::sqlite3_exec(self.h, sql, 0, 0, 0) };
-        if rc != client_sqlite::SQLITE_OK { return failed("transaction", rc); }
+        if rc != client_sqlite::SQLITE_OK { return Err(failed("transaction", rc)); }
         ()
     }
 
     fn prepare(&self, sql: CStr, key: &str) -> Error!Stmt {
         mut out := client_sqlite::PtrOut { val: 0 };
         rc := unsafe { client_sqlite::sqlite3_prepare_v2(self.h, sql, -1, &mut out, 0) };
-        if rc != client_sqlite::SQLITE_OK { return failed("prepare", rc); }
+        if rc != client_sqlite::SQLITE_OK { return Err(failed("prepare", rc)); }
         st := Stmt { h: out.val };
         st.text(1, key)?;
         st
@@ -87,12 +87,12 @@ impl Db {
     }
 
     pub fn append(&self, root: &str, id: &str, revision: u64, payload: &str) -> Error!() {
-        if revision > i64::MAX.u64() { return Error { message: "project revision out of range" }; }
+        if revision > i64::MAX.u64() { return Err(Error { message: "project revision out of range" }); }
         st := self.prepare("INSERT INTO task_revisions(root, id, revision, payload)
             VALUES(?1, ?2, ?3, ?4)".cstr(), root)?;
         st.text(2, id)?;
         rc := unsafe { client_sqlite::sqlite3_bind_int64(st.h, 3, revision.i64()) };
-        if rc != client_sqlite::SQLITE_OK { return failed("bind revision", rc); }
+        if rc != client_sqlite::SQLITE_OK { return Err(failed("bind revision", rc)); }
         st.text(4, payload)?;
         st.row()?;
         ()
@@ -131,10 +131,10 @@ impl Drop for Stmt {
 impl Stmt {
     fn text(&self, idx: i32, value: &str) -> Error!() {
         b := value.bytes();
-        if b.len() > i32::MAX.u64() { return Error { message: "project database value too long" }; }
+        if b.len() > i32::MAX.u64() { return Err(Error { message: "project database value too long" }); }
         p := if b.len() == 0 { b"\x00".data_addr() } else { b.data_addr() };
         rc := unsafe { client_sqlite::sqlite3_bind_text(self.h, idx, p, b.len().i32(), client_sqlite::SQLITE_TRANSIENT) };
-        if rc != client_sqlite::SQLITE_OK { return failed("bind text", rc); }
+        if rc != client_sqlite::SQLITE_OK { return Err(failed("bind text", rc)); }
         ()
     }
 
@@ -142,15 +142,15 @@ impl Stmt {
         rc := unsafe { client_sqlite::sqlite3_step(self.h) };
         if rc == client_sqlite::SQLITE_ROW { return true; }
         if rc == client_sqlite::SQLITE_DONE { return false; }
-        failed("step", rc)
+        Err(failed("step", rc))
     }
 
     fn value(&self) -> Error!string {
         p := unsafe { client_sqlite::sqlite3_column_text(self.h, 0) };
-        if p == 0 { return Error { message: "missing project database value" }; }
+        if p == 0 { return Err(Error { message: "missing project database value" }); }
         n := unsafe { client_sqlite::sqlite3_column_bytes(self.h, 0) };
         data := unsafe { from_exposed<u8>(p).to_vec(n.u64()) };
-        data.decode_utf8() ?? return Error { message: "invalid project database text" }
+        data.decode_utf8() ?? return Err(Error { message: "invalid project database text" })
     }
 
     fn rows(&self) -> Error![]string {

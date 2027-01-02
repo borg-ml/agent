@@ -104,9 +104,9 @@ pub struct ToolContext {
 // still contain their files.
 pub fn new_context(root: &[u8], mode: tool_registry::PermissionMode) -> ToolError!ToolContext {
     Some(lexical) := tool_registry::normalize_path(root) else {
-        return invalid(b"workspace root must be an absolute path");
+        return Err(invalid(b"workspace root must be an absolute path"));
     };
-    croot := realpath(lexical.bytes()) ?? return ToolError::NotFound(lexical);
+    croot := realpath(lexical.bytes()) ?? return Err(ToolError::NotFound(lexical));
     mut policy := tool_registry::PermissionPolicy::new(mode, croot.bytes());
     if croot != lexical {
         policy.add_root(lexical.bytes());
@@ -138,11 +138,11 @@ fn resolve(
     path: &[u8]
 ) -> ToolError!string {
     if path.len() == 0 {
-        return invalid(b"path must not be empty");
+        return Err(invalid(b"path must not be empty"));
     }
     for b in path {
         if b == 0 {
-            return invalid(b"path must not contain NUL");
+            return Err(invalid(b"path must not contain NUL"));
         }
     }
     mut full := path.to_text_lossy();
@@ -150,7 +150,7 @@ fn resolve(
         full = ctx.root + "/" + path;
     }
     Some(norm) := tool_registry::normalize_path(full.bytes()) else {
-        return invalid(b"path escapes the filesystem root");
+        return Err(invalid(b"path escapes the filesystem root"));
     };
     gate(ctx, tool, effect, &norm)?;
     // Symlinks: re-check the resolved location of whatever already exists on the path.
@@ -179,10 +179,10 @@ fn gate(
             return ();
         },
         .Deny(m) => {
-            return ToolError::Denied(f"{m}: {path}");
+            return Err(ToolError::Denied(f"{m}: {path}"));
         },
         .RequireApproval(req) => {
-            return ToolError::NeedsApproval(req);
+            return Err(ToolError::NeedsApproval(req));
         }
     }
 }
@@ -289,12 +289,12 @@ fn utf8_floor(data: &[u8], at: u64) -> u64 {
 fn read_existing(path: &string) -> ToolError!(bool, []u8) {
     md := fs::metadata(path.bytes()) ?? return (false, []u8());
     if md.is_dir() {
-        return ToolError::Invalid(f"{path} is a directory");
+        return Err(ToolError::Invalid(f"{path} is a directory"));
     }
     if md.size() > MAX_FILE_BYTES {
-        return ToolError::Invalid(f"{path} is larger than {MAX_FILE_BYTES} bytes");
+        return Err(ToolError::Invalid(f"{path} is larger than {MAX_FILE_BYTES} bytes"));
     }
-    data := fs::read(path.bytes()) ?? return ToolError::Io(f"cannot read {path}");
+    data := fs::read(path.bytes()) ?? return Err(ToolError::Io(f"cannot read {path}"));
     (true, data)
 }
 
@@ -323,7 +323,7 @@ fn write_atomic(path: &string, data: &[u8], mode: u32) -> ToolError!() {
     c := cstring(path.bytes());
     rc := unsafe { ffi_sys::borg_fs_write_atomic(c.cstr(), data, mode) };
     if rc != 0 {
-        return io_err(f"write {path}".bytes(), rc.i64());
+        return Err(io_err(f"write {path}".bytes(), rc.i64()));
     }
     ()
 }
@@ -356,7 +356,7 @@ fn read_file(ctx: &ToolContext, req: &ReadRequest) -> ToolError!ReadResult {
     abs := resolve(ctx, b"read_file", tool_registry::ToolEffectClass::ReadOnly, req.path.bytes())?;
     (found, data) := read_existing(&abs)?;
     if !found {
-        return ToolError::NotFound(display_path(ctx, abs.bytes()));
+        return Err(ToolError::NotFound(display_path(ctx, abs.bytes())));
     }
     first := req.offset_line.max(1);
     mut out := ReadResult {
@@ -469,23 +469,23 @@ fn write_file_as(ctx: &ToolContext, tool: &[u8], req: &WriteRequest) -> ToolErro
     )?;
     (exists, prior_bytes) := read_existing(&abs)?;
     if exists && !req.overwrite {
-        return ToolError::Invalid(
+        return Err(ToolError::Invalid(
             f"{display_path(ctx, abs.bytes())} exists and overwrite is false"
-        );
+        ));
     }
     Some(slash) := last_slash(abs.bytes()) else {
-        return invalid(b"path has no parent directory");
+        return Err(invalid(b"path has no parent directory"));
     };
     if slash > 0 {
         parent := abs.bytes()[0..slash].to_vec();
         if !fs::exists(&parent) {
             if !req.create_parent_dirs {
-                return ToolError::NotFound(f"parent directory of {display_path(ctx, abs.bytes())}");
+                return Err(ToolError::NotFound(f"parent directory of {display_path(ctx, abs.bytes())}"));
             }
             pc := cstring(&parent);
             rc := unsafe { ffi_sys::borg_fs_mkdir_p(pc.cstr(), 493) };
             if rc != 0 {
-                return io_err(b"mkdir", rc.i64());
+                return Err(io_err(b"mkdir", rc.i64()));
             }
         }
     }
@@ -539,21 +539,21 @@ fn edit_file(ctx: &ToolContext, req: &EditRequest) -> ToolError!EditResult {
         req.path.bytes()
     )?;
     if req.old_text.len() == 0 {
-        return invalid(b"old_text must not be empty");
+        return Err(invalid(b"old_text must not be empty"));
     }
     shown := display_path(ctx, abs.bytes());
     (found, data) := read_existing(&abs)?;
     if !found {
-        return ToolError::NotFound(shown);
+        return Err(ToolError::NotFound(shown));
     }
     hits := occurrences(&data, &req.old_text);
     if hits.len() == 0 {
-        return ToolError::Invalid(f"old_text not found in {shown}");
+        return Err(ToolError::Invalid(f"old_text not found in {shown}"));
     }
     if (hits.len() > 1) && !req.replace_all {
-        return ToolError::Invalid(
+        return Err(ToolError::Invalid(
             f"old_text matches {hits.len()} times in {shown}; add context to make it unique or set replace_all"
-        );
+        ));
     }
     mut out := []u8();
     mut from: u64 = 0;
@@ -615,9 +615,9 @@ fn list_files(
     max_depth: u64
 ) -> ToolError!ListResult {
     abs := resolve(ctx, b"list_files", tool_registry::ToolEffectClass::ReadOnly, path)?;
-    md := fs::metadata(abs.bytes()) ?? return ToolError::NotFound(display_path(ctx, abs.bytes()));
+    md := fs::metadata(abs.bytes()) ?? return Err(ToolError::NotFound(display_path(ctx, abs.bytes())));
     if !md.is_dir() {
-        return ToolError::Invalid(f"{display_path(ctx, abs.bytes())} is not a directory");
+        return Err(ToolError::Invalid(f"{display_path(ctx, abs.bytes())} is not a directory"));
     }
     cap := limit.max(1).min(MAX_LIMIT);
     mut out := ListResult {
@@ -733,10 +733,10 @@ fn search_files(
     stop: &SearchStop
 ) -> ToolError!SearchResult {
     if pattern.len() == 0 {
-        return invalid(b"pattern must not be empty");
+        return Err(invalid(b"pattern must not be empty"));
     }
     abs := resolve(ctx, b"search_files", tool_registry::ToolEffectClass::ReadOnly, path)?;
-    md := fs::metadata(abs.bytes()) ?? return ToolError::NotFound(display_path(ctx, abs.bytes()));
+    md := fs::metadata(abs.bytes()) ?? return Err(ToolError::NotFound(display_path(ctx, abs.bytes())));
     if stop.hit() {
         return SearchResult {
             matches: []SearchMatch(),
@@ -750,7 +750,7 @@ fn search_files(
     rx_opts.literal = literal;
     rx := match regex::Regex::compile(pattern, rx_opts) {
         Ok(r) => r,
-        Err(e) => return ToolError::Invalid(f"search failed: {e.message}")
+        Err(e) => return Err(ToolError::Invalid(f"search failed: {e.message}"))
     };
 
     cap := limit.max(1).min(MAX_LIMIT);
@@ -992,13 +992,13 @@ pub fn close_fd(fd: i64) {
 // stdout/stderr are non-blocking pipes; stdin is a pipe when `stdin_pipe`, else /dev/null.
 pub fn spawn(argv: &[string], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys::BorgProc {
     if argv.len() == 0 {
-        return invalid(b"empty argv");
+        return Err(invalid(b"empty argv"));
     }
     mut cargs := [][]u8();
     for a in argv {
         // A truncated chunk must never be joined to the next one.
         for b in a.bytes() {
-            if b == 0 { return invalid(b"process argument must not contain NUL"); }
+            if b == 0 { return Err(invalid(b"process argument must not contain NUL")); }
         }
         cargs.push(cstring(a.bytes()));
     }
@@ -1040,9 +1040,9 @@ pub fn spawn(argv: &[string], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys
     }
     if rc != 0 {
         if rc == -2 {
-            return ToolError::NotFound(argv[0].to_text_lossy());
+            return Err(ToolError::NotFound(argv[0].to_text_lossy()));
         }
-        return io_err(f"spawn {argv[0]}".bytes(), rc.i64());
+        return Err(io_err(f"spawn {argv[0]}".bytes(), rc.i64()));
     }
     p
 }
@@ -1312,7 +1312,7 @@ pub fn shell_argv(cmd: &str, shell: &str) -> []string {
 
 pub fn spawn_exec(ctx: &ToolContext, req: &ExecRequest) -> ToolError!(ffi_sys::BorgProc, u64, u64) {
     if req.cmd.len() == 0 {
-        return invalid(b"cmd must not be empty");
+        return Err(invalid(b"cmd must not be empty"));
     }
     mut dir := ctx.root.to_string();
     if req.cwd.len() != 0 {
@@ -1334,7 +1334,7 @@ pub fn spawn_exec(ctx: &ToolContext, req: &ExecRequest) -> ToolError!(ffi_sys::B
 
 pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
     if req.cmd.len() == 0 {
-        return invalid(b"cmd must not be empty");
+        return Err(invalid(b"cmd must not be empty"));
     }
     mut dir := ctx.root.to_string();
     if req.cwd.len() != 0 {
@@ -1361,21 +1361,21 @@ pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
 // Preview bytes never pass through read_file's text/base64 truncation or a worker frame.
 pub fn read_preview(ctx: &ToolContext, path: &[u8], limit: u64) -> ToolError![]u8 {
     abs := resolve(ctx, b"read_file", .ReadOnly, path)?;
-    parent := realpath(&borg_paths::dir_of(abs.bytes())) ?? return invalid(b"Cannot resolve preview directory");
+    parent := realpath(&borg_paths::dir_of(abs.bytes())) ?? return Err(invalid(b"Cannot resolve preview directory"));
     gate(ctx, b"read_file", .ReadOnly, &parent)?;
-    real := realpath(abs.bytes()) ?? return invalid(b"Cannot resolve preview file");
+    real := realpath(abs.bytes()) ?? return Err(invalid(b"Cannot resolve preview file"));
     if real != abs { gate(ctx, b"read_file", .ReadOnly, &real)?; }
-    md := fs::symlink_metadata(real.bytes()) ?? return invalid(b"Cannot stat preview file");
-    if !md.is_file() || md.size() == 0 { return invalid(b"Expected a nonempty regular file"); }
-    if md.size() > limit { return ToolError::Invalid(f"Preview input exceeds {limit} bytes"); }
-    mut file := fs::open(real.bytes()) ?? return invalid(b"Cannot open preview file");
+    md := fs::symlink_metadata(real.bytes()) ?? return Err(invalid(b"Cannot stat preview file"));
+    if !md.is_file() || md.size() == 0 { return Err(invalid(b"Expected a nonempty regular file")); }
+    if md.size() > limit { return Err(ToolError::Invalid(f"Preview input exceeds {limit} bytes")); }
+    mut file := fs::open(real.bytes()) ?? return Err(invalid(b"Cannot open preview file"));
     defer { file.close() ?? (); }
-    stat := file.stat() ?? return invalid(b"Cannot stat open preview file");
+    stat := file.stat() ?? return Err(invalid(b"Cannot stat open preview file"));
     if stat.kind != .File || stat.ino != md.inode() || stat.dev != md.device() || stat.size != md.size() {
-        return invalid(b"Preview file changed while opening");
+        return Err(invalid(b"Preview file changed while opening"));
     }
-    data := file.read(md.size() + 1) ?? return invalid(b"Cannot read preview file");
-    if data.len() != md.size() { return invalid(b"Incomplete or changing preview file"); }
+    data := file.read(md.size() + 1) ?? return Err(invalid(b"Cannot read preview file"));
+    if data.len() != md.size() { return Err(invalid(b"Incomplete or changing preview file")); }
     data
 }
 
@@ -1434,7 +1434,7 @@ pub fn inspect_image(
     shown := display_path(ctx, abs.bytes());
     (found, data) := read_existing(&abs)?;
     if !found {
-        return ToolError::NotFound(shown);
+        return Err(ToolError::NotFound(shown));
     }
     mut info := inspect_image_bytes(shown, &data, max_dim, max_bytes)?;
     info.abs_path = abs;
@@ -1448,7 +1448,7 @@ pub fn inspect_image_bytes(
     max_bytes: u64
 ) -> ToolError!ImageInfo {
     Some(format) := image_format(data) else {
-        return ToolError::Invalid(f"{shown} is not a PNG, JPEG, WebP, or GIF image");
+        return Err(ToolError::Invalid(f"{shown} is not a PNG, JPEG, WebP, or GIF image"));
     };
     mut dim := DEFAULT_IMAGE_DIM;
     if max_dim != 0 {
@@ -1461,9 +1461,9 @@ pub fn inspect_image_bytes(
     mut src: ffi_media::BorgImg;
     mut rc := unsafe { ffi_media::borg_img_decode(data, &mut src) };
     if rc != 0 {
-        return ToolError::Invalid(
+        return Err(ToolError::Invalid(
             f"{shown}: cannot decode image ({ffi_media::strerror(rc).to_text_lossy()})"
-        );
+        ));
     }
     w := src.width.u64();
     h := src.height.u64();
@@ -1528,10 +1528,10 @@ pub fn inspect_image_bytes(
         ffi_media::borg_img_free(&mut src);
     }
     if failure.len() != 0 {
-        return ToolError::Io(f"{info.path}: {failure}");
+        return Err(ToolError::Io(f"{info.path}: {failure}"));
     }
     if info.png.len() > budget {
-        return ToolError::Invalid(f"{info.path} does not fit in {budget} bytes");
+        return Err(ToolError::Invalid(f"{info.path} does not fit in {budget} bytes"));
     }
     if info.format == "gif" && data.len() <= budget && !info.resized && unsafe { ffi_media::borg_gif_animated(data) != 0 } {
         info.animation = data.to_vec();
@@ -1702,7 +1702,7 @@ pub fn dispatch_value(ctx: &ToolContext, op: &[u8], args: &json::Value) -> Built
 
 fn need_str(args: &json::Value, key: &[u8]) -> ToolError!string {
     Some(s) := arg_str(args, key) else {
-        return ToolError::Invalid(f"`{key.to_text_lossy()}` (string) is required");
+        return Err(ToolError::Invalid(f"`{key.to_text_lossy()}` (string) is required"));
     };
     s
 }

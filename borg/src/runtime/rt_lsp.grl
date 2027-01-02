@@ -147,7 +147,7 @@ impl LspClient {
             dc := cstring(dir.bytes());
             rc := unsafe { ffi_sys::borg_fs_mkdir_p(dc.cstr(), 448) };
             if rc != 0 {
-                return err(f"cannot create private {spec.id} preamble storage {dir} (errno {0 - rc})".bytes());
+                return Err(err(f"cannot create private {spec.id} preamble storage {dir} (errno {0 - rc})".bytes()));
             }
             for name in ["TMPDIR", "TMP", "TEMP"] {
                 keys.push(name.to_string());
@@ -166,7 +166,7 @@ impl LspClient {
             },
             Err(e) => {
                 c.kill();
-                return err(f"{spec.command} is not available; install it on PATH to enable {spec.id} LSP support ({e.message})".bytes());
+                return Err(err(f"{spec.command} is not available; install it on PATH to enable {spec.id} LSP support ({e.message})".bytes()));
             }
         }
         params := tool_lsp::initialize_params(spec, root, self_pid());
@@ -183,13 +183,13 @@ impl LspClient {
             },
             Err(e) => {
                 c.kill();
-                return e;
+                return Err(e);
             }
         }
         match c.notify("initialized", jobj([]json::Member())) {
             Err(e) => {
                 c.kill();
-                return e;
+                return Err(e);
             },
             _ => {}
         }
@@ -229,7 +229,7 @@ impl LspClient {
         if !tool_builtins::write_all_fd_until(self.proc.stdin_fd, &frame, deadline) {
             // A partial Content-Length frame leaves this stream unusable.
             self.kill();
-            return err(b"language server stdin closed or write timed out");
+            return Err(err(b"language server stdin closed or write timed out"));
         }
         ()
     }
@@ -247,27 +247,27 @@ impl LspClient {
                     return Incoming::Message(v);
                 },
                 .Invalid(why) => {
-                    return err(why.bytes());
+                    return Err(err(why.bytes()));
                 },
                 .Pending => {}
             }
             mut dropped: u64 = 0;
             open := tool_builtins::drain_fd_until(self.proc.stdout_fd, &mut self.decoder.buf, tool_lsp::MAX_FRAME_BYTES + 65536, &mut dropped, deadline);
             if dropped != 0 {
-                return err(f"language server message exceeds {tool_lsp::MAX_FRAME_BYTES} bytes".bytes());
+                return Err(err(f"language server message exceeds {tool_lsp::MAX_FRAME_BYTES} bytes".bytes()));
             }
             match self.decoder.next() {
                 .Message(v) => {
                     return Incoming::Message(v);
                 },
                 .Invalid(why) => {
-                    return err(why.bytes());
+                    return Err(err(why.bytes()));
                 },
                 .Pending => {}
             }
             if !open {
                 (_, code, signal) := tool_builtins::try_wait(&self.proc);
-                return err(f"language server closed stdout (exit code {code}, signal {signal})".bytes());
+                return Err(err(f"language server closed stdout (exit code {code}, signal {signal})".bytes()));
             }
             now := tool_builtins::now_ms();
             if now >= deadline {
@@ -305,7 +305,7 @@ impl LspClient {
         loop {
             Incoming::Message(message) := self.read_message(deadline)? else {
                 self.cancel_pending() ?? ();
-                return err(f"{method} timed out".bytes());
+                return Err(err(f"{method} timed out".bytes()));
             };
             if message.get("method").is_some() {
                 self.absorb(&message)?;
@@ -319,7 +319,7 @@ impl LspClient {
             }
             self.pending = 0;
             if Some(e) := message.get("error") {
-                return err(f"{method} failed: {json::to_text(e)}".bytes());
+                return Err(err(f"{method} failed: {json::to_text(e)}".bytes()));
             }
             if Some(result) := message.get("result") {
                 return tool_lsp::clone_value(result);
@@ -336,7 +336,7 @@ impl LspClient {
                 return jobj([]json::Member[jm("kind", jstr(b"full")), jm("items", items)]);
             }
             Incoming::Message(message) := self.read_message(deadline)? else {
-                return err(b"language server did not publish diagnostics");
+                return Err(err(b"language server did not publish diagnostics"));
             };
             if Some(unversioned) := self.absorb(&message)? {
                 // Some push servers omit the version on didOpen, but include it on
@@ -351,7 +351,7 @@ impl LspClient {
 
     // Brings the server's copy of `path` up to date with the disk (opening it if needed).
     fn open_document(&mut self, path: &[u8]) -> LspError![]u8 {
-        text := fs::read(path) ?? return err(f"cannot read {path.to_text_lossy()}".bytes());
+        text := fs::read(path) ?? return Err(err(f"cannot read {path.to_text_lossy()}".bytes()));
         language := self.language_id.to_string();
         notes := self.docs.touch(path, language.bytes(), &text, self.clangd);
         for n in &notes {
@@ -384,7 +384,7 @@ impl LspClient {
         }
         pull_timeout := remaining(deadline, REQUEST_TIMEOUT_MS);
         if pull_timeout == 0 {
-            return err(b"workspace diagnostic time budget exhausted");
+            return Err(err(b"workspace diagnostic time budget exhausted"));
         }
         uri := tool_lsp::path_to_file_uri(path);
         match self.request("textDocument/diagnostic", jobj([]json::Member[jm("textDocument", jobj([]json::Member[jm("uri", jstr(uri.bytes()))]))]), pull_timeout) {
@@ -392,14 +392,14 @@ impl LspClient {
                 // We never supply a previousResultId: an unchanged or missing report
                 // cannot establish that this version has no diagnostics.
                 if !has_items(&v) && v.as_array().is_none() {
-                    return err(b"textDocument/diagnostic returned no diagnostic items array");
+                    return Err(err(b"textDocument/diagnostic returned no diagnostic items array"));
                 }
                 v
             },
             Err(pull_error) => {
                 match self.wait_published(path, remaining(deadline, publish_timeout)) {
                     Ok(v) => v,
-                    Err(e) => err(f"pull diagnostics failed ({pull_error.message}): {e.message}".bytes())
+                    Err(e) => Err(err(f"pull diagnostics failed ({pull_error.message}): {e.message}".bytes()))
                 }
             }
         }
@@ -466,10 +466,10 @@ struct IgnoreRule {
 fn load_rules(dir: &[u8], file: &[u8], rules: &mut []IgnoreRule) -> LspError!() {
     path := tool_lsp::join_path(dir, file);
     if !fs::exists(path.bytes()) { return (); }
-    md := fs::symlink_metadata(path.bytes()) ?? return err(f"cannot inspect {path}".bytes());
+    md := fs::symlink_metadata(path.bytes()) ?? return Err(err(f"cannot inspect {path}".bytes()));
     if !md.is_file() { return (); }
-    if md.size() > 1024 * 1024 { return err(f"ignore file too large: {path}".bytes()); }
-    contents := fs::read(path.bytes()) ?? return err(f"cannot read {path}".bytes());
+    if md.size() > 1024 * 1024 { return Err(err(f"ignore file too large: {path}".bytes())); }
+    contents := fs::read(path.bytes()) ?? return Err(err(f"cannot read {path}".bytes()));
     for line in contents.lines() {
         if line.len() == 0 || line[0] == '#' { continue; }
         include := line[0] == '!';
@@ -597,18 +597,18 @@ fn discover_documents(root: &[u8], extensions: &[string], first: &[u8], deadline
     mut rules := []IgnoreRule();
     mut pending := [](string, u64)[(root.to_text_lossy(), 0)];
     while Some(next) := pending.pop() {
-        if tool_builtins::now_ms() >= deadline { return err(b"workspace file discovery timed out"); }
+        if tool_builtins::now_ms() >= deadline { return Err(err(b"workspace file discovery timed out")); }
         dir := next.0;
-        md := fs::symlink_metadata(dir.bytes()) ?? return err(f"cannot inspect {dir}".bytes());
+        md := fs::symlink_metadata(dir.bytes()) ?? return Err(err(f"cannot inspect {dir}".bytes()));
         if !md.is_dir() { continue; }
         git := tool_lsp::join_path(dir.bytes(), b".git");
         while rules.len() > next.1 { rules.pop(); }
         if fs::exists(git.bytes()) {
             if dir.bytes() != root { continue; }
             // Do not follow a linked .git directory or a worktree pointer outside the root.
-            if (fs::symlink_metadata(git.bytes()) ?? return err(b"cannot inspect .git")).is_dir() {
+            if (fs::symlink_metadata(git.bytes()) ?? return Err(err(b"cannot inspect .git"))).is_dir() {
                 info := tool_lsp::join_path(git.bytes(), b"info");
-                if fs::exists(info.bytes()) && (fs::symlink_metadata(info.bytes()) ?? return err(b"cannot inspect .git/info")).is_dir() {
+                if fs::exists(info.bytes()) && (fs::symlink_metadata(info.bytes()) ?? return Err(err(b"cannot inspect .git/info"))).is_dir() {
                     load_rules(dir.bytes(), b".git/info/exclude", &mut rules)?;
                 }
             }
@@ -618,11 +618,11 @@ fn discover_documents(root: &[u8], extensions: &[string], first: &[u8], deadline
         // fs::read_dir sorts every directory quadratically before we can check the budget.
         entries := host::list_dir(dir.bytes());
         for e in &entries {
-            if tool_builtins::now_ms() >= deadline { return err(b"workspace file discovery timed out"); }
+            if tool_builtins::now_ms() >= deadline { return Err(err(b"workspace file discovery timed out")); }
             end := if e.ends_with(b"/") { e.len() - 1 } else { e.len() };
             name := &e[0..end];
             path := tool_lsp::join_path(dir.bytes(), name);
-            entry := fs::symlink_metadata(path.bytes()) ?? return err(f"cannot inspect {path}".bytes());
+            entry := fs::symlink_metadata(path.bytes()) ?? return Err(err(f"cannot inspect {path}".bytes()));
             if entry.is_dir() {
                 if !ignored_directory(name) && !ignored(&rules, path.bytes(), name, true) {
                     pending.push((path, rules.len()));
@@ -633,7 +633,7 @@ fn discover_documents(root: &[u8], extensions: &[string], first: &[u8], deadline
             if !extensions.contains(&tool_lsp::extension_of(name)) || ignored(&rules, path.bytes(), name, false) {
                 continue;
             }
-            if found.len() == limit { return err(f"workspace scan limited to {MAX_WORKSPACE_FILES} files".bytes()); }
+            if found.len() == limit { return Err(err(f"workspace scan limited to {MAX_WORKSPACE_FILES} files".bytes())); }
             found.push(path);
         }
     }
@@ -737,10 +737,10 @@ fn mem_available_bytes() -> u64? {
 fn args_object(args_json: &[u8], allowed: &[&str]) -> LspError!json::Value {
     mut v := jobj([]json::Member());
     if args_json.trim().len() != 0 {
-        v = json::parse(args_json) ?? return err(b"arguments are not valid JSON");
+        v = json::parse(args_json) ?? return Err(err(b"arguments are not valid JSON"));
     }
     if v.as_object().is_none() {
-        return err(b"arguments must be a JSON object");
+        return Err(err(b"arguments must be a JSON object"));
     }
     mut unknown := "".to_string();
     if Some(members) := v.as_object() {
@@ -757,7 +757,7 @@ fn args_object(args_json: &[u8], allowed: &[&str]) -> LspError!json::Value {
         }
     }
     if unknown.len() != 0 {
-        return err(f"unknown field `{unknown}`".bytes());
+        return Err(err(f"unknown field `{unknown}`".bytes()));
     }
     v
 }
@@ -784,11 +784,11 @@ fn arg_string(args: &json::Value, key: &[u8], required: bool) -> LspError!string
     k := key.to_str() ?? return "".to_string();
     Some(v) := args.get(k) else {
         if required {
-            return err(f"missing field `{key.to_text_lossy()}`".bytes());
+            return Err(err(f"missing field `{key.to_text_lossy()}`".bytes()));
         }
         return "".to_string();
     };
-    s := v.as_str() ?? return err(f"`{key.to_text_lossy()}` must be a string".bytes());
+    s := v.as_str() ?? return Err(err(f"`{key.to_text_lossy()}` must be a string".bytes()));
     s.to_text_lossy()
 }
 
@@ -797,13 +797,13 @@ fn arg_count(args: &json::Value, key: &[u8], minimum: i64, fallback: u64, requir
     k := key.to_str() ?? return fallback;
     Some(v) := args.get(k) else {
         if required {
-            return err(f"missing field `{key.to_text_lossy()}`".bytes());
+            return Err(err(f"missing field `{key.to_text_lossy()}`".bytes()));
         }
         return fallback;
     };
-    n := v.as_i64() ?? return err(f"`{key.to_text_lossy()}` must be an integer".bytes());
+    n := v.as_i64() ?? return Err(err(f"`{key.to_text_lossy()}` must be an integer".bytes()));
     if n < minimum {
-        return err(f"`{key.to_text_lossy()}` must be at least {minimum}".bytes());
+        return Err(err(f"`{key.to_text_lossy()}` must be at least {minimum}".bytes()));
     }
     n.u64()
 }
@@ -815,22 +815,22 @@ impl LspPool {
 
     fn resolve(&self, caller: &Caller, session_root: &[u8], requested: &[u8]) -> LspError!Document {
         if requested.len() == 0 {
-            return err(b"`path` must not be empty");
+            return Err(err(b"`path` must not be empty"));
         }
         mut joined := requested.to_text_lossy();
         if requested[0] != '/' {
             joined = tool_lsp::join_path(session_root, requested);
         }
-        path := tool_builtins::realpath(joined.bytes()) ?? return err(f"cannot resolve {joined}".bytes());
+        path := tool_builtins::realpath(joined.bytes()) ?? return Err(err(f"cannot resolve {joined}".bytes()));
         if !caller.policy.allows(path.bytes()) {
-            return err(b"LSP path must stay inside an authorized workspace root");
+            return Err(err(b"LSP path must stay inside an authorized workspace root"));
         }
         Some(spec) := tool_lsp::spec_for_path(path.bytes()) else {
             mut ext := tool_lsp::extension_of(path.bytes());
             if ext.len() == 0 {
                 ext = "this file type".to_string();
             }
-            return err(f"no configured language server for {ext}".bytes());
+            return Err(err(f"no configured language server for {ext}".bytes()));
         };
         root := match caller.policy.scope_root() {
             Some(scope) => tool_lsp::discover_root(path.bytes(), scope.bytes(), false),
@@ -894,7 +894,7 @@ impl LspPool {
             },
             Err(e) => {
                 self.slots[i].state = SlotState::Failed(e.message.to_text_lossy());
-                e
+                Err(e)
             }
         }
     }
@@ -1039,7 +1039,7 @@ impl LspPool {
     fn workspace_symbols(&mut self, caller: &Caller, query: &[u8], now_ms: u64) -> LspError!json::Value {
         mine := self.owned(caller, true, now_ms);
         if mine.len() == 0 {
-            return self.no_active_server_error(caller);
+            return Err(self.no_active_server_error(caller));
         }
         mut results := []json::Member();
         for n in mine.len() {
@@ -1054,7 +1054,7 @@ impl LspPool {
                     results.push(json::Member { key: label, value: v });
                 },
                 Err(e) => {
-                    return err(f"{label} workspace symbol request failed: {e.message}".bytes());
+                    return Err(err(f"{label} workspace symbol request failed: {e.message}".bytes()));
                 }
             }
         }
@@ -1157,7 +1157,7 @@ impl LspPool {
 
     fn workspace_report(&mut self, i: u64, home: &[u8], first: &[u8], deadline: u64) -> LspError!json::Value {
         Some(spec) := tool_lsp::spec_for_id(self.slots[i].server_id.bytes()) else {
-            return err(b"unknown language server");
+            return Err(err(b"unknown language server"));
         };
         self.ready(i, &spec, home, deadline)?;
         self.slots[i].client.workspace_deadline = deadline;
@@ -1169,12 +1169,12 @@ impl LspPool {
             match self.slots[i].client.request("workspace/diagnostic", jobj([]json::Member[jm("previousResultIds", json::Value::Array([]json::Value()))]), timeout) {
                 Ok(v) => {
                     if !has_items(&v) {
-                        return err(b"workspace/diagnostic returned no diagnostic items array");
+                        return Err(err(b"workspace/diagnostic returned no diagnostic items array"));
                     }
                     return v;
                 },
                 Err(e) => {
-                    if !is_unknown_method(e.message.bytes()) { return e; }
+                    if !is_unknown_method(e.message.bytes()) { return Err(e); }
                 }
             }
         }
@@ -1191,7 +1191,7 @@ impl LspPool {
         }
         mut mine := self.owned(caller, true, now_ms);
         if mine.len() == 0 {
-            return self.no_active_server_error(caller);
+            return Err(self.no_active_server_error(caller));
         }
         // Start with the requested workspace. Divide the remaining time among runnable
         // servers at each step, so a quick pass returns its unused time to the others.
@@ -1289,11 +1289,11 @@ impl LspPool {
             args := args_object(args_json, &["query"])?;
             query := arg_string(&args, b"query", true)?;
             if query.bytes().char_count() > 512 {
-                return err(b"`query` must be at most 512 characters");
+                return Err(err(b"`query` must be at most 512 characters"));
             }
             return self.workspace_symbols(caller, query.bytes(), now_ms);
         }
-        err(f"unknown LSP tool `{name.to_text_lossy()}`".bytes())
+        Err(err(f"unknown LSP tool `{name.to_text_lossy()}`".bytes()))
     }
 
     // Runs one `lsp_*` tool for a session rooted at `workspace_root`. Trusted sessions may name

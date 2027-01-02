@@ -3889,7 +3889,7 @@ fn cli_load_merged_config(cwd: &str) -> string!borg_config::BorgConfig {
         r := borg_config::BorgConfig::parse(&raw);
         mut emsg := "".to_string();
         if Err(e) := &r { emsg = e.show(); }
-        Ok(c) := r else { return f"{p}: {emsg}"; };
+        Ok(c) := r else { return Err(f"{p}: {emsg}"); };
         cfg = c;
     }
     cfg

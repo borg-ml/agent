@@ -78,17 +78,17 @@ pub fn pack_header(h: &borg_proto::FrameHeader) -> [16]u8 {
 // Parses and validates a header with the same rules borg_aead_open applies before decrypting.
 pub fn unpack_header(b: &[u8]) -> MuxError!borg_proto::FrameHeader {
     if b.len() < HEADER_LEN {
-        return MuxError::BadHeader;
+        return Err(MuxError::BadHeader);
     }
     version := b[0] >> 4;
     flags := b[0] & 0x0f;
     lane := b[1];
     payload_len := b[4].u64() | (b[5].u64() << 8);
     if (version.u64() != FRAME_VERSION) || ((flags.u64() & ~(FLAG_ZSTD | FLAG_FIN | FLAG_KEY_UPDATE)) != 0) || (b[3] != 0) || (lane.u64() >= LANES) {
-        return MuxError::BadHeader;
+        return Err(MuxError::BadHeader);
     }
     if (lane.u64() == L3_BULK) && (payload_len > borg_proto::BULK_MAX_PAYLOAD) {
-        return MuxError::BadHeader;
+        return Err(MuxError::BadHeader);
     }
     mut seq: u64 = 0;
     for i in 8 {
@@ -109,15 +109,15 @@ pub fn unpack_header(b: &[u8]) -> MuxError!borg_proto::FrameHeader {
 
 // Kind/lane/size/flags rules every enqueued or received frame must satisfy.
 fn check_frame(lane: u64, kind: u64, flags: u64, len: u64) -> MuxError!() {
-    info := borg_proto::message_info(kind) ?? return MuxError::UnknownKind;
+    info := borg_proto::message_info(kind) ?? return Err(MuxError::UnknownKind);
     if info.lane.u8().u64() != lane {
-        return MuxError::LaneViolation;
+        return Err(MuxError::LaneViolation);
     }
     if (flags & ~(FLAG_ZSTD | FLAG_FIN)) != 0 {
-        return MuxError::BadFlags;
+        return Err(MuxError::BadFlags);
     }
     if (len > borg_proto::MAX_FRAME_PAYLOAD) || ((lane == L3_BULK) && (len > borg_proto::BULK_MAX_PAYLOAD)) {
-        return MuxError::TooLarge;
+        return Err(MuxError::TooLarge);
     }
     ()
 }
@@ -243,7 +243,7 @@ impl Scheduler {
     pub fn enqueue_bulk(&mut self, kind: u64, stream_id: u64, blob: &[u8]) -> MuxError!u64 {
         check_frame(L3_BULK, kind, 0, 0)?;
         if self.queues[L3_BULK].bytes + blob.len() > self.lane_cap {
-            return MuxError::QueueFull;
+            return Err(MuxError::QueueFull);
         }
         pieces := bulk_chunks(blob, 0);
         for i, piece in &pieces {
@@ -258,18 +258,18 @@ impl Scheduler {
 
     fn admit(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: []u8, coalesce: bool) -> MuxError!() {
         if lane >= LANES {
-            return MuxError::LaneViolation;
+            return Err(MuxError::LaneViolation);
         }
         check_frame(lane, kind, flags, payload.len())?;
         if stream_id > u16::MAX.u64() {
-            return MuxError::TooLarge;
+            return Err(MuxError::TooLarge);
         }
         len := payload.len();
         frame := Frame { lane: lane.wrap_u8(), kind: kind.wrap_u8(), stream_id: stream_id.wrap_u16(), flags: flags.wrap_u8(), payload };
         q := &mut self.queues[lane];
         if lane == L0_CONTROL {
             if q.len() >= MAX_CONTROL_FRAMES {
-                return MuxError::QueueFull;
+                return Err(MuxError::QueueFull);
             }
         } else {
             if coalesce && (q.bytes * 2 > self.lane_cap) {
@@ -279,7 +279,7 @@ impl Scheduler {
                     old := &q.frames[i];
                     if (old.kind.u64() == kind) && (old.stream_id.u64() == stream_id) {
                         if q.bytes - old.payload.len() + len > self.lane_cap {
-                            return MuxError::QueueFull;
+                            return Err(MuxError::QueueFull);
                         }
                         q.bytes = q.bytes - old.payload.len() + len;
                         q.frames[i] = frame;
@@ -288,7 +288,7 @@ impl Scheduler {
                 }
             }
             if q.bytes + len > self.lane_cap {
-                return MuxError::QueueFull;
+                return Err(MuxError::QueueFull);
             }
         }
         q.bytes += len;
@@ -353,7 +353,7 @@ impl Scheduler {
     // Admission check for a received frame: lane rules plus the receive window (L0 is exempt).
     pub fn on_receive(&mut self, lane: u64, kind: u64, flags: u64, len: u64) -> MuxError!() {
         if lane >= LANES {
-            return MuxError::LaneViolation;
+            return Err(MuxError::LaneViolation);
         }
         check_frame(lane, kind, flags & ~FLAG_KEY_UPDATE, len)?;
         if lane == L0_CONTROL {
@@ -361,7 +361,7 @@ impl Scheduler {
         }
         c := &mut self.credit[lane];
         if len > c.rx_window {
-            return MuxError::FlowControl;
+            return Err(MuxError::FlowControl);
         }
         c.rx_window -= len;
         ()

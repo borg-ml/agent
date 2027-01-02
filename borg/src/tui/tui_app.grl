@@ -387,7 +387,7 @@ fn turn_state_detail(capnp: &[u8]) -> []u8 {
 }
 
 fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
-    info := borg_proto::message_info(kind_u64(kind)) ?? return borg_proto::Status::ERR_KIND;
+    info := borg_proto::message_info(kind_u64(kind)) ?? return Err(borg_proto::Status::ERR_KIND);
     borg_proto::decode_frame(kind_u64(kind), info.lane.u8().u64(), bytes)
 }
 

@@ -876,7 +876,7 @@ fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
         wipe(&mut buf);
         root = h.val;
         if root == 0 {
-            return derr(b"root.key is corrupt");
+            return Err(derr(b"root.key is corrupt"));
         }
     } else {
         mut h := ffi_crypto::PtrOut { val: 0 };
@@ -885,7 +885,7 @@ fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
         }
         root = h.val;
         if root == 0 {
-            return derr(b"cannot generate the SLH-DSA pairing root");
+            return Err(derr(b"cannot generate the SLH-DSA pairing root"));
         }
         mut out := []u8[0; 256];
         mut n := ffi_crypto::SizeOut { val: 0 };
@@ -912,12 +912,12 @@ fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
         identity = identity_load(&buf);
         wipe(&mut buf);
         if identity == 0 {
-            return derr(b"host.key is corrupt");
+            return Err(derr(b"host.key is corrupt"));
         }
     } else {
         identity = new_identity();
         if identity == 0 {
-            return derr(b"cannot generate the host identity");
+            return Err(derr(b"cannot generate the host identity"));
         }
         mut priv := identity_private(identity);
         _ := write_mode(&host_key_path, &priv, MODE_SECRET);
@@ -2763,14 +2763,14 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
         doc := match borg_config::parse_toml(&raw.to_text_lossy()) {
             Ok(d) => d,
             Err(e) => {
-                return derr(f"{p.to_text_lossy()}: TOML error {e.fault.u8()} at byte {e.offset}".bytes());
+                return Err(derr(f"{p.to_text_lossy()}: TOML error {e.fault.u8()} at byte {e.offset}".bytes()));
             }
         };
         parsed_r := borg_config::BorgConfig::from_toml(&doc);
         mut parsed_err := "".to_string();
         if Err(e) := &parsed_r { parsed_err = e.show(); }
         Ok(parsed) := parsed_r else {
-            return derr(f"{p.to_text_lossy()}: {parsed_err}".bytes());
+            return Err(derr(f"{p.to_text_lossy()}: {parsed_err}".bytes()));
         };
         if di == 0 {
             user_ext_policy = parsed.extensions;
@@ -3829,14 +3829,14 @@ impl Daemon {
                         ffi_sys::borg_fd_close(lock.val);
                     }
                 }
-                return derr(f"another borgd owns {cfg.data_dir} (borgd.lock)".bytes());
+                return Err(derr(f"another borgd owns {cfg.data_dir} (borgd.lock)".bytes()));
             }
         }
         store := if storage_degraded {
             match DurableStore::open_memory() {
                 Ok(s) => s,
                 Err(e) => {
-                    return berr("open memory store", &e);
+                    return Err(berr("open memory store", &e));
                 }
             }
         } else {
@@ -3857,7 +3857,7 @@ impl Daemon {
                                     ffi_sys::borg_fd_close(lock.val);
                                 }
                             }
-                            return berr("open store", &me);
+                            return Err(berr("open store", &me));
                         }
                     }
                 }
@@ -3872,7 +3872,7 @@ impl Daemon {
                         ffi_sys::borg_fd_close(lock.val);
                     }
                 }
-                return e;
+                return Err(e);
             }
         };
         mut secret := random_bytes(32);
@@ -4065,7 +4065,7 @@ impl Daemon {
         match d.boot() {
             Err(e) => {
                 d.shutdown();
-                return e;
+                return Err(e);
             },
             _ => {}
         }
@@ -4176,11 +4176,11 @@ impl Daemon {
     pub fn register_device(&mut self, public: &[u8], psk: &[u8], name: &[u8], role: &[u8], connect_id: &str = "") -> DaemonError![]u8 {
         h := net_tunnel::identity_from_public(public);
         if h == 0 {
-            return derr(b"invalid device identity");
+            return Err(derr(b"invalid device identity"));
         }
         id := net_tunnel::identity_device_id(h);
         free_identity(h);
-        if self.guest_device(&id).is_some() { return derr(b"guest identity in use"); }
+        if self.guest_device(&id).is_some() { return Err(derr(b"guest identity in use")); }
         cfgdir := self.cfg.config_dir.bytes().to_vec();
         _ := mkdir_p(&device_dir(&cfgdir));
         psk_file := psk_path(&cfgdir, &id);
@@ -4188,11 +4188,11 @@ impl Daemon {
         had_prior := prior_psk.len() > 0;
         mut record := psk.to_vec();
         if connect_id.len() != 0 {
-            if !rt_connect::hex(connect_id, 32) { return derr(b"invalid phone enrollment"); }
+            if !rt_connect::hex(connect_id, 32) { return Err(derr(b"invalid phone enrollment")); }
             if Some(di) := self.find_device(&id) {
-                if self.devices[di].connect_id != connect_id { return derr(b"device already paired independently"); }
+                if self.devices[di].connect_id != connect_id { return Err(derr(b"device already paired independently")); }
             }
-            record.append(&(net_tunnel::unhex(connect_id.bytes()) ?? return derr(b"invalid enrollment")));
+            record.append(&(net_tunnel::unhex(connect_id.bytes()) ?? return Err(derr(b"invalid enrollment"))));
         }
         psk_rc := write_mode_rc(&psk_file, &record, MODE_SECRET);
         wipe(&mut record);
@@ -4201,7 +4201,7 @@ impl Daemon {
             pp := psk_file.to_text_lossy();
             msg := f"write_mode({pp}): {rt_durable::describe_errno(psk_rc)}";
             self.record_storage_error(rt_durable::is_disk_full_errno(psk_rc), &msg);
-            return derr(msg.bytes());
+            return Err(derr(msg.bytes()));
         }
         dev := KnownDevice { device_id: id.clone(), public: own(public), psk: own(psk), name: name.to_text_lossy(), role: role.to_text_lossy(), connect_id: connect_id.to_string(), push_provider: 0, push_token: []u8() };
         rec := device_record(&dev, &self.keys.root_pub);
@@ -4216,7 +4216,7 @@ impl Daemon {
                 wipe(&mut prior_psk);
                 msg := f"upsert_device: {e.show()}";
                 self.record_storage_error(rt_durable::is_disk_full_error(&e), &msg);
-                return derr(msg.bytes());
+                return Err(derr(msg.bytes()));
             },
             _ => {}
         }
@@ -4258,7 +4258,7 @@ impl Daemon {
             free_identity(id);
             id = new_identity();
             if id == 0 {
-                return derr(b"cannot generate the local device identity");
+                return Err(derr(b"cannot generate the local device identity"));
             }
             mut priv := identity_private(id);
             krc := write_mode_rc(&key_path, &priv, MODE_SECRET);
@@ -4295,25 +4295,25 @@ impl Daemon {
     // ---- session guests -----------------------------------------------------------------------
 
     fn share(&mut self, stop: bool, params: &json::Value) -> DaemonError!json::Value {
-        raw := parse_uuid_text(jget_str(params, b"session_id").bytes()) ?? return derr(b"session_id must be a UUID");
-        si := self.find_session(&raw) ?? return derr(b"unknown session");
-        if self.sessions[si].parent.len() != 0 { return derr(b"only a top-level session can be shared"); }
+        raw := parse_uuid_text(jget_str(params, b"session_id").bytes()) ?? return Err(derr(b"session_id must be a UUID"));
+        si := self.find_session(&raw) ?? return Err(derr(b"unknown session"));
+        if self.sessions[si].parent.len() != 0 { return Err(derr(b"only a top-level session can be shared")); }
         if stop {
             self.prune_guests(&raw, false);
             return jobj([]json::Member[jm("ok", jbool(true))]);
         }
         mode := if params.get("mode").is_some() { jget_str(params, b"mode") } else { "view".to_string() };
-        if mode != "view" && mode != "chat" { return derr(b"mode must be view or chat"); }
+        if mode != "view" && mode != "chat" { return Err(derr(b"mode must be view or chat")); }
         ttl := if params.get("ttl_secs").is_some() { jget_u64(params, b"ttl_secs", 0) } else { 1800 };
-        if ttl < 60 || ttl > 86400 { return derr(b"ttl_secs must be 60 to 86400"); }
-        authority := rt_guests::authority(self.cfg.relay_url.bytes()) ?? return derr(b"sharing requires a configured wss:// relay origin");
-        if !self.relay.enabled || !self.relay.tls { return derr(b"WSS relay is disabled"); }
+        if ttl < 60 || ttl > 86400 { return Err(derr(b"ttl_secs must be 60 to 86400")); }
+        authority := rt_guests::authority(self.cfg.relay_url.bytes()) ?? return Err(derr(b"sharing requires a configured wss:// relay origin"));
+        if !self.relay.enabled || !self.relay.tls { return Err(derr(b"WSS relay is disabled")); }
         self.prune_guests(b"", false);
-        if self.guests.len() >= 64 { return derr(b"too many active guest invitations"); }
+        if self.guests.len() >= 64 { return Err(derr(b"too many active guest invitations")); }
         mut psk := []u8[0; 32];
         if unsafe { ffi_sys::borg_csprng(&mut psk) } != 0 {
             wipe(&mut psk);
-            return derr(b"cannot generate guest invite");
+            return Err(derr(b"cannot generate guest invite"));
         }
         expires_ms := wall_ms() + ttl * 1000;
         session := uuid_text(&raw);
@@ -4327,7 +4327,7 @@ impl Daemon {
             Some(u) => u,
             None => {
                 wipe(&mut g.psk);
-                return derr(b"cannot encode guest invite");
+                return Err(derr(b"cannot encode guest invite"));
             }
         };
         self.guests.push(g);
@@ -4511,7 +4511,7 @@ impl Daemon {
         }
         if rc != ffi_push::BORG_PUSH_OK {
             wipe(&mut psk);
-            return derr(f"pairing URI: {ffi_push::strerror(rc).to_text_lossy()}".bytes());
+            return Err(derr(f"pairing URI: {ffi_push::strerror(rc).to_text_lossy()}".bytes()));
         }
         uri := own(out[..n.val]);
         wipe(&mut out);
@@ -4533,11 +4533,11 @@ impl Daemon {
     }
 
     pub fn revoke_device(&mut self, device_hex: &[u8]) -> DaemonError!() {
-        id := net_tunnel::unhex(device_hex) ?? return derr(b"bad device id");
+        id := net_tunnel::unhex(device_hex) ?? return Err(derr(b"bad device id"));
         hexid := device_hex.to_text_lossy();
         match self.store.revoke_device(&hexid) {
             Err(e) => {
-                return berr("revoke_device", &e);
+                return Err(berr("revoke_device", &e));
             },
             _ => {}
         }
@@ -4867,7 +4867,7 @@ impl Daemon {
             preview_loaded: false,
             latest_text: "".to_string(),
             latest_from_user: false,
-            turn_at_ms: info.updated_ms,
+            turn_at_ms: info.updated_ms.wrap_u64(),
             title_frozen: info.title_frozen,
             summary_pushed_ms: 0,
             agent: if info.parent != None { info.team_path.bytes().to_text_lossy() } else { "".to_string() },
@@ -5129,7 +5129,7 @@ impl Daemon {
             page := match self.store.list_sessions(after, 256) {
                 Ok(p) => p,
                 Err(e) => {
-                    return berr("list_sessions", &e);
+                    return Err(berr("list_sessions", &e));
                 }
             };
             for info in &page.sessions {
@@ -5212,7 +5212,7 @@ impl Daemon {
         if Some(i) := self.find_session(raw_id) {
             return i;
         }
-        sid := sid_of(raw_id) ?? return derr(b"session id must be 16 bytes");
+        sid := sid_of(raw_id) ?? return Err(derr(b"session id must be 16 bytes"));
         mut c := own(cwd);
         if c.len() == 0 {
             c = self.cfg.workspace.bytes().to_vec();
@@ -5249,7 +5249,7 @@ impl Daemon {
         mut store_err := "".to_string();
         mut store_df := false;
         store_ok := match &parent {
-            Some(ps) => match self.store.upsert_session(&sid, Some(ps), team_path, &ct, &pt, &mt) {
+            Some(ps) => match self.store.upsert_session(&sid, Some(&ps), team_path, &ct, &pt, &mt) {
                 Err(e) => {
                     store_df = rt_durable::is_disk_full_error(&e);
                     store_err = f"upsert_session: {e.show()}";
@@ -5448,7 +5448,7 @@ impl Daemon {
         mut fd := ffi_sys::FdOut { val: -1 };
         rc := unsafe { ffi_sys::borg_ipc_listen(p.cstr(), &mut fd) };
         if (rc != 0) || (fd.val < 0) {
-            return derr(f"cannot listen on {self.cfg.socket_path} ({rc})".bytes());
+            return Err(derr(f"cannot listen on {self.cfg.socket_path} ({rc})".bytes()));
         }
         self.listen_fd = fd.val;
         self.pid_path = path_join(&dir, b"borgd.pid");
@@ -5463,7 +5463,7 @@ impl Daemon {
         if (self.cfg.tls_cert.len() > 0) && (self.cfg.tls_key.len() > 0) {
             ctx = net_tunnel::tls_server_ctx(self.cfg.tls_cert.bytes(), self.cfg.tls_key.bytes(), b"") ?? 0;
             if ctx == 0 {
-                return derr(b"cannot load --tls-cert / --tls-key");
+                return Err(derr(b"cannot load --tls-cert / --tls-key"));
             }
         } else {
             mut cn := own(b"localhost");
@@ -5479,7 +5479,7 @@ impl Daemon {
                     self.tls_cert_pem = t.cert_pem;
                 },
                 Err(e) => {
-                    return derr(b"cannot create the ephemeral TLS identity");
+                    return Err(derr(b"cannot create the ephemeral TLS identity"));
                 }
             }
         }
@@ -5489,7 +5489,7 @@ impl Daemon {
             },
             Err(e) => {
                 net_tunnel::tls_server_ctx_free(ctx);
-                return derr(f"cannot listen on {self.cfg.listen}".bytes());
+                return Err(derr(f"cannot listen on {self.cfg.listen}".bytes()));
             }
         }
         self.tls_ctx = ctx;
@@ -5546,7 +5546,7 @@ impl Daemon {
     }
 
     fn open_relay(&mut self) -> DaemonError!() {
-        ep := parse_endpoint(self.cfg.relay_url.bytes()) ?? return derr(b"bad --relay URL");
+        ep := parse_endpoint(self.cfg.relay_url.bytes()) ?? return Err(derr(b"bad --relay URL"));
         self.relay.enabled = true;
         self.relay.tls = ep.tls;
         self.relay.addr = ep.addr.clone();
@@ -5558,7 +5558,7 @@ impl Daemon {
         if ep.tls {
             self.relay.ctx = net_tunnel::tls_client_ctx(self.cfg.relay_ca.bytes(), b"") ?? 0;
             if self.relay.ctx == 0 {
-                return derr(b"cannot create the relay TLS context");
+                return Err(derr(b"cannot create the relay TLS context"));
             }
         }
         self.relay_connect();
@@ -10490,7 +10490,7 @@ impl Daemon {
                     if (cred.billing != login.billing) || (cred.source != login.source)
                         || ((login.account_id.len() > 0) && (cred.account_id != login.account_id))
                         || (((cred.billing == .ApiKey) || (provider == .OpenCodeGo)) && (login.key_digest != sha256(cred.expose_secret().bytes()))) {
-                        return derr(b"The login for this turn changed. Check /login and retry.");
+                        return Err(derr(b"The login for this turn changed. Check /login and retry."));
                     }
                     return cred;
                 }
@@ -10516,7 +10516,7 @@ impl Daemon {
                 if login.scope.bytes() == registry.bytes() {
                     key := auth.key_account_secret(registry.bytes(), login.account.bytes());
                     if (key.len() == 0) || (login.key_digest != sha256(key.bytes())) {
-                        return derr(b"The login for this turn changed. Check /login and retry.");
+                        return Err(derr(b"The login for this turn changed. Check /login and retry."));
                     }
                     return key;
                 }
@@ -10541,7 +10541,7 @@ impl Daemon {
                 if login.scope == scope {
                     key := auth.store_value(prov_auth::custom_key_slot(cp.id.bytes(), login.account.bytes()).bytes());
                     if (key.len() == 0) || (login.key_digest != sha256(key.bytes())) {
-                        return derr(b"The login for this turn changed. Check /login and retry.");
+                        return Err(derr(b"The login for this turn changed. Check /login and retry."));
                     }
                     return key;
                 }
@@ -10570,7 +10570,7 @@ impl Daemon {
         ultrafast := self.sessions[si].ultrafast;
         if (p == "openai") || (p == "codex") {
             cred := self.turn_credential(si, &mut auth, .OpenAI, &base, now, "OpenAI")?;
-            mut route := prov_router::responses_route(&cred) ?? return derr(b"OpenAI route");
+            mut route := prov_router::responses_route(&cred) ?? return Err(derr(b"OpenAI route"));
             mut speed := prov_types::Speed::Standard;
             if ultrafast {
                 speed = .Ultrafast;
@@ -10623,7 +10623,7 @@ impl Daemon {
                     key = "public".to_string();
                 }
                 if key.len() == 0 {
-                    return derr(b"opencode: no OpenCode API key configured (set OPENCODE_API_KEY or pick a free / OpenCode Go model)");
+                    return Err(derr(b"opencode: no OpenCode API key configured (set OPENCODE_API_KEY or pick a free / OpenCode Go model)"));
                 }
             }
             if base.len() > 0 {
@@ -10676,9 +10676,9 @@ impl Daemon {
             };
             if key.len() == 0 {
                 if p == "mistral-vibe" {
-                    return derr(b"mistral-vibe: not connected; sign in or add a Vibe CLI key in Settings > Providers > Mistral Vibe");
+                    return Err(derr(b"mistral-vibe: not connected; sign in or add a Vibe CLI key in Settings > Providers > Mistral Vibe"));
                 }
-                return derr(f"{p}: no key is connected; add one in Settings > Providers".bytes());
+                return Err(derr(f"{p}: no key is connected; add one in Settings > Providers".bytes()));
             }
             mut ep := lane_endpoint(p.bytes()).to_string();
             if p == "openrouter" {
@@ -10738,7 +10738,7 @@ impl Daemon {
         }
         if (p == "claude") || (p == "anthropic") {
             cred := self.turn_credential(si, &mut auth, .Claude, &base, now, "Claude")?;
-            mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
+            mut route := prov_router::anthropic_route(&cred) ?? return Err(derr(b"Claude route"));
             route.fast = fast || ultrafast;
             route.refusal_fallback = !self.sessions[si].is_scout && self.settings.capabilities.effective().claude_refusal_fallback;
             billing := cred.billing;
@@ -10756,7 +10756,7 @@ impl Daemon {
             }
             return (prov_router::Family::Anthropic, http, billing, is_budget);
         }
-        derr(f"provider `{p}` is not available on this borgd".bytes())
+        Err(derr(f"provider `{p}` is not available on this borgd".bytes()))
     }
 
     fn auth_env(&self) -> prov_auth::EnvVars {
@@ -10769,7 +10769,7 @@ impl Daemon {
                 return a;
             },
             Err(e) => {
-                return derr(f"credentials: {e.message()}".bytes());
+                return Err(derr(f"credentials: {e.message()}".bytes()));
             }
         }
     }
@@ -14470,12 +14470,12 @@ impl Daemon {
             _ => "a client's shells.background request (the TUI's /background command or its right-click action menu)"
         };
         if !self.sessions[si].turn.active {
-            return derr(b"no running foreground action to background");
+            return Err(derr(b"no running foreground action to background"));
         }
         ph := self.sessions[si].turn.phase;
         if (ph == Phase::Exec) && (self.sessions[si].turn.running_shell.len() > 0) {
             if (block_id != 0) && (self.sessions[si].turn.running_shell[0].block_id != block_id) {
-                return derr(b"that action is not the active foreground command");
+                return Err(derr(b"that action is not the active foreground command"));
             }
             (_, bid, sh_id) := self.background_running_shell(si, f"Command moved to background by {who} while it keeps running.".bytes());
             self.sessions[si].turn.call_index += 1;
@@ -14489,7 +14489,7 @@ impl Daemon {
         }
         if (ph == Phase::Python) && (self.sessions[si].turn.running_cell.len() > 0) {
             if (block_id != 0) && (self.sessions[si].turn.running_cell[0].block_id != block_id) {
-                return derr(b"that action is not the active foreground Python cell");
+                return Err(derr(b"that action is not the active foreground Python cell"));
             }
             (_, bid, cell_id) := self.background_running_cell(si, f"Python cell moved to background by {who} while it keeps running.".bytes(), false);
             self.sessions[si].turn.call_index += 1;
@@ -14512,10 +14512,10 @@ impl Daemon {
                 ]);
             }
             if self.has_running_acp_tool(si) {
-                return derr(b"Provider-owned actions cannot be backgrounded independently");
+                return Err(derr(b"Provider-owned actions cannot be backgrounded independently"));
             }
         }
-        derr(b"no running foreground action to background")
+        Err(derr(b"no running foreground action to background"))
     }
 
     fn steer_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &[string], emit_blocks: bool) {
@@ -17063,7 +17063,7 @@ impl Daemon {
         if self.cua.len() > 0 {
             return ();
         }
-        verifier := tool_registry::ConfirmationVerifier::new(&self.confirm_secret) ?? return derr(b"computer use: no confirmation secret");
+        verifier := tool_registry::ConfirmationVerifier::new(&self.confirm_secret) ?? return Err(derr(b"computer use: no confirmation secret"));
         shots := path_join(self.cfg.data_dir.bytes(), b"cua");
         mkdir_p(&shots);
         if self.cfg.cua_socket.len() > 0 {
@@ -17073,14 +17073,14 @@ impl Daemon {
                     return ();
                 },
                 Err(e) => {
-                    return derr(f"computer use: {e.show()}".bytes());
+                    return Err(derr(f"computer use: {e.show()}".bytes()));
                 }
             }
         }
         side := match tool_cua::start_display(&tool_cua::default_display_options()) {
             Ok(s) => s,
             Err(e) => {
-                return derr(f"computer use: cannot start the private display: {e.show()}".bytes());
+                return Err(derr(f"computer use: cannot start the private display: {e.show()}".bytes()));
             }
         };
         match side.connect(b"borgd", verifier) {
@@ -17092,7 +17092,7 @@ impl Daemon {
             Err(e) => {
                 mut s := side;
                 s.stop();
-                return derr(f"computer use: {e.show()}".bytes());
+                return Err(derr(f"computer use: {e.show()}".bytes()));
             }
         }
     }
@@ -17108,16 +17108,16 @@ impl Daemon {
             mut old := self.cua_host.remove(0);
             old.close();
         }
-        verifier := tool_registry::ConfirmationVerifier::new(&self.confirm_secret) ?? return derr(
+        verifier := tool_registry::ConfirmationVerifier::new(&self.confirm_secret) ?? return Err(derr(
             b"computer use: no confirmation secret"
-        );
+        ));
         match tool_cua::host_attach(self.cfg.cua_bin.bytes(), b"borgd", verifier) {
             Ok(c) => {
                 self.cua_host.push(c);
                 return ();
             },
             Err(e) => {
-                return derr(f"computer use: {e.show()}".bytes());
+                return Err(derr(f"computer use: {e.show()}".bytes()));
             }
         }
     }
@@ -17130,7 +17130,7 @@ impl Daemon {
                 return v;
             },
             Err(e) => {
-                return derr(f"computer use: {e.show()}".bytes());
+                return Err(derr(f"computer use: {e.show()}".bytes()));
             }
         }
     }
@@ -17337,13 +17337,13 @@ impl Daemon {
                 eid := jget_str(args, b"element_id");
                 oid := jget_str(args, b"observation_id");
                 Some(obs_idx) := self.host_obs_index(&wid) else {
-                    return derr(b"stale observation_id; observe the window again before acting");
+                    return Err(derr(b"stale observation_id; observe the window again before acting"));
                 };
                 if (oid.len() == 0) || (self.host_obs[obs_idx].observation_id != oid) {
-                    return derr(b"stale observation_id; observe the window again before acting");
+                    return Err(derr(b"stale observation_id; observe the window again before acting"));
                 }
                 Some(node) := self.host_obs_node(&wid, &eid) else {
-                    return derr(b"element_id was not present in this observation; observe the window again");
+                    return Err(derr(b"element_id was not present in this observation; observe the window again"));
                 };
                 name = node.name;
                 role = node.role;
@@ -17385,13 +17385,13 @@ impl Daemon {
                 } else if (op == b"pointer_click") && (eid.len() > 0) {
                     oid := jget_str(args, b"observation_id");
                     Some(obs_idx) := self.host_obs_index(&wid) else {
-                        return derr(b"stale observation_id; observe the window again before acting");
+                        return Err(derr(b"stale observation_id; observe the window again before acting"));
                     };
                     if (oid.len() == 0) || (self.host_obs[obs_idx].observation_id != oid) {
-                        return derr(b"stale observation_id; observe the window again before acting");
+                        return Err(derr(b"stale observation_id; observe the window again before acting"));
                     }
                     Some(node) := self.host_obs_node(&wid, &eid) else {
-                        return derr(b"element_id was not present in this observation; observe the window again");
+                        return Err(derr(b"element_id was not present in this observation; observe the window again"));
                     };
                     name = node.name;
                     role = node.role;
@@ -17406,7 +17406,7 @@ impl Daemon {
                     resolvable = resolved;
                 } else if (wid.len() > 0) || (jget_str(args, b"coordinate_space") == "window") {
                     if wid.len() == 0 {
-                        return derr(b"coordinate_space=window needs window_id");
+                        return Err(derr(b"coordinate_space=window needs window_id"));
                     }
                     name = self.host_window_title(wid.bytes());
                 } else {
@@ -17425,7 +17425,7 @@ impl Daemon {
                 }
             },
             _ => {
-                return derr(f"unsupported desktop op {op.to_text_lossy()}".bytes());
+                return Err(derr(f"unsupported desktop op {op.to_text_lossy()}".bytes()));
             }
         }
         if role == "password text" {
@@ -17453,7 +17453,7 @@ impl Daemon {
             windows := match self.cua[0].list_windows() {
                 Ok(w) => w,
                 Err(e) => {
-                    return derr(f"computer use: {e.show()}".bytes());
+                    return Err(derr(f"computer use: {e.show()}".bytes()));
                 }
             };
             handle := jget_str(args, b"window_id");
@@ -18974,7 +18974,7 @@ impl Daemon {
             }
         }
         Some(k) := idx else {
-            return derr(f"unknown extension command `{name}`".bytes());
+            return Err(derr(f"unknown extension command `{name}`".bytes()));
         };
         si_opt := self.param_session(params);
         si := si_opt ?? self.sessions.len();
@@ -19030,7 +19030,7 @@ impl Daemon {
     fn rpc_extension_set_enabled(&mut self, params: &json::Value) -> DaemonError!json::Value {
         id := jget_str(params, b"id");
         if id.len() == 0 {
-            return derr(b"missing `id`");
+            return Err(derr(b"missing `id`"));
         }
         enabled := jget_bool(params, b"enabled");
         mut project := jget_bool(params, b"project");
@@ -19047,7 +19047,7 @@ impl Daemon {
         d1 := borg_config::toml_set(&doc, &[]string["state_version".to_string()], &borg_config::Toml::Int(1));
         d2 := borg_config::toml_set(&d1, &[]string["extensions".to_string(), id.bytes().to_text_lossy(), "enabled".to_string()], &borg_config::Toml::Bool(enabled));
         match borg_config::save_config(&spath, &d2) {
-            Err(e) => { return derr(e.show().bytes()); },
+            Err(e) => { return Err(derr(e.show().bytes())); },
             _ => {}
         }
         self.reload_all_extensions();
@@ -19059,7 +19059,7 @@ impl Daemon {
         key := jget_str(params, b"key");
         val := jget_str(params, b"value");
         if (id.len() == 0) || (key.len() == 0) {
-            return derr(b"missing `id` or `key`");
+            return Err(derr(b"missing `id` or `key`"));
         }
         mut project := jget_bool(params, b"project");
         if params.get("project") == None {
@@ -19079,7 +19079,7 @@ impl Daemon {
             borg_config::toml_set(&d1, &[]string["extensions".to_string(), id.bytes().to_text_lossy(), "config".to_string(), key.bytes().to_text_lossy()], &borg_config::Toml::Str(val))
         };
         match borg_config::save_config(&spath, &d2) {
-            Err(e) => { return derr(e.show().bytes()); },
+            Err(e) => { return Err(derr(e.show().bytes())); },
             _ => {}
         }
         self.reload_all_extensions();
@@ -20052,17 +20052,17 @@ impl Daemon {
 
     fn resolve_pending_question(&mut self, si: u64, params: &json::Value, from_chat_text: &[u8]) -> DaemonError!json::Value {
         if self.sessions[si].pending_question.len() == 0 {
-            return derr(b"no pending question in this session");
+            return Err(derr(b"no pending question in this session"));
         }
         req_qid := jget_str(params, b"question_id");
         if (req_qid.len() > 0) && (req_qid != self.sessions[si].pending_question[0].id) {
-            return derr(b"question_id does not match the active pending question");
+            return Err(derr(b"question_id does not match the active pending question"));
         }
         pq := self.sessions[si].pending_question.remove(0);
         (ok, err, result_doc, summary, cancelled) := format_question_answers(&pq.id, &pq.questions_json, params, from_chat_text);
         if !ok {
             self.sessions[si].pending_question.insert(0, pq);
-            return derr(err.bytes());
+            return Err(derr(err.bytes()));
         }
         now_u := wall_ms();
         self.sessions[si].unread = 0;
@@ -20195,7 +20195,7 @@ impl Daemon {
         id := match self.bus.send_message(from_sid, to_sid, &body.to_text_lossy(), wake, delivery, None) {
             Ok(u) => u,
             Err(e) => {
-                return berr("send_message", &e);
+                return Err(berr("send_message", &e));
             }
         };
         was_waiting := self.sessions[to].turn.active && (self.sessions[to].turn.phase == Phase::WaitAgent);
@@ -20503,7 +20503,7 @@ impl Daemon {
         p := provider.trim().to_lower();
         m := model.trim();
         if m.len() == 0 {
-            return derr(f"no model configured for provider {p.to_text_lossy()}".bytes());
+            return Err(derr(f"no model configured for provider {p.to_text_lossy()}".bytes()));
         }
         // Reject obvious cross-provider slug mismatches (e.g. `opencode-go/...` sent to `claude`).
         inferred := self.infer_provider_for_model(m);
@@ -20516,7 +20516,7 @@ impl Daemon {
                 || (p == b"openrouter")
                 || (p == b"vercel");
             if !same_family {
-                return derr(f"model {m.to_text_lossy()} belongs to provider {inferred}, not {p.to_text_lossy()}".bytes());
+                return Err(derr(f"model {m.to_text_lossy()} belongs to provider {inferred}, not {p.to_text_lossy()}".bytes()));
             }
         }
         if self.catalog_has_provider(&p) && self.find_catalog_entry(&p, m).is_none() {
@@ -20536,7 +20536,7 @@ impl Daemon {
                     avail.append(&mv.id);
                 }
             }
-            return derr(f"unsupported {p.to_text_lossy()} model {m.to_text_lossy()}; available models: {avail}".bytes());
+            return Err(derr(f"unsupported {p.to_text_lossy()} model {m.to_text_lossy()}; available models: {avail}".bytes()));
         }
         ()
     }
@@ -20613,10 +20613,10 @@ impl Daemon {
             if (confirm == route.bytes()) || (same && (actual == effort) && (confirm.len() == 0)) {
                 return (prov, mdl, actual);
             }
-            return derr(f"Scout not started: parent {parent.provider}/{parent.model}@{effort}; [scout] selected {route}. Retry with confirm_route='parent' to inherit, or confirm_route='{route}' only after the human explicitly approves that exact route.".bytes());
+            return Err(derr(f"Scout not started: parent {parent.provider}/{parent.model}@{effort}; [scout] selected {route}. Retry with confirm_route='parent' to inherit, or confirm_route='{route}' only after the human explicitly approves that exact route.".bytes()));
         }
         if confirm.len() > 0 {
-            return derr(b"Scout not started: confirmed route no longer selected. Retry without confirm_route to inherit from the parent.");
+            return Err(derr(b"Scout not started: confirmed route no longer selected. Retry without confirm_route to inherit from the parent."));
         }
         (parent.provider.bytes().to_text_lossy(), parent.model.bytes().to_text_lossy(), effort)
     }
@@ -20629,10 +20629,10 @@ impl Daemon {
 
     fn spawn_agent_with_opts(&mut self, si: u64, name: &[u8], prompt: &[u8], provider: &[u8], model: &[u8], effort_in: &[u8], is_scout: bool) -> DaemonError!(u64, string) {
         if !rt_subagents::valid_agent_name(name) {
-            return derr(b"task_name must be 1..64 of [a-z0-9_-]");
+            return Err(derr(b"task_name must be 1..64 of [a-z0-9_-]"));
         }
         if prompt.trim().len() == 0 {
-            return derr(b"spawn_agent needs a message");
+            return Err(derr(b"spawn_agent needs a message"));
         }
         sid := self.sessions[si].sid;
         cwd := self.sessions[si].cwd.bytes().to_text_lossy();
@@ -20687,7 +20687,7 @@ impl Daemon {
         if (model.trim().len() > 0) && !((prov == self.sessions[si].provider.bytes()) && (mdl == self.sessions[si].model.bytes())) {
             why := self.full_model_id_error(&prov, &mdl);
             if why.len() > 0 {
-                return derr(why.bytes());
+                return Err(derr(why.bytes()));
             }
         }
         self.validate_subagent_model(&prov, &mdl)?;
@@ -20696,18 +20696,18 @@ impl Daemon {
             sup := match rt_subagents::SubagentSupervisor::new(self.ctx_store, sid, &cwd, &self.sessions[si].provider, &self.sessions[si].model) {
                 Ok(s) => s,
                 Err(e) => {
-                    return berr("team", &e);
+                    return Err(berr("team", &e));
                 }
             };
             self.subs.push(sup);
             self.sessions[si].agent = rt_subagents::ROOT_PATH.bytes().to_text_lossy();
             self.bus.join(sid);
         }
-        ti := self.team_of(&sid) ?? return derr(b"team");
-        parent_path := self.subs[ti].path_of(&sid) ?? return derr(b"team");
+        ti := self.team_of(&sid) ?? return Err(derr(b"team"));
+        parent_path := self.subs[ti].path_of(&sid) ?? return Err(derr(b"team"));
         path := f"{parent_path}/{name.to_text_lossy()}";
         if self.subs[ti].session_of(&path) != None {
-            return derr(f"{path} already exists".bytes());
+            return Err(derr(f"{path} already exists".bytes()));
         }
         raw := derive_session_id(&new_uuid());
         ci := self.create_session_with_parent(&raw, Some(sid), &path, cwd.bytes(), name, &prov, &mdl)?;
@@ -20715,7 +20715,7 @@ impl Daemon {
         match self.subs[ti].spawn(&parent_path, &name.to_text_lossy(), csid) {
             Ok(p) => {},
             Err(e) => {
-                return berr("spawn", &e);
+                return Err(berr("spawn", &e));
             }
         }
         self.sessions[ci].agent = path.bytes().to_text_lossy();
@@ -20776,7 +20776,7 @@ impl Daemon {
         }
         match self.resolve_target(si, t) {
             Some(ti) => ti,
-            None => derr(f"unknown target {t.to_text_lossy()}".bytes())
+            None => Err(derr(f"unknown target {t.to_text_lossy()}".bytes()))
         }
     }
 
@@ -20839,7 +20839,7 @@ impl Daemon {
             if validate_model && (model_in.trim().len() > 0) && !((prov == self.sessions[ti].provider.bytes()) && (mdl == self.sessions[ti].model.bytes())) {
                 why := self.full_model_id_error(&prov, &mdl);
                 if why.len() > 0 {
-                    return derr(why.bytes());
+                    return Err(derr(why.bytes()));
                 }
             }
             if validate_model {
@@ -20870,11 +20870,11 @@ impl Daemon {
                 self.sessions[ti].ultrafast = false;
             } else if spd == b"ultrafast" {
                 if !ultra_offered {
-                    return derr(f"model {cur_mdl.to_text_lossy()} does not offer ultrafast tier".bytes());
+                    return Err(derr(f"model {cur_mdl.to_text_lossy()} does not offer ultrafast tier".bytes()));
                 }
                 self.sessions[ti].ultrafast = true;
             } else {
-                return derr(b"speed must be standard, fast, or ultrafast");
+                return Err(derr(b"speed must be standard, fast, or ultrafast"));
             }
         } else if changed_route && self.sessions[ti].ultrafast && !ultra_offered {
             self.sessions[ti].ultrafast = false;
@@ -20926,7 +20926,7 @@ impl Daemon {
             g := if (action == "set") || (action == "create") {
                 match self.goals.create_goal_opts(&tsid, &objective, b, true) {
                     Ok(x) => x,
-                    Err(e) => { return berr("goal", &e); }
+                    Err(e) => { return Err(berr("goal", &e)); }
                 }
             } else {
                 st := if action == "pause" {
@@ -20940,12 +20940,12 @@ impl Daemon {
                 } else if action == "blocked" {
                     rt_subagents::GoalStatus::Blocked
                 } else {
-                    return derr(b"goal.control action must be set, pause, resume, complete, blocked, or clear");
+                    return Err(derr(b"goal.control action must be set, pause, resume, complete, blocked, or clear"));
                 };
                 obj_opt: (&str)? = if objective.len() > 0 { Some(&objective) } else { None };
                 match self.goals.modify_goal(&tsid, Some(st), obj_opt, b, false, true) {
                     Ok(x) => x,
-                    Err(e) => { return berr("goal", &e); }
+                    Err(e) => { return Err(berr("goal", &e)); }
                 }
             };
             is_new := (action == "set") || (action == "create");
@@ -20969,10 +20969,10 @@ impl Daemon {
         }
         if method == b"session.compact" {
             if self.sessions[si].turn.active {
-                return derr(b"wait for the current turn to finish");
+                return Err(derr(b"wait for the current turn to finish"));
             }
             if self.is_acp(si) && (self.sessions[si].acp.len() > 0) && !self.sessions[si].acp[0].client.supports_compact {
-                return derr(b"this agent does not offer /compact; it compacts its own context");
+                return Err(derr(b"this agent does not offer /compact; it compacts its own context"));
             }
             return jobj([]json::Member[jm("compacted", jbool(self.compact(si, true)))]);
         }
@@ -20994,13 +20994,13 @@ impl Daemon {
         if method == b"plan.add" {
             content := jget_str(params, b"content");
             if content.len() == 0 {
-                return derr(b"empty plan item");
+                return Err(derr(b"empty plan item"));
             }
             sid := self.sessions[si].sid;
             p := match self.goals.get_plan(&sid) {
                 Ok(x) => x,
                 Err(e) => {
-                    return berr("plan", &e);
+                    return Err(berr("plan", &e));
                 }
             };
             mut items := []rt_subagents::PlanItemInput();
@@ -21015,7 +21015,7 @@ impl Daemon {
                     return plan_json(&snap);
                 },
                 Err(err) => {
-                    return derr(b"plan update refused (stale revision or content over 500 characters)");
+                    return Err(derr(b"plan update refused (stale revision or content over 500 characters)"));
                 }
             }
         }
@@ -21024,18 +21024,18 @@ impl Daemon {
         }
         if method == b"team.promote" {
             sid := self.sessions[si].sid;
-            ti := self.team_of(&sid) ?? return derr(b"session has no team");
+            ti := self.team_of(&sid) ?? return Err(derr(b"session has no team"));
             target_str := jget_str(params, b"target");
             target_idx := if target_str.len() == 0 {
                 si
             } else {
-                self.resolve_target(si, target_str.bytes()) ?? return derr(b"unknown team target")
+                self.resolve_target(si, target_str.bytes()) ?? return Err(derr(b"unknown team target"))
             };
             expected := jget_u64(params, b"expected_epoch", self.subs[ti].director_epoch);
             tsid := self.sessions[target_idx].sid;
             (epoch, path) := match self.subs[ti].promote(tsid, expected) {
                 Ok(x) => x,
-                Err(e) => { return berr("team.promote", &e); }
+                Err(e) => { return Err(berr("team.promote", &e)); }
             };
             self.tree_delta(target_idx);
             roster := self.team_roster_json(si);
@@ -21050,7 +21050,7 @@ impl Daemon {
         if method == b"team.broadcast" {
             body := jget_str(params, b"text");
             if body.len() == 0 {
-                return derr(b"empty message");
+                return Err(derr(b"empty message"));
             }
             raw := self.sessions[si].raw.clone();
             mut sent: u64 = 0;
@@ -21066,7 +21066,7 @@ impl Daemon {
             return self.watchers_json(si);
         }
         if method == b"watchers.stop" {
-            u := Uuid::parse(&jget_str(params, b"watch_id")) ?? return derr(b"watch_id must be a UUID");
+            u := Uuid::parse(&jget_str(params, b"watch_id")) ?? return Err(derr(b"watch_id must be a UUID"));
             stopped := self.watchers.stop_watcher(&borg_types::WatchId { uuid: u });
             return jobj([]json::Member[jm("stopped", jbool(stopped)), jm("watchers", self.watchers_json(si))]);
         }
@@ -21083,19 +21083,19 @@ impl Daemon {
         if method == b"pending.recall" {
             return self.recall_pending_prompt(si, &jget_str(params, b"expected_id"));
         }
-        derr(b"unknown method")
+        Err(derr(b"unknown method"))
     }
 
     fn project_call(&mut self, si: u64, args: &json::Value, human: bool) -> DaemonError!json::Value {
         op := rt_projects::action(args);
         if !human && self.sessions[si].is_scout && !rt_projects::read_only(&op) {
-            return derr(b"scouts cannot change project work");
+            return Err(derr(b"scouts cannot change project work"));
         }
         if !human && (op == "bind" || op == "unbind" || op == "recover") {
-            return derr(b"project binding and claim recovery require the user");
+            return Err(derr(b"project binding and claim recovery require the user"));
         }
         if (op == "bind" || op == "unbind") && self.sessions[si].parent.len() > 0 {
-            return derr(b"bind the project from the parent thread");
+            return Err(derr(b"bind the project from the parent thread"));
         }
         root := self.resolve_target(si, b"/root") ?? si;
         mut actor := self.sessions[si].key.to_string();
@@ -21106,9 +21106,9 @@ impl Daemon {
         mut target_label := "".to_string();
         if op == "handoff" {
             name := jget_str(args, b"target");
-            ti := self.resolve_target(si, name.bytes()) ?? return derr(b"unknown handoff target");
+            ti := self.resolve_target(si, name.bytes()) ?? return Err(derr(b"unknown handoff target"));
             if human || (self.resolve_target(ti, b"/root") ?? ti) != root || self.sessions[ti].is_scout || self.sessions[ti].archived {
-                return derr(b"handoff needs another non-scout member of this team");
+                return Err(derr(b"handoff needs another non-scout member of this team"));
             }
             target = self.sessions[ti].key.to_string();
             target_label = self.sessions[ti].agent.to_string();
@@ -21119,32 +21119,32 @@ impl Daemon {
         };
         match rt_projects::execute(self.cfg.data_dir.bytes(), self.sessions[si].cwd.bytes(), &who, args) {
             Ok(v) => v,
-            Err(e) => derr(e.message.bytes())
+            Err(e) => Err(derr(e.message.bytes()))
         }
     }
 
     fn update_session_title(&mut self, si: u64, args: &json::Value) -> DaemonError!json::Value {
         if self.sessions[si].parent.len() > 0 || self.sessions[si].is_scout {
-            return derr(b"only a top-level session can change its own title");
+            return Err(derr(b"only a top-level session can change its own title"));
         }
         if self.sessions[si].title_frozen {
-            return derr(b"this title was chosen by the user; leave it unchanged");
+            return Err(derr(b"this title was chosen by the user; leave it unchanged"));
         }
         title := jget_str(args, b"title");
         name := title.bytes().trim();
         mut chars: u64 = 0;
         for c in name {
-            if c < 32 || c == 127 { return derr(b"use a single-line title"); }
+            if c < 32 || c == 127 { return Err(derr(b"use a single-line title")); }
             if (c & 192) != 128 { chars += 1; }
         }
         if chars == 0 || chars > 80 || name.len() > 250 {
-            return derr(b"use a short title (1-80 characters, at most 250 bytes)");
+            return Err(derr(b"use a short title (1-80 characters, at most 250 bytes)"));
         }
         if self.sessions[si].title.bytes() != name {
             sid := self.sessions[si].sid;
-            match self.store.set_session_title(&sid, name.to_str() ?? return derr(b"invalid title"), false) {
+            match self.store.set_session_title(&sid, name.to_str() ?? return Err(derr(b"invalid title")), false) {
                 Ok(_) => {},
-                Err(e) => { return berr("title", &e); }
+                Err(e) => { return Err(berr("title", &e)); }
             }
             self.sessions[si].title = name.to_text_lossy();
             self.broadcast_summary(si);
@@ -21157,7 +21157,7 @@ impl Daemon {
         if name == b"get_project_work" || name == b"project_work" {
             op := rt_projects::action(args);
             if (name == b"get_project_work") != rt_projects::read_only(&op) {
-                return derr(b"use get_project_work for reads; project_work for changes");
+                return Err(derr(b"use get_project_work for reads; project_work for changes"));
             }
             return self.project_call(si, args, false);
         }
@@ -21190,7 +21190,7 @@ impl Daemon {
                 b: u64? = if budget > 0 { Some(budget) } else { None };
                 g := match self.goals.create_goal_opts(&csid, &goal_obj, b, true) {
                     Ok(x) => x,
-                    Err(e) => { return berr("goal", &e); }
+                    Err(e) => { return Err(berr("goal", &e)); }
                 };
                 self.sync_goal_clock(ci, &g, true);
                 self.goal_notice(ci, &g);
@@ -21214,7 +21214,7 @@ impl Daemon {
             tgt := jget_str(args, b"target");
             ti := self.resolve_optional_target(si, tgt.bytes())?;
             if self.sessions[si].is_scout && (ti != si) {
-                return derr(b"scouts cannot reconfigure other agents");
+                return Err(derr(b"scouts cannot reconfigure other agents"));
             }
             return self.configure_agent_session(
                 ti,
@@ -21230,7 +21230,7 @@ impl Daemon {
             return jobj([]json::Member[jm("status", jstr(report.bytes()))]);
         }
         if name == b"inspect_agent" {
-            ci := self.resolve_target(si, jget_str(args, b"target").bytes()) ?? return derr(b"unknown agent");
+            ci := self.resolve_target(si, jget_str(args, b"target").bytes()) ?? return Err(derr(b"unknown agent"));
             lim := jget_u64(args, b"limit", 20).min(100);
             inc_tools := jget_bool(args, b"include_tools");
             mut msgs := []json::Value();
@@ -21348,9 +21348,9 @@ impl Daemon {
             return jobj([]json::Member[jm("agents", json::Value::Array(items))]);
         }
         if name == b"interrupt_agent" {
-            ci := self.resolve_target(si, jget_str(args, b"target").bytes()) ?? return derr(b"unknown agent");
+            ci := self.resolve_target(si, jget_str(args, b"target").bytes()) ?? return Err(derr(b"unknown agent"));
             if self.sessions[ci].parent.len() == 0 {
-                return derr(b"only subagents can be interrupted");
+                return Err(derr(b"only subagents can be interrupted"));
             }
             self.sessions[ci].queue.clear();
             self.sessions[ci].interrupted_by_parent = true;
@@ -21375,7 +21375,7 @@ impl Daemon {
                         fs := jget_str(args, b"speed");
                         if (fp.len() > 0) || (fm.len() > 0) || (fe.len() > 0) || (fs.len() > 0) {
                             if self.sessions[si].is_scout && (ti_ != si) {
-                                return derr(b"scouts cannot reconfigure other agents");
+                                return Err(derr(b"scouts cannot reconfigure other agents"));
                             }
                             _ := self.configure_agent_session(ti_, fp.bytes(), fm.bytes(), fe.bytes(), fs.bytes(), true)?;
                         }
@@ -21390,14 +21390,14 @@ impl Daemon {
                     if t.starts_with(b"participant:") || t.starts_with(b"host:") || parse_uuid_text(t).is_some() {
                         return self.peer_send(si, args, wake);
                     }
-                    return derr(b"unknown target");
+                    return Err(derr(b"unknown target"));
                 }
             }
         }
         if name == b"broadcast_team" {
             body := jget_str(args, b"message");
             if body.len() == 0 {
-                return derr(b"broadcast_team needs a non-empty message");
+                return Err(derr(b"broadcast_team needs a non-empty message"));
             }
             steer := jget_str(args, b"delivery") == "steer";
             mut targets := []u64();
@@ -21421,14 +21421,14 @@ impl Daemon {
             if jget_bool(args, b"all") {
                 n := match self.bus.ack_all(&sid) {
                     Ok(c) => c,
-                    Err(e) => { return berr("team", &e); }
+                    Err(e) => { return Err(berr("team", &e)); }
                 };
                 self.prune_pending_team_messages(si, b"");
                 return jobj([]json::Member[jm("acknowledged", jint(n))]);
             }
-            mid := Uuid::parse(&jget_str(args, b"message_id")) ?? return derr(b"message_id must be a UUID (or pass all=true)");
+            mid := Uuid::parse(&jget_str(args, b"message_id")) ?? return Err(derr(b"message_id must be a UUID (or pass all=true)"));
             match self.bus.ack_message(&sid, &mid) {
-                Err(e) => { return berr("team", &e); },
+                Err(e) => { return Err(berr("team", &e)); },
                 _ => {}
             }
             self.prune_pending_team_messages(si, mid.format().bytes());
@@ -21494,7 +21494,7 @@ impl Daemon {
             msgs := match self.bus.list_unread(&sid, ack) {
                 Ok(m) => m,
                 Err(e) => {
-                    return berr("team", &e);
+                    return Err(berr("team", &e));
                 }
             };
             mut items := []json::Value();
@@ -21519,7 +21519,7 @@ impl Daemon {
             g := match self.goals.get_goal(&tsid) {
                 Ok(x) => x,
                 Err(e) => {
-                    return berr("goal", &e);
+                    return Err(berr("goal", &e));
                 }
             };
             mut gv := json::Value::Null;
@@ -21537,7 +21537,7 @@ impl Daemon {
         if name == b"create_goal" {
             ti := self.resolve_optional_target(si, jget_str(args, b"target").bytes())?;
             if self.sessions[si].is_scout && (ti != si) {
-                return derr(b"scouts cannot set another agent's goal");
+                return Err(derr(b"scouts cannot set another agent's goal"));
             }
             self.ensure_ctx_session(ti);
             tsid := self.sessions[ti].sid;
@@ -21547,7 +21547,7 @@ impl Daemon {
             g := match self.goals.create_goal_opts(&tsid, &jget_str(args, b"objective"), b, replace) {
                 Ok(x) => x,
                 Err(e) => {
-                    return berr("goal", &e);
+                    return Err(berr("goal", &e));
                 }
             };
             self.sync_goal_clock(ti, &g, true);
@@ -21572,7 +21572,7 @@ impl Daemon {
         if name == b"update_goal" {
             ti := self.resolve_optional_target(si, jget_str(args, b"target").bytes())?;
             if self.sessions[si].is_scout && (ti != si) {
-                return derr(b"scouts cannot update another agent's goal");
+                return Err(derr(b"scouts cannot update another agent's goal"));
             }
             tsid := self.sessions[ti].sid;
             st := jget_str(args, b"status");
@@ -21591,20 +21591,20 @@ impl Daemon {
                 } else if st == "active" {
                     status_opt = Some(.Active);
                 } else {
-                    return derr(b"status must be active, paused, complete, blocked, or cleared");
+                    return Err(derr(b"status must be active, paused, complete, blocked, or cleared"));
                 }
             }
             obj_opt: (&str)? = if obj.len() > 0 { Some(&obj) } else { None };
             b_opt: u64? = if budget > 0 { Some(budget) } else { None };
             if status_opt.is_none() && obj_opt.is_none() && b_opt.is_none() {
-                return derr(b"update_goal requires at least one of status, objective, or token_budget");
+                return Err(derr(b"update_goal requires at least one of status, objective, or token_budget"));
             }
             self.ensure_ctx_session(ti);
             authorize := ti != si;
             g := match self.goals.modify_goal(&tsid, status_opt, obj_opt, b_opt, false, authorize) {
                 Ok(x) => x,
                 Err(e) => {
-                    return berr("goal", &e);
+                    return Err(berr("goal", &e));
                 }
             };
             self.sync_goal_clock(ti, &g, false);
@@ -21626,7 +21626,7 @@ impl Daemon {
             p := match self.goals.get_plan(&sid) {
                 Ok(x) => x,
                 Err(e) => {
-                    return berr("plan", &e);
+                    return Err(berr("plan", &e));
                 }
             };
             return plan_json(&p);
@@ -21639,16 +21639,16 @@ impl Daemon {
                         mut id: Uuid? = None;
                         idt := jget_str(it, b"id");
                         if idt.len() > 0 {
-                            id = Some(Uuid::parse(&idt) ?? return derr(f"bad plan item id {idt}".bytes()));
+                            id = Some(Uuid::parse(&idt) ?? return Err(derr(f"bad plan item id {idt}".bytes())));
                         }
-                        status := rt_subagents::PlanStatus::parse(jget_str(it, b"status").bytes()) ?? return derr(b"bad plan item status");
+                        status := rt_subagents::PlanStatus::parse(jget_str(it, b"status").bytes()) ?? return Err(derr(b"bad plan item status"));
                         mut content := jget_str(it, b"content");
                         if content.bytes().trim().len() == 0 {
                             // Codex models name the item text `step`, as their own update_plan does.
                             content = jget_str(it, b"step");
                         }
                         if content.bytes().trim().len() == 0 {
-                            return derr(b"each plan item needs its text in `content`");
+                            return Err(derr(b"each plan item needs its text in `content`"));
                         }
                         items.push(rt_subagents::PlanItemInput { id, content, status });
                     }
@@ -21663,7 +21663,7 @@ impl Daemon {
                     return plan_json(&p);
                 },
                 Err(err) => {
-                    return derr(b"plan update refused (stale revision, unknown or duplicate item id, or content over 500 characters)");
+                    return Err(derr(b"plan update refused (stale revision, unknown or duplicate item id, or content over 500 characters)"));
                 }
             }
         }
@@ -21683,7 +21683,7 @@ impl Daemon {
             if self.stop_bg_job(si, wid.bytes()) {
                 return jobj([]json::Member[jm("stopped", jbool(true)), jm("watch_id", jstr(wid.bytes()))]);
             }
-            u := Uuid::parse(&wid) ?? return derr(f"no running background job or watcher `{wid}` (see list_watchers)".bytes());
+            u := Uuid::parse(&wid) ?? return Err(derr(f"no running background job or watcher `{wid}` (see list_watchers)".bytes()));
             return jobj([]json::Member[jm("stopped", jbool(self.watchers.stop_watcher(&borg_types::WatchId { uuid: u })))]);
         }
         if name == b"await_watchers" {
@@ -21695,7 +21695,7 @@ impl Daemon {
             (any_done, items) := self.watch_status(si, &ids);
             return jobj([]json::Member[jm("status", jstr(if any_done { b"finished" } else { b"running" })), jm("watchers", json::Value::Array(items)), jm("note", jstr(b"await_watchers only blocks inside a runtime_exec cell; this is the current state."))]);
         }
-        derr(f"unknown team tool {name.to_text_lossy()}".bytes())
+        Err(derr(f"unknown team tool {name.to_text_lossy()}".bytes()))
     }
 
     // ---- introspection --------------------------------------------------------------------------
@@ -22148,8 +22148,8 @@ impl Daemon {
     fn remove_gemini_login(&mut self, email: &[u8]) -> DaemonError!() {
         mut found: string? = None;
         for l in &self.gemini_logins { if l.email.bytes() == email { found = Some(l.home.to_string()); } }
-        Some(home) := found else { return derr(b"That Google account is not signed in"); };
-        if home.len() == 0 { return derr(b"This is agy's own login. Run `agy logout` in a terminal to remove it."); }
+        Some(home) := found else { return Err(derr(b"That Google account is not signed in")); };
+        if home.len() == 0 { return Err(derr(b"This is agy's own login. Run `agy logout` in a terminal to remove it.")); }
         self.drop_gemini_home(&home);
         self.gemini_asked_ms = 0;
         was := home == self.gemini_home;
@@ -22305,13 +22305,13 @@ impl Daemon {
         }
         mut p := match prov_router::spawn_acp(&self.acp_argv(full), cwd, prov_acp::antigravity(), prov_login::antigravity_env(&self.gemini_home)) {
             Ok(p) => p,
-            Err(e) => { return derr(f"ACP agent: {e.message}".bytes()); }
+            Err(e) => { return Err(derr(f"ACP agent: {e.message}".bytes())); }
         };
         init := p.client.initialize(f"borgd/{VERSION}".bytes());
         mut wire := p.into_server(self.next_agy);
         if unsafe { ffi_sys::borg_ipc_set_nonblocking(wire.child.proc.stdin_fd, 1) } != 0 {
             if Some(bp) := wire.child.detach_for_reap() { self.reap_proc_async(bp, 300); }
-            return derr(b"Cannot configure AGY input pipe");
+            return Err(derr(b"Cannot configure AGY input pipe"));
         }
         wire.enqueue(init);
         self.next_agy += 1;
@@ -22764,7 +22764,7 @@ impl Daemon {
 
     fn acp_start_new_session(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
-            return derr(b"ACP agent is gone");
+            return Err(derr(b"ACP agent is gone"));
         }
         cwd := self.sessions[si].cwd.bytes().to_vec();
         servers := self.acp_mcp_servers(self.sessions[si].key.bytes());
@@ -22774,7 +22774,7 @@ impl Daemon {
             Err(e) => {
                 self.close_acp_async(&mut proc);
                 self.sessions[si].acp_model = "".to_string();
-                return derr(f"ACP setup: {e.message}".bytes());
+                return Err(derr(f"ACP setup: {e.message}".bytes()));
             },
             _ => {
                 self.sessions[si].acp.push(proc);
@@ -22790,7 +22790,7 @@ impl Daemon {
 
     fn acp_start_session(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
-            return derr(b"ACP agent is gone");
+            return Err(derr(b"ACP agent is gone"));
         }
         if self.can_resume_acp_session(si)
             && !self.agy_session_taken(si, self.sessions[si].acp_resume_id.bytes())
@@ -22805,7 +22805,7 @@ impl Daemon {
                     self.close_acp_async(&mut proc);
                     self.sessions[si].acp_model = "".to_string();
                     self.clear_acp_resume(si);
-                    return derr(f"ACP resume setup: {e.message}".bytes());
+                    return Err(derr(f"ACP resume setup: {e.message}".bytes()));
                 },
                 _ => {
                     self.sessions[si].acp.push(proc);
@@ -22823,7 +22823,7 @@ impl Daemon {
 
     fn acp_advance_after_session(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
-            return derr(b"ACP agent is gone");
+            return Err(derr(b"ACP agent is gone"));
         }
         self.record_acp_resume(si);
         full := self.sessions[si].access == .FullAccess;
@@ -22866,7 +22866,7 @@ impl Daemon {
 
     fn acp_advance_after_mode(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
-            return derr(b"ACP agent is gone");
+            return Err(derr(b"ACP agent is gone"));
         }
         model := self.sessions[si].model.bytes().to_text_lossy();
         if self.is_muse(si) {
@@ -22882,7 +22882,7 @@ impl Daemon {
                                 self.sessions[si].acp_effort = "".to_string();
                                 self.sessions[si].acp_peak_context = 0;
                                 self.sessions[si].acp_media_bytes = 0;
-                                return derr(f"ACP model selection failed: {e.message}".bytes());
+                                return Err(derr(f"ACP model selection failed: {e.message}".bytes()));
                             },
                             _ => {
                                 self.sessions[si].acp.push(proc);
@@ -22896,7 +22896,7 @@ impl Daemon {
                     Err(e) => {
                         self.sessions[si].acp.push(proc);
                         self.sessions[si].turn.acp_pending_want_model = "".to_string();
-                        return derr(e.message.bytes());
+                        return Err(derr(e.message.bytes()));
                     }
                 }
             }
@@ -22916,7 +22916,7 @@ impl Daemon {
                             self.sessions[si].acp_effort = "".to_string();
                             self.sessions[si].acp_peak_context = 0;
                             self.sessions[si].acp_media_bytes = 0;
-                            return derr(f"ACP model selection failed: {e.message}".bytes());
+                            return Err(derr(f"ACP model selection failed: {e.message}".bytes()));
                         },
                         _ => {
                             self.sessions[si].acp.push(proc);
@@ -22930,7 +22930,7 @@ impl Daemon {
                 Err(e) => {
                     self.sessions[si].acp.push(proc);
                     self.sessions[si].turn.acp_pending_want_model = "".to_string();
-                    return derr(e.message.bytes());
+                    return Err(derr(e.message.bytes()));
                 }
             }
         }
@@ -22957,7 +22957,7 @@ impl Daemon {
     fn acp_dispatch_prompt(&mut self, si: u64) -> DaemonError!() {
         self.ensure_history(si);
         if self.sessions[si].acp.len() == 0 {
-            return derr(b"ACP agent is gone");
+            return Err(derr(b"ACP agent is gone"));
         }
         mut proc := self.sessions[si].acp.remove(0);
         fresh_acp := self.sessions[si].turn.acp_pending_fresh;
@@ -22999,7 +22999,7 @@ impl Daemon {
                 self.sessions[si].acp_peak_context = 0;
                 self.sessions[si].acp_media_bytes = 0;
                 err_msg := if use_steer { f"ACP steer: {e.message}" } else { f"ACP prompt: {e.message}" };
-                return derr(err_msg.bytes());
+                return Err(derr(err_msg.bytes()));
             },
             Ok(()) => {
                 self.sessions[si].acp_post_compact_reply = "".to_string();
@@ -23373,13 +23373,13 @@ impl Daemon {
                 mut proc := match prov_router::spawn_acp(&argv, &cwd, vendor, prov_login::antigravity_env(if self.is_muse(si) { "" } else { &self.gemini_home })) {
                     Ok(p) => p,
                     Err(e) => {
-                        return derr(f"ACP agent: {e.message}".bytes());
+                        return Err(derr(f"ACP agent: {e.message}".bytes()));
                     }
                 };
                 match proc.start_initialize(f"borgd/{VERSION}".bytes()) {
                     Err(e) => {
                         self.close_acp_async(&mut proc);
-                        return derr(f"ACP setup: {e.message}".bytes());
+                        return Err(derr(f"ACP setup: {e.message}".bytes()));
                     },
                     _ => {}
                 }
@@ -24271,28 +24271,28 @@ impl Daemon {
         self.account.pause();
         self.revoke_phone("")?;
         if fs::exists(&self.connect_path()) {
-            fs::remove_file(&self.connect_path()) ?? return derr(b"cannot remove Connect enrollment");
+            fs::remove_file(&self.connect_path()) ?? return Err(derr(b"cannot remove Connect enrollment"));
         }
         self.account = rt_connect::Host { .. };
         ()
     }
 
     fn account_control(&mut self, i: u64, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
-        if self.conns[i].wire != Wire::Local { return derr(b"local socket required"); }
+        if self.conns[i].wire != Wire::Local { return Err(derr(b"local socket required")); }
         if method == b"connect.link" {
-            if self.account.id.len() != 0 || fs::exists(&self.connect_path()) { return derr(b"already enrolled; log out first"); }
-            host := rt_connect::parse(params) ?? return derr(b"invalid Connect enrollment");
+            if self.account.id.len() != 0 || fs::exists(&self.connect_path()) { return Err(derr(b"already enrolled; log out first")); }
+            host := rt_connect::parse(params) ?? return Err(derr(b"invalid Connect enrollment"));
             if !host.matches(&self.cfg.relay_url) || host.ca != self.cfg.relay_ca || jget_str(params, b"host_id") != net_tunnel::hex(&self.keys.host_id).to_text_lossy() {
-                return derr(b"relay or host changed during sign-in");
+                return Err(derr(b"relay or host changed during sign-in"));
             }
             // Never inherit another account's already paired keys.
             self.revoke_phone("")?;
             if !write_mode(&self.connect_path(), json::to_text(params).bytes(), MODE_SECRET) {
-                return derr(b"could not save Connect enrollment");
+                return Err(derr(b"could not save Connect enrollment"));
             }
             self.account = host;
         } else if method == b"connect.unlink" {
-            if self.account.id.len() > 0 && jget_str(params, b"id") != self.account.id { return derr(b"enrollment changed"); }
+            if self.account.id.len() > 0 && jget_str(params, b"id") != self.account.id { return Err(derr(b"enrollment changed")); }
             self.unlink_account()?;
         } else if method == b"connect.refresh" {
             self.account.due = 0;
@@ -25231,13 +25231,13 @@ impl Daemon {
     fn catalog_request(&mut self, i: u64, params: &json::Value) -> DaemonError!json::Value {
         mut fields := []json::Member();
         if !jget_bool(params, b"next") {
-            key := net_tunnel::unhex(jget_str(params, b"catalog").bytes()) ?? return derr(b"bad catalog key");
-            if key.len() != 32 { return derr(b"invalid catalog key"); }
+            key := net_tunnel::unhex(jget_str(params, b"catalog").bytes()) ?? return Err(derr(b"bad catalog key"));
+            if key.len() != 32 { return Err(derr(b"invalid catalog key")); }
             mut current := borg_catalog::Index { .. };
             for si in self.sessions.len() {
                 if self.sessions[si].parent.len() > 0 { continue; }
                 self.load_preview(si);
-                summary := enc_summary(&self.sessions[si]) ?? return derr(b"cannot encode session");
+                summary := enc_summary(&self.sessions[si]) ?? return Err(derr(b"cannot encode session"));
                 current.add(&self.sessions[si].raw, &summary);
             }
             current.seal();
@@ -25284,7 +25284,7 @@ impl Daemon {
         mut left: u64 = 32768;
         while self.conns[i].catalog_rows.len() > 0 {
             si := self.conns[i].catalog_rows.pop() ?? break;
-            summary := enc_summary(&self.sessions[si]) ?? return derr(b"cannot encode session");
+            summary := enc_summary(&self.sessions[si]) ?? return Err(derr(b"cannot encode session"));
             if summary.len() > left { self.conns[i].catalog_rows.push(si); break; }
             left -= summary.len();
             self.send(i, .SessionSummary, summary);
@@ -25309,36 +25309,36 @@ impl Daemon {
                 method == b"session.configure" || method == b"goal.control" || method == b"plan.add" || method == b"question.answer" ||
                 method == b"team.broadcast" || method == b"team.promote" || method == b"shells.background" ||
                 method == b"watchers.stop" || method == b"pending.recall";
-            if rank < 1 || (!read && (!operate || rank < 3)) { return derr(b"device role does not permit this action"); }
+            if rank < 1 || (!read && (!operate || rank < 3)) { return Err(derr(b"device role does not permit this action")); }
         }
         if method == b"session.tool" {
-            si := self.param_session(params) ?? return derr(b"unknown session");
+            si := self.param_session(params) ?? return Err(derr(b"unknown session"));
             id := jget_u64(params, b"block_id", 0);
             journal := jget_u64(params, b"journal_seq", 0);
-            if journal == 0 || journal >= 0x7fffffffffffffff { return derr(b"missing journal position"); }
+            if journal == 0 || journal >= 0x7fffffffffffffff { return Err(derr(b"missing journal position")); }
             sid := self.sessions[si].sid;
-            page := rt_durable::read_block_page(&self.store, &sid, Seq(journal + 1), 1, PAGE_BYTES) ?? return derr(b"could not read tool details");
-            if page.blocks.len() != 1 || page.blocks[0].seq.u64() != journal { return derr(b"tool details unavailable"); }
+            page := rt_durable::read_block_page(&self.store, &sid, Seq(journal + 1), 1, PAGE_BYTES) ?? return Err(derr(b"could not read tool details"));
+            if page.blocks.len() != 1 || page.blocks[0].seq.u64() != journal { return Err(derr(b"tool details unavailable")); }
             frame := &page.blocks[0].frame;
-            block := borg_proto::RenderBlockCommit::decode(lane_of(kind_u(.RenderBlockCommit)), frame) ?? return derr(b"invalid tool details");
+            block := borg_proto::RenderBlockCommit::decode(lane_of(kind_u(.RenderBlockCommit)), frame) ?? return Err(derr(b"invalid tool details"));
             if block.session_id() != self.sessions[si].raw || block.block_id() != id || !block.block().has_tool_call_card() {
-                return derr(b"tool details unavailable");
+                return Err(derr(b"tool details unavailable"));
             }
             return jobj([]json::Member[jm("journal_seq", jint(journal)), jm("frame", jstr(&net_tunnel::b64url(frame)))]);
         }
         if method == b"share.create" || method == b"share.stop" {
-            if self.conns[i].wire != Wire::Local || !self.conns[i].json { return derr(b"local CLI socket required"); }
+            if self.conns[i].wire != Wire::Local || !self.conns[i].json { return Err(derr(b"local CLI socket required")); }
             return self.share(method == b"share.stop", params);
         }
         if method == b"daemon.status" {
             return self.status_json();
         }
         if (method == b"daemon.update.force") || (method == b"daemon.update.handoff") {
-            if self.conns[i].wire != Wire::Local { return derr(b"local socket required"); }
-            if self.update_exe.len() == 0 { return derr(b"daemon self-update is disabled"); }
+            if self.conns[i].wire != Wire::Local { return Err(derr(b"local socket required")); }
+            if self.update_exe.len() == 0 { return Err(derr(b"daemon self-update is disabled")); }
             path := self.update_exe.bytes().to_vec();
-            if stat_executable(&path).is_none() { return derr(b"replacement daemon is not executable"); }
-            hash := read_executable_hash(&path) ?? return derr(b"cannot read replacement daemon");
+            if stat_executable(&path).is_none() { return Err(derr(b"replacement daemon is not executable")); }
+            hash := read_executable_hash(&path) ?? return Err(derr(b"cannot read replacement daemon"));
             if hash == self.update_base_hash {
                 return jobj([]json::Member[jm("status", jstr(b"current"))]);
             }
@@ -25350,30 +25350,30 @@ impl Daemon {
             return jobj([]json::Member[jm("status", jstr(b"restarting"))]);
         }
         if method == b"session.prompt" {
-            raw := parse_uuid_text(jget_str(params, b"session_id").bytes()) ?? return derr(b"session_id must be a UUID");
-            si := self.find_session(&raw) ?? return derr(b"unknown session");
-            mid := parse_uuid_text(jget_str(params, b"message_id").bytes()) ?? return derr(b"message_id must be a UUID");
+            raw := parse_uuid_text(jget_str(params, b"session_id").bytes()) ?? return Err(derr(b"session_id must be a UUID"));
+            si := self.find_session(&raw) ?? return Err(derr(b"unknown session"));
+            mid := parse_uuid_text(jget_str(params, b"message_id").bytes()) ?? return Err(derr(b"message_id must be a UUID"));
             text := jget_str(params, b"text");
             text_blob_id := jget_str(params, b"text_blob_id");
             attachments := jget_strs(params, b"attachments");
             blob_ids := jget_strs(params, b"blob_ids");
             mut prompt_buf := text.bytes().to_vec();
             if (prompt_buf.len() == 0) && (text_blob_id.len() > 0) {
-                tb := self.store_get_blob(&text_blob_id) ?? return derr(b"unknown text_blob_id");
+                tb := self.store_get_blob(&text_blob_id) ?? return Err(derr(b"unknown text_blob_id"));
                 if (tb.len() == 0) || (tb.len() > 2097152) || !tb.is_utf8() {
-                    return derr(b"invalid text_blob_id payload");
+                    return Err(derr(b"invalid text_blob_id payload"));
                 }
                 prompt_buf = tb;
             }
             if (prompt_buf.len() == 0) && (attachments.len() == 0) && (blob_ids.len() == 0) {
-                return derr(b"empty prompt");
+                return Err(derr(b"empty prompt"));
             }
             steer := jget_str(params, b"delivery") == "steer";
             kind := if steer { kind_u(.SteerTurn) } else { kind_u(.SendPrompt) };
             if (prompt_buf.len() == 0) && ((attachments.len() > 0) || (blob_ids.len() > 0)) {
                 prompt_buf.append(b"Attached capture.");
             }
-            r := self.commit_cmd(si, &mid, kind, &prompt_buf, 0) ?? return derr(b"journal write failed");
+            r := self.commit_cmd(si, &mid, kind, &prompt_buf, 0) ?? return Err(derr(b"journal write failed"));
             if !r.duplicate {
                 mut all_blobs := []string();
                 for att in &attachments {
@@ -25537,10 +25537,10 @@ impl Daemon {
         }
         if method == b"session.delete" {
             sid_s := jget_str(params, b"session_id");
-            raw := parse_uuid_text(sid_s.bytes()) ?? return derr(b"invalid session_id");
-            si := self.find_session(&raw) ?? return derr(b"session not found");
+            raw := parse_uuid_text(sid_s.bytes()) ?? return Err(derr(b"invalid session_id"));
+            si := self.find_session(&raw) ?? return Err(derr(b"session not found"));
             if !self.sessions[si].archived {
-                return derr(b"archive the session before deleting");
+                return Err(derr(b"archive the session before deleting"));
             }
             // Collect root + all descendant subagent sessions.
             mut victim_idxs := []u64[si];
@@ -25564,7 +25564,7 @@ impl Daemon {
             }
             for vi in &victim_idxs {
                 if self.sessions[vi.*].turn.active {
-                    return derr(b"stop the running session before deleting");
+                    return Err(derr(b"stop the running session before deleting"));
                 }
             }
             root_sid := self.sessions[si].sid;
@@ -25577,7 +25577,7 @@ impl Daemon {
                     Ok(_) => {},
                     Err(e) => {
                         if e.kind != .NotFound {
-                            return derr(e.message.bytes());
+                            return Err(derr(e.message.bytes()));
                         }
                     }
                 }
@@ -25643,17 +25643,17 @@ impl Daemon {
         }
         if method == b"device.set_role" {
             dev_hex := jget_str(params, b"device_id");
-            id := net_tunnel::unhex(dev_hex.bytes()) ?? return derr(b"bad device id");
-            di := self.find_device(&id) ?? return derr(b"unknown device");
+            id := net_tunnel::unhex(dev_hex.bytes()) ?? return Err(derr(b"bad device id"));
+            di := self.find_device(&id) ?? return Err(derr(b"unknown device"));
             role := jget_str(params, b"role");
             if (role != "view") && (role != "approve") && (role != "operate") && (role != "owner") {
-                return derr(b"role must be view, approve, operate, or owner");
+                return Err(derr(b"role must be view, approve, operate, or owner"));
             }
             name := jget_str(params, b"name");
             mut record := device_record(&self.devices[di], &self.keys.root_pub);
             record.role = role.to_string();
             if name.len() > 0 { record.name = name.to_string(); }
-            if Err(e) := self.store.upsert_device(&record) { return berr("upsert_device", &e); }
+            if Err(e) := self.store.upsert_device(&record) { return Err(berr("upsert_device", &e)); }
             self.devices[di].role = record.role;
             self.devices[di].name = record.name;
             return jobj([]json::Member[jm("ok", jbool(true)), jm("device_id", jstr(dev_hex.bytes())), jm("role", jstr(self.devices[di].role.bytes())), jm("name", jstr(self.devices[di].name.bytes()))]);
@@ -25675,22 +25675,22 @@ impl Daemon {
             op := rt_projects::action(params);
             level := self.peer_role_rank(i);
             if level < 1 || (!rt_projects::read_only(&op) && level < 3) {
-                return derr(b"operate role required to change project work");
+                return Err(derr(b"operate role required to change project work"));
             }
             if level < 4 && (params.get("project").is_some() || op == "recover" || op == "unbind") {
-                return derr(b"project selection and claim recovery require the owner");
+                return Err(derr(b"project selection and claim recovery require the owner"));
             }
-            si := self.param_session(params) ?? return derr(b"unknown session");
+            si := self.param_session(params) ?? return Err(derr(b"unknown session"));
             return self.project_call(si, params, true);
         }
         if method == b"agent_mcp.call" {
-            si := self.param_session(params) ?? return derr(b"unknown session");
+            si := self.param_session(params) ?? return Err(derr(b"unknown session"));
             name := jget_str(params, b"name");
             if name == "project_work" && self.sessions[si].access == .Manual {
-                return derr(b"project changes in manual mode require approval via native tools");
+                return Err(derr(b"project changes in manual mode require approval via native tools"));
             }
             if name.len() == 0 {
-                return derr(b"missing tool name");
+                return Err(derr(b"missing tool name"));
             }
             args_v := match params.get("arguments") {
                 Some(a) => prov_types::json_clone(a),
@@ -25740,7 +25740,7 @@ impl Daemon {
             return jobj(rmem);
         }
         if (method == b"session.compact") || (method == b"session.configure") || method.starts_with(b"goal.") || method.starts_with(b"plan.") || method.starts_with(b"team.") || method.starts_with(b"watchers.") || method.starts_with(b"shells.") || method.starts_with(b"pending.") || method.starts_with(b"question.") {
-            si := self.param_session(params) ?? return derr(b"unknown session");
+            si := self.param_session(params) ?? return Err(derr(b"unknown session"));
             return self.session_rpc(si, method, params);
         }
         if method == b"extensions.list" {
@@ -25816,19 +25816,19 @@ impl Daemon {
                 if self.dict[0].is(.Error) || !owner_alive {
                     self.dict_cancel();
                 } else {
-                    return derr(b"a recording is already active");
+                    return Err(derr(b"a recording is already active"));
                 }
             }
             probe := self.dictation_probe();
             if !probe.audio_available {
-                return derr(b"no audio recorder available");
+                return Err(derr(b"no audio recorder available"));
             }
             mut d := tool_dictation::Dictation::new(.Toggle, probe, true);
             d.press();
             if !d.is(.Listening) {
                 why := d.reason().bytes().to_vec();
                 d.shutdown();
-                return derr(&why);
+                return Err(derr(&why));
             }
             self.dict.push(d);
             self.dict_peer = self.conns[i].id;
@@ -25844,7 +25844,7 @@ impl Daemon {
         }
         if method == b"dictation.stop" {
             if (self.dict.len() == 0) || (jget_str(params, b"recording_id") != self.dict_rec) {
-                return derr(b"no such recording");
+                return Err(derr(b"no such recording"));
             }
             mut d := self.dict.remove(0);
             d.stop();
@@ -25857,9 +25857,9 @@ impl Daemon {
             self.dict_pcm_sent = 0;
             if text.trim().len() == 0 {
                 if why.len() > 0 {
-                    return derr(&why);
+                    return Err(derr(&why));
                 }
-                return derr(b"empty recording");
+                return Err(derr(b"empty recording"));
             }
             return jobj([]json::Member[jm("text", jstr(text.trim()))]);
         }
@@ -25869,7 +25869,7 @@ impl Daemon {
             }
             return jobj([]json::Member[jm("ok", jbool(true))]);
         }
-        derr(f"unknown method {method.to_text_lossy()}".bytes())
+        Err(derr(f"unknown method {method.to_text_lossy()}".bytes()))
     }
 
     // ---- cross-instance peers (rt_peers) ----------------------------------------------------------
@@ -26039,7 +26039,7 @@ impl Daemon {
     // to spawn a fresh session on that peer host.
     fn peer_send(&mut self, si: u64, args: &json::Value, wake: bool) -> DaemonError!json::Value {
         if self.peers.len() == 0 {
-            return derr(f"cross-instance messaging is unavailable: {self.peer_error}".bytes());
+            return Err(derr(f"cross-instance messaging is unavailable: {self.peer_error}".bytes()));
         }
         mut delivery := jget_str(args, b"delivery");
         if delivery.len() == 0 {
@@ -26053,7 +26053,7 @@ impl Daemon {
                 return jobj([]json::Member[jm("message_id", jstr(r.msg_id.bytes())), jm("status", jstr(r.status.bytes())), jm("peer", jbool(true))]);
             },
             Err(e) => {
-                return derr(e.message.bytes());
+                return Err(derr(e.message.bytes()));
             }
         }
     }
@@ -26062,7 +26062,7 @@ impl Daemon {
         if name == b"list_instances" {
             local := self.local_instances();
             if self.peers.len() == 0 {
-                filter := rt_peers::InstanceFilter::parse(args) ?? return derr(b"invalid list_instances arguments");
+                filter := rt_peers::InstanceFilter::parse(args) ?? return Err(derr(b"invalid list_instances arguments"));
                 return rt_peers::PeerDirectory::new().list_instances(&local, &filter, &[]string());
             }
             match self.peers[0].list_instances(&local, args) {
@@ -26070,13 +26070,13 @@ impl Daemon {
                     return v;
                 },
                 Err(e) => {
-                    return derr(e.message.bytes());
+                    return Err(derr(e.message.bytes()));
                 }
             }
         }
         // get_message_status
         if self.peers.len() == 0 {
-            return derr(f"cross-instance messaging is unavailable: {self.peer_error}".bytes());
+            return Err(derr(f"cross-instance messaging is unavailable: {self.peer_error}".bytes()));
         }
         limit := jget_u64(args, b"text_limit_chars", rt_peers::MAX_STATUS_TEXT_CHARS);
         match self.peers[0].get_message_status(jget_str(args, b"message_id").bytes(), jget_bool(args, b"include_message"), jget_u64(args, b"text_offset_chars", 0), limit) {
@@ -26084,7 +26084,7 @@ impl Daemon {
                 return v;
             },
             Err(e) => {
-                return derr(e.message.bytes());
+                return Err(derr(e.message.bytes()));
             }
         }
     }
@@ -26137,7 +26137,7 @@ impl Daemon {
             q = stripped;
         }
         if q.len() == 0 {
-            return derr(b"remote.exec needs a peer name or host id");
+            return Err(derr(b"remote.exec needs a peer name or host id"));
         }
         q_low := q.to_lower();
         mut known_offline := "".to_string();
@@ -26178,9 +26178,9 @@ impl Daemon {
             return (hit_hid, hit_name, hit_cid);
         }
         if known_offline.len() > 0 {
-            return derr(f"peer `{known_offline}` is offline (check `borg remote status`)".bytes());
+            return Err(derr(f"peer `{known_offline}` is offline (check `borg remote status`)".bytes()));
         }
-        derr(f"unknown or offline peer `{q}` (see `borg remote peers`)".bytes())
+        Err(derr(f"unknown or offline peer `{q}` (see `borg remote peers`)".bytes()))
     }
 
     fn on_forwarded_peer_frame(&mut self, conn_id: u64, peer_host: &[u8], f: &rt_peers::PeerFrame) {
@@ -26379,20 +26379,20 @@ impl Daemon {
                 }
                 i += 1;
             }
-            return derr(b"unknown port forward id");
+            return Err(derr(b"unknown port forward id"));
         }
         peer_q := jget_str(params, b"peer");
         rport := jget_u64(params, b"remote_port", 0);
         lport := jget_u64(params, b"local_port", 0);
         if (rport == 0) || (rport > 65535) || (lport > 65535) {
-            return derr(b"remote.forward requires valid remote_port (1..65535)");
+            return Err(derr(b"remote.forward requires valid remote_port (1..65535)"));
         }
         (peer_host_str, peer_label, conn_id) := self.resolve_live_peer(peer_q.bytes())?;
         peer_host := peer_host_str.bytes().to_vec();
         bind_addr := f"127.0.0.1:{lport}";
         listener := match net_tunnel::TcpListener::bind(bind_addr.bytes()) {
             Ok(l) => l,
-            Err(_e) => { return derr(f"remote.forward: failed to bind {bind_addr}".bytes()); }
+            Err(_e) => { return Err(derr(f"remote.forward: failed to bind {bind_addr}".bytes())); }
         };
         bound_port := listener.port.u64();
         fid := self.next_fwd_id;
@@ -26418,7 +26418,7 @@ impl Daemon {
     fn rpc_remote_handoff(&mut self, params: &json::Value) -> DaemonError!json::Value {
         raw_target := jget_str(params, b"target").bytes().trim().to_text_lossy();
         if raw_target.len() == 0 {
-            return derr(b"remote.handoff needs target peer");
+            return Err(derr(b"remote.handoff needs target peer"));
         }
         sid_str := jget_str(params, b"session_id");
         mut si_opt: u64? = None;
@@ -26437,7 +26437,7 @@ impl Daemon {
                 }
             }
         }
-        si := si_opt ?? return derr(b"remote.handoff: no matching session found");
+        si := si_opt ?? return Err(derr(b"remote.handoff: no matching session found"));
         s_title := self.sessions[si].title.to_string();
         s_cwd := self.sessions[si].cwd.to_string();
         s_key := self.sessions[si].key.to_string();
@@ -26507,7 +26507,7 @@ impl Daemon {
                 jm("target", jstr(target.bytes())),
                 jm("session_id", jstr(s_key.bytes()))
             ]),
-            Err(e) => derr(e.message.bytes())
+            Err(e) => Err(derr(e.message.bytes()))
         }
     }
 
@@ -26824,7 +26824,7 @@ impl Daemon {
 
     fn start_remote_exec(&mut self, spec: &[u8], cmd: &[u8], cwd: &[u8], shell: &[u8], timeout_ms: u64, max_output_bytes: u64, rpc_peer_id: u64, rpc_req_id: json::Value, cell_token: u64) -> DaemonError!string {
         if cmd.len() == 0 {
-            return derr(b"remote.exec needs a non-empty cmd");
+            return Err(derr(b"remote.exec needs a non-empty cmd"));
         }
         (peer_host, peer_name, inbound_cid) := self.resolve_live_peer(spec)?;
         mut lim := if timeout_ms > 0 { timeout_ms } else { 120000 };
@@ -26846,10 +26846,10 @@ impl Daemon {
         ]);
         frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_EXEC_REQ, payload: json::to_text(&doc).bytes().to_vec() };
         if frame.payload.len() > rt_peers::MAX_PEER_PAYLOAD {
-            return derr(f"remote.exec request for `{peer_name}` is too large ({frame.payload.len()} bytes encoded, limit {rt_peers::MAX_PEER_PAYLOAD}); split the command into smaller requests".bytes());
+            return Err(derr(f"remote.exec request for `{peer_name}` is too large ({frame.payload.len()} bytes encoded, limit {rt_peers::MAX_PEER_PAYLOAD}); split the command into smaller requests".bytes()));
         }
         if !self.send_peer_frame_to(inbound_cid, peer_host.bytes(), &frame) {
-            return derr(f"could not send command to peer `{peer_name}` (link went offline)".bytes());
+            return Err(derr(f"could not send command to peer `{peer_name}` (link went offline)".bytes()));
         }
         now := mono_ms();
         self.remote_execs.push(PendingRemoteExec {
@@ -27327,7 +27327,7 @@ impl Daemon {
                 if open_err.len() > 0 {
                     self.direct_error = open_err.bytes().to_text_lossy();
                     self.cfg.listen = prev_listen;
-                    return derr(open_err.bytes());
+                    return Err(derr(open_err.bytes()));
                 }
             }
         }
@@ -27354,7 +27354,7 @@ impl Daemon {
                 match self.open_relay() {
                     Err(e) => {
                         self.relay.last_error = e.message.bytes().to_text_lossy();
-                        return e;
+                        return Err(e);
                     },
                     _ => {}
                 }
@@ -27407,7 +27407,7 @@ impl Daemon {
                 next_ka = 2;
                 ka_changed = true;
             } else if ka_raw.len() > 0 {
-                return derr(b"remote.configure keep_awake must be off, on, lid, or auto");
+                return Err(derr(b"remote.configure keep_awake must be off, on, lid, or auto"));
             }
             if ka_changed {
                 self.settings.prefs.keep_awake = next_ka;
@@ -28029,7 +28029,7 @@ impl Daemon {
     fn write_setting(&mut self, key: &[u8], value: &[u8]) -> DaemonError!() {
         match borg_config::set_config_key(&self.user_config_path(), &key.to_text_lossy(), &value.to_text_lossy()) {
             Err(e) => {
-                return derr(e.show().bytes());
+                return Err(derr(e.show().bytes()));
             },
             _ => {}
         }
@@ -28043,7 +28043,7 @@ impl Daemon {
         doc := match borg_config::load_toml_file(&file) {
             Ok(t) => t,
             Err(e) => {
-                return derr(e.show().bytes());
+                return Err(derr(e.show().bytes()));
             }
         };
         next := match &value {
@@ -28052,7 +28052,7 @@ impl Daemon {
         };
         match borg_config::save_config(&file, &next) {
             Err(e) => {
-                return derr(e.show().bytes());
+                return Err(derr(e.show().bytes()));
             },
             _ => {}
         }
@@ -28871,14 +28871,14 @@ impl Daemon {
     fn save_custom_provider(&mut self, params: &json::Value) -> DaemonError!() {
         id := jget_str(params, b"id").bytes().trim().to_lower().to_text_lossy();
         if !borg_config::valid_provider_id(&id) {
-            return derr(b"provider id must be 1..40 of [a-z0-9_-]");
+            return Err(derr(b"provider id must be 1..40 of [a-z0-9_-]"));
         }
         if prov_auth::parse_lane(id.bytes()).is_some() {
-            return derr(f"provider id {id} is reserved for a built-in provider".bytes());
+            return Err(derr(f"provider id {id} is reserved for a built-in provider".bytes()));
         }
         original := jget_str(params, b"original").bytes().trim().to_lower().to_text_lossy();
         if (original != id) && self.find_custom(id.bytes()).is_some() {
-            return derr(f"A provider with ID {id} already exists. Choose another ID.".bytes());
+            return Err(derr(f"A provider with ID {id} already exists. Choose another ID.".bytes()));
         }
         mut cp := borg_config::CustomProvider { id: id.bytes().to_text_lossy(), name: "".to_string(), base_url: "".to_string(), api_format: "openai".to_string(), keys: []string(), active_key: "".to_string(), models: []borg_config::CustomModel() };
         mut old_keys := []string();
@@ -28890,7 +28890,7 @@ impl Daemon {
                     cp.id = id.bytes().to_text_lossy();
                 },
                 None => {
-                    return derr(f"Unknown custom provider {original}".bytes());
+                    return Err(derr(f"Unknown custom provider {original}".bytes()));
                 }
             }
         }
@@ -28898,13 +28898,13 @@ impl Daemon {
         mut scheme_len: u64 = 0;
         if base_url.starts_with("https://") { scheme_len = 8; }
         else if base_url.starts_with("http://") { scheme_len = 7; }
-        else { return derr(b"base_url must be an http(s) URL"); }
+        else { return Err(derr(b"base_url must be an http(s) URL")); }
         if base_url.len() <= scheme_len {
-            return derr(b"base_url must include a host");
+            return Err(derr(b"base_url must include a host"));
         }
         for c in base_url.bytes() {
             if (c <= 32) || (c == 127) {
-                return derr(b"base_url must not contain spaces or control characters");
+                return Err(derr(b"base_url must not contain spaces or control characters"));
             }
         }
         cp.base_url = base_url;
@@ -28916,7 +28916,7 @@ impl Daemon {
         format := jget_str(params, b"api_format").bytes().trim().to_lower().to_text_lossy();
         if format.len() > 0 {
             if (format != "openai") && (format != "anthropic") {
-                return derr(b"api_format must be openai or anthropic");
+                return Err(derr(b"api_format must be openai or anthropic"));
             }
             cp.api_format = format;
         }
@@ -28926,7 +28926,7 @@ impl Daemon {
                 for m in items {
                     mid := jget_str(m, b"id").bytes().trim().to_text_lossy();
                     if mid.len() == 0 {
-                        return derr(b"every model needs an id");
+                        return Err(derr(b"every model needs an id"));
                     }
                     mut mname := jget_str(m, b"name");
                     if mname.len() == 0 {
@@ -28950,7 +28950,7 @@ impl Daemon {
                 key_name = "default".to_string();
             }
             if !prov_auth::valid_account_name(key_name.bytes()) || key_name.bytes().starts_with(b"used_") {
-                return derr(f"invalid key name {key_name}".bytes());
+                return Err(derr(f"invalid key name {key_name}".bytes()));
             }
             if !cp.keys.contains(&key_name) {
                 cp.keys.push(key_name.bytes().to_text_lossy());
@@ -28994,7 +28994,7 @@ impl Daemon {
                         Err(e) => {
                             for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
                             self.edit_user_config(&[]string["custom_providers".to_string(), id.bytes().to_text_lossy()], None).ignore();
-                            return e;
+                            return Err(e);
                         },
                         _ => {}
                     }
@@ -29004,7 +29004,7 @@ impl Daemon {
                     Err(e) => {
                         for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
                         self.edit_user_config(&[]string["custom_providers".to_string(), id.bytes().to_text_lossy()], None).ignore();
-                        return e;
+                        return Err(e);
                     },
                     _ => {}
                 }
@@ -29014,7 +29014,7 @@ impl Daemon {
                     Err(e) => {
                         for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
                         self.edit_user_config(&[]string["custom_providers".to_string(), id.bytes().to_text_lossy()], None).ignore();
-                        return e;
+                        return Err(e);
                     },
                     _ => {}
                 }
@@ -29024,7 +29024,7 @@ impl Daemon {
                 Err(e) => {
                     for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
                     self.edit_user_config(&[]string["custom_providers".to_string(), id.bytes().to_text_lossy()], None).ignore();
-                    return e;
+                    return Err(e);
                 },
                 _ => {}
             }
@@ -29057,7 +29057,7 @@ impl Daemon {
                 match self.store_secret(prov_auth::custom_key_slot(id.bytes(), k.bytes()).bytes(), b"") {
                     Err(e) => {
                         for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
-                        return e;
+                        return Err(e);
                     },
                     _ => {}
                 }
@@ -29067,7 +29067,7 @@ impl Daemon {
             match self.store_secret(prov_auth::custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes()) {
                 Err(e) => {
                     for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
-                    return e;
+                    return Err(e);
                 },
                 _ => {}
             }
@@ -29075,7 +29075,7 @@ impl Daemon {
         match self.put_custom(&cp) {
             Err(e) => {
                 for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
-                return e;
+                return Err(e);
             },
             _ => {}
         }
@@ -29085,19 +29085,19 @@ impl Daemon {
     fn custom_key_call(&mut self, method: &[u8], params: &json::Value) -> DaemonError!() {
         id := jget_str(params, b"provider_id");
         name := jget_str(params, b"name").bytes().trim().to_text_lossy();
-        mut cp := self.find_custom(id.bytes()) ?? return derr(f"unknown custom provider {id}".bytes());
+        mut cp := self.find_custom(id.bytes()) ?? return Err(derr(f"unknown custom provider {id}".bytes()));
         if !prov_auth::valid_account_name(name.bytes()) || name.bytes().starts_with(b"used_") {
-            return derr(f"invalid key name {name}".bytes());
+            return Err(derr(f"invalid key name {name}".bytes()));
         }
         slot := prov_auth::custom_key_slot(cp.id.bytes(), name.bytes());
         if method == b"accounts.custom_key.add" {
             key := jget_str(params, b"api_key").bytes().trim().to_text_lossy();
             if key.len() == 0 {
-                return derr(b"the key cannot be empty");
+                return Err(derr(b"the key cannot be empty"));
             }
             old_secret := self.secret_value(slot.bytes());
             match self.store_secret(slot.bytes(), key.bytes()) {
-                Err(e) => { return e; },
+                Err(e) => { return Err(e); },
                 _ => {}
             }
             if !cp.keys.contains(&name) {
@@ -29107,14 +29107,14 @@ impl Daemon {
             match self.put_custom(&cp) {
                 Err(e) => {
                     self.store_secret(slot.bytes(), old_secret.bytes()).ignore();
-                    return e;
+                    return Err(e);
                 },
                 _ => {}
             }
             return ();
         } else if method == b"accounts.custom_key.switch" {
             if !cp.keys.contains(&name) {
-                return derr(f"{cp.name} has no key named {name}".bytes());
+                return Err(derr(f"{cp.name} has no key named {name}".bytes()));
             }
             cp.active_key = name;
         } else if method == b"accounts.custom_key.remove" {
@@ -29125,7 +29125,7 @@ impl Daemon {
                 }
             }
             if at == cp.keys.len() {
-                return derr(f"{cp.name} has no key named {name}".bytes());
+                return Err(derr(f"{cp.name} has no key named {name}".bytes()));
             }
             old_secret := self.secret_value(slot.bytes());
             cp.keys.remove(at);
@@ -29133,19 +29133,19 @@ impl Daemon {
                 cp.active_key = if cp.keys.len() > 0 { cp.keys[0].bytes().to_text_lossy() } else { "".to_string() };
             }
             match self.store_secret(slot.bytes(), b"") {
-                Err(e) => { return e; },
+                Err(e) => { return Err(e); },
                 _ => {}
             }
             match self.put_custom(&cp) {
                 Err(e) => {
                     self.store_secret(slot.bytes(), old_secret.bytes()).ignore();
-                    return e;
+                    return Err(e);
                 },
                 _ => {}
             }
             return ();
         } else {
-            return derr(b"unknown custom key method");
+            return Err(derr(b"unknown custom key method"));
         }
         self.put_custom(&cp)
     }
@@ -29153,7 +29153,7 @@ impl Daemon {
     fn accounts_call(&mut self, method: &[u8], params: &json::Value) -> DaemonError!() {
         if method == b"accounts.select_auth_file" {
             path := jget_str(params, b"path");
-            if path.len() == 0 { return derr(b"auth file path is required"); }
+            if path.len() == 0 { return Err(derr(b"auth file path is required")); }
             mut auth := self.auth()?;
             auth_ok(auth.select_openai_auth_file(path.bytes()))?;
             return ();
@@ -29166,7 +29166,7 @@ impl Daemon {
         }
         if method == b"accounts.custom_provider.remove" {
             id := jget_str(params, b"id");
-            cp := self.find_custom(id.bytes()) ?? return derr(f"unknown custom provider {id}".bytes());
+            cp := self.find_custom(id.bytes()) ?? return Err(derr(f"unknown custom provider {id}".bytes()));
             mut backup_slots := []string();
             mut backup_values := []string();
             for k in &cp.keys {
@@ -29178,7 +29178,7 @@ impl Daemon {
                 match self.store_secret(backed.bytes(), b"") {
                     Err(e) => {
                         for i, restore_slot in &backup_slots { self.store_secret(restore_slot.bytes(), backup_values[i].bytes()).ignore(); }
-                        return e;
+                        return Err(e);
                     },
                     _ => {}
                 }
@@ -29187,26 +29187,26 @@ impl Daemon {
             match self.edit_user_config(&path, None) {
                 Err(e) => {
                     for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
-                    return e;
+                    return Err(e);
                 },
                 _ => {}
             }
             return ();
         }
         lane_name := jget_str(params, b"lane");
-        lane := prov_auth::parse_lane(lane_name.bytes()) ?? return derr(f"unknown provider {lane_name}".bytes());
+        lane := prov_auth::parse_lane(lane_name.bytes()) ?? return Err(derr(f"unknown provider {lane_name}".bytes()));
         mut auth := self.auth()?;
         now := prov_auth::now_ms();
         account := jget_str(params, b"account");
         kind_text := jget_str(params, b"kind");
         mut kind := prov_auth::AccountKind::Subscription;
         if kind_text.len() > 0 {
-            kind = prov_auth::parse_kind(kind_text.bytes()) ?? return derr(b"kind must be subscription or api_key");
+            kind = prov_auth::parse_kind(kind_text.bytes()) ?? return Err(derr(b"kind must be subscription or api_key"));
         } else if prov_auth::key_registry(lane, .Subscription).len() == 0 && (method == b"accounts.add_key") {
             kind = .ApiKey;
         }
         if (lane == .Gemini) && (method == b"accounts.switch") {
-            if !self.use_gemini_login(account.bytes()) { return derr(b"That Google account is not signed in"); }
+            if !self.use_gemini_login(account.bytes()) { return Err(derr(b"That Google account is not signed in")); }
             return ();
         }
         if (lane == .Gemini) && (method == b"accounts.remove") { return self.remove_gemini_login(account.bytes()); }
@@ -29228,10 +29228,10 @@ impl Daemon {
             return ();
         }
         if method == b"accounts.strategy" {
-            s := prov_auth::parse_strategy(jget_str(params, b"strategy").bytes()) ?? return derr(b"strategy must be manual, headroom or drain");
+            s := prov_auth::parse_strategy(jget_str(params, b"strategy").bytes()) ?? return Err(derr(b"strategy must be manual, headroom or drain"));
             return auth_ok(auth.set_account_strategy(lane, s));
         }
-        derr(f"unknown method {method.to_text_lossy()}".bytes())
+        Err(derr(f"unknown method {method.to_text_lossy()}".bytes()))
     }
 
     fn usage_recent(&self, id: &[u8], account: &[u8], now: u64) -> bool {
@@ -29435,20 +29435,20 @@ impl Daemon {
 
     // Both reading and consuming quota must resolve exactly the requested login.
     fn quota_credential(&self, auth: &mut prov_auth::AuthManager, lane: prov_auth::Lane, account: &[u8], now: u64) -> DaemonError!prov_auth::Credential {
-        provider := prov_auth::oauth_provider(lane) ?? return derr(b"this provider has no subscription login");
+        provider := prov_auth::oauth_provider(lane) ?? return Err(derr(b"this provider has no subscription login"));
         auth_ok(auth.scope_subscription(provider, account, now))?;
         cred := fresh_credential(auth, provider, self.cfg.provider_base.bytes(), now, prov_auth::lane_label(lane))?;
         if cred.billing != .Subscription {
-            return derr(b"Plan limits do not apply to this account route.");
+            return Err(derr(b"Plan limits do not apply to this account route."));
         }
         if (account.len() > 0) && (account != cred.account.bytes()) {
-            return derr(b"Subscription changed; refresh the account list.");
+            return Err(derr(b"Subscription changed; refresh the account list."));
         }
         cred
     }
 
     fn fetch_usage(&mut self, lane_name: &[u8], account: &[u8], explicit: bool) -> DaemonError!() {
-        lane := prov_auth::parse_lane(lane_name) ?? return derr(f"unknown provider {lane_name.to_text_lossy()}".bytes());
+        lane := prov_auth::parse_lane(lane_name) ?? return Err(derr(f"unknown provider {lane_name.to_text_lossy()}".bytes()));
         mut auth := self.auth()?;
         base := self.cfg.provider_base.bytes().to_vec();
         now := prov_auth::now_ms();
@@ -29472,7 +29472,7 @@ impl Daemon {
                 Err(e) => {
                     msg := e.message();
                     self.record_usage_err(id.bytes(), b"", msg.bytes(), now);
-                    return derr(msg.bytes());
+                    return Err(derr(msg.bytes()));
                 }
             }
         }
@@ -29482,14 +29482,14 @@ impl Daemon {
             if account.len() == 0 {
                 cred := match auth.resolve(.OpenCodeGo, now) {
                     Ok(c) => c,
-                    Err(e) => { return derr(e.message().bytes()); }
+                    Err(e) => { return Err(derr(e.message().bytes())); }
                 };
                 key = cred.expose_secret().to_text_lossy();
                 who = cred.account.bytes().to_text_lossy();
             } else {
                 key = auth.key_account_secret(b"opencode", account);
                 if key.len() == 0 {
-                    return derr(f"{who.to_text_lossy()} is not a connected OpenCode Go login".bytes());
+                    return Err(derr(f"{who.to_text_lossy()} is not a connected OpenCode Go login".bytes()));
                 }
             }
             match prov_login::fetch_opencode_go_usage(key.bytes(), &base) {
@@ -29501,7 +29501,7 @@ impl Daemon {
                 Err(e) => {
                     msg := e.message();
                     self.record_usage_err(id.bytes(), who.bytes(), msg.bytes(), now);
-                    return derr(msg.bytes());
+                    return Err(derr(msg.bytes()));
                 }
             }
         }
@@ -29518,7 +29518,7 @@ impl Daemon {
             registry := prov_auth::key_registry(lane, .Subscription);
             key := if who.len() > 0 { auth.key_account_secret(registry.bytes(), who.bytes()) } else { "".to_string() };
             if key.len() == 0 {
-                return derr(f"{prov_auth::lane_label(lane)} login {who.to_text_lossy()} is not connected".bytes());
+                return Err(derr(f"{prov_auth::lane_label(lane)} login {who.to_text_lossy()} is not connected".bytes()));
             }
             if lane == .MistralVibe {
                 data := match prov_login::fetch_mistral_vibe_whoami(key.bytes(), &base) {
@@ -29526,7 +29526,7 @@ impl Daemon {
                     Err(e) => {
                         msg := e.message();
                         self.record_usage_err(id.bytes(), who.bytes(), msg.bytes(), now);
-                        return derr(msg.bytes());
+                        return Err(derr(msg.bytes()));
                     }
                 };
                 norm := mistral_vibe_usage(&data, now);
@@ -29574,11 +29574,11 @@ impl Daemon {
                 Err(e) => {
                     msg := e.message();
                     self.record_usage_err(id.bytes(), who.bytes(), msg.bytes(), now);
-                    return derr(msg.bytes());
+                    return Err(derr(msg.bytes()));
                 }
             }
         }
-        provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude, ChatGPT, Gemini, Muse, OpenCode Go, and Mistral Vibe subscriptions");
+        provider := prov_auth::oauth_provider(lane) ?? return Err(derr(b"live usage is reported for Claude, ChatGPT, Gemini, Muse, OpenCode Go, and Mistral Vibe subscriptions"));
         cred := self.quota_credential(&mut auth, lane, account, now)?;
         active := cred.account.bytes().to_text_lossy();
         if !explicit && (provider == .Claude) {
@@ -29599,7 +29599,7 @@ impl Daemon {
             Err(e) => {
                 msg := e.message();
                 self.record_usage_err(id.bytes(), active.bytes(), msg.bytes(), now);
-                return derr(msg.bytes());
+                return Err(derr(msg.bytes()));
             }
         };
         // For ChatGPT/Codex: when banked resets are advertised, fetch detailed credit rows too.
@@ -30011,12 +30011,12 @@ impl Daemon {
 
     fn redeem_reset(&mut self, params: &json::Value, si: u64?) -> DaemonError!(json::Value, json::Value) {
         lane_raw := jget_str(params, b"lane");
-        lane := prov_auth::parse_lane(lane_raw.bytes()) ?? return derr(b"unknown provider");
+        lane := prov_auth::parse_lane(lane_raw.bytes()) ?? return Err(derr(b"unknown provider"));
         if lane == .Gemini {
-            return derr(b"Google Gemini / Antigravity does not offer redeemable banked resets; quotas refresh on Google's schedule or through automatic global resets.");
+            return Err(derr(b"Google Gemini / Antigravity does not offer redeemable banked resets; quotas refresh on Google's schedule or through automatic global resets."));
         }
         if (lane != .Claude) && (lane != .Codex) {
-            return derr(b"Banked resets are only available on Claude and ChatGPT/Codex subscriptions.");
+            return Err(derr(b"Banked resets are only available on Claude and ChatGPT/Codex subscriptions."));
         }
         mut auth := self.auth()?;
         base := self.cfg.provider_base.bytes().to_vec();
@@ -30040,7 +30040,7 @@ impl Daemon {
             resp := match prov_login::consume_codex_reset_credit(cred.expose_secret().bytes(), cred.account_id.bytes(), credit_id.bytes(), req_id.bytes(), &base) {
                 Ok(v) => v,
                 Err(e) => {
-                    return derr(e.message().bytes());
+                    return Err(derr(e.message().bytes()));
                 }
             };
             (ok, outcome, msg) := classify_codex_redeem(&resp);
@@ -30068,7 +30068,7 @@ impl Daemon {
                     }
                 },
                 None => {
-                    return derr(b"no usable banked reset available for this Claude login (pass program explicitly or refresh usage)");
+                    return Err(derr(b"no usable banked reset available for this Claude login (pass program explicitly or refresh usage)"));
                 }
             }
         }
@@ -30076,14 +30076,14 @@ impl Daemon {
         login := match prov_auth::load_claude(login_dir.bytes()) {
             Ok(c) => c,
             Err(e) => {
-                return derr(e.message().bytes());
+                return Err(derr(e.message().bytes()));
             }
         };
         req_id := if program == "cedar_ember" { uuid_text(&new_uuid()) } else { "".to_string() };
         resp := match prov_login::redeem_claude_reset(cred.expose_secret().bytes(), login.organization_uuid.bytes(), program.bytes(), grant_id.bytes(), req_id.bytes(), &base) {
             Ok(v) => v,
             Err(e) => {
-                return derr(e.message().bytes());
+                return Err(derr(e.message().bytes()));
             }
         };
         (ok, outcome, msg) := classify_claude_redeem(&resp);
@@ -30099,7 +30099,7 @@ impl Daemon {
     fn settings_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
         si := self.param_session(params);
         if method == b"settings.context" {
-            Some(i) := si else { return derr(b"Choose a session first"); };
+            Some(i) := si else { return Err(derr(b"Choose a session first")); };
             s := &self.sessions[i];
             prov := self.provider_id(i);
             mut fields := []json::Member[
@@ -30223,27 +30223,27 @@ impl Daemon {
         if method == b"settings.set" {
             key := jget_str(params, b"key").bytes().trim().to_lower().to_text_lossy();
             if key.len() == 0 {
-                return derr(b"settings.set needs a key");
+                return Err(derr(b"settings.set needs a key"));
             }
             value := param_text(params, b"value");
             explicit_prov := jget_str(params, b"provider").bytes().trim().to_lower().to_text_lossy();
             if key == "background_threshold_percent" {
-                pct := value.bytes().parse_u64() ?? return derr(b"Expected a percentage from 1 to 99");
-                if pct < 1 || pct > 99 { return derr(b"Expected a percentage from 1 to 99"); }
+                pct := value.bytes().parse_u64() ?? return Err(derr(b"Expected a percentage from 1 to 99"));
+                if pct < 1 || pct > 99 { return Err(derr(b"Expected a percentage from 1 to 99")); }
                 self.edit_user_config(&[]string["compaction", "background_threshold_percent"], Some(.Int(pct.i64())))?;
                 return self.settings_json(si);
             }
             if key == "context_window_tokens" {
-                Some(x) := si else { return derr(b"Choose a session first"); };
+                Some(x) := si else { return Err(derr(b"Choose a session first")); };
                 prov := self.provider_id(x);
                 model := self.sessions[x].model.bytes().to_text_lossy();
                 if prov != explicit_prov || model != jget_str(params, b"model") || prov.len() == 0 || model.len() == 0 {
-                    return derr(b"The session model changed. Reopen context settings.");
+                    return Err(derr(b"The session model changed. Reopen context settings."));
                 }
-                n := value.bytes().parse_u64() ?? return derr(b"Expected a token count");
+                n := value.bytes().parse_u64() ?? return Err(derr(b"Expected a token count"));
                 (normal, ceiling) := self.context_windows(x, &prov, true);
                 if n != 0 && (n <= normal || n > ceiling || n > 0x7fffffffffffffff) {
-                    return derr(b"This context window is unavailable. Refresh the model catalog and try again.");
+                    return Err(derr(b"This context window is unavailable. Refresh the model catalog and try again."));
                 }
                 path := []string["compaction", "budgets", f"{prov}/{model}", "context_window_tokens"];
                 self.edit_user_config(&path, if n == 0 { None } else { Some(borg_config::Toml::Int(n.i64())) })?;
@@ -30278,7 +30278,7 @@ impl Daemon {
                         if on {
                             (_, _, _, uo) := self.effective_model_offers(self.sessions[x].provider.bytes(), self.sessions[x].model.bytes());
                             if !uo {
-                                return derr(b"model does not offer ultrafast tier");
+                                return Err(derr(b"model does not offer ultrafast tier"));
                             }
                         }
                         self.sessions[x].ultrafast = on;
@@ -30349,12 +30349,12 @@ impl Daemon {
         }
         if method == b"settings.set_fallback_chain" {
             if !self.settings.fallback_editable() {
-                return derr(b"[models] fallback uses chain: includes or billing opt-ins; edit agent.toml by hand");
+                return Err(derr(b"[models] fallback uses chain: includes or billing opt-ins; edit agent.toml by hand"));
             }
             models := jget_strs(params, b"models");
             for spec in &models {
                 if self.route_target(spec.bytes()) == None {
-                    return derr(f"fallback route `{spec.to_text_lossy()}` names no known model or provider; use model@effort or provider/model@effort".bytes());
+                    return Err(derr(f"fallback route `{spec.to_text_lossy()}` names no known model or provider; use model@effort or provider/model@effort".bytes()));
                 }
             }
             self.edit_user_config(&[]string["models".to_string(), "fallback".to_string()], Some(borg_config::strings_toml(&models)))?;
@@ -30376,7 +30376,7 @@ impl Daemon {
             events := match self.login.start(lane.bytes(), account.bytes(), now) {
                 Ok(ev) => ev,
                 Err(e) => {
-                    return derr(e.message().bytes());
+                    return Err(derr(e.message().bytes()));
                 }
             };
             self.login_lane = self.login.active_lane().to_string();
@@ -30447,7 +30447,7 @@ impl Daemon {
             (redeem_j, report) := self.redeem_reset(params, si)?;
             return self.accounts_json_with(Some(report), Some(redeem_j));
         }
-        derr(f"unknown method {method.to_text_lossy()}".bytes())
+        Err(derr(f"unknown method {method.to_text_lossy()}".bytes()))
     }
 
     fn services_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
@@ -30468,7 +30468,7 @@ impl Daemon {
         if method == b"mcp.add" {
             name := jget_str(params, b"name").bytes().trim().to_text_lossy();
             if !borg_config::valid_provider_id(&name.bytes().to_lower().to_text_lossy()) {
-                return derr(b"MCP server names are 1..40 of [A-Za-z0-9_-]");
+                return Err(derr(b"MCP server names are 1..40 of [A-Za-z0-9_-]"));
             }
             url := jget_str(params, b"url");
             command := jget_str(params, b"command");
@@ -30477,16 +30477,16 @@ impl Daemon {
                 transport = if (url.len() > 0) && (command.len() == 0) { "http".to_string() } else { "stdio".to_string() };
             }
             if (transport != "stdio") && (transport != "http") {
-                return derr(b"transport must be stdio or http");
+                return Err(derr(b"transport must be stdio or http"));
             }
             if (transport == "stdio") && (command.len() == 0) {
-                return derr(b"a stdio MCP server needs a command");
+                return Err(derr(b"a stdio MCP server needs a command"));
             }
             if (transport == "http") && (url.len() == 0) {
-                return derr(b"an http MCP server needs a url");
+                return Err(derr(b"an http MCP server needs a url"));
             }
             if (transport == "http") && !url.starts_with("http://") && !url.starts_with("https://") {
-                return derr(b"an http MCP server url must start with http:// or https://");
+                return Err(derr(b"an http MCP server url must start with http:// or https://"));
             }
             mut enabled := true;
             if Some(e) := params.get("enabled") {
@@ -30529,7 +30529,7 @@ impl Daemon {
                 known = known || (s.name == name);
             }
             if !known {
-                return derr(f"no MCP server named {name} in {file}".bytes());
+                return Err(derr(f"no MCP server named {name} in {file}".bytes()));
             }
             if (self.mcp_auth.len() > 0) && (self.mcp_auth[0].server == name) {
                 mut f := self.mcp_auth.remove(0);
@@ -30546,10 +30546,10 @@ impl Daemon {
         if method == b"mcp.auth.start" {
             name := jget_str(params, b"name").bytes().trim().to_text_lossy();
             if name.len() == 0 {
-                return derr(b"mcp.auth.start needs a server name");
+                return Err(derr(b"mcp.auth.start needs a server name"));
             }
             if self.mcp_auth.len() > 0 {
-                return derr(f"Finish or cancel the active MCP OAuth sign-in for `{self.mcp_auth[0].server}` first.".bytes());
+                return Err(derr(f"Finish or cancel the active MCP OAuth sign-in for `{self.mcp_auth[0].server}` first.".bytes()));
             }
             mut found: []borg_config::McpServerConfig = [];
             for s in &self.mcp_servers {
@@ -30559,10 +30559,10 @@ impl Daemon {
                 }
             }
             if found.len() == 0 {
-                return derr(f"unknown MCP server `{name}`".bytes());
+                return Err(derr(f"unknown MCP server `{name}`".bytes()));
             }
             if found[0].transport != "http" {
-                return derr(f"MCP server `{name}` uses stdio transport, not HTTP OAuth".bytes());
+                return Err(derr(f"MCP server `{name}` uses stdio transport, not HTTP OAuth".bytes()));
             }
             spec := mcp_spec_of(&found[0]);
             (res_meta, scope_hint) := self.mcp.oauth_hints_for(name.bytes());
@@ -30570,7 +30570,7 @@ impl Daemon {
             flow := match tool_mcp::McpOAuthFlow::begin(&bh, &spec, res_meta.bytes(), scope_hint.bytes(), prov_auth::now_ms()) {
                 Ok(fl) => fl,
                 Err(e) => {
-                    return derr(e.message.bytes());
+                    return Err(derr(e.message.bytes()));
                 }
             };
             auth_url := flow.authorize_url.bytes().to_text_lossy();
@@ -30608,7 +30608,7 @@ impl Daemon {
         }
         if method == b"mcp.auth.code" {
             if self.mcp_auth.len() == 0 {
-                return derr(b"no MCP OAuth sign-in is active");
+                return Err(derr(b"no MCP OAuth sign-in is active"));
             }
             code := jget_str(params, b"code");
             srv := self.mcp_auth[0].server.bytes().to_text_lossy();
@@ -30643,7 +30643,7 @@ impl Daemon {
         if method == b"mcp.auth.logout" {
             name := jget_str(params, b"name").bytes().trim().to_text_lossy();
             if name.len() == 0 {
-                return derr(b"mcp.auth.logout needs a server name");
+                return Err(derr(b"mcp.auth.logout needs a server name"));
             }
             if (self.mcp_auth.len() > 0) && (self.mcp_auth[0].server == name) {
                 mut f := self.mcp_auth.remove(0);
@@ -30651,7 +30651,7 @@ impl Daemon {
             }
             bh := self.borg_home();
             match tool_mcp::delete_oauth_token(&bh, name.bytes()) {
-                Err(e) => { return derr(e.message.bytes()); },
+                Err(e) => { return Err(derr(e.message.bytes())); },
                 _ => {}
             }
             self.mcp.disconnect_server(name.bytes());
@@ -30682,29 +30682,29 @@ impl Daemon {
             peer := jget_str(params, b"peer_id").bytes().trim().to_text_lossy();
             if peer.len() > 0 {
                 if self.peers.len() == 0 {
-                    return derr(f"cross-instance peers are unavailable: {self.peer_error}".bytes());
+                    return Err(derr(f"cross-instance peers are unavailable: {self.peer_error}".bytes()));
                 }
                 removed := match self.peers[0].remove_peer(peer.bytes()) {
                     Ok(b) => b,
                     Err(e) => {
-                        return derr(e.message.bytes());
+                        return Err(derr(e.message.bytes()));
                     }
                 };
                 if !removed {
-                    return derr(f"unknown peer host {peer}".bytes());
+                    return Err(derr(f"unknown peer host {peer}".bytes()));
                 }
                 return jobj([]json::Member[jm("ok", jbool(true)), jm("removed", jstr(peer.bytes()))]);
             }
-            return derr(b"remote.unpair needs device_id or peer_id");
+            return Err(derr(b"remote.unpair needs device_id or peer_id"));
         }
         if self.peers.len() == 0 {
-            return derr(f"cross-instance peers are unavailable: {self.peer_error}".bytes());
+            return Err(derr(f"cross-instance peers are unavailable: {self.peer_error}".bytes()));
         }
         if method == b"remote.enroll" {
             mut rec := match rt_peers::peer_from_pair_uri(jget_str(params, b"pair_uri").bytes().trim(), wall_ms()) {
                 Ok(r) => r,
                 Err(e) => {
-                    return derr(e.message.bytes());
+                    return Err(derr(e.message.bytes()));
                 }
             };
             name := jget_str(params, b"name");
@@ -30714,7 +30714,7 @@ impl Daemon {
             info := jobj([]json::Member[jm("host_id", jstr(rec.host_id_hex.bytes())), jm("display_name", jstr(rec.display_name.bytes())), jm("relay_url", jstr(rec.relay_url.bytes())), jm("direct_addr", jstr(rec.direct_addr.bytes())), jm("paired", jbool(false))]);
             match self.peers[0].add_peer(rec, mono_ms()) {
                 Err(e) => {
-                    return derr(e.message.bytes());
+                    return Err(derr(e.message.bytes()));
                 },
                 _ => {}
             }
@@ -30730,7 +30730,7 @@ impl Daemon {
                     return v;
                 },
                 Err(e) => {
-                    return derr(e.message.bytes());
+                    return Err(derr(e.message.bytes()));
                 }
             }
         }
@@ -30748,10 +30748,10 @@ impl Daemon {
             msg := jget_str(params, b"message");
             cwd := jget_str(params, b"cwd");
             if raw_target.len() == 0 {
-                return derr(b"remote.run needs target (peer name, host:<peer>, or participant:<id>)");
+                return Err(derr(b"remote.run needs target (peer name, host:<peer>, or participant:<id>)"));
             }
             if msg.bytes().trim().len() == 0 {
-                return derr(b"remote.run needs a non-empty message");
+                return Err(derr(b"remote.run needs a non-empty message"));
             }
             target := if raw_target.starts_with("host:") || raw_target.starts_with("participant:") || parse_uuid_text(raw_target.bytes()).is_some() {
                 raw_target
@@ -30773,7 +30773,7 @@ impl Daemon {
                     ]);
                 },
                 Err(e) => {
-                    return derr(e.message.bytes());
+                    return Err(derr(e.message.bytes()));
                 }
             }
         }
@@ -30783,7 +30783,7 @@ impl Daemon {
         if method == b"remote.handoff" {
             return self.rpc_remote_handoff(params);
         }
-        derr(f"unknown method {method.to_text_lossy()}".bytes())
+        Err(derr(f"unknown method {method.to_text_lossy()}".bytes()))
     }
 
     // ---- shutdown ------------------------------------------------------------------------------
@@ -31015,7 +31015,7 @@ fn fresh_credential(auth: &prov_auth::AuthManager, provider: prov_auth::Provider
             return c;
         },
         Err(e) => {
-            return derr(f"{label} credentials: {e.message()}".bytes());
+            return Err(derr(f"{label} credentials: {e.message()}".bytes()));
         }
     }
 }
@@ -31107,7 +31107,7 @@ fn strings_json(items: &[string]) -> json::Value {
 fn auth_ok(r: prov_auth::AuthError!()) -> DaemonError!() {
     match r {
         Err(e) => {
-            return derr(e.message().bytes());
+            return Err(derr(e.message().bytes()));
         },
         Ok(()) => {}
     }

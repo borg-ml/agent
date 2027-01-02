@@ -161,7 +161,7 @@ fn parse_session(text: &[u8]) -> BorgError!SessionId {
             return SessionId { uuid: id };
         },
         Err(_) => {
-            return corrupt("session id");
+            return Err(corrupt("session id"));
         }
     }
 }
@@ -197,12 +197,12 @@ fn records(buf: &[u8]) -> BorgError![]Span {
     mut pos: u64 = 0;
     while pos < buf.len() {
         if pos + 4 > buf.len() {
-            return corrupt("record header");
+            return Err(corrupt("record header"));
         }
         start := pos + 4;
         end := start + le(buf, pos, 4);
         if end > buf.len() {
-            return corrupt("record length");
+            return Err(corrupt("record length"));
         }
         out.push(Span { start, end });
         pos = end;
@@ -407,7 +407,7 @@ fn parse_attention_record(rec: &[u8]) -> BorgError!SessionAttention {
     attention_set_ms := c.uint(8);
     updated_ms := c.uint(8);
     if !c.done() {
-        return corrupt("ATTENTION");
+        return Err(corrupt("ATTENTION"));
     }
     SessionAttention {
         unread_count,
@@ -437,7 +437,7 @@ fn parse_session_record(rec: &[u8]) -> BorgError!SessionInfo {
     created := c.uint(8).wrap_i64();
     updated := c.uint(8).wrap_i64();
     if !c.done() {
-        return corrupt("SESSION");
+        return Err(corrupt("SESSION"));
     }
     mut parent_id: SessionId? = None;
     if Some(p) := parent {
@@ -473,7 +473,7 @@ fn parse_event(rec: &[u8]) -> BorgError!Event {
     }
     payload := c.blob();
     if !c.done() {
-        return corrupt("EVENT");
+        return Err(corrupt("EVENT"));
     }
     Event { seq: Seq(seq), kind, created_ms: created, turn, payload }
 }
@@ -494,7 +494,7 @@ fn parse_device(rec: &[u8]) -> BorgError!Device {
         last_seen_ms: c.uint(8).wrap_i64(),
     };
     if !c.done() {
-        return corrupt("DEVICE");
+        return Err(corrupt("DEVICE"));
     }
     d
 }
@@ -507,7 +507,7 @@ fn parse_hit(rec: &[u8]) -> BorgError!SearchHit {
     c.uint(8); // rank
     snippet := c.str();
     if !c.done() {
-        return corrupt("SEARCH");
+        return Err(corrupt("SEARCH"));
     }
     SearchHit {
         session: parse_session(&sid)?,
@@ -525,9 +525,9 @@ fn parse_undo(rec: &[u8]) -> BorgError!UndoRecord {
     active := c.uint(1) != 0;
     manifest := c.blob();
     if !c.done() {
-        return corrupt("UNDO");
+        return Err(corrupt("UNDO"));
     }
-    t := parse_turn(&turn) ?? return corrupt("UNDO turn id");
+    t := parse_turn(&turn) ?? return Err(corrupt("UNDO turn id"));
     UndoRecord {
         checkpoint_id: id,
         turn: t,
@@ -556,11 +556,11 @@ impl DurableStore {
         mrc := unsafe { ffi_sys::borg_fs_mkdir_p(dir_c.cstr(), 448) };
         if mrc != 0 {
             why := describe_errno(mrc);
-            return BorgError::about(
+            return Err(BorgError::about(
                 .Io,
                 &dir.to_text_lossy(),
                 &f"cannot create store directory: {why}"
-            );
+            ));
         }
         base := dir.to_text_lossy();
         db := cs(f"{base}/journal.db".bytes());
@@ -569,7 +569,7 @@ impl DurableStore {
         mut out := ffi_store::PtrOut { val: 0 };
         rc := unsafe { ffi_store::borg_store_open(db.cstr(), search.cstr(), blobs.cstr(), 4, &mut out) };
         if rc != ffi_store::BORG_OK {
-            return store_error("open", rc);
+            return Err(store_error("open", rc));
         }
         DurableStore { handle: out.val }
     }
@@ -580,7 +580,7 @@ impl DurableStore {
         mut out := ffi_store::PtrOut { val: 0 };
         rc := unsafe { ffi_store::borg_store_open(mem.cstr(), mem.cstr(), mem.cstr(), 2, &mut out) };
         if rc != ffi_store::BORG_OK {
-            return store_error("open_memory", rc);
+            return Err(store_error("open_memory", rc));
         }
         DurableStore { handle: out.val }
     }
@@ -636,7 +636,7 @@ impl DurableStore {
         mut out: ffi_store::BorgStoreStats;
         rc := unsafe { ffi_store::borg_store_stats(self.handle, &mut out) };
         if rc != ffi_store::BORG_OK {
-            return store_error("stats", rc);
+            return Err(store_error("stats", rc));
         }
         out
     }
@@ -680,7 +680,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("upsert_session", rc);
+            return Err(store_error("upsert_session", rc));
         }
         seq.val
     }
@@ -700,7 +700,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("set_session_phase", rc);
+            return Err(store_error("set_session_phase", rc));
         }
         seq.val
     }
@@ -730,7 +730,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("set_session_title", rc);
+            return Err(store_error("set_session_title", rc));
         }
         seq.val
     }
@@ -756,7 +756,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("set_session_model", rc);
+            return Err(store_error("set_session_model", rc));
         }
         seq.val
     }
@@ -777,7 +777,7 @@ impl DurableStore {
             )
         };
         if rc != ffi_store::BORG_OK {
-            return store_error("set_attention", rc);
+            return Err(store_error("set_attention", rc));
         }
         ()
     }
@@ -794,12 +794,12 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("get_attention", rc);
+                return Err(store_error("get_attention", rc));
             }
             body := buf[0..len.val];
             spans := records(body)?;
             if spans.len() != 1 {
-                return corrupt("ATTENTION");
+                return Err(corrupt("ATTENTION"));
             }
             return parse_attention_record(body[spans[0].start..spans[0].end]);
         }
@@ -809,7 +809,7 @@ impl DurableStore {
         sid := session_cs(session);
         rc := unsafe { ffi_store::borg_store_delete_session(self.handle, sid.cstr()) };
         if rc != ffi_store::BORG_OK {
-            return store_error("delete_session", rc);
+            return Err(store_error("delete_session", rc));
         }
         ()
     }
@@ -826,12 +826,12 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("get_session", rc);
+                return Err(store_error("get_session", rc));
             }
             body := buf[0..len.val];
             spans := records(body)?;
             if spans.len() != 1 {
-                return corrupt("SESSION");
+                return Err(corrupt("SESSION"));
             }
             return parse_session_record(body[spans[0].start..spans[0].end]);
         }
@@ -860,7 +860,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
-                return store_error("list_sessions", rc);
+                return Err(store_error("list_sessions", rc));
             }
             body := buf[0..len.val];
             mut page := SessionPage {
@@ -892,7 +892,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("save_snapshot", rc);
+            return Err(store_error("save_snapshot", rc));
         }
         out.val
     }
@@ -920,7 +920,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("get_snapshot", rc);
+                return Err(store_error("get_snapshot", rc));
             }
             mut bytes := []u8();
             bytes.append(buf[0..len.val]);
@@ -965,7 +965,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("append_event", rc);
+            return Err(store_error("append_event", rc));
         }
         Seq(res.seq)
     }
@@ -1002,7 +1002,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
-                return store_error("read_events", rc);
+                return Err(store_error("read_events", rc));
             }
             body := buf[0..len.val];
             mut page := EventPage {
@@ -1053,7 +1053,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
-                return store_error("read_event_kinds", rc);
+                return Err(store_error("read_event_kinds", rc));
             }
             body := buf[0..len.val];
             mut page := EventPage {
@@ -1117,7 +1117,7 @@ impl DurableStore {
                 );
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("commit_command", rc);
+                return Err(store_error("commit_command", rc));
             }
             // Only a cached reply can exceed `cap`; the retry is again a duplicate.
             if out_len.val > cap {
@@ -1143,7 +1143,7 @@ impl DurableStore {
         mut hex: ffi_store::Sha256Hex;
         rc := unsafe { ffi_store::borg_store_put_blob(self.handle, data, media.cstr(), &mut hex) };
         if rc != ffi_store::BORG_OK {
-            return store_error("put_blob", rc);
+            return Err(store_error("put_blob", rc));
         }
         ffi_store::until_nul(&hex.hex).to_text_lossy()
     }
@@ -1161,7 +1161,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("get_blob", rc);
+                return Err(store_error("get_blob", rc));
             }
             mut out := []u8();
             out.append(buf[0..len.val]);
@@ -1174,7 +1174,7 @@ impl DurableStore {
         mut info: ffi_store::BorgBlobInfo;
         rc := unsafe { ffi_store::borg_store_blob_info(self.handle, key.cstr(), &mut info) };
         if rc != ffi_store::BORG_OK {
-            return store_error("blob_info", rc);
+            return Err(store_error("blob_info", rc));
         }
         BlobInfo {
             raw_size: info.raw_size,
@@ -1190,7 +1190,7 @@ impl DurableStore {
         mut refs := ffi_store::SizeOut { val: 0 };
         rc := unsafe { ffi_store::borg_store_blob_unref(self.handle, key.cstr(), &mut refs) };
         if rc != ffi_store::BORG_OK {
-            return store_error("blob_unref", rc);
+            return Err(store_error("blob_unref", rc));
         }
         refs.val
     }
@@ -1219,7 +1219,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("upsert_device", rc);
+            return Err(store_error("upsert_device", rc));
         }
         ()
     }
@@ -1236,12 +1236,12 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("get_device", rc);
+                return Err(store_error("get_device", rc));
             }
             body := buf[0..len.val];
             spans := records(body)?;
             if spans.len() != 1 {
-                return corrupt("DEVICE");
+                return Err(corrupt("DEVICE"));
             }
             return parse_device(body[spans[0].start..spans[0].end]);
         }
@@ -1272,7 +1272,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("list_devices", rc);
+                return Err(store_error("list_devices", rc));
             }
             body := buf[0..len.val];
             mut out: []Device = [];
@@ -1287,7 +1287,7 @@ impl DurableStore {
         id := cs(device_id.bytes());
         rc := unsafe { ffi_store::borg_store_revoke_device(self.handle, id.cstr()) };
         if rc != ffi_store::BORG_OK {
-            return store_error("revoke_device", rc);
+            return Err(store_error("revoke_device", rc));
         }
         ()
     }
@@ -1298,7 +1298,7 @@ impl DurableStore {
     pub fn search_wait(&self, timeout_ms: u32) -> BorgError!() {
         rc := unsafe { ffi_store::borg_store_search_wait(self.handle, timeout_ms) };
         if rc != ffi_store::BORG_OK {
-            return store_error("search_wait", rc);
+            return Err(store_error("search_wait", rc));
         }
         ()
     }
@@ -1338,7 +1338,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
-                return store_error("search", rc);
+                return Err(store_error("search", rc));
             }
             body := buf[0..len.val];
             mut out: []SearchHit = [];
@@ -1368,7 +1368,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("snapshot_file", rc);
+            return Err(store_error("snapshot_file", rc));
         }
         FileImage {
             existed: existed.val != 0,
@@ -1415,7 +1415,7 @@ impl DurableStore {
             };
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("restore_file_checked", rc);
+            return Err(store_error("restore_file_checked", rc));
         }
         FileProbe { matches: true, current_sha256: ffi_store::until_nul(&cur.hex).to_text_lossy() }
     }
@@ -1451,7 +1451,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("save_undo_checkpoint", rc);
+            return Err(store_error("save_undo_checkpoint", rc));
         }
         UndoSaved { checkpoint_id: id.val, seq: Seq(res.seq) }
     }
@@ -1479,7 +1479,7 @@ impl DurableStore {
                 continue;
             }
             if rc != ffi_store::BORG_OK {
-                return store_error("list_undo_checkpoints", rc);
+                return Err(store_error("list_undo_checkpoints", rc));
             }
             body := buf[0..len.val];
             mut out: []UndoRecord = [];
@@ -1514,7 +1514,7 @@ impl DurableStore {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("mark_undo_state", rc);
+            return Err(store_error("mark_undo_state", rc));
         }
         Seq(res.seq)
     }
@@ -1628,7 +1628,7 @@ fn advance(state: &EffectState, ev: &EffectEvent) -> BorgError!EffectState {
             return s;
         },
         Err(e) => {
-            return transition_error(&e);
+            return Err(transition_error(&e));
         }
     }
 }
@@ -1645,18 +1645,18 @@ pub fn effect_log_intent(
     pre_snapshot: &[u8]
 ) -> BorgError!EffectHandle {
     if replay_class == .Compensatable && pre_snapshot.len() == 0 {
-        return BorgError::about(
+        return Err(BorgError::about(
             .Invalid,
             effect_id,
             "a compensatable effect needs a compensation pre_snapshot"
-        );
+        ));
     }
     if replay_class == .NonIdempotent && pre_snapshot.len() > 0 {
-        return BorgError::about(
+        return Err(BorgError::about(
             .Invalid,
             effect_id,
             "a non-idempotent effect with a compensation snapshot is Compensatable"
-        );
+        ));
     }
     eid := cs(effect_id.bytes());
     sid := session_cs(session);
@@ -1679,7 +1679,7 @@ pub fn effect_log_intent(
         );
     }
     if rc != ffi_store::BORG_OK {
-        return store_error("effect_intent", rc);
+        return Err(store_error("effect_intent", rc));
     }
     EffectHandle {
         effect_id: effect_id.to_string(),
@@ -1732,7 +1732,7 @@ pub fn effect_mark_executing_as(
         );
     }
     if rc != ffi_store::BORG_OK {
-        return store_error("effect_executing", rc);
+        return Err(store_error("effect_executing", rc));
     }
     handle.state = next;
     handle.child = child;
@@ -1748,11 +1748,11 @@ pub fn effect_mark_executing(
     if child_pid <= 0 {
         return effect_mark_executing_as(store, handle, None);
     }
-    id := process_identity(child_pid) ?? return BorgError::about(
+    id := process_identity(child_pid) ?? return Err(BorgError::about(
         .NotFound,
         &handle.effect_id,
         "child process is not running"
-    );
+    ));
     effect_mark_executing_as(store, handle, Some(id))
 }
 
@@ -1787,7 +1787,7 @@ pub fn effect_settle(
         );
     }
     if rc != ffi_store::BORG_OK {
-        return store_error("effect_settle", rc);
+        return Err(store_error("effect_settle", rc));
     }
     handle.state = next;
     return ();
@@ -1832,9 +1832,9 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
     c.uint(8);
     c.uint(8);
     if !c.done() {
-        return corrupt("EFFECT");
+        return Err(corrupt("EFFECT"));
     }
-    replay := class_from_wire(&class, &pre) ?? return corrupt("EFFECT replay_class");
+    replay := class_from_wire(&class, &pre) ?? return Err(corrupt("EFFECT replay_class"));
     key := EffectKey { seq: Seq(intent_seq), idempotent: replay.idempotent() };
     mut recorded: ProcessIdentity? = None;
     mut fsm := EffectState::IntentLogged(key);
@@ -1882,7 +1882,7 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
                 }
             },
             _ => {
-                return corrupt("EFFECT state");
+                return Err(corrupt("EFFECT state"));
             }
         }
     }
@@ -1890,7 +1890,7 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
         handle: EffectHandle {
             effect_id: effect_id,
             session: parse_session(&sid)?,
-            turn: parse_turn(&turn) ?? return corrupt("EFFECT turn id"),
+            turn: parse_turn(&turn) ?? return Err(corrupt("EFFECT turn id")),
             tool_name: tool,
             state: fsm,
             duplicate: false,
@@ -1936,7 +1936,7 @@ pub fn reconcile_inflight(
             continue;
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("recover_inflight", rc);
+            return Err(store_error("recover_inflight", rc));
         }
         body := buf[0..len.val];
         mut out: []RecoveredEffect = [];
@@ -1981,7 +1981,7 @@ impl DurableLease {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("acquire_lease", rc);
+            return Err(store_error("acquire_lease", rc));
         }
         ttl := ttl_ms.i64();
         match HeldLease::acquire(key, LeaseToken(token.val), fence, expires.val.i64() - ttl, ttl) {
@@ -1989,7 +1989,7 @@ impl DurableLease {
                 return DurableLease { owner: owner.to_string(), ttl_ms, held };
             },
             Err(e) => {
-                return transition_error(&e);
+                return Err(transition_error(&e));
             }
         }
     }
@@ -2012,7 +2012,7 @@ impl DurableLease {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("renew_lease", rc);
+            return Err(store_error("renew_lease", rc));
         }
         ttl := self.ttl_ms.i64();
         match self.held.renew(token, expires.val.i64() - ttl, ttl) {
@@ -2020,7 +2020,7 @@ impl DurableLease {
                 return DurableLease { owner: self.owner, ttl_ms: self.ttl_ms, held };
             },
             Err(e) => {
-                return transition_error(&e);
+                return Err(transition_error(&e));
             }
         }
     }
@@ -2040,7 +2040,7 @@ impl DurableLease {
             );
         }
         if rc != ffi_store::BORG_OK {
-            return store_error("release_lease", rc);
+            return Err(store_error("release_lease", rc));
         }
         token
     }
@@ -2085,7 +2085,7 @@ fn encode_frame(
             return frame;
         },
         Err(_) => {
-            return proto_error("encode RenderBlockCommit");
+            return Err(proto_error("encode RenderBlockCommit"));
         }
     }
 }
@@ -2102,7 +2102,7 @@ fn decode_frame<a>(frame: &a [u8]) -> BorgError!JournalBlock {
             };
         },
         Err(_) => {
-            return proto_error("decode RenderBlockCommit");
+            return Err(proto_error("decode RenderBlockCommit"));
         }
     }
 }
@@ -2176,15 +2176,15 @@ fn decode_snapshot(bytes: &[u8]) -> BorgError![]JournalBlock {
     magic := c.uint(4);
     count := c.uint(4);
     if c.bad || magic != SNAPSHOT_MAGIC.u64() {
-        return corrupt("session snapshot");
+        return Err(corrupt("session snapshot"));
     }
     mut out: []JournalBlock = [];
     for _ in count {
-        frame := c.field() ?? return corrupt("session snapshot frame");
+        frame := c.field() ?? return Err(corrupt("session snapshot frame"));
         out.push(decode_frame(&frame)?);
     }
     if !c.done() {
-        return corrupt("session snapshot");
+        return Err(corrupt("session snapshot"));
     }
     out
 }
@@ -2212,15 +2212,15 @@ fn decode_raw_snapshot(bytes: &[u8]) -> BorgError![]RawJournalBlock {
     magic := c.uint(4);
     count := c.uint(4);
     if c.bad || magic != SNAPSHOT_MAGIC.u64() {
-        return corrupt("session snapshot");
+        return Err(corrupt("session snapshot"));
     }
     mut out: []RawJournalBlock = [];
     for _ in count {
-        frame := c.field() ?? return corrupt("session snapshot frame");
+        frame := c.field() ?? return Err(corrupt("session snapshot frame"));
         out.push(RawJournalBlock { seq: Seq(0), created_ms: 0, frame });
     }
     if !c.done() {
-        return corrupt("session snapshot");
+        return Err(corrupt("session snapshot"));
     }
     out
 }
@@ -2237,7 +2237,7 @@ pub fn restore_raw_block_frames(store: &DurableStore, session: &SessionId) -> Bo
         },
         Err(e) => {
             if e.kind != .NotFound {
-                return e;
+                return Err(e);
             }
         }
     }
@@ -2328,7 +2328,7 @@ pub fn restore_blocks(store: &DurableStore, session: &SessionId) -> BorgError![]
         },
         Err(e) => {
             if e.kind != .NotFound {
-                return e;
+                return Err(e);
             }
         }
     }

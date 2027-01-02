@@ -53,7 +53,7 @@ impl Stmt {
         if rc == SQLITE_DONE {
             return false;
         }
-        perr("peers.db step failed")
+        Err(perr("peers.db step failed"))
     }
 
     pub fn col_text(&self, col: i32) -> string {
@@ -106,7 +106,7 @@ impl Database {
             unsafe {
                 client_sqlite::sqlite3_close(h.val);
             }
-            return perr("cannot open peers.db");
+            return Err(perr("cannot open peers.db"));
         }
         Database { db: h.val }
     }
@@ -127,13 +127,13 @@ impl Database {
     pub fn attachment(&self, id: &[u8]) -> PeerError!PeerAttachment {
         st := self.prepare(b"SELECT display_name, direct_addr, tailscale_addr, relay_url, server_public_hex, psk_hex FROM peers WHERE host_id_hex = ?1 AND server_public_hex <> ''")?;
         st.text(1, id);
-        if !st.row()? { return perr("host not paired"); }
+        if !st.row()? { return Err(perr("host not paired")); }
         host := net_tunnel::unhex(st.col_text(4).bytes()) ?? []u8();
         key := net_tunnel::identity_from_public(&host);
-        if key == 0 { return perr("invalid peer identity"); }
+        if key == 0 { return Err(perr("invalid peer identity")); }
         actual := net_tunnel::hex(&net_tunnel::identity_device_id(key));
         unsafe { ffi_crypto::borg_identity_free(key); }
-        if actual != id { return perr("peer identity mismatch"); }
+        if actual != id { return Err(perr("peer identity mismatch")); }
         mut routes := [][]u8();
         for col in 1..3 {
             addr := st.col_text(col.i32());
@@ -141,9 +141,9 @@ impl Database {
         }
         relay := st.col_text(3);
         if relay.starts_with("wss://") { routes.push(relay.bytes().to_vec()); }
-        if routes.len() == 0 { return perr("peer has no secure route"); }
+        if routes.len() == 0 { return Err(perr("peer has no secure route")); }
         psk := net_tunnel::unhex(st.col_text(5).bytes()) ?? []u8();
-        if psk.len() != 32 { return perr("invalid peer pairing"); }
+        if psk.len() != 32 { return Err(perr("invalid peer pairing")); }
         PeerAttachment { name: st.col_text(0), routes, has_lan: st.col_text(1).len() > 0, host, psk }
     }
 
@@ -159,7 +159,7 @@ impl Database {
         mut h := client_sqlite::PtrOut { val: 0 };
         rc := unsafe { client_sqlite::sqlite3_prepare_v2(self.db, z.cstr(), -1, &mut h, 0) };
         if rc != 0 {
-            return perr("peers.db prepare failed");
+            return Err(perr("peers.db prepare failed"));
         }
         Stmt { h: h.val }
     }

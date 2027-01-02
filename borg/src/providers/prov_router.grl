@@ -116,7 +116,7 @@ pub fn parse_url(url: &[u8]) -> NetError!Url {
     } else if url.starts_with("http://") {
         rest = &url[7..];
     } else {
-        return net_error("bad_url", "URL scheme must be http or https");
+        return Err(net_error("bad_url", "URL scheme must be http or https"));
     }
     mut end := rest.len();
     for i, b in rest {
@@ -139,24 +139,24 @@ pub fn parse_url(url: &[u8]) -> NetError!Url {
     mut host := authority.to_text_lossy();
     if authority.starts_with("[") {
         Some(close) := authority.find("]") else {
-            return net_error("bad_url", "unterminated IPv6 literal");
+            return Err(net_error("bad_url", "unterminated IPv6 literal"));
         };
         host = authority[1..close].to_text_lossy();
         if (close + 1 < authority.len()) && (authority[close + 1] == ':') {
             Some(p) := authority[close + 2..].parse_u64() else {
-                return net_error("bad_url", "invalid port");
+                return Err(net_error("bad_url", "invalid port"));
             };
             port = p;
         }
     } else if Some(colon) := authority.find(":") {
         host = authority[..colon].to_text_lossy();
         Some(p) := authority[colon + 1..].parse_u64() else {
-            return net_error("bad_url", "invalid port");
+            return Err(net_error("bad_url", "invalid port"));
         };
         port = p;
     }
     if (host.len() == 0) || (port == 0) || (port > u16::MAX.u64()) {
-        return net_error("bad_url", "URL has no host or an invalid port");
+        return Err(net_error("bad_url", "URL has no host or an invalid port"));
     }
     Url { tls, host, port, target }
 }
@@ -197,7 +197,7 @@ fn resolve_host(host: &[u8]) -> NetError!ip::Ip {
     }
     match net_tunnel::resolve_host_ip(host) {
         Some(addr) => addr,
-        None => net_error("dns", &f"cannot resolve {host.to_text_lossy()}")
+        None => Err(net_error("dns", &f"cannot resolve {host.to_text_lossy()}"))
     }
 }
 
@@ -520,12 +520,12 @@ impl Connection {
                 self.ctx = ffi_tls::borg_tls_client_ctx_new(CPtr::null(), alpn.cptr(), alpn.len(), 1);
                 self.shared_ctx = false;
                 if self.ctx == 0 {
-                    return tls_failure(0, "TLS context");
+                    return Err(tls_failure(0, "TLS context"));
                 }
             }
             self.tls = ffi_tls::borg_tls_connect_fd(self.ctx, self.fd.i32(), sni.cstr());
             if self.tls == 0 {
-                return tls_failure(0, "TLS connect");
+                return Err(tls_failure(0, "TLS connect"));
             }
         }
         ()
@@ -543,7 +543,7 @@ impl Connection {
         if rc == ffi_tls::BORG_TLS_WANT_WRITE {
             return 2;
         }
-        tls_failure(self.tls, "TLS handshake")
+        Err(tls_failure(self.tls, "TLS handshake"))
     }
 
     // One non-blocking write step: (bytes written, want_dir: 0 = progress, 1 = read, 2 = write).
@@ -560,7 +560,7 @@ impl Connection {
             if r.st == .WantRead {
                 return (0, 1);
             }
-            return net_error("io", "connection closed while sending the request");
+            return Err(net_error("io", "connection closed while sending the request"));
         }
         mut n := ffi_tls::SizeOut { val: 0 };
         rc := unsafe { ffi_tls::borg_tls_write(self.tls, data, &mut n) };
@@ -573,7 +573,7 @@ impl Connection {
         if rc == ffi_tls::BORG_TLS_WANT_READ {
             return (0, 1);
         }
-        tls_failure(self.tls, "TLS write")
+        Err(tls_failure(self.tls, "TLS write"))
     }
 
     fn handshake(&mut self, host: &[u8], timeout_ms: u64, pooled_ctx: u64) -> NetError!() {
@@ -589,7 +589,7 @@ impl Connection {
                 wait_fd(self.fd, POLLOUT, timeout_ms)
             };
             if !ready {
-                return net_error("timeout", "TLS handshake timed out");
+                return Err(net_error("timeout", "TLS handshake timed out"));
             }
         }
     }
@@ -597,7 +597,7 @@ impl Connection {
     fn write_all(&mut self, data: &[u8]) -> NetError!() {
         if self.tls == 0 {
             if host::write_fd(self.fd, data) != data.len() {
-                return net_error("io", "connection closed while sending the request");
+                return Err(net_error("io", "connection closed while sending the request"));
             }
             return ();
         }
@@ -612,7 +612,7 @@ impl Connection {
             } else if rc == ffi_tls::BORG_TLS_WANT_READ {
                 wait_fd(self.fd, POLLIN, self.read_timeout_ms);
             } else {
-                return tls_failure(self.tls, "TLS write");
+                return Err(tls_failure(self.tls, "TLS write"));
             }
         }
         ()
@@ -622,7 +622,7 @@ impl Connection {
     fn read_raw(&mut self) -> NetError![]u8 {
         if self.tls == 0 {
             if !wait_fd(self.fd, POLLIN, self.read_timeout_ms) {
-                return net_error("timeout", "no response bytes before the read timeout");
+                return Err(net_error("timeout", "no response bytes before the read timeout"));
             }
             return host::read_fd(self.fd, 16384);
         }
@@ -644,10 +644,10 @@ impl Connection {
             } else if rc == ffi_tls::BORG_TLS_WANT_WRITE {
                 ready = wait_fd(self.fd, POLLOUT, self.read_timeout_ms);
             } else {
-                return tls_failure(self.tls, "TLS read");
+                return Err(tls_failure(self.tls, "TLS read"));
             }
             if !ready {
-                return net_error("timeout", "no response bytes before the read timeout");
+                return Err(net_error("timeout", "no response bytes before the read timeout"));
             }
         }
     }
@@ -678,7 +678,7 @@ impl Connection {
         if (rc == ffi_tls::BORG_TLS_WANT_READ) || (rc == ffi_tls::BORG_TLS_WANT_WRITE) {
             return RawRead::WouldBlock;
         }
-        tls_failure(self.tls, "TLS read")
+        Err(tls_failure(self.tls, "TLS read"))
     }
 
     pub fn wait_readable(&self, timeout_ms: u64) -> bool {
@@ -698,7 +698,7 @@ impl Connection {
                 .Data(d) => {
                     match self.parser.feed(&d) {
                         Err(e) => {
-                            return http_failure(e);
+                            return Err(http_failure(e));
                         },
                         _ => {}
                     }
@@ -706,7 +706,7 @@ impl Connection {
                 .Eof => {
                     match self.parser.finish() {
                         Err(e) => {
-                            return http_failure(e);
+                            return Err(http_failure(e));
                         },
                         _ => {}
                     }
@@ -722,11 +722,11 @@ impl Connection {
         while !self.parser.head_complete() {
             data := self.read_raw()?;
             if data.len() == 0 {
-                return net_error("truncated", "connection closed before the response head");
+                return Err(net_error("truncated", "connection closed before the response head"));
             }
             match self.parser.feed(&data) {
                 Err(e) => {
-                    return http_failure(e);
+                    return Err(http_failure(e));
                 },
                 _ => {}
             }
@@ -749,14 +749,14 @@ impl Connection {
             if data.len() == 0 {
                 match self.parser.finish() {
                     Err(e) => {
-                        return http_failure(e);
+                        return Err(http_failure(e));
                     },
                     _ => {}
                 }
             } else {
                 match self.parser.feed(&data) {
                     Err(e) => {
-                        return http_failure(e);
+                        return Err(http_failure(e));
                     },
                     _ => {}
                 }
@@ -822,7 +822,7 @@ fn connect_tcp_addr(addr: &ip::Ip, url: &Url, timeout_ms: u64) -> NetError!u64 {
             return s.fd.u64();
         },
         Err(e) => {
-            return net_error("connect", &f"cannot connect to {url.host}:{url.port}");
+            return Err(net_error("connect", &f"cannot connect to {url.host}:{url.port}"));
         }
     }
 }
@@ -848,7 +848,7 @@ fn encode_request_mode(req: &prov_types::HttpRequest, url: &Url, keep_alive: boo
             return b;
         },
         Err(e) => {
-            return net_error("bad_request", "request has an invalid method, target or header");
+            return Err(net_error("bad_request", "request has an invalid method, target or header"));
         }
     }
 }
@@ -1381,7 +1381,7 @@ impl TurnStream {
         tcp := match net_tunnel::TcpStream::open(host_port.bytes()) {
             Ok(s) => s,
             Err(e) => {
-                return net_error("connect", &f"cannot connect to {url.host}:{url.port}");
+                return Err(net_error("connect", &f"cannot connect to {url.host}:{url.port}"));
             }
         };
         mut conn := Connection::closed();
@@ -1755,7 +1755,7 @@ fn route_error(message: &[u8]) -> prov_auth::AuthError {
 
 pub fn anthropic_route(cred: &prov_auth::Credential) -> prov_auth::AuthError!prov_anthropic::Route {
     if cred.provider != .Claude {
-        return route_error("not a Claude credential");
+        return Err(route_error("not a Claude credential"));
     }
     mut auth := prov_anthropic::Auth::ApiKey(cred.expose_secret());
     if cred.billing == .Subscription {
@@ -1777,12 +1777,12 @@ pub fn responses_route(
     cred: &prov_auth::Credential
 ) -> prov_auth::AuthError!prov_openai::ResponsesRoute {
     if cred.provider != .OpenAI {
-        return route_error("not an OpenAI credential");
+        return Err(route_error("not an OpenAI credential"));
     }
     mut account := "".to_string();
     if cred.billing == .Subscription {
         if cred.account_id.len() == 0 {
-            return route_error("ChatGPT subscription credential has no account id");
+            return Err(route_error("ChatGPT subscription credential has no account id"));
         }
         account = cred.account_id.to_text_lossy();
     }
@@ -1987,16 +1987,16 @@ pub fn refresh_claude(
         Ok(r) => {
             (status, body) := r;
             if (status < 200) || (status > 299) {
-                return refresh_failure(status, "Claude");
+                return Err(refresh_failure(status, "Claude"));
             }
             grant := prov_auth::parse_grant(&body)?;
             prov_auth::store_claude_grant(&dir, &current, &grant, now)?;
             return ();
         },
         Err(e) => {
-            return prov_auth::AuthError::RefreshRequired(
+            return Err(prov_auth::AuthError::RefreshRequired(
                 f"Claude refresh failed ({e.code}); the login is unchanged"
-            );
+            ));
         }
     }
 }
@@ -2048,20 +2048,20 @@ fn refresh_openai(
             (status, body) := r;
             if (status < 200) || (status > 299) {
                 if status == 403 {
-                    return prov_auth::AuthError::RefreshRequired(
+                    return Err(prov_auth::AuthError::RefreshRequired(
                         "ChatGPT refresh failed (HTTP 403); the login is unchanged".to_string()
-                    );
+                    ));
                 }
-                return refresh_failure(status, "ChatGPT");
+                return Err(refresh_failure(status, "ChatGPT"));
             }
             grant := prov_auth::parse_grant(&body)?;
             prov_auth::store_openai_grant(&file, &current, &grant, &rfc3339(now))?;
             return ();
         },
         Err(e) => {
-            return prov_auth::AuthError::RefreshRequired(
+            return Err(prov_auth::AuthError::RefreshRequired(
                 f"ChatGPT refresh failed ({e.code}); the login is unchanged"
-            );
+            ));
         }
     }
 }
@@ -2100,7 +2100,7 @@ pub fn ensure_fresh_credential(
         },
         Err(e) => {
             if e.code() != "refresh_required" {
-                return e;
+                return Err(e);
             }
         }
     }
@@ -2169,7 +2169,7 @@ fn pointer_table(strings: &[[]u8]) -> []u8 {
 
 fn spawn_with(argv: &[string], cwd: &[u8], envp: &[[]u8], stderr_mode: u32) -> NetError!Child {
     if argv.len() == 0 {
-        return net_error("spawn", "empty argv");
+        return Err(net_error("spawn", "empty argv"));
     }
     mut args := [][]u8();
     for a in argv {
@@ -2205,7 +2205,7 @@ fn spawn_with(argv: &[string], cwd: &[u8], envp: &[[]u8], stderr_mode: u32) -> N
         rc = ffi_sys::borg_proc_spawn(opts, &mut proc);
     }
     if rc != 0 {
-        return net_error("spawn", &f"cannot start {argv[0]} (errno {0 - rc})");
+        return Err(net_error("spawn", &f"cannot start {argv[0]} (errno {0 - rc})"));
     }
     if stderr_mode != ffi_sys::BORG_STDIO_PIPE {
         proc.stderr_fd = -1;
@@ -2236,7 +2236,7 @@ pub fn spawn_child_env(
     env_vals: &[string]
 ) -> NetError!Child {
     if env_keys.len() != env_vals.len() {
-        return net_error("spawn", "environment keys and values differ in length");
+        return Err(net_error("spawn", "environment keys and values differ in length"));
     }
     mut envp := [][]u8();
     for entry in host::environment() {
@@ -2347,7 +2347,7 @@ impl Child {
         mut data := line.to_text_lossy().bytes().to_vec();
         data.push(b'\n');
         if host::write_fd(self.proc.stdin_fd.u64(), &data) != data.len() {
-            return net_error("closed", "child stdin is closed");
+            return Err(net_error("closed", "child stdin is closed"));
         }
         ()
     }
@@ -2357,7 +2357,7 @@ impl Child {
         self.pump_stderr();
         while self.queue.len() == 0 {
             if !self.open || (self.proc.stdout_fd < 0) {
-                return net_error("closed", "child closed stdout");
+                return Err(net_error("closed", "child closed stdout"));
             }
             if !wait_fd(self.proc.stdout_fd.u64(), POLLIN | POLLHUP | POLLERR, 0) {
                 none: string? = None;
@@ -2365,7 +2365,7 @@ impl Child {
             }
             data := host::read_fd(self.proc.stdout_fd.u64(), 65536);
             if data.len() == 0 {
-                return net_error("closed", "child closed stdout");
+                return Err(net_error("closed", "child closed stdout"));
             }
             self.lines.push(&data, &mut self.queue);
         }
@@ -2391,13 +2391,13 @@ impl Child {
             }
             if !wait_fd(self.proc.stdout_fd.u64(), POLLIN, slice) {
                 if host::now_ms() >= deadline {
-                    return net_error("timeout", "child produced no line in time");
+                    return Err(net_error("timeout", "child produced no line in time"));
                 }
                 continue;
             }
             data := host::read_fd(self.proc.stdout_fd.u64(), 65536);
             if data.len() == 0 {
-                return net_error("closed", "child closed stdout");
+                return Err(net_error("closed", "child closed stdout"));
             }
             self.lines.push(&data, &mut self.queue);
         }
@@ -2539,7 +2539,7 @@ fn acp_line(r: prov_acp::AcpError!string) -> NetError!string {
             return line;
         },
         Err(e) => {
-            return net_error("acp", &e.message);
+            return Err(net_error("acp", &e.message));
         }
     }
 }
@@ -2671,7 +2671,7 @@ impl AcpProcess {
         loop {
             now := host::now_ms();
             if now >= deadline {
-                return net_error("timeout", &f"ACP {method.to_text_lossy()} did not answer");
+                return Err(net_error("timeout", &f"ACP {method.to_text_lossy()} did not answer"));
             }
             for ev in self.pump(deadline - now)? {
                 match ev {
@@ -2683,7 +2683,7 @@ impl AcpProcess {
                     .Provider(p) => {
                         match p {
                             .ProviderError(f) => {
-                                return net_error("acp", &f"{method.to_text_lossy()} failed: {f.message}");
+                                return Err(net_error("acp", &f"{method.to_text_lossy()} failed: {f.message}"));
                             },
                             _ => {}
                         }
@@ -2768,7 +2768,7 @@ impl AcpProcess {
             while self.client.prompting() {
                 now := host::now_ms();
                 if now >= deadline {
-                    return net_error("timeout", "cancelled ACP prompt did not answer");
+                    return Err(net_error("timeout", "cancelled ACP prompt did not answer"));
                 }
                 for ev in self.pump(deadline - now)? {
                     match &ev {
@@ -2794,7 +2794,7 @@ impl AcpProcess {
         params: json::Value,
         timeout_ms: u64
     ) -> NetError!json::Value {
-        if self.server != 0 { return net_error("acp", "raw calls require dedicated ACP stdio"); }
+        if self.server != 0 { return Err(net_error("acp", "raw calls require dedicated ACP stdio")); }
         self.raw_id += 1;
         id := self.raw_id;
         self.write_line(&prov_acp::request_line(id, method, params))?;
@@ -2802,7 +2802,7 @@ impl AcpProcess {
         loop {
             now := host::now_ms();
             if now >= deadline {
-                return net_error("timeout", &f"{method.to_text_lossy()} did not answer");
+                return Err(net_error("timeout", &f"{method.to_text_lossy()} did not answer"));
             }
             line := self.child[0].read_line(deadline - now)?;
             match prov_acp::decode(&line) {
@@ -2815,7 +2815,7 @@ impl AcpProcess {
                         },
                         .Failure(f) => {
                             if f.id.as_i64() == Some(id.i64()) {
-                                return net_error("acp", &f"{method.to_text_lossy()} failed: {f.message}");
+                                return Err(net_error("acp", &f"{method.to_text_lossy()} failed: {f.message}"));
                             }
                         },
                         _ => {}
@@ -2883,12 +2883,12 @@ fn fetch_search(
                     return tool_search::parse_response(backend, req, creds, conn.status(), &b);
                 },
                 Err(e) => {
-                    return search_failure(backend, &e);
+                    return Err(search_failure(backend, &e));
                 }
             }
         },
         Err(e) => {
-            return search_failure(backend, &e);
+            return Err(search_failure(backend, &e));
         }
     }
 }
@@ -2924,7 +2924,7 @@ pub fn execute_search_chain(
                 return r;
             },
             .Failed(e) => {
-                return e;
+                return Err(e);
             }
         }
     }

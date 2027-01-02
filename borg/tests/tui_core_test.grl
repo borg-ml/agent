@@ -156,17 +156,17 @@ fn input(st: &mut Stats) {
     shift_enter := parse_all("\x1b[13;2u");
     check(st, "kitty Shift+Enter", one_key(&shift_enter, .Enter, tui_term::MOD_SHIFT, .Press));
     match &shift_enter[0] {
-        .Key(k) => { check(st, "Shift+Enter inserts a newline", tui_term::is_newline_key(k)); },
+        .Key(k) => { check(st, "Shift+Enter inserts a newline", tui_term::is_newline_key(&k)); },
         _ => { check(st, "Shift+Enter is a key", false); }
     }
     ctrl_enter := parse_all("\x1b[13;5u");
     match &ctrl_enter[0] {
-        .Key(k) => { check(st, "Ctrl+Enter does not insert a newline", (k.mods == tui_term::MOD_CTRL) && !tui_term::is_newline_key(k)); },
+        .Key(k) => { check(st, "Ctrl+Enter does not insert a newline", (k.mods == tui_term::MOD_CTRL) && !tui_term::is_newline_key(&k)); },
         _ => { check(st, "Ctrl+Enter is a key", false); }
     }
     alt_enter := parse_all("\x1b[13;3u");
     match &alt_enter[0] {
-        .Key(k) => { check(st, "Alt+Enter inserts a newline", tui_term::is_newline_key(k)); },
+        .Key(k) => { check(st, "Alt+Enter inserts a newline", tui_term::is_newline_key(&k)); },
         _ => { check(st, "Alt+Enter is a key", false); }
     }
     check(st, "kitty Ctrl+C", one_key(&parse_all("\x1b[99;5u"), .Char(99), tui_term::MOD_CTRL, .Press));

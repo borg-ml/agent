@@ -11,12 +11,12 @@ type Error = project_db::Error;
 extern "C" lib "c" as "realpath" fn c_realpath(path: CStr, resolved: CMutPtr) -> u64;
 
 fn canonical(path: &[u8]) -> Error![]u8 {
-    z := path.to_cstring() ?? return Error { message: "invalid project path" };
+    z := path.to_cstring() ?? return Err(Error { message: "invalid project path" });
     mut out := []u8[0; 4097];
     if unsafe { c_realpath(z.cstr(), out.cptr_mut()) } == 0 {
-        return Error { message: f"cannot resolve {path.to_text_lossy()}" };
+        return Err(Error { message: f"cannot resolve {path.to_text_lossy()}" });
     }
-    n := out.find_byte(0, 0) ?? return Error { message: "project path too long" };
+    n := out.find_byte(0, 0) ?? return Err(Error { message: "project path too long" });
     out[..n].to_vec()
 }
 
@@ -68,16 +68,16 @@ fn join(dir: &[u8], name: &[u8]) -> []u8 {
 fn pointer(dir: &[u8], name: &[u8], prefix: &[u8]) -> Error![]u8 {
     path := join(dir, name);
     bad := Error { message: f"invalid Git pointer: {path.to_text_lossy()}" };
-    md := fs::symlink_metadata(&path) ?? return bad;
-    if !md.is_file() || md.size() == 0 || md.size() > 8192 { return bad; }
-    data := read_file(&path, md) ?? return bad;
-    if data.len() != md.size() || !data.starts_with(prefix) { return bad; }
+    md := fs::symlink_metadata(&path) ?? return Err(bad);
+    if !md.is_file() || md.size() == 0 || md.size() > 8192 { return Err(bad); }
+    data := read_file(&path, md) ?? return Err(bad);
+    if data.len() != md.size() || !data.starts_with(prefix) { return Err(bad); }
     mut end := data.len();
     if data.ends_with(b"\n") { end -= 1; }
     if end > 0 && data[end - 1] == b'\r' { end -= 1; }
-    if end <= prefix.len() { return bad; }
+    if end <= prefix.len() { return Err(bad); }
     target := data[prefix.len()..end];
-    if target.find(b"\n").is_some() || target.find(b"\r").is_some() { return bad; }
+    if target.find(b"\n").is_some() || target.find(b"\r").is_some() { return Err(bad); }
     canonical(&join(dir, target))
 }
 
@@ -96,21 +96,21 @@ fn git_root(dir: &[u8], git: &[u8], marker: fs::Metadata) -> Error![]u8 {
         common = borg_paths::dir_of(&worktrees);
         if !worktrees.ends_with(b"/.git/worktrees") || !entry(&admin, b"HEAD", .File)
             || pointer(&admin, b"commondir", b"")? != common || pointer(&admin, b"gitdir", b"")? != git {
-            return Error { message: f"unverified Git worktree: {dir.to_text_lossy()}" };
+            return Err(Error { message: f"unverified Git worktree: {dir.to_text_lossy()}" });
         }
     } else if !marker.is_dir() || (borg_paths::windows() && canonical(git)? != git) {
-        return bad;
+        return Err(bad);
     }
     if !entry(&common, b"HEAD", .File) || !entry(&common, b"objects", .Dir) || !entry(&common, b"refs", .Dir) {
-        return bad;
+        return Err(bad);
     }
     borg_paths::dir_of(&common)
 }
 
 pub fn resolve(cwd: &[u8], project: &[u8]) -> project_db::Error!string {
     mut root := canonical(&join(cwd, project))?;
-    md := fs::metadata(&root) ?? return Error { message: "cannot inspect project directory" };
-    if !md.is_dir() { return Error { message: "project path is not a directory" }; }
+    md := fs::metadata(&root) ?? return Err(Error { message: "cannot inspect project directory" });
+    if !md.is_dir() { return Err(Error { message: "project path is not a directory" }); }
     mut dir := root.clone();
     loop {
         git := join(&dir, b".git");
@@ -120,7 +120,7 @@ pub fn resolve(cwd: &[u8], project: &[u8]) -> project_db::Error!string {
                 break;
             },
             Err(e) => {
-                if !e.is_not_found() { return Error { message: e.show() }; }
+                if !e.is_not_found() { return Err(Error { message: e.show() }); }
             }
         }
         parent := borg_paths::dir_of(&dir);
@@ -128,5 +128,5 @@ pub fn resolve(cwd: &[u8], project: &[u8]) -> project_db::Error!string {
         if parent.starts_with(b"//") && parent[2..].find(b"/").is_none() { break; }
         dir = parent;
     }
-    root.decode_utf8() ?? return Error { message: "project path is not UTF-8" }
+    root.decode_utf8() ?? return Err(Error { message: "project path is not UTF-8" })
 }

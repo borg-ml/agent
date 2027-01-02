@@ -196,9 +196,9 @@ impl SubagentSupervisor {
 
     pub fn promote(&mut self, target: borg_types::SessionId, expected_epoch: u64) -> borg_types::BorgError!(u64, string) {
         if expected_epoch != self.director_epoch {
-            return err(.Conflict, "team", f"stale director epoch (expected {expected_epoch}, current {self.director_epoch})");
+            return Err(err(.Conflict, "team", f"stale director epoch (expected {expected_epoch}, current {self.director_epoch})"));
         }
-        i := self.index_of_session(&target) ?? return err(.NotFound, "team", "target is not in this team");
+        i := self.index_of_session(&target) ?? return Err(err(.NotFound, "team", "target is not in this team"));
         self.director = target;
         self.director_epoch += 1;
         (self.director_epoch, self.nodes[i].path.to_string())
@@ -235,7 +235,7 @@ impl SubagentSupervisor {
             }
         }
         if rc != ffi_store::BORG_OK {
-            return store_err(rc, "upsert_session");
+            return Err(store_err(rc, "upsert_session"));
         }
         ()
     }
@@ -247,7 +247,7 @@ impl SubagentSupervisor {
         mut cat := ffi_store::SizeOut { val: 0 };
         rc := unsafe { ffi_store::borg_store_set_session_phase(self.store, sid.cstr(), phase.cstr(), &mut cat) };
         if rc != ffi_store::BORG_OK {
-            return store_err(rc, "set_session_phase");
+            return Err(store_err(rc, "set_session_phase"));
         }
         ()
     }
@@ -300,23 +300,23 @@ impl SubagentSupervisor {
     // Creates `<parent_path>/<name>` for `session` in phase Starting and persists it.
     pub fn spawn(&mut self, parent_path: &str, name: &str, session: borg_types::SessionId) -> borg_types::BorgError!string {
         if !valid_agent_name(name.bytes()) {
-            return err(.Invalid, name, "agent names are 1..64 of [a-z0-9_-]");
+            return Err(err(.Invalid, name, "agent names are 1..64 of [a-z0-9_-]"));
         }
         if !valid_agent_path(parent_path.bytes()) {
-            return err(.Invalid, parent_path, "not a /root team path");
+            return Err(err(.Invalid, parent_path, "not a /root team path"));
         }
-        parent_index := self.index_of(parent_path.bytes()) ?? return err(.NotFound, parent_path, "no such agent");
+        parent_index := self.index_of(parent_path.bytes()) ?? return Err(err(.NotFound, parent_path, "no such agent"));
         match &self.nodes[parent_index].phase {
-            .Exited(_) | .Stopping => { return err(.Conflict, parent_path, "parent is stopping or exited"); },
+            .Exited(_) | .Stopping => { return Err(err(.Conflict, parent_path, "parent is stopping or exited")); },
             _ => {}
         }
         path := parent_path.to_string() + "/" + name;
         if self.index_of(path.bytes()) != None {
-            return err(.Conflict, &path, "a sibling already has this name");
+            return Err(err(.Conflict, &path, "a sibling already has this name"));
         }
         // A session already in the tree would alias two nodes (or close a cycle).
         if self.index_of_session(&session) != None {
-            return err(.Conflict, &path, "session is already part of the tree");
+            return Err(err(.Conflict, &path, "session is already part of the tree"));
         }
         parent := self.nodes[parent_index].session;
         self.persist_session(&session, Some(parent), path.bytes())?;
@@ -327,12 +327,12 @@ impl SubagentSupervisor {
 
     // Drives one node's SubagentPhase through `next()` and persists the result.
     pub fn apply(&mut self, path: &str, ev: &borg_state_machines::SubagentEvent) -> borg_types::BorgError!borg_state_machines::SubagentPhase {
-        i := self.index_of(path.bytes()) ?? return err(.NotFound, path, "no such agent");
+        i := self.index_of(path.bytes()) ?? return Err(err(.NotFound, path, "no such agent"));
         stepped := self.nodes[i].phase.next(ev);
         match stepped {
             Ok(next) => { self.nodes[i].phase = next; },
             Err(e) => {
-                return err(.IllegalTransition, path, f"subagent transition rejected (state {e.state}, event {e.event})");
+                return Err(err(.IllegalTransition, path, f"subagent transition rejected (state {e.state}, event {e.event})"));
             }
         }
         self.persist_phase(i)?;
@@ -353,7 +353,7 @@ impl SubagentSupervisor {
 
     // Cancels the agent's active turn: Running -> IdleReady. False when it had no running turn.
     pub fn interrupt_agent(&mut self, path: &str) -> borg_types::BorgError!bool {
-        i := self.index_of(path.bytes()) ?? return err(.NotFound, path, "no such agent");
+        i := self.index_of(path.bytes()) ?? return Err(err(.NotFound, path, "no such agent"));
         match &self.nodes[i].phase {
             .Running(_) => {},
             _ => { return false; }
@@ -366,7 +366,7 @@ impl SubagentSupervisor {
     // exited (already-exited nodes are skipped).
     pub fn kill_subtree(&mut self, path: &str, reason: borg_state_machines::ExitReason) -> borg_types::BorgError![]borg_types::SessionId {
         if self.index_of(path.bytes()) == None {
-            return err(.NotFound, path, "no such agent");
+            return Err(err(.NotFound, path, "no such agent"));
         }
         mut order := []u64();
         for i, n in &self.nodes {
@@ -618,7 +618,7 @@ impl GoalPlanManager {
         payload := latest_payload(self.store, session, EV_GOAL)?;
         mut none: Goal? = None;
         if Some(raw) := payload {
-            goal := Goal::decode(session.*, &raw) ?? return err(.Protocol, "goal", "corrupt goal event");
+            goal := Goal::decode(session.*, &raw) ?? return Err(err(.Protocol, "goal", "corrupt goal event"));
             out := goal.clone();
             self.goals.push(goal);
             none = Some(out);
@@ -633,12 +633,12 @@ impl GoalPlanManager {
 
     pub fn create_goal_opts(&mut self, session: &borg_types::SessionId, objective: &str, token_budget: u64?, replace: bool) -> borg_types::BorgError!Goal {
         if objective.len() == 0 {
-            return err(.Invalid, "goal", "objective is empty");
+            return Err(err(.Invalid, "goal", "objective is empty"));
         }
         if !replace {
             if Some(existing) := self.get_goal(session)? {
                 if (existing.status != .Complete) && (existing.status != .Cleared) {
-                    return err(.Conflict, "goal", "session already has an open goal");
+                    return Err(err(.Conflict, "goal", "session already has an open goal"));
                 }
             }
         }
@@ -658,17 +658,17 @@ impl GoalPlanManager {
         clear_budget: bool,
         authorize_resume: bool
     ) -> borg_types::BorgError!Goal {
-        current := self.get_goal(session)? ?? return err(.NotFound, "goal", "session has no goal");
+        current := self.get_goal(session)? ?? return Err(err(.NotFound, "goal", "session has no goal"));
         next_status := status ?? current.status;
         // Paused is model-resumable, so entering it needs the same permission as entering Active.
         if !authorize_resume && ((next_status == .Active) || (next_status == .Paused))
             && (current.status != .Active) && (current.status != .Paused) {
-            return err(.Conflict, "goal", &f"status is {current.status.name()}; ask the user to run /goal resume");
+            return Err(err(.Conflict, "goal", &f"status is {current.status.name()}; ask the user to run /goal resume"));
         }
         mut next_obj := current.objective;
         if Some(obj) := objective {
             if obj.len() == 0 {
-                return err(.Invalid, "goal", "objective is empty");
+                return Err(err(.Invalid, "goal", "objective is empty"));
             }
             next_obj = obj.to_string();
         }
@@ -710,25 +710,25 @@ impl GoalPlanManager {
             }
         }
         if rc != ffi_store::BORG_OK {
-            return store_err(rc, "list_plan_items");
+            return Err(store_err(rc, "list_plan_items"));
         }
         mut items := []PlanItem();
         mut d := rt_context::Dec::new(&buf[0..len.val]);
         for _ in count.val.u64() {
-            d.u32() ?? return err(.Protocol, "plan", "corrupt plan record");
-            id_text := d.text() ?? return err(.Protocol, "plan", "corrupt plan record");
-            d.i64() ?? return err(.Protocol, "plan", "corrupt plan record");
-            content := d.text() ?? return err(.Protocol, "plan", "corrupt plan record");
-            status_text := d.bytes() ?? return err(.Protocol, "plan", "corrupt plan record");
-            d.i64() ?? return err(.Protocol, "plan", "corrupt plan record");
-            id := borg_types::Uuid::parse(&id_text) ?? return err(.Protocol, "plan", "bad plan item id");
-            status := PlanStatus::parse(&status_text) ?? return err(.Protocol, "plan", "bad plan status");
+            d.u32() ?? return Err(err(.Protocol, "plan", "corrupt plan record"));
+            id_text := d.text() ?? return Err(err(.Protocol, "plan", "corrupt plan record"));
+            d.i64() ?? return Err(err(.Protocol, "plan", "corrupt plan record"));
+            content := d.text() ?? return Err(err(.Protocol, "plan", "corrupt plan record"));
+            status_text := d.bytes() ?? return Err(err(.Protocol, "plan", "corrupt plan record"));
+            d.i64() ?? return Err(err(.Protocol, "plan", "corrupt plan record"));
+            id := borg_types::Uuid::parse(&id_text) ?? return Err(err(.Protocol, "plan", "bad plan item id"));
+            status := PlanStatus::parse(&status_text) ?? return Err(err(.Protocol, "plan", "bad plan status"));
             items.push(PlanItem { id, content, status });
         }
         mut revision: u64 = 0;
         if Some(raw) := latest_payload(self.store, session, EV_PLAN_REVISION)? {
             mut rd := rt_context::Dec::new(&raw);
-            revision = rd.u64() ?? return err(.Protocol, "plan", "corrupt revision event");
+            revision = rd.u64() ?? return Err(err(.Protocol, "plan", "corrupt revision event"));
         }
         PlanSnapshot { revision, items }
     }
@@ -750,17 +750,17 @@ impl GoalPlanManager {
     pub fn update_plan(&mut self, session: &borg_types::SessionId, items: &[PlanItemInput], expected_revision: u64?) -> PlanError!PlanSnapshot {
         current := match self.get_plan(session) {
             Ok(p) => p,
-            Err(e) => { return PlanError::Store(e); }
+            Err(e) => { return Err(PlanError::Store(e)); }
         };
         if Some(expected) := expected_revision {
             if expected != current.revision {
-                return PlanError::RevisionConflict(current.revision);
+                return Err(PlanError::RevisionConflict(current.revision));
             }
         }
         mut next := []PlanItem();
         for i, input in items {
             if input.content.char_count() > MAX_PLAN_CONTENT_CHARS {
-                return PlanError::ContentTooLong(i);
+                return Err(PlanError::ContentTooLong(i));
             }
             mut id := new_uuid();
             if Some(given) := opt_uuid(&input.id) {
@@ -771,11 +771,11 @@ impl GoalPlanManager {
                     }
                 }
                 if !known {
-                    return PlanError::UnknownItem(given);
+                    return Err(PlanError::UnknownItem(given));
                 }
                 for it in &next {
                     if it.id.eq(&given) {
-                        return PlanError::DuplicateItem(given);
+                        return Err(PlanError::DuplicateItem(given));
                     }
                 }
                 id = given;
@@ -794,7 +794,7 @@ impl GoalPlanManager {
                 item := ffi_store::cstring(old.id.format().bytes());
                 rc := unsafe { ffi_store::borg_store_delete_plan_item(self.store, sid.cstr(), item.cstr()) };
                 if rc != ffi_store::BORG_OK {
-                    return PlanError::Store(store_err(rc, "delete_plan_item"));
+                    return Err(PlanError::Store(store_err(rc, "delete_plan_item")));
                 }
             }
         }
@@ -804,7 +804,7 @@ impl GoalPlanManager {
             status := ffi_store::cstring(it.status.name().bytes());
             rc := unsafe { ffi_store::borg_store_upsert_plan_item(self.store, sid.cstr(), item.cstr(), pos.wrap_i64(), content.cstr(), status.cstr()) };
             if rc != ffi_store::BORG_OK {
-                return PlanError::Store(store_err(rc, "upsert_plan_item"));
+                return Err(PlanError::Store(store_err(rc, "upsert_plan_item")));
             }
         }
         revision := current.revision + 1;
@@ -812,7 +812,7 @@ impl GoalPlanManager {
         e.u64(revision);
         match rt_context::append_event(self.store, &session.uuid.format(), EV_PLAN_REVISION, &e.buf, true) {
             Ok(_seq) => {},
-            Err(e2) => { return PlanError::Store(e2); }
+            Err(e2) => { return Err(PlanError::Store(e2)); }
         }
         plan := PlanSnapshot { revision, items: next };
         out := plan.clone();
@@ -912,14 +912,14 @@ fn opt_u64(v: &(u64?)) -> u64? {
 
 fn opt_uuid(v: &(borg_types::Uuid?)) -> borg_types::Uuid? {
     match v {
-        Some(x) => Some(x.*),
+        Some(x) => Some(x),
         None => None,
     }
 }
 
 fn opt_approval(v: &(borg_types::ApprovalId?)) -> borg_types::ApprovalId? {
     match v {
-        Some(x) => Some(x.*),
+        Some(x) => Some(x),
         None => None,
     }
 }
@@ -958,12 +958,12 @@ impl TeamBus {
             bus.join(m.*);
             for ev in rt_context::read_event_kinds(store, &m.uuid.format(), 0, Some((EV_TEAM_MESSAGE, EV_TEAM_STATE)))? {
                 if ev.kind == EV_TEAM_MESSAGE {
-                    msg := TeamMessage::decode(&ev.payload) ?? return err(.Protocol, "team", "corrupt message event");
+                    msg := TeamMessage::decode(&ev.payload) ?? return Err(err(.Protocol, "team", "corrupt message event"));
                     bus.messages.push(msg);
                 } else if ev.kind == EV_TEAM_STATE {
                     mut d := rt_context::Dec::new(&ev.payload);
-                    id := get_uuid(&mut d) ?? return err(.Protocol, "team", "corrupt state event");
-                    state := DeliveryState::from_u8(d.u8() ?? 255) ?? return err(.Protocol, "team", "corrupt state event");
+                    id := get_uuid(&mut d) ?? return Err(err(.Protocol, "team", "corrupt state event"));
+                    state := DeliveryState::from_u8(d.u8() ?? 255) ?? return Err(err(.Protocol, "team", "corrupt state event"));
                     if Some(i) := bus.index_of(&id) {
                         bus.messages[i].state = state;
                     }
@@ -1011,11 +1011,11 @@ impl TeamBus {
     // inbox. `reply_to` must name an earlier message.
     pub fn send_message(&mut self, from: borg_types::SessionId, to: borg_types::SessionId, body: &str, wake: bool, delivery: Delivery, reply_to: borg_types::Uuid?) -> borg_types::BorgError!borg_types::Uuid {
         if body.len() == 0 {
-            return err(.Invalid, "team", "empty message");
+            return Err(err(.Invalid, "team", "empty message"));
         }
         if reply_to != None {
             if self.index_of(&reply_to) == None {
-                return err(.NotFound, "team", "reply_to names no known message");
+                return Err(err(.NotFound, "team", "reply_to names no known message"));
             }
         }
         mut state := DeliveryState::Queued;
@@ -1048,9 +1048,9 @@ impl TeamBus {
     }
 
     pub fn ack_message(&mut self, session: &borg_types::SessionId, message_id: &borg_types::Uuid) -> borg_types::BorgError!() {
-        i := self.index_of(message_id) ?? return err(.NotFound, "team", "no such message");
+        i := self.index_of(message_id) ?? return Err(err(.NotFound, "team", "no such message"));
         if !self.messages[i].to.eq(session) {
-            return err(.Conflict, "team", "only the recipient can acknowledge");
+            return Err(err(.Conflict, "team", "only the recipient can acknowledge"));
         }
         self.set_state(i, .Acked)
     }
@@ -1188,7 +1188,7 @@ impl WatcherHub {
 
     pub fn register_agent_watch(&mut self, watch: AgentWatch) -> borg_types::BorgError!borg_types::WatchId {
         if watch.targets.len() == 0 {
-            return err(.Invalid, &watch.label, "an agent watch needs at least one target");
+            return Err(err(.Invalid, &watch.label, "an agent watch needs at least one target"));
         }
         id := watch.watch_id;
         mut settled := []bool();

@@ -404,7 +404,7 @@ impl RelayServer {
         match net_tunnel::TcpListener::bind(cfg.listen[..]) {
             Err(e) => {
                 net_tunnel::tls_server_ctx_free(tls_ctx);
-                return e;
+                return Err(e);
             },
             Ok(l) => {
                 listener = l;

@@ -546,11 +546,11 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     code := if raw.starts_with(b"borg://pair?uri=") { raw[16..] } else { raw };
     mut info: ffi_push::BorgPairInfo;
     if unsafe { ffi_push::borg_pair_decode_uri(code, &mut info) } != ffi_push::BORG_PUSH_OK {
-        return "That is not a Borg pairing code".to_string();
+        return Err("That is not a Borg pairing code".to_string());
     }
     if info.expires_ms != 0 && info.expires_ms < net_tunnel::wall_ms() {
         unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
-        return "This code has expired. Run `borg pair` again".to_string();
+        return Err("This code has expired. Run `borg pair` again".to_string());
     }
     host_id := info.host_id[..].to_vec();
     host_hex := net_tunnel::hex(&host_id);
@@ -568,9 +568,9 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
     targets := targets_of(&routes, &host_hex, None);
     mut pending := Pending { device: [], psk, routes, host_hex };
-    if targets.len() == 0 { return "This code has no address a phone can reach. Run `borg up`, then `borg pair`".to_string(); }
-    pending.device = pairing_key() ?? return "Device key unavailable. Unlock your device and try again.".to_string();
-    if pending.device.len() == 0 { return "Could not create this device's key".to_string(); }
+    if targets.len() == 0 { return Err("This code has no address a phone can reach. Run `borg up`, then `borg pair`".to_string()); }
+    pending.device = pairing_key() ?? return Err("Device key unavailable. Unlock your device and try again.".to_string());
+    if pending.device.len() == 0 { return Err("Could not create this device's key".to_string()); }
     mut out := ffi_client::PtrOut { val: 0 };
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, render_caps: borg_catalog::CONDITIONAL | borg_catalog::TOOL_DETAILS | borg_catalog::IMAGE_PREVIEWS, .. };
     cfg.identity_private_len = pending.device.len();
@@ -585,10 +585,10 @@ pub fn pair(uri: &[u8]) -> string!Attached {
         cfg.relay_host_id = host_id.cptr();
         ffi_client::borg_client_new_pairing(cfg, host_id.cptr(), root.cptr(), &mut out)
     };
-    if rc != 0 { return "Could not start pairing".to_string(); }
+    if rc != 0 { return Err("Could not start pairing".to_string()); }
     if !arm(out.val, &targets) {
         unsafe { ffi_client::borg_client_free(out.val); }
-        return "Could not start pairing".to_string();
+        return Err("Could not start pairing".to_string());
     }
     Attached { id, client: out.val, targets, label, pending: Some(pending) }
 }

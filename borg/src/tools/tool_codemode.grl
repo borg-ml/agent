@@ -243,7 +243,7 @@ pub struct FilePreview { pub kind: string, pub caption: string }
 fn file_preview(args: &json::Value) -> string!(string, FilePreview, u64, bool) {
     path := field_str(args, b"path").replace("\\", "/");
     if path.len() == 0 || path.len() > 4096 || path.starts_with("//") || path.find("://").is_some() {
-        return "Expected one local file path".to_string();
+        return Err("Expected one local file path".to_string());
     }
     p := fs::path(path.bytes());
     kind := (p.extension() ?? []u8()).to_lower().to_text_lossy();
@@ -252,13 +252,13 @@ fn file_preview(args: &json::Value) -> string!(string, FilePreview, u64, bool) {
         "mp4" | "m4a" | "mov" | "webm" | "mkv" | "aac" | "mp3" | "ogg" | "flac" | "wav" => (32u64 * 1024 * 1024, false),
         "pdf" | "gif" | "webp" | "apng" | "svg" | "docx" | "xlsx" | "csv" | "tsv" | "odt" | "ods" => (EXPORT_LIMIT, true),
         "html" => (49152u64, true),
-        _ => return "Unsupported preview file extension".to_string()
+        _ => return Err("Unsupported preview file extension".to_string())
     };
     mut caption := field_str(args, b"caption").trim().to_string();
     if caption.len() == 0 { caption = (p.file_name() ?? []u8()).to_text_lossy(); }
-    if caption.len() == 0 || caption.len() > 512 { return "Expected a caption up to 512 bytes".to_string(); }
+    if caption.len() == 0 || caption.len() > 512 { return Err("Expected a caption up to 512 bytes".to_string()); }
     for b in caption.bytes() {
-        if b < 32 || b == 127 { return "Expected a single-line caption".to_string(); }
+        if b < 32 || b == 127 { return Err("Expected a single-line caption".to_string()); }
     }
     (path, FilePreview { kind, caption }, limit, convert)
 }
@@ -266,21 +266,21 @@ fn file_preview(args: &json::Value) -> string!(string, FilePreview, u64, bool) {
 // Use only installed siblings of the configured worker and daemon. The file is stdin, never argv.
 fn converter_argv(cfg: &WorkerConfig, kind: &str) -> string![]string {
     script := fs::join(&borg_paths::dir_of(cfg.script.bytes()), b"borg_preview.py").to_bytes();
-    if !fs::path(&script).is_absolute() { return "Preview conversion needs an absolute worker path".to_string(); }
-    installed := fs::symlink_metadata(&script) ?? return "Install borg_preview.py beside the Code Mode worker".to_string();
-    if !installed.is_file() { return "Invalid preview converter".to_string(); }
+    if !fs::path(&script).is_absolute() { return Err("Preview conversion needs an absolute worker path".to_string()); }
+    installed := fs::symlink_metadata(&script) ?? return Err("Install borg_preview.py beside the Code Mode worker".to_string());
+    if !installed.is_file() { return Err("Invalid preview converter".to_string()); }
     mut python := "".to_string();
     for bin in candidate_bins(b"python", cfg.python.bytes()) {
         if fs::path(bin.bytes()).is_absolute() && is_exec_file(bin.bytes()) { python = bin; break; }
     }
-    if python.len() == 0 { return "File conversion needs a trusted Python executable".to_string(); }
+    if python.len() == 0 { return Err("File conversion needs a trusted Python executable".to_string()); }
     mut argv := []string[python, "-I".to_string(), "-S".to_string(), script.to_text_lossy(), kind.to_string()];
     if kind == "svg" || kind == "html" {
         exe := borg_paths::sibling(b"borg-html");
         if fs::path(&exe).is_absolute() && is_exec_file(&exe) {
             argv.push(exe.to_text_lossy());
         } else if kind == "html" {
-            return "Install the optional borg-html helper beside borgd".to_string();
+            return Err("Install the optional borg-html helper beside borgd".to_string());
         }
     }
     argv
@@ -406,29 +406,29 @@ impl EvalRun {
     }
 
     fn show_preview(&mut self, cfg: &WorkerConfig, root: &[u8], id: string, args: &json::Value) -> string!() {
-        mode := self.publisher ?? return "Preview publication requires a session".to_string();
+        mode := self.publisher ?? return Err("Preview publication requires a session".to_string());
         if self.pending_exec.len() > 0 || self.snapshot.is_some() || self.published >= MAX_CELL_IMAGES {
-            return "Preview slot busy or publication limit reached".to_string();
+            return Err("Preview slot busy or publication limit reached".to_string());
         }
         (path, file, limit, convert) := file_preview(args)?;
         // Unlike already approved host tools, publication must use this session's read policy.
-        ctx := tool_builtins::new_context(root, mode) ?? return "Cannot resolve workspace".to_string();
+        ctx := tool_builtins::new_context(root, mode) ?? return Err("Cannot resolve workspace".to_string());
         data := match tool_builtins::read_preview(&ctx, path.bytes(), limit) {
             Ok(bytes) => bytes,
-            Err(e) => return e.show()
+            Err(e) => return Err(e.show())
         };
         if convert {
             argv := converter_argv(cfg, &file.kind)?;
-            self.spawn_preview(id, &argv, data, true, Some(file)) ?? return "Cannot start preview converter".to_string();
+            self.spawn_preview(id, &argv, data, true, Some(file)) ?? return Err("Cannot start preview converter".to_string());
         } else {
-            if !borg_artifact::preview_header(&file.kind, &data) { return "Unexpected media header".to_string(); }
+            if !borg_artifact::preview_header(&file.kind, &data) { return Err("Unexpected media header".to_string()); }
             self.queue_snapshot(id, SnapshotSource::File(file), data)?;
         }
         ()
     }
 
     fn queue_snapshot(&mut self, id: string, source: SnapshotSource, data: []u8) -> string!() {
-        if self.cancel_sent || tool_builtins::now_ms() >= self.deadline_ms { return "Snapshot cancelled".to_string(); }
+        if self.cancel_sent || tool_builtins::now_ms() >= self.deadline_ms { return Err("Snapshot cancelled".to_string()); }
         self.snapshot = Some(Snapshot { id, source, data });
         self.published += 1;
         ()
@@ -710,19 +710,19 @@ impl CodeWorker {
                 },
                 .Timeout => {
                     self.kill();
-                    return tool_builtins::ToolError::Io(
+                    return Err(tool_builtins::ToolError::Io(
                         "Code Mode worker did not say hello".to_string()
-                    );
+                    ));
                 },
                 .Eof => {
                     self.kill();
-                    return tool_builtins::ToolError::Io(
+                    return Err(tool_builtins::ToolError::Io(
                         f"Code Mode worker exited at startup: {self.stderr_log.to_text_lossy()}"
-                    );
+                    ));
                 },
                 .Bad(e) => {
                     self.kill();
-                    return tool_builtins::ToolError::Io(f"Code Mode worker protocol error: {e}");
+                    return Err(tool_builtins::ToolError::Io(f"Code Mode worker protocol error: {e}"));
                 }
             }
         }
@@ -734,9 +734,9 @@ impl CodeWorker {
             return ();
         }
         if !script_exists(self.config.script.bytes(), self.config.cwd.bytes()) {
-            return tool_builtins::ToolError::Io(
+            return Err(tool_builtins::ToolError::Io(
                 f"Code Mode worker script not found: {self.config.script}"
-            );
+            ));
         }
         primary := if self.config.runtime == "javascript" { self.config.bun.bytes().to_vec() } else { self.config.python.bytes().to_vec() };
         cands := candidate_bins(self.config.runtime.bytes(), &primary);
@@ -763,9 +763,9 @@ impl CodeWorker {
             }
         }
         if Some(e) := first_err {
-            return e;
+            return Err(e);
         }
-        tool_builtins::ToolError::Io("Code Mode runtime executable not configured".to_string())
+        Err(tool_builtins::ToolError::Io("Code Mode runtime executable not configured".to_string()))
     }
 
     // The worker's resident set size, 0 when it is not running.
@@ -1557,9 +1557,9 @@ impl CodeWorker {
         if !self.send(&json::Value::Object(ms)) {
             self.kill();
             self.reset_pending = true;
-            return tool_builtins::ToolError::Io(
+            return Err(tool_builtins::ToolError::Io(
                 "Code Mode worker control channel closed".to_string()
-            );
+            ));
         }
         deadline := tool_builtins::now_ms() + timeout_ms;
         loop {
@@ -1570,19 +1570,19 @@ impl CodeWorker {
                     }
                 },
                 .Timeout => {
-                    return tool_builtins::ToolError::Io(
+                    return Err(tool_builtins::ToolError::Io(
                         f"no answer to `{kind.to_text_lossy()}` within {timeout_ms} ms"
-                    );
+                    ));
                 },
                 .Eof => {
                     self.kill();
                     self.reset_pending = true;
-                    return tool_builtins::ToolError::Io("the Code Mode worker exited".to_string());
+                    return Err(tool_builtins::ToolError::Io("the Code Mode worker exited".to_string()));
                 },
                 .Bad(e) => {
                     self.kill();
                     self.reset_pending = true;
-                    return tool_builtins::ToolError::Io(f"Code Mode protocol error: {e}");
+                    return Err(tool_builtins::ToolError::Io(f"Code Mode protocol error: {e}"));
                 }
             }
         }

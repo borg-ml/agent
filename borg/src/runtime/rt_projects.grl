@@ -54,11 +54,11 @@ fn valid_id(id: &str) -> bool {
 fn dependencies(v: &json::Value) -> project_db::Error![]string {
     mut ids := []string();
     if Some(raw) := v.get("depends_on") {
-        entries := raw.as_array() ?? return bad("depends_on must be a list of IDs");
-        if entries.len() > 32 { return bad("at most 32 direct prerequisites per task"); }
+        entries := raw.as_array() ?? return Err(bad("depends_on must be a list of IDs"));
+        if entries.len() > 32 { return Err(bad("at most 32 direct prerequisites per task")); }
         for entry in entries {
-            id := entry.as_str() ?? return bad("expected a dependency ID");
-            if !valid_id(id) || ids.contains(id) { return bad("invalid or duplicate dependency ID"); }
+            id := entry.as_str() ?? return Err(bad("expected a dependency ID"));
+            if !valid_id(id) || ids.contains(id) { return Err(bad("invalid or duplicate dependency ID")); }
             ids.push(id.to_string());
         }
     }
@@ -103,7 +103,7 @@ fn state_ok(status: &str) -> bool {
 }
 
 fn decode(raw: &str) -> project_db::Error!Task {
-    v := json::parse(raw.bytes()) ?? return bad("cannot read project task; bad JSON");
+    v := json::parse(raw.bytes()) ?? return Err(bad("cannot read project task; bad JSON"));
     t := Task {
         id: field(&v, "id"), title: field(&v, "title"), area: field(&v, "area"),
         priority: number(&v, "priority", 4), acceptance: field(&v, "acceptance"), deps: dependencies(&v)?,
@@ -114,7 +114,7 @@ fn decode(raw: &str) -> project_db::Error!Task {
     };
     if !valid_id(&t.id) || !state_ok(&t.status) || t.revision == 0 || t.revision > i64::MAX.u64()
         || t.title.len() == 0 || t.priority > 3 || (t.status == "active") != (t.owner.len() > 0) {
-        return bad("invalid project task; no changes made");
+        return Err(bad("invalid project task; no changes made"));
     }
     t
 }
@@ -148,19 +148,19 @@ fn satisfied(tasks: &[Task], t: &Task) -> project_db::Error!bool {
     mut seen := []u64();
     mut next := []u64();
     for k in &t.deps {
-        if k == &t.id { return bad("task cannot depend on itself"); }
-        next.push(find(tasks, k) ?? return bad(&f"unknown dependency: {k}"));
+        if k == &t.id { return Err(bad("task cannot depend on itself")); }
+        next.push(find(tasks, k) ?? return Err(bad(&f"unknown dependency: {k}")));
     }
     mut ok := true;
     while next.len() > 0 {
         i := next.remove(next.len() - 1);
         if seen.contains(&i) { continue; }
         seen.push(i);
-        if tasks[i].id == t.id { return bad("dependency cycle"); }
+        if tasks[i].id == t.id { return Err(bad("dependency cycle")); }
         if tasks[i].status != "verified" { ok = false; }
         for k in &tasks[i].deps {
-            if k == &t.id { return bad("dependency cycle"); }
-            next.push(find(tasks, k) ?? return bad(&f"unknown dependency: {k}"));
+            if k == &t.id { return Err(bad("dependency cycle")); }
+            next.push(find(tasks, k) ?? return Err(bad(&f"unknown dependency: {k}")));
         }
     }
     ok
@@ -168,10 +168,10 @@ fn satisfied(tasks: &[Task], t: &Task) -> project_db::Error!bool {
 
 fn param(args: &json::Value, key: &str, max_len: u64) -> project_db::Error!string {
     if Some(f) := args.get(key) {
-        s := f.as_str() ?? return bad(&f"{key} must be a string");
-        if s.len() > max_len { return bad(&f"{key} exceeds {max_len} bytes"); }
+        s := f.as_str() ?? return Err(bad(&f"{key} must be a string"));
+        if s.len() > max_len { return Err(bad(&f"{key} exceeds {max_len} bytes")); }
         for c in s.bytes() {
-            if c < 32 && c != b'\n' && c != b'\t' && c != b'\r' { return bad(&f"unsupported character in {key}"); }
+            if c < 32 && c != b'\n' && c != b'\t' && c != b'\r' { return Err(bad(&f"unsupported character in {key}")); }
         }
         return s.bytes().trim().to_text_lossy();
     }
@@ -180,12 +180,12 @@ fn param(args: &json::Value, key: &str, max_len: u64) -> project_db::Error!strin
 
 fn edit(t: &mut Task, args: &json::Value) -> project_db::Error!() {
     if args.get("title").is_some() { t.title = param(args, "title", 500)?; }
-    if t.title.len() == 0 { return bad("add a short task title"); }
+    if t.title.len() == 0 { return Err(bad("add a short task title")); }
     if args.get("area").is_some() { t.area = param(args, "area", 100)?; }
     if args.get("acceptance").is_some() { t.acceptance = param(args, "acceptance", 4000)?; }
     if args.get("depends_on").is_some() { t.deps = dependencies(args)?; }
     t.priority = number(args, "priority", t.priority);
-    if t.priority > 3 { return bad("priority must be 0 (critical) to 3 (later)"); }
+    if t.priority > 3 { return Err(bad("priority must be 0 (critical) to 3 (later)")); }
 }
 
 // The daemon derives the actor and any handoff destination, never the task payload.
@@ -200,65 +200,65 @@ pub struct Caller {
 
 fn transition(t: &mut Task, args: &json::Value, tasks: &[Task], who: &Caller, op: &str) -> project_db::Error!() {
     if number(args, "expected_revision", 0) != t.revision {
-        return bad(&f"{t.id}: expected_revision must match revision {t.revision}; refresh before retrying");
+        return Err(bad(&f"{t.id}: expected_revision must match revision {t.revision}; refresh before retrying"));
     }
     if t.owner.len() > 0 && t.owner != who.actor && op != "recover" {
-        return bad(&f"{t.id} belongs to {t.owner_label} ({t.owner}); ask for a handoff");
+        return Err(bad(&f"{t.id} belongs to {t.owner_label} ({t.owner}); ask for a handoff"));
     }
     note := param(args, "note", 4000)?;
     evidence := param(args, "evidence", 4000)?;
     if (op == "block" || op == "note" || op == "reopen" || op == "retire" || op == "recover") && note.len() == 0 {
-        return bad(&f"{op} requires a note");
+        return Err(bad(&f"{op} requires a note"));
     }
     if note.len() != 0 { t.note = note; }
     if op != "add" && op != "edit" && (args.get("title").is_some() || args.get("area").is_some()
         || args.get("acceptance").is_some() || args.get("priority").is_some() || args.get("depends_on").is_some()) {
-        return bad("use edit to change task details");
+        return Err(bad("use edit to change task details"));
     }
     if op == "add" || op == "edit" {
-        if closed(&t.status) || t.status == "review" { return bad("reopen before editing criteria"); }
+        if closed(&t.status) || t.status == "review" { return Err(bad("reopen before editing criteria")); }
         edit(t, args)?;
-        if !satisfied(tasks, t)? && t.status == "active" { return bad("release before adding open dependencies"); }
+        if !satisfied(tasks, t)? && t.status == "active" { return Err(bad("release before adding open dependencies")); }
     } else if op == "claim" {
-        if t.status != "open" { return bad("only open tasks may be claimed"); }
-        if !satisfied(tasks, t)? { return bad("verify all prerequisites before claiming"); }
+        if t.status != "open" { return Err(bad("only open tasks may be claimed")); }
+        if !satisfied(tasks, t)? { return Err(bad("verify all prerequisites before claiming")); }
         t.owner = who.actor.to_string();
         t.owner_label = who.label.to_string();
         t.status = "active";
     } else if op == "handoff" {
         if t.status != "active" || who.target.len() == 0 || who.target == who.actor {
-            return bad("handoff needs your active claim and a different team member");
+            return Err(bad("handoff needs your active claim and a different team member"));
         }
         t.owner = who.target.to_string();
         t.owner_label = who.target_label.to_string();
     } else if op == "block" {
-        if t.status != "open" && t.status != "active" { return bad("block an open or owned task"); }
+        if t.status != "open" && t.status != "active" { return Err(bad("block an open or owned task")); }
         t.status = "blocked";
     } else if op == "release" || op == "recover" {
-        if op == "recover" && who.actor != "user" { return bad("only the user can recover an abandoned claim"); }
-        if t.status != "active" { return bad("task has no active claim"); }
+        if op == "recover" && who.actor != "user" { return Err(bad("only the user can recover an abandoned claim")); }
+        if t.status != "active" { return Err(bad("task has no active claim")); }
         t.status = "open";
     } else if op == "submit" {
-        if t.status != "active" { return bad("claim this task before submitting it for review"); }
-        if !satisfied(tasks, t)? { return bad("a prerequisite needs verification"); }
-        if evidence.len() == 0 && field(args, "note").trim().len() == 0 { return bad("submit with evidence or a handoff note"); }
+        if t.status != "active" { return Err(bad("claim this task before submitting it for review")); }
+        if !satisfied(tasks, t)? { return Err(bad("a prerequisite needs verification")); }
+        if evidence.len() == 0 && field(args, "note").trim().len() == 0 { return Err(bad("submit with evidence or a handoff note")); }
         t.status = "review";
         t.evidence = evidence;
     } else if op == "verify" {
-        if t.status != "review" || evidence.len() == 0 { return bad("verify requires a submitted task and evidence"); }
-        if who.actor != "user" && t.actor == who.actor { return bad("another session or the user must verify this submission"); }
-        if !satisfied(tasks, t)? { return bad("a prerequisite needs verification"); }
+        if t.status != "review" || evidence.len() == 0 { return Err(bad("verify requires a submitted task and evidence")); }
+        if who.actor != "user" && t.actor == who.actor { return Err(bad("another session or the user must verify this submission")); }
+        if !satisfied(tasks, t)? { return Err(bad("a prerequisite needs verification")); }
         t.status = "verified";
         t.evidence = evidence;
     } else if op == "reopen" {
-        if t.status == "active" || t.status == "open" { return bad("task is already open or active"); }
+        if t.status == "active" || t.status == "open" { return Err(bad("task is already open or active")); }
         t.status = "open";
         t.evidence = "";
     } else if op == "retire" {
-        if closed(&t.status) { return bad("task is already closed"); }
+        if closed(&t.status) { return Err(bad("task is already closed")); }
         t.status = "retired";
     } else if op != "note" || t.status != "active" {
-        return bad("unknown project action or note without an active claim");
+        return Err(bad("unknown project action or note without an active claim"));
     }
     if t.status != "active" {
         t.owner = "";
@@ -283,13 +283,13 @@ fn output(root: &str, list: []json::Value, total: u64, offset: u64, verified: u6
 fn listing(root: &str, tasks: &[Task], args: &json::Value) -> project_db::Error!json::Value {
     area := param(args, "area", 100)?;
     status := param(args, "status", 24)?;
-    if status.len() > 0 && !state_ok(&status) { return bad("unknown project status"); }
+    if status.len() > 0 && !state_ok(&status) { return Err(bad("unknown project status")); }
     offset := number(args, "offset", 0);
     limit := number(args, "limit", 50);
-    if offset > i64::MAX.u64() || limit == 0 || limit > 100 { return bad("limit must be 1..100; offset must be nonnegative"); }
+    if offset > i64::MAX.u64() || limit == 0 || limit > 100 { return Err(bad("limit must be 1..100; offset must be nonnegative")); }
     mut want: bool? = None;
     if Some(f) := args.get("ready") {
-        want = Some(f.as_bool() ?? return bad("ready must be boolean"));
+        want = Some(f.as_bool() ?? return Err(bad("ready must be boolean")));
     }
     mut total: u64 = 0;
     mut verified: u64 = 0;
@@ -313,7 +313,7 @@ fn work(db: &project_db::Db, root: &str, who: &Caller, op: &str, args: &json::Va
         uuid := rt_subagents::new_uuid().format();
         key = f"T-{uuid.bytes()[24..].to_text_lossy()}";
     }
-    if op != "list" && op != "bind" && op != "unbind" && !valid_id(&key) { return bad("supply a task id (letters, digits, dot, dash or underscore)"); }
+    if op != "list" && op != "bind" && op != "unbind" && !valid_id(&key) { return Err(bad("supply a task id (letters, digits, dot, dash or underscore)")); }
     mut items := []json::Value();
     if op == "history" {
         for entry in &db.history(root, &key)? {
@@ -321,7 +321,7 @@ fn work(db: &project_db::Db, root: &str, who: &Caller, op: &str, args: &json::Va
             items.push(t.json(false));
         }
         n := items.len();
-        if n == 0 { return bad(&f"unknown task {key}"); }
+        if n == 0 { return Err(bad(&f"unknown task {key}")); }
         return output(root, items, n, 0, 0, 0);
     }
     mut tasks := []Task();
@@ -330,12 +330,12 @@ fn work(db: &project_db::Db, root: &str, who: &Caller, op: &str, args: &json::Va
         tasks.sort_by(|a, b| a.priority < b.priority || (a.priority == b.priority && a.id < b.id));
         return listing(root, &tasks, args);
     }
-    if op == "add" && find(&tasks, &key).is_some() { return bad(&f"task {key} already exists"); }
+    if op == "add" && find(&tasks, &key).is_some() { return Err(bad(&f"task {key} already exists")); }
     mut t: Task = if op == "add" {
         Task { id: key, title: "", area: "", priority: 2, acceptance: "", deps: []string(),
                status: "open", revision: 0, owner: "", owner_label: "", actor: "", action: "", updated_ms: 0, note: "", evidence: "" }
     } else {
-        ti := find(&tasks, &key) ?? return bad(&f"unknown task {key}");
+        ti := find(&tasks, &key) ?? return Err(bad(&f"unknown task {key}"));
         tasks.remove(ti)
     };
     if op != "show" { transition(&mut t, args, &tasks, who, op)?; }
@@ -351,16 +351,16 @@ pub fn execute(data_dir: &[u8], cwd: &[u8], who: &Caller, args: &json::Value) ->
     write := !read_only(&op);
     pin := op == "bind" || op == "unbind";
     project := param(args, "project", 4096)?;
-    if pin && (who.actor != "user" || who.binding.len() == 0) { return bad("bind from a session with /project"); }
-    if op == "bind" && project.len() == 0 { return bad("choose a project directory to bind"); }
-    if op == "unbind" && project.len() > 0 { return bad("unbind takes no path"); }
-    if project.len() > 0 && !who.privileged { return bad("selecting another project requires full access"); }
+    if pin && (who.actor != "user" || who.binding.len() == 0) { return Err(bad("bind from a session with /project")); }
+    if op == "bind" && project.len() == 0 { return Err(bad("choose a project directory to bind")); }
+    if op == "unbind" && project.len() > 0 { return Err(bad("unbind takes no path")); }
+    if project.len() > 0 && !who.privileged { return Err(bad("selecting another project requires full access")); }
     file := fs::join(data_dir, b"projects.db").bytes;
     if !write && !fs::exists(&file) {
-        if op != "list" { return bad("no project tasks yet"); }
+        if op != "list" { return Err(bad("no project tasks yet")); }
         return listing(&project_root::resolve(cwd, project.bytes())?, &[]Task(), args);
     }
-    if write { fs::create_dir_all(data_dir) ?? return bad("cannot create project data directory"); }
+    if write { fs::create_dir_all(data_dir) ?? return Err(bad("cannot create project data directory")); }
     db := project_db::open(&file, write)?;
     mut root := "".to_string();
     if !pin && project.len() == 0 && who.binding.len() > 0 {

@@ -83,7 +83,7 @@ pub fn random_token() -> prov_auth::AuthError!string {
     mut buf := []u8[0; 32];
     rc := unsafe { ffi_sys::borg_csprng(&mut buf) };
     if rc != 0 {
-        return prov_auth::AuthError::Io("Claude PKCE entropy unavailable".to_string());
+        return Err(prov_auth::AuthError::Io("Claude PKCE entropy unavailable".to_string()));
     }
     net_tunnel::b64url(&buf).to_text_lossy()
 }
@@ -332,7 +332,7 @@ impl LoopbackListener {
             },
             Err(e) => {
                 _ := e;
-                return prov_auth::AuthError::Io("cannot bind the login callback".to_string());
+                return Err(prov_auth::AuthError::Io("cannot bind the login callback".to_string()));
             }
         }
     }
@@ -466,12 +466,12 @@ fn fetch(
                     return (conn.status(), d);
                 },
                 Err(e) => {
-                    return prov_auth::AuthError::Io(f"{what.to_text_lossy()} response failed ({e.code})");
+                    return Err(prov_auth::AuthError::Io(f"{what.to_text_lossy()} response failed ({e.code})"));
                 }
             }
         },
         Err(e) => {
-            return prov_auth::AuthError::Io(f"{what.to_text_lossy()} connection failed ({e.code})");
+            return Err(prov_auth::AuthError::Io(f"{what.to_text_lossy()} connection failed ({e.code})"));
         }
     }
 }
@@ -480,16 +480,16 @@ fn fetch(
 pub fn json_answer(answer: (u64, []u8), what: &[u8]) -> prov_auth::AuthError!json::Value {
     (status, body) := answer;
     if (status == 400) || (status == 401) || (status == 403) {
-        return prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} rejected (HTTP {status})");
+        return Err(prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} rejected (HTTP {status})"));
     }
     if (status < 200) || (status > 299) {
-        return prov_auth::AuthError::Io(f"{what.to_text_lossy()} unavailable (HTTP {status})");
+        return Err(prov_auth::AuthError::Io(f"{what.to_text_lossy()} unavailable (HTTP {status})"));
     }
     Some(doc) := prov_types::parse_json(&body) else {
-        return prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} answered with invalid JSON");
+        return Err(prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} answered with invalid JSON"));
     };
     if !prov_types::is_object(&doc) {
-        return prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} answered with invalid JSON");
+        return Err(prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} answered with invalid JSON"));
     }
     doc
 }
@@ -626,9 +626,9 @@ fn exchange_grant(
     answer := fetch("POST", &url, token_headers(), &json::to_text(&body.value()), "Claude login")?;
     (status, data) := answer;
     if (status < 200) || (status > 299) {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             f"Claude login code was rejected (HTTP {status}); restart login"
-        );
+        ));
     }
     grant := prov_auth::parse_grant(&data)?;
     prov_auth::store_claude_login(&login.dir, &grant, now_ms)?;
@@ -730,13 +730,13 @@ fn begin_codex_device(
         code = prov_types::text_of(&doc, "usercode");
     }
     if !valid_user_code(&code) {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "ChatGPT device login returned an invalid approval code".to_string()
-        );
+        ));
     }
     device := prov_types::text_of(&doc, "device_auth_id");
     if device.len() == 0 {
-        return prov_auth::AuthError::Invalid("ChatGPT device login omitted its identifier".to_string());
+        return Err(prov_auth::AuthError::Invalid("ChatGPT device login omitted its identifier".to_string()));
     }
     mut interval := prov_types::uint_of(&doc, "interval") ?? (
         prov_types::text_of(&doc, "interval").trim().parse_u64() ?? 5
@@ -770,9 +770,9 @@ fn poll_codex_device(
     now_ms: u64
 ) -> prov_auth::AuthError!DevicePoll {
     if now_ms >= login.deadline_ms {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "ChatGPT device approval expired; start login again".to_string()
-        );
+        ));
     }
     if now_ms < login.next_poll_ms {
         return DevicePoll::Pending;
@@ -796,9 +796,9 @@ fn poll_codex_device(
     code := prov_types::text_of(&approval, "authorization_code");
     verifier := prov_types::text_of(&approval, "code_verifier");
     if (code.len() == 0) || (verifier.len() == 0) {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "ChatGPT device approval omitted its authorization code".to_string()
-        );
+        ));
     }
     client := form_encode(prov_auth::openai_client_id().bytes());
     redirect := form_encode(codex_device_redirect().bytes());
@@ -809,15 +809,15 @@ fn poll_codex_device(
     exchanged := fetch("POST", &token_url, h, &form, "ChatGPT authorization exchange")?;
     (status, data) := exchanged;
     if (status < 200) || (status > 299) {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             f"ChatGPT authorization exchange rejected (HTTP {status})"
-        );
+        ));
     }
     grant := prov_auth::parse_grant(&data)?;
     if selection != login.selection_at_start {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "ChatGPT credential selection changed during login; saved credentials were kept".to_string()
-        );
+        ));
     }
     auth := prov_auth::store_codex_login(&login.file, &grant, &prov_router::rfc3339(now_ms))?;
     DevicePoll::Approved(auth)
@@ -856,7 +856,7 @@ pub fn redeem_claude_reset(
         );
     }
     if !valid {
-        return prov_auth::AuthError::Invalid("invalid Claude organization identifier".to_string());
+        return Err(prov_auth::AuthError::Invalid("invalid Claude organization identifier".to_string()));
     }
     mut body := prov_types::JsonObject::new();
     body.str("program", program);
@@ -1011,7 +1011,7 @@ pub fn start_antigravity_usage(home: &str) -> prov_auth::AuthError!prov_router::
     (keys, vals) := antigravity_env(home);
     match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
         Ok(c) => c,
-        Err(_) => { return prov_auth::AuthError::Io("start agy; install the official Antigravity CLI".to_string()); }
+        Err(_) => { return Err(prov_auth::AuthError::Io("start agy; install the official Antigravity CLI".to_string())); }
     }
 }
 
@@ -1038,7 +1038,7 @@ pub fn fetch_antigravity_usage(home: &str) -> prov_auth::AuthError!json::Value {
     child.close(2000);
     match doc {
         Some(v) => v,
-        None => { return prov_auth::AuthError::Io("Antigravity usage is unavailable; sign in to Gemini again".to_string()); }
+        None => { return Err(prov_auth::AuthError::Io("Antigravity usage is unavailable; sign in to Gemini again".to_string())); }
     }
 }
 
@@ -1054,7 +1054,7 @@ pub fn fetch_muse_usage() -> prov_auth::AuthError!json::Value {
     mut child := match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
         Ok(c) => c,
         Err(e) => {
-            return prov_auth::AuthError::Io("start muse; install the Muse CLI".to_string());
+            return Err(prov_auth::AuthError::Io("start muse; install the Muse CLI".to_string()));
         }
     };
     deadline := host::now_ms() + 10000;
@@ -1079,17 +1079,17 @@ pub fn fetch_muse_usage() -> prov_auth::AuthError!json::Value {
     }
     code := child.close(2000);
     Some(v) := doc else {
-        return prov_auth::AuthError::Io(unavailable.to_string());
+        return Err(prov_auth::AuthError::Io(unavailable.to_string()));
     };
     if (code != 0) && (code != -1) {
-        return prov_auth::AuthError::Io(unavailable.to_string());
+        return Err(prov_auth::AuthError::Io(unavailable.to_string()));
     }
     if v.get("allowance").is_none() {
         reason := prov_types::text_of(&v, "reason");
         if reason.len() > 0 {
-            return prov_auth::AuthError::Io(reason);
+            return Err(prov_auth::AuthError::Io(reason));
         }
-        return prov_auth::AuthError::Io(unavailable.to_string());
+        return Err(prov_auth::AuthError::Io(unavailable.to_string()));
     }
     v
 }
@@ -1144,14 +1144,14 @@ fn begin_mistral_vibe_login(
     sign_in := prov_types::text_of(&doc, "sign_in_url");
     poll := prov_types::text_of(&doc, "poll_url");
     if (pid.len() == 0) || (sign_in.len() == 0) || (poll.len() == 0) {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "Mistral Vibe sign-in omitted process_id, sign_in_url, or poll_url".to_string()
-        );
+        ));
     }
     if !mistral_url_allowed(&sign_in, base) || !mistral_url_allowed(&poll, base) {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "Mistral Vibe sign-in returned an unexpected origin".to_string()
-        );
+        ));
     }
     MistralVibeLogin {
         process_id: pid,
@@ -1171,9 +1171,9 @@ fn poll_mistral_vibe_login(
     now_ms: u64
 ) -> prov_auth::AuthError!MistralVibePoll {
     if now_ms >= login.deadline_ms {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "Mistral Vibe sign-in expired; start login again".to_string()
-        );
+        ));
     }
     if now_ms < login.next_poll_ms {
         return MistralVibePoll::Pending;
@@ -1184,9 +1184,9 @@ fn poll_mistral_vibe_login(
     h.push(header("Accept", "application/json"));
     answer := fetch("GET", &poll_url, h, "", "Mistral Vibe sign-in status")?;
     if answer.0 == 410 {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "Mistral Vibe sign-in expired; start login again".to_string()
-        );
+        ));
     }
     doc := json_answer(answer, "Mistral Vibe sign-in status")?;
     st := prov_types::text_of(&doc, "status");
@@ -1194,25 +1194,25 @@ fn poll_mistral_vibe_login(
         return MistralVibePoll::Pending;
     }
     if st == "expired" {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "Mistral Vibe sign-in expired; start login again".to_string()
-        );
+        ));
     }
     if (st == "denied") || (st == "error") {
         msg := prov_types::text_of(&doc, "message");
         if msg.len() > 0 {
-            return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in failed: {msg}");
+            return Err(prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in failed: {msg}"));
         }
-        return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in {st}".to_string());
+        return Err(prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in {st}".to_string()));
     }
     if st != "completed" {
-        return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in returned unknown state `{st}`");
+        return Err(prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in returned unknown state `{st}`"));
     }
     exchange_token := prov_types::text_of(&doc, "exchange_token");
     if exchange_token.len() == 0 {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "Mistral Vibe sign-in completed without an exchange token".to_string()
-        );
+        ));
     }
     mut ex_body := prov_types::JsonObject::new();
     ex_body.str("exchange_token", &exchange_token);
@@ -1231,18 +1231,18 @@ fn poll_mistral_vibe_login(
     if ex_ans.0 == 403 {
         if Some(err_doc) := prov_types::parse_json(&ex_ans.1) {
             if (prov_types::uint_of(&err_doc, "error_code") ?? 0) == 9004 {
-                return prov_auth::AuthError::Invalid(
+                return Err(prov_auth::AuthError::Invalid(
                     "Your current Mistral workspace can't be used for Mistral Vibe. Sign in again and choose another workspace.".to_string()
-                );
+                ));
             }
         }
     }
     ex_doc := json_answer(ex_ans, "Mistral Vibe token exchange")?;
     api_key := prov_types::text_of(&ex_doc, "api_key");
     if api_key.len() == 0 {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             "Mistral Vibe token exchange did not return a subscription key".to_string()
-        );
+        ));
     }
     MistralVibePoll::Completed(api_key)
 }
@@ -1294,9 +1294,9 @@ fn vendor_login_argv(lane: prov_auth::Lane) -> ([]string)? {
 
 fn begin_vendor_login(lane: prov_auth::Lane, gemini_home: &str) -> prov_auth::AuthError!VendorCliLogin {
     Some(argv) := vendor_login_argv(lane) else {
-        return prov_auth::AuthError::Invalid(
+        return Err(prov_auth::AuthError::Invalid(
             f"{prov_auth::lane_label(lane)} is not signed in through its CLI"
-        );
+        ));
     };
     (keys, vals) := if lane == .Gemini { antigravity_env(gemini_home) } else { ([]string(), []string()) };
     match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
@@ -1304,7 +1304,7 @@ fn begin_vendor_login(lane: prov_auth::Lane, gemini_home: &str) -> prov_auth::Au
             return VendorCliLogin { lane, child: c };
         },
         Err(e) => {
-            return prov_auth::AuthError::Io(f"failed to start {argv[0]} login ({e.message})");
+            return Err(prov_auth::AuthError::Io(f"failed to start {argv[0]} login ({e.message})"));
         }
     }
 }
@@ -1458,15 +1458,15 @@ impl LoginManager {
         now_ms: u64
     ) -> prov_auth::AuthError![]LoginEvent {
         Some(lane) := prov_auth::parse_lane(lane_name) else {
-            return prov_auth::AuthError::Invalid(f"unknown provider {lane_name.to_text_lossy()}");
+            return Err(prov_auth::AuthError::Invalid(f"unknown provider {lane_name.to_text_lossy()}"));
         };
         if (account.len() > 0) && prov_auth::oauth_provider(lane).is_none() && (lane != .MistralVibe) {
-            return prov_auth::AuthError::Invalid(
+            return Err(prov_auth::AuthError::Invalid(
                 "named accounts are supported only for Claude, ChatGPT, and Mistral Vibe".to_string()
-            );
+            ));
         }
         if (account.len() > 0) && (!prov_auth::valid_account_name(account) || ((lane == .MistralVibe) && account.starts_with(b"used_"))) {
-            return prov_auth::AuthError::Invalid(f"invalid login name {account.to_text_lossy()}");
+            return Err(prov_auth::AuthError::Invalid(f"invalid login name {account.to_text_lossy()}"));
         }
         auth := self.auth()?;
         // One sign-in at a time: a new one replaces the last, which a closed window may have left.
@@ -1522,9 +1522,9 @@ impl LoginManager {
                 self.active = .Vendor(login);
             },
             _ => {
-                return prov_auth::AuthError::Invalid(
+                return Err(prov_auth::AuthError::Invalid(
                     f"{prov_auth::lane_label(lane)} is connected with a key, not by signing in"
-                );
+                ));
             }
         }
         self.lane = lane;

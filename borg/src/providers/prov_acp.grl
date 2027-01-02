@@ -112,14 +112,14 @@ fn member(doc: &json::Value, key: &str) -> json::Value {
 
 pub fn decode(text: &[u8]) -> string!Incoming {
     Some(doc) := prov_types::parse_json(text) else {
-        return "invalid JSON-RPC line".to_string();
+        return Err("invalid JSON-RPC line".to_string());
     };
     if prov_types::text_of(&doc, "jsonrpc") != "2.0" {
-        return "not a JSON-RPC 2.0 message".to_string();
+        return Err("not a JSON-RPC 2.0 message".to_string());
     }
     if Some(m) := doc.get("method") {
         Some(method) := m.as_str() else {
-            return "JSON-RPC method is not a string".to_string();
+            return Err("JSON-RPC method is not a string".to_string());
         };
         if Some(id) := doc.get("id") {
             return Incoming::Request(
@@ -148,7 +148,7 @@ pub fn decode(text: &[u8]) -> string!Incoming {
             RpcResponse { id: member(&doc, "id"), result: prov_types::json_clone(result) }
         );
     }
-    "JSON-RPC message is neither request, notification nor response".to_string()
+    Err("JSON-RPC message is neither request, notification nor response".to_string())
 }
 
 pub fn reject_unrouted(message: &Incoming) -> string? {
@@ -543,7 +543,7 @@ impl AcpClient {
             known = known || (m == model);
         }
         if !known {
-            return acp_error(&f"model {model.to_text_lossy()} is not available on this agent");
+            return Err(acp_error(&f"model {model.to_text_lossy()} is not available on this agent"));
         }
         mut p := session_params(&self.session_id);
         p.str("configId", "model");
@@ -558,7 +558,7 @@ impl AcpClient {
             known = known || (m == model);
         }
         if !known {
-            return acp_error(&f"model {model.to_text_lossy()} is not available on this agent");
+            return Err(acp_error(&f"model {model.to_text_lossy()} is not available on this agent"));
         }
         mut p := session_params(&self.session_id);
         p.str("modelId", model);
@@ -646,7 +646,7 @@ impl AcpClient {
     // A new user turn: its text parts are joined, images attached when the agent accepts them.
     pub fn prompt(&mut self, parts: &[prov_types::ContentPart]) -> AcpError!string {
         if self.prompting() {
-            return acp_error("ACP forbids overlapping prompts");
+            return Err(acp_error("ACP forbids overlapping prompts"));
         }
         mut text := "".to_string();
         for part in parts {
@@ -680,7 +680,7 @@ impl AcpClient {
 
     pub fn steer_parts(&mut self, text: &[u8], images: &[prov_types::ContentPart]) -> AcpError!string {
         if self.prompting() {
-            return acp_error("steer before the cancelled prompt answered");
+            return Err(acp_error("steer before the cancelled prompt answered"));
         }
         canceled := mem::replace(&mut self.canceled_reply, "".to_string());
         self.history.push(HistoryEntry { role: .User, text: text.to_text_lossy() });

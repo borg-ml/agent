@@ -50,7 +50,7 @@ pub fn context(host_id: &str, phone: &str, request_id: &str) -> []u8 {
 }
 
 pub fn start(origin: &str, ca: &[u8], action: &str, token: &str, data: &str, wait: bool = false) -> string!net_push::HttpsJob {
-    mut ep := endpoint(origin) ?? return "Use an HTTPS origin without a path".to_string();
+    mut ep := endpoint(origin) ?? return Err("Use an HTTPS origin without a path".to_string());
     ep.ca_file = ca.to_vec();
     mut headers := []net_http::Header[net_http::Header::new(b"Content-Type", b"application/json"),
         net_http::Header::new(b"Connection", b"close")];
@@ -59,6 +59,6 @@ pub fn start(origin: &str, ca: &[u8], action: &str, token: &str, data: &str, wai
         headers.push(net_http::Header::new(b"Authorization", f"Bearer {token}".bytes()));
     }
     req := net_http::write_request(b"POST", f"/connect/v1/{action}".bytes(), &ep.authority, &headers, data.bytes())
-        ?? return "Invalid Connect request".to_string();
-    net_push::HttpsJob::start(&ep, false, req, if wait { 60000 } else { 15000 }) ?? return "Could not reach the Connect server".to_string()
+        ?? return Err("Invalid Connect request".to_string());
+    net_push::HttpsJob::start(&ep, false, req, if wait { 60000 } else { 15000 }) ?? return Err("Could not reach the Connect server".to_string())
 }

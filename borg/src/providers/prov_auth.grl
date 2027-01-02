@@ -233,7 +233,7 @@ pub fn write_secret_file(path: &[u8], data: &[u8]) -> AuthError!() {
             rc = ffi_sys::borg_fs_mkdir_p(dir.cstr(), DIR_MODE);
         }
         if rc != 0 {
-            return AuthError::Io(f"cannot create {parent} (errno {0 - rc})");
+            return Err(AuthError::Io(f"cannot create {parent} (errno {0 - rc})"));
         }
     }
     p := cpath(path);
@@ -241,7 +241,7 @@ pub fn write_secret_file(path: &[u8], data: &[u8]) -> AuthError!() {
         rc = ffi_sys::borg_fs_write_atomic(p.cstr(), data, FILE_MODE);
     }
     if rc != 0 {
-        return AuthError::Io(f"cannot write {path.to_text_lossy()} (errno {0 - rc})");
+        return Err(AuthError::Io(f"cannot write {path.to_text_lossy()} (errno {0 - rc})"));
     }
     ()
 }
@@ -264,7 +264,7 @@ pub fn lock_file(path: &[u8], timeout_ms: u64) -> AuthError!FileLock {
         rc = ffi_sys::borg_fs_flock_open(p.cstr(), &mut out);
     }
     if (rc != 0) || (out.val < 0) {
-        return AuthError::Io(f"cannot open lock {path.to_text_lossy()} (errno {0 - rc})");
+        return Err(AuthError::Io(f"cannot open lock {path.to_text_lossy()} (errno {0 - rc})"));
     }
     deadline := mono_ms() + timeout_ms;
     loop {
@@ -278,7 +278,7 @@ pub fn lock_file(path: &[u8], timeout_ms: u64) -> AuthError!FileLock {
             unsafe {
                 ffi_sys::borg_fd_close(out.val);
             }
-            return AuthError::Locked(f"{path.to_text_lossy()} is held by another process");
+            return Err(AuthError::Locked(f"{path.to_text_lossy()} is held by another process"));
         }
         time::sleep_ms(10);
     }
@@ -352,7 +352,7 @@ fn lock_dirs(paths: &[string], timeout_ms: u64) -> AuthError!DirLock {
         }
         names := paths.join(", ");
         if code != EEXIST {
-            return AuthError::Io(f"cannot create lock {names} (errno {code})");
+            return Err(AuthError::Io(f"cannot create lock {names} (errno {code})"));
         }
         mut reclaimed := false;
         for p in paths {
@@ -363,7 +363,7 @@ fn lock_dirs(paths: &[string], timeout_ms: u64) -> AuthError!DirLock {
         }
         if !reclaimed {
             if mono_ms() >= deadline {
-                return AuthError::Locked(f"{names} is held by another process");
+                return Err(AuthError::Locked(f"{names} is held by another process"));
             }
             time::sleep_ms(10);
         }
@@ -391,14 +391,14 @@ fn canonical_dir(dir: &[u8]) -> AuthError!string {
     p := cpath(dir);
     rc := unsafe { ffi_sys::borg_fs_mkdir_p(p.cstr(), DIR_MODE) };
     if rc != 0 {
-        return AuthError::Io(f"cannot create {dir.to_text_lossy()} (errno {0 - rc})");
+        return Err(AuthError::Io(f"cannot create {dir.to_text_lossy()} (errno {0 - rc})"));
     }
     match fs::path(dir).canonicalize() {
         Ok(c) => {
             return without_drive_slash(c.show());
         },
         Err(e) => {
-            return AuthError::Io(f"cannot resolve {dir.to_text_lossy()}");
+            return Err(AuthError::Io(f"cannot resolve {dir.to_text_lossy()}"));
         }
     }
 }
@@ -433,10 +433,10 @@ fn load_store(path: &[u8]) -> AuthError!Store {
         return Store { path: path.to_text_lossy(), members: []json::Member() };
     };
     Some(doc) := prov_types::parse_json(&data) else {
-        return AuthError::Invalid(f"{path.to_text_lossy()} is not valid JSON");
+        return Err(AuthError::Invalid(f"{path.to_text_lossy()} is not valid JSON"));
     };
     Some(members) := doc.as_object() else {
-        return AuthError::Invalid(f"{path.to_text_lossy()} is not a JSON object");
+        return Err(AuthError::Invalid(f"{path.to_text_lossy()} is not a JSON object"));
     };
     mut out := []json::Member();
     for m in members {
@@ -539,11 +539,11 @@ fn claude_credentials_path(dir: &[u8]) -> string {
 
 fn parse_claude(doc: &json::Value, path: &[u8]) -> AuthError!ClaudeOAuth {
     Some(o) := doc.get("claudeAiOauth") else {
-        return AuthError::NotConfigured(f"{path.to_text_lossy()} has no claudeAiOauth login");
+        return Err(AuthError::NotConfigured(f"{path.to_text_lossy()} has no claudeAiOauth login"));
     };
     access := prov_types::text_of(o, "accessToken");
     if access.len() == 0 {
-        return AuthError::Invalid(f"{path.to_text_lossy()} has no Claude access token");
+        return Err(AuthError::Invalid(f"{path.to_text_lossy()} has no Claude access token"));
     }
     mut login := ClaudeOAuth {
         access_token: access,
@@ -565,10 +565,10 @@ fn parse_claude(doc: &json::Value, path: &[u8]) -> AuthError!ClaudeOAuth {
 pub fn load_claude(dir: &[u8]) -> AuthError!ClaudeOAuth {
     path := claude_credentials_path(dir);
     Some(data) := read_file(&path) else {
-        return AuthError::NotConfigured(f"no Claude subscription login at {path}");
+        return Err(AuthError::NotConfigured(f"no Claude subscription login at {path}"));
     };
     Some(doc) := prov_types::parse_json(&data) else {
-        return AuthError::Invalid(f"{path} is not valid JSON");
+        return Err(AuthError::Invalid(f"{path} is not valid JSON"));
     };
     parse_claude(&doc, &path)
 }
@@ -588,20 +588,20 @@ impl ClaudeOAuth {
     // Usable now, or the explicit reason it is not. Never consults an API key.
     pub fn check(&self, now: u64) -> AuthError!() {
         if (self.scopes.len() > 0) && !self.has_scope("user:inference") {
-            return AuthError::Invalid(
+            return Err(AuthError::Invalid(
                 "Claude login lacks the user:inference scope; run /login".to_string()
-            );
+            ));
         }
         if !self.needs_refresh(now) {
             return ();
         }
         refresh_dead := (self.refresh_expires_at_ms != 0) && (now >= self.refresh_expires_at_ms);
         if (self.refresh_token.len() == 0) || refresh_dead {
-            return AuthError::SubscriptionExpired(
+            return Err(AuthError::SubscriptionExpired(
                 "Claude subscription login expired; reconnect it (no API-key fallback)".to_string()
-            );
+            ));
         }
-        AuthError::RefreshRequired("Claude subscription token needs an OAuth refresh".to_string())
+        Err(AuthError::RefreshRequired("Claude subscription token needs an OAuth refresh".to_string()))
     }
     pub fn refresh_body(&self) -> string {
         mut o := prov_types::JsonObject::new();
@@ -643,11 +643,11 @@ pub struct TokenGrant {
 
 pub fn parse_grant(body: &[u8]) -> AuthError!TokenGrant {
     Some(doc) := prov_types::parse_json(body) else {
-        return AuthError::Invalid("token endpoint answered with invalid JSON".to_string());
+        return Err(AuthError::Invalid("token endpoint answered with invalid JSON".to_string()));
     };
     access := prov_types::text_of(&doc, "access_token");
     if access.len() == 0 {
-        return AuthError::Invalid("token endpoint returned no access_token".to_string());
+        return Err(AuthError::Invalid("token endpoint returned no access_token".to_string()));
     }
     mut grant := TokenGrant {
         access_token: access,
@@ -734,20 +734,20 @@ pub fn store_claude_grant(
     defer write.release();
     path := claude_credentials_path(dir);
     Some(data) := read_file(&path) else {
-        return AuthError::NotConfigured(f"Claude login at {path} disappeared during refresh");
+        return Err(AuthError::NotConfigured(f"Claude login at {path} disappeared during refresh"));
     };
     Some(doc) := prov_types::parse_json(&data) else {
-        return AuthError::Invalid(f"{path} is not valid JSON");
+        return Err(AuthError::Invalid(f"{path} is not valid JSON"));
     };
     stored := parse_claude(&doc, &path)?;
     if !stored.refresh_token_matches(posted) {
         return stored;
     }
     if (grant.scope.len() > 0) && !has_word(&grant.scope, "user:inference") {
-        return AuthError::Invalid("refreshed Claude token lacks user:inference".to_string());
+        return Err(AuthError::Invalid("refreshed Claude token lacks user:inference".to_string()));
     }
     if grant.expires_in_secs == 0 {
-        return AuthError::Invalid("refreshed Claude token has no expires_in".to_string());
+        return Err(AuthError::Invalid("refreshed Claude token has no expires_in".to_string()));
     }
     mut o := object_members(&doc, "claudeAiOauth");
     put_member(&mut o, "accessToken", prov_types::jstr(&grant.access_token));
@@ -775,13 +775,13 @@ pub fn store_claude_grant(
 // lifetime and the inference scope; the account it names is bound as `borgClaudeSubscription`.
 pub fn store_claude_login(dir: &[u8], grant: &TokenGrant, now: u64) -> AuthError!() {
     if grant.refresh_token.len() == 0 {
-        return AuthError::Invalid("Claude login omitted refresh token; not persisted".to_string());
+        return Err(AuthError::Invalid("Claude login omitted refresh token; not persisted".to_string()));
     }
     if grant.expires_in_secs == 0 {
-        return AuthError::Invalid("Claude login has no token lifetime; not persisted".to_string());
+        return Err(AuthError::Invalid("Claude login has no token lifetime; not persisted".to_string()));
     }
     if !has_word(&grant.scope, "user:inference") {
-        return AuthError::Invalid("Claude login lacks user:inference; not persisted".to_string());
+        return Err(AuthError::Invalid("Claude login lacks user:inference; not persisted".to_string()));
     }
     write := claude_write_lock(dir, LOCK_TIMEOUT_MS)?;
     defer write.release();
@@ -866,23 +866,23 @@ pub fn apply_claude_profile(dir: &[u8], profile: &json::Value) -> AuthError!() {
         }
     }
     if (account.len() == 0) || (org.len() == 0) {
-        return AuthError::Invalid("Claude profile omitted its account or organization".to_string());
+        return Err(AuthError::Invalid("Claude profile omitted its account or organization".to_string()));
     }
     write := claude_write_lock(dir, LOCK_TIMEOUT_MS)?;
     defer write.release();
     path := claude_credentials_path(dir);
     Some(data) := read_file(&path) else {
-        return AuthError::NotConfigured(f"no Claude subscription login at {path}");
+        return Err(AuthError::NotConfigured(f"no Claude subscription login at {path}"));
     };
     Some(doc) := prov_types::parse_json(&data) else {
-        return AuthError::Invalid(f"{path} is not valid JSON");
+        return Err(AuthError::Invalid(f"{path} is not valid JSON"));
     };
     stored := parse_claude(&doc, &path)?;
     if (stored.account_uuid.len() > 0)
         && ((stored.account_uuid != account) || (stored.organization_uuid != org)) {
-        return AuthError::Invalid(
+        return Err(AuthError::Invalid(
             "Claude subscription account/organization changed; reconnect explicitly".to_string()
-        );
+        ));
     }
     mut o := object_members(&doc, "claudeAiOauth");
     if kind.len() > 0 {
@@ -1002,9 +1002,9 @@ fn parse_codex(doc: &json::Value, path: &[u8]) -> AuthError!CodexAuth {
         if Some(a) := claims.get("https://api.openai.com/auth") {
             claimed := prov_types::text_of(a, "chatgpt_account_id");
             if (claimed.len() > 0) && (auth.account_id.len() > 0) && (claimed != auth.account_id) {
-                return AuthError::Invalid(
+                return Err(AuthError::Invalid(
                     f"{path.to_text_lossy()}: token account does not match account_id"
-                );
+                ));
             }
             if auth.account_id.len() == 0 {
                 auth.account_id = claimed;
@@ -1013,17 +1013,17 @@ fn parse_codex(doc: &json::Value, path: &[u8]) -> AuthError!CodexAuth {
         }
     }
     if auth.access_token.len() == 0 {
-        return AuthError::Invalid(f"{path.to_text_lossy()} has a tokens object without access_token");
+        return Err(AuthError::Invalid(f"{path.to_text_lossy()} has a tokens object without access_token"));
     }
     auth
 }
 
 pub fn load_codex(path: &[u8]) -> AuthError!CodexAuth {
     Some(data) := read_file(path) else {
-        return AuthError::NotConfigured(f"no ChatGPT login at {path.to_text_lossy()}");
+        return Err(AuthError::NotConfigured(f"no ChatGPT login at {path.to_text_lossy()}"));
     };
     Some(doc) := prov_types::parse_json(&data) else {
-        return AuthError::Invalid(f"{path.to_text_lossy()} is not valid JSON");
+        return Err(AuthError::Invalid(f"{path.to_text_lossy()} is not valid JSON"));
     };
     parse_codex(&doc, path)
 }
@@ -1034,17 +1034,17 @@ impl CodexAuth {
     }
     pub fn check(&self, now: u64) -> AuthError!() {
         if self.account_id.len() == 0 {
-            return AuthError::Invalid("ChatGPT login has no account id; reconnect it".to_string());
+            return Err(AuthError::Invalid("ChatGPT login has no account id; reconnect it".to_string()));
         }
         if !self.needs_refresh(now) {
             return ();
         }
         if self.refresh_token.len() == 0 {
-            return AuthError::SubscriptionExpired(
+            return Err(AuthError::SubscriptionExpired(
                 "ChatGPT subscription login expired; reconnect it (no API-key fallback)".to_string()
-            );
+            ));
         }
-        AuthError::RefreshRequired("ChatGPT subscription token needs an OAuth refresh".to_string())
+        Err(AuthError::RefreshRequired("ChatGPT subscription token needs an OAuth refresh".to_string()))
     }
     pub fn refresh_body(&self) -> string {
         mut o := prov_types::JsonObject::new();
@@ -1064,12 +1064,12 @@ pub fn store_openai_grant(
     stamp: &[u8]
 ) -> AuthError!CodexAuth {
     Some(data) := read_file(file) else {
-        return AuthError::NotConfigured(
+        return Err(AuthError::NotConfigured(
             f"ChatGPT login at {file.to_text_lossy()} disappeared during refresh"
-        );
+        ));
     };
     Some(doc) := prov_types::parse_json(&data) else {
-        return AuthError::Invalid(f"{file.to_text_lossy()} is not valid JSON");
+        return Err(AuthError::Invalid(f"{file.to_text_lossy()} is not valid JSON"));
     };
     stored := parse_codex(&doc, file)?;
     if stored.refresh_token != posted.refresh_token {
@@ -1089,7 +1089,7 @@ pub fn store_openai_grant(
     }
     next := parse_codex(&updated, file)?;
     if next.account_id != posted.account_id {
-        return AuthError::Invalid("refreshed ChatGPT token belongs to another account".to_string());
+        return Err(AuthError::Invalid("refreshed ChatGPT token belongs to another account".to_string()));
     }
     write_secret_file(file, &json::to_text(&updated))?;
     next
@@ -1100,7 +1100,7 @@ pub fn store_openai_grant(
 // ChatGPT account.
 pub fn store_codex_login(file: &[u8], grant: &TokenGrant, stamp: &[u8]) -> AuthError!CodexAuth {
     if (grant.refresh_token.len() == 0) || (grant.id_token.len() == 0) {
-        return AuthError::Invalid("ChatGPT login omitted a required token".to_string());
+        return Err(AuthError::Invalid("ChatGPT login omitted a required token".to_string()));
     }
     mut account := "".to_string();
     if Some(claims) := jwt_claims(&grant.access_token) {
@@ -1109,7 +1109,7 @@ pub fn store_codex_login(file: &[u8], grant: &TokenGrant, stamp: &[u8]) -> AuthE
         }
     }
     if account.len() == 0 {
-        return AuthError::Invalid("ChatGPT access token omitted account identity".to_string());
+        return Err(AuthError::Invalid("ChatGPT access token omitted account identity".to_string()));
     }
     mut tokens := prov_types::JsonObject::new();
     tokens.str("access_token", &grant.access_token);
@@ -1936,9 +1936,9 @@ impl AuthManager {
     fn key_credential(&self, provider: Provider, registry: &[u8]) -> AuthError!Credential {
         (key, source) := self.lane_key(registry);
         if key.len() == 0 {
-            return AuthError::NotConfigured(
+            return Err(AuthError::NotConfigured(
                 f"{provider_name(provider)}: no subscription login and no {key_env(registry)}"
-            );
+            ));
         }
         Credential {
             provider,
@@ -1987,7 +1987,7 @@ impl AuthManager {
             },
             Err(e) => {
                 if (e.code() != "not_configured") || (mode == "subscription") {
-                    return e;
+                    return Err(e);
                 }
                 return self.key_credential(.Claude, "anthropic_key");
             }
@@ -2008,7 +2008,7 @@ impl AuthManager {
     fn resolve_openai(&self, now: u64) -> AuthError!Credential {
         mode := self.store.get("openai_auth_mode");
         if (mode.len() > 0) && (mode != "subscription") && (mode != "api-key") {
-            return AuthError::Invalid(f"unknown openai_auth_mode {mode}");
+            return Err(AuthError::Invalid(f"unknown openai_auth_mode {mode}"));
         }
         if mode != "api-key" {
             file := self.openai_auth_file();
@@ -2029,14 +2029,14 @@ impl AuthManager {
                 },
                 Err(e) => {
                     if e.code() != "not_configured" {
-                        return e;
+                        return Err(e);
                     }
                 }
             }
             if mode == "subscription" {
-                return AuthError::NotConfigured(
+                return Err(AuthError::NotConfigured(
                     "openai_auth_mode is subscription but there is no ChatGPT login".to_string()
-                );
+                ));
             }
         }
         mut cred := self.key_credential(.OpenAI, "openai_key");
@@ -2047,7 +2047,7 @@ impl AuthManager {
             Err(e) => {
                 key := self.codex_api_key();
                 if key.len() == 0 {
-                    return e;
+                    return Err(e);
                 }
                 return Credential {
                     provider: .OpenAI,
@@ -2110,7 +2110,7 @@ impl AuthManager {
             source = s;
         }
         if key.len() == 0 {
-            return AuthError::NotConfigured("no OpenCode Go key".to_string());
+            return Err(AuthError::NotConfigured("no OpenCode Go key".to_string()));
         }
         env_name := self.key_env_override(b"opencode");
         mut account := "default".to_string();
@@ -2157,25 +2157,25 @@ impl AuthManager {
     // discovery if it was never registered. Environment overrides still refuse switching.
     pub fn select_account(&mut self, provider: Provider, name: &[u8]) -> AuthError!() {
         if provider == .OpenCodeGo {
-            return AuthError::UnknownAccount("OpenCode Go has no named accounts".to_string());
+            return Err(AuthError::UnknownAccount("OpenCode Go has no named accounts".to_string()));
         }
         env_name := override_env(provider);
         pinned := self.env.get(env_name.bytes());
         if pinned.len() > 0 {
             if name != self.account_name(provider, pinned.bytes()).bytes() {
-                return AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts");
+                return Err(AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts"));
             }
             return ();
         }
         if !valid_account_name(name) {
-            return AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}");
+            return Err(AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}"));
         }
         key := AuthManager::selection_key(provider);
         authority := self.named_authority(provider, name);
         if (authority.len() == 0) && (name != "default") {
-            return AuthError::UnknownAccount(
+            return Err(AuthError::UnknownAccount(
                 f"no {provider_name(provider)} account named {name.to_text_lossy()}"
-            );
+            ));
         }
         self.update_store(key.bytes(), &authority)
     }
@@ -2184,30 +2184,30 @@ impl AuthManager {
     // legacy `borg login codex --auth-file` did: never copy or rewrite its tokens.
     pub fn select_openai_auth_file(&mut self, path: &[u8]) -> AuthError!() {
         if (path.len() == 0) || (path.len() > 4096) || path.find(b"\x00").is_some() {
-            return AuthError::Invalid("auth file path must be a non-empty path up to 4096 bytes".to_string());
+            return Err(AuthError::Invalid("auth file path must be a non-empty path up to 4096 bytes".to_string()));
         }
         mut resolved := "".to_string();
         match fs::path(path).canonicalize() {
             Ok(c) => { resolved = without_drive_slash(c.show()); },
-            Err(e) => { return AuthError::NotConfigured("cannot locate saved ChatGPT login".to_string()); }
+            Err(e) => { return Err(AuthError::NotConfigured("cannot locate saved ChatGPT login".to_string())); }
         }
         pinned := self.env.get("BORG_OPENAI_AUTH_FILE");
         if pinned.len() > 0 {
             mut pinned_resolved := "".to_string();
             match fs::path(pinned).canonicalize() {
                 Ok(c) => { pinned_resolved = without_drive_slash(c.show()); },
-                Err(e) => { return AuthError::EnvOverride("BORG_OPENAI_AUTH_FILE overrides the requested authority; unset it before selecting another file".to_string()); }
+                Err(e) => { return Err(AuthError::EnvOverride("BORG_OPENAI_AUTH_FILE overrides the requested authority; unset it before selecting another file".to_string())); }
             }
             if pinned_resolved != resolved {
-                return AuthError::EnvOverride("BORG_OPENAI_AUTH_FILE overrides the requested authority; unset it before selecting another file".to_string());
+                return Err(AuthError::EnvOverride("BORG_OPENAI_AUTH_FILE overrides the requested authority; unset it before selecting another file".to_string()));
             }
         }
         auth := load_codex(resolved.bytes())?;
         if !auth.has_tokens {
-            return AuthError::Invalid(f"{resolved} has no ChatGPT tokens".to_string());
+            return Err(AuthError::Invalid(f"{resolved} has no ChatGPT tokens".to_string()));
         }
         if auth.account_id.len() == 0 {
-            return AuthError::Invalid(f"{resolved} has no ChatGPT account id; sign in again".to_string());
+            return Err(AuthError::Invalid(f"{resolved} has no ChatGPT account id; sign in again".to_string()));
         }
         sets := [
             kv(b"openai_subscription_auth_file", resolved.bytes()),
@@ -2237,10 +2237,10 @@ impl AuthManager {
             env_name := self.key_env_override(b"opencode");
             if env_name.len() > 0 {
                 if name == f"${env_name}".bytes() { return (); }
-                return AuthError::EnvOverride(f"{env_name} pins a different login");
+                return Err(AuthError::EnvOverride(f"{env_name} pins a different login"));
             }
             if self.named_key_secret(b"opencode", name).len() == 0 {
-                return AuthError::UnknownAccount(f"no OpenCode Go key named {name.to_text_lossy()}");
+                return Err(AuthError::UnknownAccount(f"no OpenCode Go key named {name.to_text_lossy()}"));
             }
             self.store.set(b"opencode_account", name);
             return ();
@@ -2255,13 +2255,13 @@ impl AuthManager {
             if (a.name != name) || (a.authority.len() == 0) { continue; }
             pinned := override_env(provider);
             if !a.active && (self.env.get(pinned.bytes()).len() > 0) {
-                return AuthError::EnvOverride(f"{pinned} pins a different login");
+                return Err(AuthError::EnvOverride(f"{pinned} pins a different login"));
             }
             self.store.set(AuthManager::selection_key(provider).bytes(), &a.authority);
             self.store.set(&f"{provider_name(provider)}_auth_mode", "subscription");
             return ();
         }
-        AuthError::UnknownAccount(f"no {provider_name(provider)} subscription named {name.to_text_lossy()}")
+        Err(AuthError::UnknownAccount(f"no {provider_name(provider)} subscription named {name.to_text_lossy()}"))
     }
 
     fn account_status(&self, provider: Provider, authority: &[u8], now: u64) -> (string, string) {
@@ -2424,9 +2424,9 @@ impl AuthManager {
     fn key_registry_for(lane: Lane, kind: AccountKind) -> AuthError!string {
         registry := key_registry(lane, kind);
         if registry.len() == 0 {
-            return AuthError::Invalid(
+            return Err(AuthError::Invalid(
                 f"{lane_label(lane)} keeps no {kind_name(kind)} keys; it is connected by signing in"
-            );
+            ));
         }
         registry.to_string()
     }
@@ -2442,11 +2442,11 @@ impl AuthManager {
     ) -> AuthError!() {
         registry := AuthManager::key_registry_for(lane, kind)?;
         if !valid_account_name(name) || name.starts_with("used_") {
-            return AuthError::Invalid(f"Invalid login name {name.to_text_lossy()}; strategy and the used_ prefix are reserved");
+            return Err(AuthError::Invalid(f"Invalid login name {name.to_text_lossy()}; strategy and the used_ prefix are reserved"));
         }
         secret := key.trim();
         if secret.len() == 0 {
-            return AuthError::Invalid("the key cannot be empty".to_string());
+            return Err(AuthError::Invalid("the key cannot be empty".to_string()));
         }
         mut sets := []prov_types::Header();
         sets.push(kv(&f"{registry}_account_{name.to_text_lossy()}", secret));
@@ -2468,16 +2468,16 @@ impl AuthManager {
         registry := AuthManager::key_registry_for(lane, kind)?;
         secret := key.trim();
         if secret.len() == 0 {
-            return AuthError::Invalid("the key cannot be empty".to_string());
+            return Err(AuthError::Invalid("the key cannot be empty".to_string()));
         }
         mut known := false;
         for a in &self.registry_accounts(&registry) {
             known = known || (a.name == name);
         }
         if !known {
-            return AuthError::UnknownAccount(
+            return Err(AuthError::UnknownAccount(
                 f"no connected {lane_label(lane)} key named {name.to_text_lossy()}"
-            );
+            ));
         }
         self.write_store(&[]prov_types::Header[kv(&f"{registry}_account_{name.to_text_lossy()}", secret)], &[]string())
     }
@@ -2503,9 +2503,9 @@ impl AuthManager {
                 }
             }
             if removed == accounts.len() {
-                return AuthError::UnknownAccount(
+                return Err(AuthError::UnknownAccount(
                     f"no connected {lane_label(lane)} key named {name.to_text_lossy()}"
-                );
+                ));
             }
             mut removes := []string();
             removes.push(f"{registry}_account_{name.to_text_lossy()}");
@@ -2550,17 +2550,17 @@ impl AuthManager {
             return self.write_store(&sets, &removes);
         }
         Some(provider) := oauth_provider(lane) else {
-            return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+            return Err(AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login"));
         };
         if kind != .Subscription {
-            return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+            return Err(AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login"));
         }
         self.remove_login(provider, name, now)
     }
 
     fn remove_login(&mut self, provider: Provider, name: &[u8], now: u64) -> AuthError!() {
         if !valid_account_name(name) {
-            return AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}");
+            return Err(AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}"));
         }
         accounts := self.accounts(provider, now);
         mut removed: u64 = accounts.len();
@@ -2570,19 +2570,19 @@ impl AuthManager {
             }
         }
         if removed == accounts.len() {
-            return AuthError::UnknownAccount(
+            return Err(AuthError::UnknownAccount(
                 f"no connected {provider_name(provider)} login named {name.to_text_lossy()}"
-            );
+            ));
         }
         if accounts.len() == 1 {
-            return AuthError::Invalid(
+            return Err(AuthError::Invalid(
                 f"cannot remove the only connected {provider_name(provider)} login"
-            );
+            ));
         }
         if accounts[removed].active && (self.env.get(override_env(provider).bytes()).len() > 0) {
-            return AuthError::EnvOverride(
+            return Err(AuthError::EnvOverride(
                 f"{override_env(provider)} selects this login; unset it before removing one"
-            );
+            ));
         }
         mut sets := []prov_types::Header();
         if accounts[removed].active {
@@ -2608,7 +2608,7 @@ impl AuthManager {
             tomb = f"{self.borg_home}/accounts/{provider_name(provider)}/.removed-{name.to_text_lossy()}-{mono_ms()}";
             match fs::rename(&owned, &tomb) {
                 Err(e) => {
-                    return AuthError::Io(f"cannot move {owned} aside before removing {name.to_text_lossy()}");
+                    return Err(AuthError::Io(f"cannot move {owned} aside before removing {name.to_text_lossy()}"));
                 },
                 Ok(()) => {}
             }
@@ -2616,7 +2616,7 @@ impl AuthManager {
         match self.write_store(&sets, &removes) {
             Err(e) => {
                 if tomb.len() > 0 { fs::rename(&tomb, &owned).ignore(); }
-                return e;
+                return Err(e);
             },
             Ok(()) => {}
         }
@@ -2636,14 +2636,14 @@ impl AuthManager {
         registry := key_registry(lane, kind);
         if registry.len() > 0 {
             if !self.key_target_name(registry.bytes(), name) {
-                return AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}");
+                return Err(AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}"));
             }
             env_name := self.key_env_override(registry.bytes());
             if env_name.len() > 0 {
                 // The environment login itself can be selected (changing which kind bills turns);
                 // it still overrides every saved key of this kind.
                 if name != f"${env_name}".bytes() {
-                    return AuthError::EnvOverride(f"{env_name} is set; unset it to switch saved keys");
+                    return Err(AuthError::EnvOverride(f"{env_name} is set; unset it to switch saved keys"));
                 }
             } else {
                 mut found := false;
@@ -2655,9 +2655,9 @@ impl AuthManager {
                     }
                 }
                 if !found {
-                    return AuthError::UnknownAccount(
+                    return Err(AuthError::UnknownAccount(
                         f"no connected {lane_label(lane)} key named {name.to_text_lossy()}"
-                    );
+                    ));
                 }
                 if !active {
                     mut sets := []prov_types::Header();
@@ -2668,10 +2668,10 @@ impl AuthManager {
             }
         } else {
             Some(provider) := oauth_provider(lane) else {
-                return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+                return Err(AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login"));
             };
             if kind != .Subscription {
-                return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+                return Err(AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login"));
             }
             self.select_account(provider, name)?;
         }
@@ -2811,9 +2811,9 @@ impl AuthManager {
     ) -> AuthError!() {
         pinned := self.env.get(override_env(provider).bytes());
         if (pinned.len() > 0) && (pinned != authority) {
-            return AuthError::EnvOverride(
+            return Err(AuthError::EnvOverride(
                 f"{override_env(provider)} selects another authority; unset it to switch logins"
-            );
+            ));
         }
         key := AuthManager::selection_key(provider);
         if name.len() == 0 {
@@ -2830,7 +2830,7 @@ impl AuthManager {
             return ();
         }
         if !valid_account_name(name) {
-            return AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}");
+            return Err(AuthError::UnknownAccount(f"invalid account name {name.to_text_lossy()}"));
         }
         prefix := f"{provider_name(provider)}_account_";
         mut named := false;

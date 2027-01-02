@@ -250,9 +250,9 @@ pub fn parse_choice(spelling: &[u8]) -> SearchError!Choice {
             return Choice::Only(.DuckDuckGo);
         },
         _ => {
-            return usage_error(
+            return Err(usage_error(
                 f"unsupported search backend `{s}`; expected auto, exa, firecrawl, parallel, brave, tavily, perplexity, exa-mcp, firecrawl-mcp or duckduckgo"
-            );
+            ));
         }
     }
 }
@@ -268,15 +268,15 @@ pub struct SearchRequest {
 
 fn validate_domains(domains: &[string], field: &str) -> SearchError!() {
     if domains.len() > MAX_DOMAIN_FILTERS {
-        return usage_error(f"{field} accepts at most 20 domains");
+        return Err(usage_error(f"{field} accepts at most 20 domains"));
     }
     for d in domains {
         t := d.bytes().trim();
         if t.len() == 0 {
-            return usage_error(f"{field} cannot contain an empty domain");
+            return Err(usage_error(f"{field} cannot contain an empty domain"));
         }
         if t.char_count() > MAX_DOMAIN_CHARS {
-            return usage_error(f"{field} contains a domain longer than 255 characters");
+            return Err(usage_error(f"{field} contains a domain longer than 255 characters"));
         }
     }
     ()
@@ -291,17 +291,17 @@ pub fn new_request(
 ) -> SearchError!SearchRequest {
     q := query.trim();
     if q.len() == 0 {
-        return usage_error("web search query cannot be empty".to_string());
+        return Err(usage_error("web search query cannot be empty".to_string()));
     }
     if q.char_count() > MAX_QUERY_CHARS {
-        return usage_error("web search query exceeds 400 characters".to_string());
+        return Err(usage_error("web search query exceeds 400 characters".to_string()));
     }
     mut n := max_results;
     if n == 0 {
         n = DEFAULT_RESULTS;
     }
     if n > MAX_RESULTS {
-        return usage_error("web search max_results must be between 1 and 20".to_string());
+        return Err(usage_error("web search max_results must be between 1 and 20".to_string()));
     }
     validate_domains(&include_domains, "include_domains")?;
     validate_domains(&exclude_domains, "exclude_domains")?;
@@ -770,7 +770,7 @@ fn transport_failure(backend: Backend) -> SearchError {
 }
 
 fn parse_json_body(backend: Backend, body: &[u8]) -> SearchError!json::Value {
-    json::parse(body) ?? return transport_failure(backend)
+    json::parse(body) ?? return Err(transport_failure(backend))
 }
 
 // Normalizes one HTTP exchange. Retryable failures: HTTP 401/402/403/408/429/5xx, malformed
@@ -783,10 +783,10 @@ pub fn parse_response(
     body: &[u8]
 ) -> SearchError!SearchResponse {
     if (status < 200) || (status > 299) {
-        return http_failure(backend, status);
+        return Err(http_failure(backend, status));
     }
     if body.len() > MAX_RESPONSE_BYTES {
-        return failure(backend, false, f"{backend.label()} response exceeded 8388608 bytes");
+        return Err(failure(backend, false, f"{backend.label()} response exceeded 8388608 bytes"));
     }
     mut request_id: string? = None;
     mut warnings := []string();
@@ -847,7 +847,7 @@ pub fn parse_response(
             text := mcp_result_text(backend, &payload, creds)?;
             v := parse_json_body(backend, text.bytes())?;
             if !bool_at(v.get("success")) {
-                return failure(backend, true, f"{backend.label()} failed");
+                return Err(failure(backend, true, f"{backend.label()} failed"));
             }
             results = map_results(at_path(&v, "data", "web"), .Firecrawl);
         },
@@ -882,7 +882,7 @@ fn mcp_payload(backend: Backend, body: &[u8]) -> SearchError!json::Value {
             Err(e) => { _ := e; }
         }
     }
-    json::parse(body.trim()) ?? return transport_failure(backend)
+    json::parse(body.trim()) ?? return Err(transport_failure(backend))
 }
 
 fn bool_at(v: (&json::Value)?) -> bool {
@@ -905,20 +905,20 @@ fn mcp_result_text(
                 code != -32602
             );
         }
-        return failure(
+        return Err(failure(
             backend,
             retryable,
             f"{backend.label()} failed (possibly rate limited)"
-        );
+        ));
     }
     Some(result) := payload.get("result") else {
-        return failure(backend, false, f"{backend.label()} returned no content");
+        return Err(failure(backend, false, f"{backend.label()} returned no content"));
     };
     Some(content) := result.get("content") else {
-        return failure(backend, false, f"{backend.label()} returned no content");
+        return Err(failure(backend, false, f"{backend.label()} returned no content"));
     };
     Some(items) := content.as_array() else {
-        return failure(backend, false, f"{backend.label()} returned no content");
+        return Err(failure(backend, false, f"{backend.label()} returned no content"));
     };
     mut parts := []string();
     for item in items {
@@ -937,18 +937,18 @@ fn mcp_result_text(
             }
             retry = f"keyed backends configured on this host: {names.join(", ")}; retry with backend set to one of them";
         }
-        return failure(
+        return Err(failure(
             backend,
             true,
             f"{backend.label()} is rate limited on the keyless route; {retry}"
-        );
+        ));
     }
     if bool_at(result.get("isError")) {
-        return failure(backend, true, f"{backend.label()} failed");
+        return Err(failure(backend, true, f"{backend.label()} failed"));
     }
     text := parts.join("\n");
     if text.bytes().trim().len() == 0 {
-        return failure(backend, false, f"{backend.label()} returned empty content");
+        return Err(failure(backend, false, f"{backend.label()} returned empty content"));
     }
     text
 }
@@ -1143,11 +1143,11 @@ fn find_element(html: &[u8], from: u64, class_name: &str) -> ([]u8, []u8, u64)? 
 
 fn parse_duckduckgo(body: &[u8]) -> SearchError![]SearchResult {
     if ddg_anomaly(body) {
-        return failure(
+        return Err(failure(
             .DuckDuckGo,
             true,
             "DuckDuckGo returned a bot challenge (anomaly page)".to_string()
-        );
+        ));
     }
     mut out := []SearchResult();
     mut pos: u64 = 0;
@@ -1354,9 +1354,9 @@ impl SearchChain {
                 }
                 if routes.len() == 0 {
                     envs := preferred.credential_envs();
-                    return usage_error(
+                    return Err(usage_error(
                         f"the {preferred.name()} search backend is selected but {envs[0]} is not set on this host and no keyed fallback is configured"
-                    );
+                    ));
                 }
                 mut skipped: string? = None;
                 if !available {
@@ -1446,7 +1446,7 @@ pub fn merge(
         }
     }
     if responses.len() == 0 {
-        return usage_error(f"all configured web-search backends failed: {failures.join("; ")}");
+        return Err(usage_error(f"all configured web-search backends failed: {failures.join("; ")}"));
     }
     for f in failures {
         warnings.push(f"search failed: {f}");

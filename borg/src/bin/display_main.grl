@@ -75,7 +75,7 @@ pub fn parse_cli_args(args: &[string]) -> CliErr!DisplayArgs {
         flag := args[i].bytes();
         i += 1;
         if i >= args.len() {
-            return CliErr { msg: f"{flag.to_text_lossy()} needs a value" };
+            return Err(CliErr { msg: f"{flag.to_text_lossy()} needs a value" });
         }
         val := args[i].bytes();
         i += 1;
@@ -91,12 +91,12 @@ pub fn parse_cli_args(args: &[string]) -> CliErr!DisplayArgs {
                 j += 1;
             }
             if x_pos <= 0 || (x_pos.u64() + 1) >= val.len() {
-                return CliErr { msg: "--size must look like 1920x1080".to_string() };
+                return Err(CliErr { msg: "--size must look like 1920x1080".to_string() });
             }
-            w := parse_i32_dec(val[0..x_pos.u64()]) ?? return CliErr { msg: "--size must look like 1920x1080".to_string() };
-            h := parse_i32_dec(val[(x_pos.u64() + 1)..val.len()]) ?? return CliErr { msg: "--size must look like 1920x1080".to_string() };
+            w := parse_i32_dec(val[0..x_pos.u64()]) ?? return Err(CliErr { msg: "--size must look like 1920x1080".to_string() });
+            h := parse_i32_dec(val[(x_pos.u64() + 1)..val.len()]) ?? return Err(CliErr { msg: "--size must look like 1920x1080".to_string() });
             if w < 64 || w > 8192 || h < 64 || h > 8192 {
-                return CliErr { msg: "--size must be between 64x64 and 8192x8192".to_string() };
+                return Err(CliErr { msg: "--size must be between 64x64 and 8192x8192".to_string() });
             }
             width = w;
             height = h;
@@ -105,17 +105,17 @@ pub fn parse_cli_args(args: &[string]) -> CliErr!DisplayArgs {
                 render_node = Some(val.to_text_lossy());
             }
         } else {
-            return CliErr { msg: f"unknown argument {flag.to_text_lossy()}" };
+            return Err(CliErr { msg: f"unknown argument {flag.to_text_lossy()}" });
         }
     }
 
     sock := match socket {
         Some(s) => s,
-        None => { return CliErr { msg: "--socket is required".to_string() }; }
+        None => { return Err(CliErr { msg: "--socket is required".to_string() }); }
     };
     ctrl := match control {
         Some(c) => c,
-        None => { return CliErr { msg: "--control is required".to_string() }; }
+        None => { return Err(CliErr { msg: "--control is required".to_string() }); }
     };
     return DisplayArgs {
         show_version: false,
@@ -197,7 +197,7 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
 
     sig_fd := setup_signalfd();
     if sig_fd < 0 {
-        return CliErr { msg: "signalfd setup failed".to_string() };
+        return Err(CliErr { msg: "signalfd setup failed".to_string() });
     }
 
     mut state := match display_compositor::CompositorState::create(
@@ -206,7 +206,7 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
         Ok(s) => s,
         Err(e) => {
             unsafe { ffi_display::c_close(sig_fd); }
-            return CliErr { msg: e.msg };
+            return Err(CliErr { msg: e.msg });
         }
     };
 
@@ -216,7 +216,7 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
     if unsafe { ffi_sys::borg_ipc_listen(ctrl_c.cstr(), &mut listen_out) } != 0 {
         state.destroy();
         unsafe { ffi_display::c_close(sig_fd); }
-        return CliErr { msg: f"binding control socket {args.control} failed" };
+        return Err(CliErr { msg: f"binding control socket {args.control} failed" });
     }
     listen_fd := listen_out.val;
     unsafe {

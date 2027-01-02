@@ -23,7 +23,7 @@ pub fn matcher() -> Matcher {
 pub fn compile(pattern: &[u8]) -> RegexError!Regex {
     match regex::Regex::compile(pattern, regex::default_options()) {
         Ok(r) => Regex { inner: r },
-        Err(e) => RegexError::Invalid(e.message)
+        Err(e) => Err(RegexError::Invalid(e.message))
     }
 }
 

@@ -590,10 +590,10 @@ impl PromptProjector {
     // Replaces `history[0..dropped_count]` with one CompactionSummary message (prefix untouched).
     fn apply_compaction(&mut self, summary: &str, dropped_count: u64, compacted_through_seq: u64, seq: u64) -> borg_types::BorgError!() {
         if dropped_count == 0 || dropped_count > self.history.len() {
-            return borg_types::BorgError::about(.Invalid, "compaction", "dropped_count out of range");
+            return Err(borg_types::BorgError::about(.Invalid, "compaction", "dropped_count out of range"));
         }
         if !split_is_pair_safe(&self.history, dropped_count) {
-            return borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output");
+            return Err(borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output"));
         }
         mut rest := []ContextMessage();
         rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::Text(summary.to_string())], seq });
@@ -615,7 +615,7 @@ impl PromptProjector {
     pub fn commit_compaction(&mut self, store: u64, session_id: &str, summary_text: &str, dropped_count: u64, compacted_through_seq: u64) -> borg_types::BorgError!CompactionCommit {
         before := self.total_tokens();
         if dropped_count == 0 || dropped_count > self.history.len() || !split_is_pair_safe(&self.history, dropped_count) {
-            return borg_types::BorgError::about(.Invalid, "compaction", "invalid compaction split");
+            return Err(borg_types::BorgError::about(.Invalid, "compaction", "invalid compaction split"));
         }
         mut e := Enc::new();
         e.u64(compacted_through_seq);
@@ -630,10 +630,10 @@ impl PromptProjector {
     // Applies a server-side compaction continuation item in place of `history[0..dropped_count]`.
     fn apply_server_compaction(&mut self, part: ServerCompactionPart, dropped_count: u64, compacted_through_seq: u64, seq: u64) -> borg_types::BorgError!() {
         if dropped_count == 0 || dropped_count > self.history.len() {
-            return borg_types::BorgError::about(.Invalid, "compaction", "dropped_count out of range");
+            return Err(borg_types::BorgError::about(.Invalid, "compaction", "dropped_count out of range"));
         }
         if !split_is_pair_safe(&self.history, dropped_count) {
-            return borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output");
+            return Err(borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output"));
         }
         mut rest := []ContextMessage();
         rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::ServerCompaction(part)], seq });
@@ -654,7 +654,7 @@ impl PromptProjector {
     pub fn commit_server_compaction(&mut self, store: u64, session_id: &str, part: ServerCompactionPart, dropped_count: u64, compacted_through_seq: u64) -> borg_types::BorgError!CompactionCommit {
         before := self.total_tokens();
         if dropped_count == 0 || dropped_count > self.history.len() || !split_is_pair_safe(&self.history, dropped_count) {
-            return borg_types::BorgError::about(.Invalid, "compaction", "invalid compaction split");
+            return Err(borg_types::BorgError::about(.Invalid, "compaction", "invalid compaction split"));
         }
         mut e := Enc::new();
         e.u64(compacted_through_seq);
@@ -794,26 +794,26 @@ impl PromptProjector {
 
     fn load_snapshot(&mut self, data: &[u8]) -> borg_types::BorgError!() {
         mut d := Dec::new(data);
-        magic := d.u32() ?? return corrupt("context snapshot");
-        version := d.u32() ?? return corrupt("context snapshot");
+        magic := d.u32() ?? return Err(corrupt("context snapshot"));
+        version := d.u32() ?? return Err(corrupt("context snapshot"));
         if magic != SNAPSHOT_MAGIC || version != SNAPSHOT_VERSION {
-            return corrupt("context snapshot");
+            return Err(corrupt("context snapshot"));
         }
         // Read the stored fingerprint for snapshot format compatibility.
-        _ := d.text() ?? return corrupt("context snapshot");
-        compacted := d.u64() ?? return corrupt("context snapshot");
-        last := d.u64() ?? return corrupt("context snapshot");
-        n := d.u32() ?? return corrupt("context snapshot");
+        _ := d.text() ?? return Err(corrupt("context snapshot"));
+        compacted := d.u64() ?? return Err(corrupt("context snapshot"));
+        last := d.u64() ?? return Err(corrupt("context snapshot"));
+        n := d.u32() ?? return Err(corrupt("context snapshot"));
         mut history := []ContextMessage();
         for _ in n.u64() {
-            m := ContextMessage::decode(&mut d) ?? return corrupt("context snapshot");
+            m := ContextMessage::decode(&mut d) ?? return Err(corrupt("context snapshot"));
             if m.seq > last {
-                return corrupt("context snapshot");
+                return Err(corrupt("context snapshot"));
             }
             history.push(m);
         }
         if !d.done() || (last > 0 && (compacted >= last || n == 0)) {
-            return corrupt("context snapshot");
+            return Err(corrupt("context snapshot"));
         }
         self.history = history;
         self.compacted_through_seq = compacted;
@@ -827,7 +827,7 @@ impl PromptProjector {
         mut cat := ffi_store::SizeOut { val: 0 };
         rc := unsafe { ffi_store::borg_store_save_snapshot(store, sid.cstr(), self.last_seq, &snap, &mut cat) };
         if rc != ffi_store::BORG_OK {
-            return store_error(rc, "save_snapshot");
+            return Err(store_error(rc, "save_snapshot"));
         }
         ()
     }
@@ -864,31 +864,31 @@ impl PromptProjector {
             }
             if ev.kind == EV_CONTEXT_MESSAGE {
                 mut d := Dec::new(&ev.payload);
-                mut m := ContextMessage::decode(&mut d) ?? return corrupt("context event");
+                mut m := ContextMessage::decode(&mut d) ?? return Err(corrupt("context event"));
                 m.seq = ev.seq;
                 p.push(m);
             } else if ev.kind == EV_CONTEXT_COMPACTION {
                 mut d := Dec::new(&ev.payload);
-                through := d.u64() ?? return corrupt("compaction event");
-                dropped := d.u64() ?? return corrupt("compaction event");
-                summary := d.text() ?? return corrupt("compaction event");
+                through := d.u64() ?? return Err(corrupt("compaction event"));
+                dropped := d.u64() ?? return Err(corrupt("compaction event"));
+                summary := d.text() ?? return Err(corrupt("compaction event"));
                 p.apply_compaction(&summary, dropped, through, ev.seq)?;
             } else if ev.kind == EV_CONTEXT_MICROCOMPACT {
                 mut d := Dec::new(&ev.payload);
-                n := d.u32() ?? return corrupt("microcompact event");
+                n := d.u32() ?? return Err(corrupt("microcompact event"));
                 mut cids := []string();
                 for _ in n.u64() {
-                    cids.push(d.text() ?? return corrupt("microcompact event"));
+                    cids.push(d.text() ?? return Err(corrupt("microcompact event")));
                 }
                 p.apply_microcompact(&cids, ev.seq);
             } else if ev.kind == EV_CONTEXT_SERVER_COMPACTION {
                 mut d := Dec::new(&ev.payload);
-                through := d.u64() ?? return corrupt("server compaction event");
-                dropped := d.u64() ?? return corrupt("server compaction event");
-                prov := d.text() ?? return corrupt("server compaction event");
-                id := d.text() ?? return corrupt("server compaction event");
-                content := d.text() ?? return corrupt("server compaction event");
-                enc := d.text() ?? return corrupt("server compaction event");
+                through := d.u64() ?? return Err(corrupt("server compaction event"));
+                dropped := d.u64() ?? return Err(corrupt("server compaction event"));
+                prov := d.text() ?? return Err(corrupt("server compaction event"));
+                id := d.text() ?? return Err(corrupt("server compaction event"));
+                content := d.text() ?? return Err(corrupt("server compaction event"));
+                enc := d.text() ?? return Err(corrupt("server compaction event"));
                 p.apply_server_compaction(
                     ServerCompactionPart { provider: prov, id, content, encrypted_content: enc },
                     dropped,
@@ -934,7 +934,7 @@ pub fn append_event(store: u64, session_id: &str, kind: u32, payload: &[u8], dur
         rc = ffi_store::borg_store_append_event(store, sid.cstr(), kind, CPtr::null(), payload, barrier, &mut res);
     }
     if rc != ffi_store::BORG_OK {
-        return store_error(rc, "append_event");
+        return Err(store_error(rc, "append_event"));
     }
     res.seq
 }
@@ -969,16 +969,16 @@ pub fn read_event_kinds(store: u64, session_id: &str, after_seq: u64, kinds: (u3
             continue;
         }
         if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
-            return store_error(rc, "read_events");
+            return Err(store_error(rc, "read_events"));
         }
         mut d := Dec::new(&buf[0..len.val]);
         for _ in count.val.u64() {
-            _rec_len := d.u32() ?? return corrupt("event record");
-            seq := d.u64() ?? return corrupt("event record");
-            kind := d.u32() ?? return corrupt("event record");
-            created := d.i64() ?? return corrupt("event record");
-            _turn := d.bytes() ?? return corrupt("event record");
-            payload := d.bytes() ?? return corrupt("event record");
+            _rec_len := d.u32() ?? return Err(corrupt("event record"));
+            seq := d.u64() ?? return Err(corrupt("event record"));
+            kind := d.u32() ?? return Err(corrupt("event record"));
+            created := d.i64() ?? return Err(corrupt("event record"));
+            _turn := d.bytes() ?? return Err(corrupt("event record"));
+            payload := d.bytes() ?? return Err(corrupt("event record"));
             after = seq;
             out.push(StoredEvent { seq, kind, created_ms: created, payload });
         }
@@ -1279,7 +1279,7 @@ impl CompactionManager {
     fn step(&mut self, ev: borg_state_machines::CompactionEvent) -> borg_types::BorgError!() {
         match self.state.next(&ev) {
             Ok(next) => { self.state = next; },
-            Err(e) => { return transition(e); }
+            Err(e) => { return Err(transition(e)); }
         }
         ()
     }
@@ -2153,24 +2153,24 @@ pub fn list_context_session_ids(store: u64) -> borg_types::BorgError![]string {
             continue;
         }
         if (rc != ffi_store::BORG_OK) && (rc != ffi_store::BORG_OK_MORE) {
-            return store_error(rc, "list_sessions");
+            return Err(store_error(rc, "list_sessions"));
         }
         mut d := Dec::new(&buf[0..len.val]);
         for _ in count.val.u64() {
-            rec_len := d.u32() ?? return corrupt("session record");
+            rec_len := d.u32() ?? return Err(corrupt("session record"));
             rec_end := d.pos + rec_len.u64();
             if rec_end > d.data.len() {
-                return corrupt("session record");
+                return Err(corrupt("session record"));
             }
-            sid := d.text() ?? return corrupt("session record");
-            _parent := d.bytes() ?? return corrupt("session record");
-            _team := d.bytes() ?? return corrupt("session record");
-            _cwd := d.bytes() ?? return corrupt("session record");
-            _prov := d.bytes() ?? return corrupt("session record");
-            _model := d.bytes() ?? return corrupt("session record");
-            _phase := d.bytes() ?? return corrupt("session record");
-            _head := d.u64() ?? return corrupt("session record");
-            cat := d.u64() ?? return corrupt("session record");
+            sid := d.text() ?? return Err(corrupt("session record"));
+            _parent := d.bytes() ?? return Err(corrupt("session record"));
+            _team := d.bytes() ?? return Err(corrupt("session record"));
+            _cwd := d.bytes() ?? return Err(corrupt("session record"));
+            _prov := d.bytes() ?? return Err(corrupt("session record"));
+            _model := d.bytes() ?? return Err(corrupt("session record"));
+            _phase := d.bytes() ?? return Err(corrupt("session record"));
+            _head := d.u64() ?? return Err(corrupt("session record"));
+            cat := d.u64() ?? return Err(corrupt("session record"));
             d.pos = rec_end;
             after = cat;
             if sid.len() > 0 {
@@ -2505,7 +2505,7 @@ pub fn export_history_message(
     has_eid := req.event_id.len() > 0;
 
     if has_sel && (has_seq || has_eid) {
-        return borg_types::BorgError::about(.Invalid, "export_history_message", "cannot combine `selector` with `sequence` or `event_id`");
+        return Err(borg_types::BorgError::about(.Invalid, "export_history_message", "cannot combine `selector` with `sequence` or `event_id`"));
     }
 
     mut target_sid := if req.session_id.len() > 0 { req.session_id.to_string() } else { default_session_id.to_string() };
@@ -2514,16 +2514,16 @@ pub fn export_history_message(
     if has_eid {
         (ev_sid, ev_seq) := h_parse_event_id(req.event_id.bytes());
         if ev_seq == 0 {
-            return borg_types::BorgError::about(.Invalid, "export_history_message", &f"invalid event_id `{req.event_id}` (expected `<session_id>:<sequence>`)");
+            return Err(borg_types::BorgError::about(.Invalid, "export_history_message", &f"invalid event_id `{req.event_id}` (expected `<session_id>:<sequence>`)"));
         }
         if ev_sid.len() > 0 {
             if (req.session_id.len() > 0) && (req.session_id != ev_sid) {
-                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event_id session `{ev_sid}` conflicts with session_id `{req.session_id}`");
+                return Err(borg_types::BorgError::about(.Invalid, "export_history_message", &f"event_id session `{ev_sid}` conflicts with session_id `{req.session_id}`"));
             }
             target_sid = ev_sid;
         }
         if has_seq && (exact_seq != ev_seq) {
-            return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event_id sequence {ev_seq} conflicts with sequence {exact_seq}");
+            return Err(borg_types::BorgError::about(.Invalid, "export_history_message", &f"event_id sequence {ev_seq} conflicts with sequence {exact_seq}"));
         }
         exact_seq = ev_seq;
     }
@@ -2542,17 +2542,17 @@ pub fn export_history_message(
             }
             mut d := Dec::new(&ev.payload);
             Some(m) := ContextMessage::decode(&mut d) else {
-                return borg_types::BorgError::about(.Protocol, "export_history_message", &f"corrupt context message at {target_sid}:{exact_seq}");
+                return Err(borg_types::BorgError::about(.Protocol, "export_history_message", &f"corrupt context message at {target_sid}:{exact_seq}"));
             };
             if (m.role != .User) && (m.role != .Assistant) {
-                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} is not a public user or assistant message");
+                return Err(borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} is not a public user or assistant message"));
             }
             (content, text_parts, _, only_to) := h_extract_public_visible_text(&m);
             if only_to {
-                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} is a tool output, not a public message");
+                return Err(borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} is a tool output, not a public message"));
             }
             if text_parts == 0 || content.len() == 0 {
-                return borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} contains no public visible text");
+                return Err(borg_types::BorgError::about(.Invalid, "export_history_message", &f"event {target_sid}:{exact_seq} contains no public visible text"));
             }
             actor := h_role_actor(m.role);
             return ExportedHistoryMessage {
@@ -2565,7 +2565,7 @@ pub fn export_history_message(
                 content
             };
         }
-        return borg_types::BorgError::about(.NotFound, "export_history_message", &f"no public user or assistant message at {target_sid}:{exact_seq}");
+        return Err(borg_types::BorgError::about(.NotFound, "export_history_message", &f"no public user or assistant message at {target_sid}:{exact_seq}"));
     }
 
     sel := if has_sel { req.selector.to_string() } else { "last_assistant".to_string() };
@@ -2573,7 +2573,7 @@ pub fn export_history_message(
     want_prev_user := sel == "previous_user";
     want_last_user := sel == "last_user";
     if !want_assistant && !want_prev_user && !want_last_user {
-        return borg_types::BorgError::about(.Invalid, "export_history_message", &f"unsupported selector `{sel}` (expected `last_assistant`, `previous_user`, or `last_user`)");
+        return Err(borg_types::BorgError::about(.Invalid, "export_history_message", &f"unsupported selector `{sel}` (expected `last_assistant`, `previous_user`, or `last_user`)"));
     }
 
     skip_target: u64 = if want_prev_user { req.offset + 1 } else { req.offset };
@@ -2631,5 +2631,5 @@ pub fn export_history_message(
         }
     }
 
-    borg_types::BorgError::about(.NotFound, "export_history_message", &f"no matching public message for selector `{sel}` (offset {req.offset}) in session {target_sid}")
+    Err(borg_types::BorgError::about(.NotFound, "export_history_message", &f"no matching public message for selector `{sel}` (offset {req.offset}) in session {target_sid}"))
 }

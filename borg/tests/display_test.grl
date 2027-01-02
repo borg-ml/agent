@@ -51,7 +51,7 @@ fn test_reset_gate_capture_rejected_on_readback_reset(t: &mut T) {
 fn test_reset_gate_probe_failure_is_not_healthy(t: &mut T) {
     mut gate := display_gpu::ResetGate::new();
     match gate.check(|| -> display_gpu::GpuErr!u32 {
-        return display_gpu::GpuErr { msg: "context probe unavailable".to_string() };
+        return Err(display_gpu::GpuErr { msg: "context probe unavailable".to_string() });
     }) {
         Ok(_) => { check(t, false, "probe failure must return error"); },
         Err(_) => { check(t, true, "probe failure rejected"); }
@@ -75,7 +75,7 @@ fn test_reset_gate_healthy_and_readback_error_preserved(t: &mut T) {
         Ok(b) => { check(t, b.len() == 1 && b[0] == 1, "healthy capture preserved"); },
         Err(_) => { check(t, false, "healthy capture should succeed"); }
     }
-    err_cap: display_gpu::GpuErr![]u8 = display_gpu::GpuErr { msg: "readback failed".to_string() };
+    err_cap: display_gpu::GpuErr![]u8 = Err(display_gpu::GpuErr { msg: "readback failed".to_string() });
     match gate.validate_capture(err_cap, || -> display_gpu::GpuErr!u32 { return 0; }) {
         Ok(_) => { check(t, false, "readback error must be preserved"); },
         Err(e) => { check(t, e.msg.bytes() == b"readback failed", "original readback error preserved"); }

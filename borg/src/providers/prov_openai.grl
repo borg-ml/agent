@@ -1510,7 +1510,7 @@ impl ChatStream {
             c := &self.calls[i.*];
             for j in k {
                 if self.calls[order[j]].id == c.id {
-                    return "duplicate tool call id".to_string();
+                    return Err("duplicate tool call id".to_string());
                 }
             }
             mut text := c.arguments.to_text_lossy();
@@ -1518,10 +1518,10 @@ impl ChatStream {
                 text = "{}".to_string();
             }
             Some(args) := prov_types::parse_json(&text) else {
-                return "tool call arguments are not valid JSON".to_string();
+                return Err("tool call arguments are not valid JSON".to_string());
             };
             if (c.id.len() == 0) || (c.name.len() == 0) || !prov_types::is_object(&args) {
-                return "tool call needs id, name and object arguments".to_string();
+                return Err("tool call needs id, name and object arguments".to_string());
             }
             done.push(
                 .ToolCallDone(

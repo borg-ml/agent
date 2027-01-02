@@ -392,13 +392,13 @@ impl CompositorState {
     ) -> CompErr!CompositorState {
         mut gpu := match display_gpu::GpuContext::create(requested_render_node) {
             Ok(g) => g,
-            Err(e) => { return CompErr { msg: e.msg }; }
+            Err(e) => { return Err(CompErr { msg: e.msg }); }
         };
         mut xkb := match display_keymap::XkbManager::new_default() {
             Ok(x) => x,
             Err(e) => {
                 gpu.destroy();
-                return CompErr { msg: e.msg };
+                return Err(CompErr { msg: e.msg });
             }
         };
 
@@ -408,7 +408,7 @@ impl CompositorState {
         if wl == 0 {
             xkb.destroy();
             gpu.destroy();
-            return CompErr { msg: ffi_display::cbuf_to_string(&err_buf) };
+            return Err(CompErr { msg: ffi_display::cbuf_to_string(&err_buf) });
         }
 
         sock_c := ffi_display::cstring(socket_name.bytes());
@@ -416,7 +416,7 @@ impl CompositorState {
             unsafe { ffi_display::bd_wl_destroy(wl); }
             xkb.destroy();
             gpu.destroy();
-            return CompErr { msg: ffi_display::cbuf_to_string(&err_buf) };
+            return Err(CompErr { msg: ffi_display::cbuf_to_string(&err_buf) });
         }
 
         mut tbl_fd: i32 = -1;
@@ -1075,9 +1075,9 @@ impl CompositorState {
 
     pub fn pointer_move_abs(&mut self, x: f64, y: f64) -> CompErr!() {
         if x < 0.0 || x >= self.width.f64() || y < 0.0 || y >= self.height.f64() {
-            return CompErr {
+            return Err(CompErr {
                 msg: f"point ({x}, {y}) is outside the {self.width}x{self.height} private display"
-            };
+            });
         }
         if !self.may_move_to(x, y) {
             return ();
@@ -1271,11 +1271,11 @@ impl CompositorState {
             }
             km_str := match display_keymap::build_temporary_keymap_str(&keys) {
                 Ok(s) => s,
-                Err(e) => { return CompErr { msg: e.msg }; }
+                Err(e) => { return Err(CompErr { msg: e.msg }); }
             };
             match self.xkb.load_keymap_string(&km_str) {
                 Ok(_) => {},
-                Err(e) => { return CompErr { msg: e.msg }; }
+                Err(e) => { return Err(CompErr { msg: e.msg }); }
             }
             self.broadcast_keymap();
             mut i := start;
@@ -1296,7 +1296,7 @@ impl CompositorState {
         }
         match self.xkb.restore_default() {
             Ok(_) => {},
-            Err(e) => { return CompErr { msg: e.msg }; }
+            Err(e) => { return Err(CompErr { msg: e.msg }); }
         }
         self.broadcast_keymap();
         return cps.len();
@@ -2528,7 +2528,7 @@ impl CompositorState {
     pub fn render_screenshot(&mut self, window_id: u64?, path: &string, cursor: bool) -> CompErr!ScreenshotResult {
         match self.gpu.check_reset() {
             Ok(_) => {},
-            Err(e) => { return CompErr { msg: e.msg }; }
+            Err(e) => { return Err(CompErr { msg: e.msg }); }
         }
 
         mut origin_x: i32 = 0;
@@ -2540,11 +2540,11 @@ impl CompositorState {
         if Some(wid) := window_id {
             target_win_idx = self.find_window_by_id_idx(wid);
             if target_win_idx < 0 {
-                return CompErr { msg: "unknown or closed window; list windows again".to_string() };
+                return Err(CompErr { msg: "unknown or closed window; list windows again".to_string() });
             }
             geom := self.window_geometry(target_win_idx.u64());
             if geom.w <= 0 || geom.h <= 0 {
-                return CompErr { msg: "window has not drawn anything yet".to_string() };
+                return Err(CompErr { msg: "window has not drawn anything yet".to_string() });
             }
             origin_x = self.windows[target_win_idx.u64()].x;
             origin_y = self.windows[target_win_idx.u64()].y;
@@ -2607,20 +2607,20 @@ impl CompositorState {
         }
 
         captured: display_gpu::GpuErr!() = match capture_err {
-            Some(m) => display_gpu::GpuErr { msg: m },
+            Some(m) => Err(display_gpu::GpuErr { msg: m }),
             None => ()
         };
         h := self.gpu.handle;
         validated := self.gpu.reset_gate.validate_capture(captured, || -> display_gpu::GpuErr!u32 {
             st := unsafe { ffi_display::bd_gpu_reset_status(h) };
             if st < 0 {
-                return display_gpu::GpuErr { msg: "checking renderer reset status failed".to_string() };
+                return Err(display_gpu::GpuErr { msg: "checking renderer reset status failed".to_string() });
             }
             return st.u32();
         });
         match validated {
             Ok(_) => {},
-            Err(e) => { return CompErr { msg: e.msg }; }
+            Err(e) => { return Err(CompErr { msg: e.msg }); }
         }
 
         // Encode RGBA8 as PNG using Borg's existing ffi_media libpng encoder!
@@ -2634,12 +2634,12 @@ impl CompositorState {
             ffi_media::borg_img_encode_png(img, &mut png_buf)
         };
         if enc_rc != ffi_media::BORG_OK {
-            return CompErr { msg: "encoding PNG failed".to_string() };
+            return Err(CompErr { msg: "encoding PNG failed".to_string() });
         }
         png_bytes := ffi_media::take_buf(&mut png_buf);
         match fs::write(path.bytes(), &png_bytes) {
             Ok(_) => {},
-            Err(_) => { return CompErr { msg: f"creating {path} failed" }; }
+            Err(_) => { return Err(CompErr { msg: f"creating {path} failed" }); }
         }
         return ScreenshotResult { width: out_w, height: out_h, cursor: cursor_report };
     }

@@ -3468,7 +3468,7 @@ impl SettingsScreen {
 
 fn hov(hovered: &(Target?), target: Target) -> bool {
     match hovered {
-        Some(t) => t.* == target,
+        Some(t) => t == target,
         None => false,
     }
 }

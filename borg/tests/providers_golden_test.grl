@@ -205,7 +205,7 @@ fn fold(events: &[prov_types::ProviderEvent]) -> Outcome {
                     );
             },
             .UsageUpdate(u) => {
-                o.usage = u.*;
+                o.usage = u;
             },
             .TurnDone(s) => {
                 o.stop = stop_name(s);
