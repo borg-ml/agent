@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.3)
 
+- The `borg-ui` Subagents popover now displays nested subagent hierarchies visually as an indented tree with rounded connector lines, keeps parents of active subagents in place above their children, shows elapsed durations alongside status, and preserves full parent/child paths in the composer target indicator.
+
 - Voice dictation in `borg-ui` now always inserts transcripts into the chat draft where recording started, even if you navigate to another chat, switch hosts, or open the Sessions list before transcription finishes.
 
 - Running daemons now pick up edits to fallback routes before switching providers. OpenAI `cyber_policy` refusals stop the turn without retries or failover. Restart once to pick up the daemon change.

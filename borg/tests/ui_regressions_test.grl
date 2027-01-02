@@ -1628,6 +1628,25 @@ fn test_inactive_subagents_ordered_by_recency() {
     _ := ui_team::apply_roster_json(&mut old_rows, &old_roster);
     vis3 := ui_team::build_visible_rows(&old_rows, &root_id, "m", "", false, false, false, false, true);
     assert_true(vis3[2].name == "first-spawned", f"preserved local stop timestamp promotes first-spawned to top, got {vis3[2].name}");
+
+    // 3) Nested subagent hierarchy: idle/waiting parent with active children stays in the active tree,
+    //    children indent with leaf names & connector flags, deeper levels carry ancestor continuation masks,
+    //    and inactive subtrees stay nested inside Inactive.
+    nested := json::parse(r#"{"root_session_id":"01900000-0001-7000-8000-000000000001","director_session_id":"01900000-0001-7000-8000-000000000001","agents":[{"session_id":"01900000-0001-7000-8000-000000000001","parent_id":"","path":"/root","model":"m","state":0,"phase":"idle","is_root":true,"is_director":true,"updated_ms":5000},{"session_id":"01900000-0010-7000-8000-000000000010","parent_id":"01900000-0001-7000-8000-000000000001","path":"/root/mobile","model":"m","state":0,"phase":"idle","updated_ms":2000},{"session_id":"01900000-0020-7000-8000-000000000011","parent_id":"01900000-0010-7000-8000-000000000010","path":"/root/mobile/android","model":"m","state":2,"phase":"running","updated_ms":4000},{"session_id":"01900000-0025-7000-8000-000000000012","parent_id":"01900000-0020-7000-8000-000000000011","path":"/root/mobile/android/gradle","model":"m","state":2,"phase":"running","updated_ms":4500},{"session_id":"01900000-0030-7000-8000-000000000013","parent_id":"01900000-0010-7000-8000-000000000010","path":"/root/mobile/ios","model":"m","state":2,"phase":"running","updated_ms":4200},{"session_id":"01900000-0040-7000-8000-000000000014","parent_id":"01900000-0001-7000-8000-000000000001","path":"/root/schema","model":"m","state":2,"phase":"running","updated_ms":4300},{"session_id":"01900000-0050-7000-8000-000000000015","parent_id":"01900000-0001-7000-8000-000000000001","path":"/root/old-lead","model":"m","state":0,"phase":"idle","updated_ms":3000},{"session_id":"01900000-0060-7000-8000-000000000016","parent_id":"01900000-0050-7000-8000-000000000015","path":"/root/old-lead/old-helper","model":"m","state":6,"phase":"exited","updated_ms":3500}]}"#) ?? panic("nested roster");
+    mut nrows := []ui_team::Agent();
+    _ := ui_team::apply_roster_json(&mut nrows, &nested);
+    nvis := ui_team::build_visible_rows(&nrows, &root_id, "m", "", false, false, false, false, true);
+    // Order: director(0), mobile(1,d=0), android(2,d=1), gradle(3,d=2,mask=1), ios(4,d=1,last), schema(5,d=0,last), Inactive(6), old-lead(7,d=0), old-helper(8,d=1,last)
+    assert_true(nvis.len() == 9, f"expected 9 nested rows, got {nvis.len()}");
+    assert_true(nvis[1].name == "mobile" && nvis[1].depth == 0 && nvis[1].has_children && !nvis[1].is_last_sibling, "idle parent with active children stays in active tree");
+    assert_true(nvis[2].name == "android" && nvis[2].full_name == "mobile/android" && nvis[2].depth == 1 && nvis[2].has_children && !nvis[2].is_last_sibling, "android nests under mobile with leaf display name");
+    assert_true(nvis[3].name == "gradle" && nvis[3].full_name == "mobile/android/gradle" && nvis[3].depth == 2 && nvis[3].is_last_sibling && nvis[3].ancestor_mask == 1, "grandchild keeps ancestor rail for mobile->ios");
+    assert_true(nvis[4].name == "ios" && nvis[4].depth == 1 && nvis[4].is_last_sibling && nvis[4].ancestor_mask == 0, "ios is last child of mobile");
+    assert_true(nvis[5].name == "schema" && nvis[5].depth == 0 && nvis[5].is_last_sibling && !nvis[5].has_children, "top-level sibling follows mobile subtree");
+    assert_true(nvis[6].target_kind == ui_team::TARGET_INACTIVE, "inactive subtree follows active tree");
+    assert_true(nvis[7].name == "old-lead" && nvis[7].depth == 0 && nvis[7].has_children, "inactive parent groups its inactive child");
+    assert_true(nvis[8].name == "old-helper" && nvis[8].full_name == "old-lead/old-helper" && nvis[8].depth == 1 && nvis[8].is_last_sibling, "inactive child nests under inactive parent");
+    assert_true(ui_team::format_duration(707_000) == "11m 47s" && ui_team::format_duration(608_000) == "10m 08s" && ui_team::format_duration(3_840_000) == "1h 04m", "duration formatting matches compact tabular format");
     println("  ok test_inactive_subagents_ordered_by_recency");
 }
 

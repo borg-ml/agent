@@ -13,8 +13,13 @@ pub const TARGET_DIRECTOR: u8 = 0;
 pub const TARGET_CHILD: u8 = 1;
 pub const TARGET_INACTIVE: u8 = 2;
 
+const TREE_STEP_PX: i64 = 18;
+const MAX_VIS_DEPTH: u64 = 5;
+const MAX_DURATION_MS: u64 = 604_800_000; // 7 days sanity cap for synthetic fixture IDs
+
 pub struct Agent {
     pub id: []u8,
+    pub parent_id: []u8 = [],
     pub name: string,
     pub model: string,
     pub effort: string = "".to_string(),
@@ -26,6 +31,7 @@ pub struct Agent {
     pub is_root: bool = false,
     pub is_director: bool = false,
     pub waiting: bool = false,
+    pub started_ms: u64 = 0,
     pub updated_ms: u64 = 0
 }
 
@@ -39,6 +45,7 @@ pub struct VisibleRow {
     pub target_kind: u8,
     pub id: []u8,
     pub name: string,
+    pub full_name: string,
     pub model: string,
     pub effort: string,
     pub mode: string,
@@ -49,6 +56,12 @@ pub struct VisibleRow {
     pub is_waiting: bool,
     pub is_approval: bool,
     pub is_failed: bool,
+    pub depth: u8 = 0,
+    pub is_last_sibling: bool = true,
+    pub has_children: bool = false,
+    pub ancestor_mask: u64 = 0,
+    pub started_ms: u64 = 0,
+    pub updated_ms: u64 = 0,
     pub shortcut_idx: u64
 }
 
@@ -58,6 +71,57 @@ pub fn short_agent_name(path: &str) -> string {
     else if s.starts_with("/") && s.len() > 1 { s = s[1..]; }
     if s.len() == 0 { return "subagent".to_string(); }
     s.to_string()
+}
+
+fn leaf_agent_name(path: &str) -> string {
+    short := short_agent_name(path);
+    b := short.bytes();
+    mut i := b.len();
+    while i > 0 {
+        i -= 1;
+        if b[i] == 47 && i + 1 < b.len() {
+            return b[i + 1..].to_text_lossy();
+        }
+    }
+    short
+}
+
+fn parent_agent_path(path: &str) -> string {
+    b := path.bytes();
+    mut i := b.len();
+    while i > 0 {
+        i -= 1;
+        if b[i] == 47 {
+            if i == 0 { return "".to_string(); }
+            return b[0..i].to_text_lossy();
+        }
+    }
+    "".to_string()
+}
+
+pub fn format_duration(ms: u64) -> string {
+    secs := ms / 1000;
+    if secs == 0 { return "".to_string(); }
+    if secs < 60 { return f"{secs}s"; }
+    mins := secs / 60;
+    rem_s := secs % 60;
+    if mins < 60 {
+        if rem_s < 10 { return f"{mins}m 0{rem_s}s"; }
+        return f"{mins}m {rem_s}s";
+    }
+    hrs := mins / 60;
+    rem_m := mins % 60;
+    if rem_m < 10 { return f"{hrs}h 0{rem_m}m"; }
+    f"{hrs}h {rem_m}m"
+}
+
+fn row_duration(r: &VisibleRow, now_ms: u64) -> string {
+    if r.target_kind != TARGET_CHILD || r.started_ms == 0 { return "".to_string(); }
+    end_ms := if r.is_working || r.is_waiting { now_ms } else { r.updated_ms };
+    if end_ms <= r.started_ms { return "".to_string(); }
+    dur := end_ms - r.started_ms;
+    if dur >= MAX_DURATION_MS { return "".to_string(); }
+    format_duration(dur)
 }
 
 pub fn is_working(a: &Agent) -> bool {
@@ -146,11 +210,13 @@ pub fn apply(rows: &mut []Agent, root: &borg_types::Uuid, bytes: &[u8]) {
         }
         st := n.state().u16();
         sum := n.summary().to_string();
+        pid := if n.has_parent_id() && n.parent_id().len() == 16 { n.parent_id().to_vec() } else { []u8() };
         if at == rows.len() {
             aid := n.agent_id().to_vec();
             ts := uuid_v7_ms(&aid);
             rows.push(Agent {
                 id: aid,
+                parent_id: pid,
                 name: n.name().to_string(),
                 model: n.model().to_string(),
                 state_u16: st,
@@ -158,11 +224,13 @@ pub fn apply(rows: &mut []Agent, root: &borg_types::Uuid, bytes: &[u8]) {
                 is_root: is_rt,
                 is_director: is_rt,
                 waiting: st == borg_proto::TURN_STATE_AWAITING_INPUT,
+                started_ms: ts,
                 updated_ms: ts,
                 ..
             });
         } else {
             changed := rows[at].state_u16 != st || (sum.len() > 0 && rows[at].phase != sum);
+            if pid.len() == 16 { rows[at].parent_id = pid; }
             if n.name().len() > 0 { rows[at].name = n.name().to_string(); }
             if n.model().len() > 0 { rows[at].model = n.model().to_string(); }
             rows[at].state_u16 = st;
@@ -264,17 +332,20 @@ pub fn apply_roster_json(rows: &mut []Agent, v: &json::Value) -> (borg_types::Uu
             for a in items {
                 sid := parse_uuid_bytes(&jstr_of(a, "session_id"));
                 if sid.len() != 16 { continue; }
+                pid := parse_uuid_bytes(&jstr_of(a, "parent_id"));
                 st := ju64_of(a, "state").u16();
                 ctx := ju64_of(a, "context_used");
+                v7_ts := uuid_v7_ms(&sid);
                 mut upd := ju64_of(a, "updated_ms");
                 if upd == 0 {
                     for pi in prev_ids.len() {
                         if prev_ids[pi] == sid { upd = prev_ts[pi]; break; }
                     }
                 }
-                if upd == 0 { upd = uuid_v7_ms(&sid); }
+                if upd == 0 { upd = v7_ts; }
                 rows.push(Agent {
                     id: sid,
+                    parent_id: pid,
                     name: jstr_of(a, "path"),
                     model: jstr_of(a, "model"),
                     effort: jstr_of(a, "effort"),
@@ -286,6 +357,7 @@ pub fn apply_roster_json(rows: &mut []Agent, v: &json::Value) -> (borg_types::Uu
                     is_root: jbool_of(a, "is_root"),
                     is_director: jbool_of(a, "is_director"),
                     waiting: jbool_of(a, "waiting") || st == borg_proto::TURN_STATE_AWAITING_INPUT,
+                    started_ms: v7_ts,
                     updated_ms: upd
                 });
             }
@@ -294,13 +366,25 @@ pub fn apply_roster_json(rows: &mut []Agent, v: &json::Value) -> (borg_types::Uu
     (root_u, dir_u)
 }
 
-fn child_visible_row(a: &Agent, active: &borg_types::Uuid, focused_subagent: bool, sc: u64) -> VisibleRow {
+fn child_visible_row(
+    a: &Agent,
+    active: &borg_types::Uuid,
+    focused_subagent: bool,
+    sc: u64,
+    depth: u64,
+    is_last_sibling: bool,
+    has_children: bool,
+    ancestor_mask: u64
+) -> VisibleRow {
     foc := focused_subagent && a.id == active.as_slice();
     st_lbl := state_label(a);
+    full := short_agent_name(&a.name);
+    disp := if depth > 0 { leaf_agent_name(&a.name) } else { full.to_string() };
     VisibleRow {
         target_kind: TARGET_CHILD,
         id: a.id.clone(),
-        name: short_agent_name(&a.name),
+        name: disp,
+        full_name: full,
         model: a.model.to_string(),
         effort: a.effort.to_string(),
         mode: mode_label(a.fast, a.ultrafast),
@@ -311,7 +395,135 @@ fn child_visible_row(a: &Agent, active: &borg_types::Uuid, focused_subagent: boo
         is_waiting: is_waiting(a),
         is_approval: a.state_u16 == borg_proto::TURN_STATE_AWAITING_APPROVAL,
         is_failed: a.state_u16 == borg_proto::TURN_STATE_FAILED,
+        depth: depth.min(255).u8(),
+        is_last_sibling,
+        has_children,
+        ancestor_mask,
+        started_ms: a.started_ms,
+        updated_ms: a.updated_ms,
         shortcut_idx: sc
+    }
+}
+
+fn resolve_parents(rows: &[Agent]) -> []u64 {
+    none_idx := rows.len();
+    mut parent_of := []u64();
+    for _ in rows.len() { parent_of.push(none_idx); }
+    for i in rows.len() {
+        if rows[i].is_root { continue; }
+        mut found := none_idx;
+        if rows[i].parent_id.len() == 16 {
+            for p in rows.len() {
+                if p != i && rows[p].id == rows[i].parent_id {
+                    if !rows[p].is_root { found = p; }
+                    break;
+                }
+            }
+        }
+        if found == none_idx && rows[i].parent_id.len() == 0 {
+            pp := parent_agent_path(&rows[i].name);
+            if pp.len() > 0 && pp != "/root" {
+                for p in rows.len() {
+                    if p != i && !rows[p].is_root && rows[p].name == pp {
+                        found = p;
+                        break;
+                    }
+                }
+            }
+        }
+        parent_of[i] = found;
+    }
+    // Guard against malformed parent cycles.
+    for i in rows.len() {
+        mut cur := parent_of[i];
+        mut steps: u64 = 0;
+        while cur < none_idx && steps <= rows.len() {
+            if cur == i {
+                parent_of[i] = none_idx;
+                break;
+            }
+            cur = parent_of[cur];
+            steps += 1;
+        }
+        if steps > rows.len() { parent_of[i] = none_idx; }
+    }
+    parent_of
+}
+
+fn sort_active_indices(indices: &mut []u64, prio: &[u8]) {
+    for k in 1..indices.len() {
+        key := indices[k];
+        key_p := prio[key];
+        mut j := k;
+        while j > 0 {
+            prev := indices[j - 1];
+            prev_p := prio[prev];
+            if !(key_p < prev_p || (key_p == prev_p && key < prev)) { break; }
+            indices[j] = prev;
+            j -= 1;
+        }
+        indices[j] = key;
+    }
+}
+
+fn sort_inactive_indices(indices: &mut []u64, rows: &[Agent], sub_upd: &[u64]) {
+    for k in 1..indices.len() {
+        key := indices[k];
+        key_ts := sub_upd[key];
+        key_v7 := uuid_v7_ms(&rows[key].id);
+        mut j := k;
+        while j > 0 {
+            prev := indices[j - 1];
+            prev_ts := sub_upd[prev];
+            prev_v7 := uuid_v7_ms(&rows[prev].id);
+            newer := (key_ts > prev_ts)
+                || (key_ts == prev_ts && key_v7 > prev_v7)
+                || (key_ts == prev_ts && key_v7 == prev_v7 && key > prev);
+            if !newer { break; }
+            indices[j] = prev;
+            j -= 1;
+        }
+        indices[j] = key;
+    }
+}
+
+fn emit_tree_node(
+    out: &mut []VisibleRow,
+    rows: &[Agent],
+    parent_of: &[u64],
+    in_section: &[bool],
+    prio: &[u8],
+    sub_upd: &[u64],
+    active_section: bool,
+    idx: u64,
+    depth: u64,
+    is_last: bool,
+    anc_mask: u64,
+    active: &borg_types::Uuid,
+    focused_subagent: bool,
+    sc: &mut u64
+) {
+    mut kids := []u64();
+    for c in rows.len() {
+        if in_section[c] && parent_of[c] == idx { kids.push(c); }
+    }
+    if active_section { sort_active_indices(&mut kids, prio); }
+    else { sort_inactive_indices(&mut kids, rows, sub_upd); }
+
+    out.push(child_visible_row(&rows[idx], active, focused_subagent, sc.*, depth, is_last, kids.len() > 0, anc_mask));
+    sc.* += 1;
+
+    next_mask := if depth > 0 && !is_last && (depth - 1) < 63 {
+        anc_mask | (1.u64() << (depth - 1))
+    } else {
+        anc_mask
+    };
+    for k in kids.len() {
+        child_last := (k + 1) == kids.len();
+        emit_tree_node(
+            out, rows, parent_of, in_section, prio, sub_upd, active_section,
+            kids[k], depth + 1, child_last, next_mask, active, focused_subagent, sc
+        );
     }
 }
 
@@ -339,7 +551,8 @@ pub fn build_visible_rows(
             out.push(VisibleRow {
                 target_kind: TARGET_DIRECTOR,
                 id: a.id.clone(),
-                name: lbl,
+                name: lbl.to_string(),
+                full_name: lbl,
                 model: if a.model.len() > 0 { a.model.to_string() } else { root_model.to_string() },
                 effort: if a.effort.len() > 0 { a.effort.to_string() } else { root_effort.to_string() },
                 mode: mode_label(a.fast, a.ultrafast),
@@ -350,7 +563,10 @@ pub fn build_visible_rows(
                 is_waiting: is_waiting(a),
                 is_approval: a.state_u16 == borg_proto::TURN_STATE_AWAITING_APPROVAL,
                 is_failed: a.state_u16 == borg_proto::TURN_STATE_FAILED,
-                shortcut_idx: 0
+                started_ms: a.started_ms,
+                updated_ms: a.updated_ms,
+                shortcut_idx: 0,
+                ..
             });
             break;
         }
@@ -360,7 +576,8 @@ pub fn build_visible_rows(
         out.push(VisibleRow {
             target_kind: TARGET_DIRECTOR,
             id: [],
-            name: lbl,
+            name: lbl.to_string(),
+            full_name: lbl,
             model: root_model.to_string(),
             effort: root_effort.to_string(),
             mode: mode_label(root_fast, root_ultrafast),
@@ -371,52 +588,86 @@ pub fn build_visible_rows(
             is_waiting: false,
             is_approval: false,
             is_failed: false,
-            shortcut_idx: 0
+            shortcut_idx: 0,
+            ..
         });
     }
-    mut working_i := []u64();
-    mut waiting_i := []u64();
-    mut inactive_i := []u64();
+
+    none_idx := rows.len();
+    parent_of := resolve_parents(rows);
+
+    // An agent belongs in the active tree if it or any descendant is working or waiting.
+    // Priority: 0 = has working self/descendant, 1 = has waiting self/descendant, 2 = inactive.
+    mut prio := []u8();
+    mut in_active := []bool();
+    mut in_inactive := []bool();
+    mut sub_upd := []u64();
+    for i in rows.len() {
+        prio.push(2);
+        in_active.push(false);
+        in_inactive.push(false);
+        sub_upd.push(rows[i].updated_ms);
+    }
     for i in rows.len() {
         if rows[i].is_root { continue; }
-        if is_working(&rows[i]) { working_i.push(i); }
-        else if is_waiting(&rows[i]) { waiting_i.push(i); }
-        else { inactive_i.push(i); }
-    }
-    // Order inactive subagents by most recently active/stopped first (newest at top).
-    for k in 1..inactive_i.len() {
-        key := inactive_i[k];
-        key_ts := rows[key].updated_ms;
-        key_v7 := uuid_v7_ms(&rows[key].id);
-        mut j := k;
-        while j > 0 {
-            prev := inactive_i[j - 1];
-            prev_ts := rows[prev].updated_ms;
-            prev_v7 := uuid_v7_ms(&rows[prev].id);
-            newer := (key_ts > prev_ts)
-                || (key_ts == prev_ts && key_v7 > prev_v7)
-                || (key_ts == prev_ts && key_v7 == prev_v7 && key > prev);
-            if !newer { break; }
-            inactive_i[j] = prev;
-            j -= 1;
+        self_p: u8 = if is_working(&rows[i]) { 0 } else if is_waiting(&rows[i]) { 1 } else { 2 };
+        if self_p < 2 {
+            mut cur := i;
+            mut steps: u64 = 0;
+            while cur < none_idx && steps <= rows.len() {
+                in_active[cur] = true;
+                if self_p < prio[cur] { prio[cur] = self_p; }
+                cur = parent_of[cur];
+                steps += 1;
+            }
         }
-        inactive_i[j] = key;
     }
+    mut inactive_count: u64 = 0;
+    for i in rows.len() {
+        if rows[i].is_root { continue; }
+        if !in_active[i] {
+            in_inactive[i] = true;
+            inactive_count += 1;
+        }
+    }
+    // Propagate max updated_ms upward within inactive subtrees so recent subtrees rise to the top.
+    for i in rows.len() {
+        if !in_inactive[i] { continue; }
+        ts := rows[i].updated_ms;
+        mut cur := parent_of[i];
+        mut steps: u64 = 0;
+        while cur < none_idx && in_inactive[cur] && steps <= rows.len() {
+            if ts > sub_upd[cur] { sub_upd[cur] = ts; }
+            cur = parent_of[cur];
+            steps += 1;
+        }
+    }
+
+    mut active_roots := []u64();
+    for i in rows.len() {
+        if !in_active[i] { continue; }
+        p := parent_of[i];
+        if p == none_idx || !in_active[p] { active_roots.push(i); }
+    }
+    sort_active_indices(&mut active_roots, &prio);
+
     mut sc: u64 = 1;
-    for i in working_i {
-        out.push(child_visible_row(&rows[i], active, focused_subagent, sc));
-        sc += 1;
+    for k in active_roots.len() {
+        is_last := (k + 1) == active_roots.len();
+        emit_tree_node(
+            &mut out, rows, &parent_of, &in_active, &prio, &sub_upd, true,
+            active_roots[k], 0, is_last, 0, active, focused_subagent, &mut sc
+        );
     }
-    for i in waiting_i {
-        out.push(child_visible_row(&rows[i], active, focused_subagent, sc));
-        sc += 1;
-    }
-    if inactive_i.len() > 0 {
+
+    if inactive_count > 0 {
         chev := if inactive_expanded { "−" } else { "›" };
+        hdr_lbl := f"{chev}  Inactive · {inactive_count}";
         out.push(VisibleRow {
             target_kind: TARGET_INACTIVE,
             id: [],
-            name: f"{chev}  Inactive · {inactive_i.len()}",
+            name: hdr_lbl.to_string(),
+            full_name: hdr_lbl,
             model: "".to_string(),
             effort: "".to_string(),
             mode: "".to_string(),
@@ -427,12 +678,23 @@ pub fn build_visible_rows(
             is_waiting: false,
             is_approval: false,
             is_failed: false,
-            shortcut_idx: 9999
+            shortcut_idx: 9999,
+            ..
         });
         if inactive_expanded {
-            for i in inactive_i {
-                out.push(child_visible_row(&rows[i], active, focused_subagent, sc));
-                sc += 1;
+            mut inactive_roots := []u64();
+            for i in rows.len() {
+                if !in_inactive[i] { continue; }
+                p := parent_of[i];
+                if p == none_idx || !in_inactive[p] { inactive_roots.push(i); }
+            }
+            sort_inactive_indices(&mut inactive_roots, rows, &sub_upd);
+            for k in inactive_roots.len() {
+                is_last := (k + 1) == inactive_roots.len();
+                emit_tree_node(
+                    &mut out, rows, &parent_of, &in_inactive, &prio, &sub_upd, false,
+                    inactive_roots[k], 0, is_last, 0, active, focused_subagent, &mut sc
+                );
             }
         }
     }
@@ -455,6 +717,14 @@ fn clip_str(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, weight
     cut := ui_window::utf8_floor(b, lo);
     if cut == 0 { return "…".to_string(); }
     f"{b[0..cut].to_text_lossy()}…"
+}
+
+fn clip_intersect(a: ui_geometry::Rect, b: ui_geometry::Rect) -> ui_geometry::Rect {
+    x0 := a.x.max(b.x);
+    y0 := a.y.max(b.y);
+    x1 := (a.x + a.w).min(b.x + b.w);
+    y1 := (a.y + a.h).min(b.y + b.h);
+    ui_geometry::Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
 }
 
 pub struct Popover {
@@ -497,7 +767,71 @@ fn meta_line(r: &VisibleRow) -> string {
         if out.len() > 0 { out.append(" · "); }
         out.append(&r.mode);
     }
+    if r.usage.len() > 0 {
+        if out.len() > 0 { out.append(" · "); }
+        out.append(&r.usage);
+    }
     out
+}
+
+fn paint_tree_connectors(
+    w: &mut ui_window::Window,
+    list_rect: ui_geometry::Rect,
+    base_ix: i64,
+    ry: i64,
+    rh: i64,
+    icon_cy: i64,
+    vis_depth: u64,
+    r: &VisibleRow,
+    ease: f64
+) {
+    line_rgb: u32 = 0xffffff;
+    line_a: f64 = 0.22 * ease;
+
+    // Short vertical trunk dropping below a parent's icon into its nested children.
+    if r.has_children {
+        tx := base_ix + vis_depth.i64() * TREE_STEP_PX + 4;
+        y0 := icon_cy + 8;
+        if ry + rh > y0 {
+            w.fill_alpha(ui_geometry::Rect { x: tx, y: y0, w: 1, h: ry + rh - y0 }, line_rgb, line_a);
+        }
+    }
+
+    if vis_depth == 0 { return; }
+
+    // Continuous vertical rails for ancestors that still have siblings below.
+    for lvl in 0..(vis_depth - 1) {
+        if (r.ancestor_mask & (1.u64() << lvl)) != 0 {
+            lx := base_ix + lvl.i64() * TREE_STEP_PX + 4;
+            w.fill_alpha(ui_geometry::Rect { x: lx, y: ry, w: 1, h: rh }, line_rgb, line_a);
+        }
+    }
+
+    // Current-depth rounded L-connector (and downward continuation if more siblings follow).
+    px_col := base_ix + (vis_depth - 1).i64() * TREE_STEP_PX + 4;
+    end_x := base_ix + vis_depth.i64() * TREE_STEP_PX - 4;
+    rad: i64 = 6;
+    elbow_top := icon_cy - rad;
+    if elbow_top > ry {
+        w.fill_alpha(ui_geometry::Rect { x: px_col, y: ry, w: 1, h: elbow_top - ry }, line_rgb, line_a);
+    }
+    if !r.is_last_sibling {
+        cont_y := elbow_top + 1;
+        if ry + rh > cont_y {
+            w.fill_alpha(ui_geometry::Rect { x: px_col, y: cont_y, w: 1, h: ry + rh - cont_y }, line_rgb, line_a);
+        }
+    }
+    elbow_clip := clip_intersect(list_rect, ui_geometry::Rect { x: px_col, y: elbow_top, w: (end_x - px_col).max(0), h: rad + 1 });
+    if elbow_clip.w > 0 && elbow_clip.h > 0 {
+        w.clip_rect(elbow_clip);
+        w.card(
+            ui_geometry::Rect { x: px_col, y: icon_cy - rad * 2, w: (end_x - px_col) + rad * 2, h: rad * 2 + 1 },
+            rad.f64(), 2.0, 1.15,
+            0, 0.0, 0, 0.0,
+            line_rgb, line_a
+        );
+        w.clip_rows(list_rect.y, list_rect.h);
+    }
 }
 
 impl Popover {
@@ -615,7 +949,7 @@ impl Popover {
             total_h += rh;
         }
 
-        pop_w := (w.width - 32).min(480).max(300);
+        pop_w := (w.width - 32).min(500).max(320);
         hdr_h: i64 = 46;
         foot_h: i64 = 30;
         max_list_h: i64 = (w.height - 200).clamp(160, 400);
@@ -676,6 +1010,7 @@ impl Popover {
         w.fill_alpha(ui_geometry::Rect { x: bx + 14, y: by + hdr_h - 1, w: pop_w - 28, h: 1 }, 0xffffff, 0.06 * ease);
 
         // Clipped scrollable rows
+        now_ms := net_tunnel::wall_ms();
         w.clip_rows(self.list_rect.y, self.list_rect.h);
         mut ry := self.list_rect.y + 4 - self.scroll_px;
         for idx in self.visible.len() {
@@ -703,8 +1038,14 @@ impl Popover {
                     continue;
                 }
 
+                // Tree hierarchy connectors & indented icon column
+                vis_depth := r.depth.u64().min(MAX_VIS_DEPTH);
+                base_ix := rr.x + 12;
+                indent := vis_depth.i64() * TREE_STEP_PX;
+                ix := base_ix + indent;
+                paint_tree_connectors(w, self.list_rect, base_ix, ry, rh, rr.y + 16, vis_depth, r, ease);
+
                 // Left status glyph always reflects true agent state (active row highlight marks viewed agent)
-                ix := rr.x + 12;
                 working := r.is_working && !r.is_approval;
                 if working {
                     w.spinner(ix, rr.y + 11, ui_palette::SUBAGENT_PURPLE, 0.96 * ease);
@@ -717,11 +1058,12 @@ impl Popover {
                     w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.86 * ease, dcol, 0.86 * ease, 0, 0.0);
                 }
 
-                // Right-aligned quiet state + optional context usage
+                // Right-aligned quiet state + elapsed duration
+                dur := row_duration(r, now_ms);
                 mut right_lbl := r.state_label.to_string();
-                if r.usage.len() > 0 {
+                if dur.len() > 0 {
                     if right_lbl.len() > 0 { right_lbl.append(" · "); }
-                    right_lbl.append(&r.usage);
+                    right_lbl.append(&dur);
                 }
                 rw := if right_lbl.len() > 0 { w.label_width_tabular(&right_lbl, 12.0, 500.0) ?? 56 } else { 0 };
                 st_col: u32 = if r.is_approval { ui_palette::WARN_AMBER }
@@ -737,20 +1079,24 @@ impl Popover {
                     w.clear_sweep();
                 }
 
-                // Line 1: Agent name
-                tx := rr.x + 30;
-                name_w := (rr.w - 42 - rw - 10).max(80);
+                // Line 1: Agent name (quietly dimmed for non-active ancestors/idle rows so active work pops)
+                tx := ix + 18;
+                name_w := (rr.x + rr.w - tx - rw - 22).max(60);
+                quiet_row := !r.is_working && !r.is_waiting && !r.is_approval && !r.is_failed && r.target_kind != TARGET_DIRECTOR;
+                name_col: u32 = if r.is_focused || sel || hov { 0xfaf4f1 }
+                    else if quiet_row { 0xb5abb0 }
+                    else { 0xe6dce0 };
                 nm := clip_str(w, &r.name, name_w, 13.5, if r.is_focused || sel { 600.0 } else { 540.0 });
-                w.label(tx, rr.y + 20, name_w, &nm, if r.is_focused || sel || hov { 0xfaf4f1 } else { 0xe2d8dc }, 13.5, if r.is_focused || sel { 600.0 } else { 540.0 });
+                w.label(tx, rr.y + 20, name_w, &nm, name_col, 13.5, if r.is_focused || sel { 600.0 } else { 540.0 });
 
-                // Line 2: Compact quiet metadata (shortcut · model · effort · mode)
+                // Line 2: Compact quiet metadata (shortcut · model · effort · mode · context)
                 meta := meta_line(r);
                 if meta.len() > 0 {
-                    mw := (rr.w - 42).max(80);
+                    mw := (rr.x + rr.w - tx - 12).max(60);
                     ms := clip_str(w, &meta, mw, 11.5, 430.0);
                     w.label(tx, rr.y + 36, mw, &ms, if sel { 0xcdbfc4 } else { 0x8c8288 }, 11.5, 430.0);
                 }
-                w.describe(.Button, &r.name, &r.state_label, r.is_focused, rr.x, rr.y, rr.w, rr.h);
+                w.describe(.Button, &r.full_name, &r.state_label, r.is_focused, rr.x, rr.y, rr.w, rr.h);
             }
             ry += rh;
         }

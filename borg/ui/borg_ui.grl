@@ -936,7 +936,7 @@ fn activate_team_row(
         return;
     }
     id := team_pop.visible[idx].id.to_vec();
-    nm := team_pop.visible[idx].name.to_string();
+    nm := team_pop.visible[idx].full_name.to_string();
     if app.focus_subagent(&id, &nm) {
         reader.* = ui_reading::new();
         picker.close();
