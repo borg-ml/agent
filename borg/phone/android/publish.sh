@@ -9,7 +9,7 @@ apk=$1; repo=${BORG_REPO:-borg-ml/agent}
 export PATH="$JAVA_HOME/bin:$PATH"
 tools=$ANDROID_HOME/build-tools/35.0.0
 # An update installs only over an app signed with the same key.
-want=f8dded541d0649e75b2f646fafb13534fa26c5544f5aa3fa34993c57e8dd07fe
+want=e50a4d89776f229673dadec21af05c464fc0095ab05c22b618db82f62ba44633
 "$tools/apksigner" verify --print-certs "$apk" | grep -q "SHA-256 digest: $want" ||
     { echo "$apk is not signed with the published app's key (BORG_KEYSTORE)" >&2; exit 1; }
 version=$("$tools/aapt2" dump badging "$apk" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)

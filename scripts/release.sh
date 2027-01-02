@@ -361,7 +361,7 @@ publish_github_release() {
   echo "Building signed Android arm64 APK ($version)..."
   bash borg/phone/android/build.sh "$work/$apk" arm64-v8a
   PATH="${JAVA_HOME:-$HOME/Android/jdk}/bin:$PATH" "${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools/35.0.0/apksigner" \
-    verify --print-certs "$work/$apk" | grep -q "SHA-256 digest: f8dded541d0649e75b2f646fafb13534fa26c5544f5aa3fa34993c57e8dd07fe" ||
+    verify --print-certs "$work/$apk" | grep -q "SHA-256 digest: e50a4d89776f229673dadec21af05c464fc0095ab05c22b618db82f62ba44633" ||
     die "$apk is not signed with the published app key (BORG_KEYSTORE)"
   (cd "$work" && sha256sum "$apk" > "$apk.sha256")
   desktop_packages "$tag" "$work"
@@ -426,7 +426,7 @@ publish_github_release() {
   done
   [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == false ]] || die "release $tag is still a draft after publish"
   echo "Updating rolling Android pre-release link..."
-  bash borg/phone/android/publish.sh "$work/$apk"
+  bash "${publish_script_root:-$repo_root}/borg/phone/android/publish.sh" "$work/$apk"
   rm -rf -- "$work"
 }
 
@@ -504,6 +504,7 @@ if [[ $release_kind == resume ]]; then
   remote_tag=$(git ls-remote --exit-code --refs "$remote" "refs/tags/$tag" | cut -f1)
   [[ $remote_tag == "$(git rev-parse "refs/tags/$tag")" ]] || die "remote tag differs for $tag"
   resume_root=$repo_root
+  publish_script_root=$resume_root
   release_tree=$(mktemp -d "${TMPDIR:-/tmp}/borg-resume.XXXXXX")
   git worktree add --quiet --detach "$release_tree" "$tag_commit"
   trap 'cd "$resume_root"; git worktree remove --force "$release_tree"' EXIT
