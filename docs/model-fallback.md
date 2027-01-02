@@ -16,6 +16,14 @@ change it. Only when no route in the chain is left does the turn fail.
 fallback = ["claude-opus-5-6@max", "gpt-6.2-sol@xhigh", "opencode-go/deepseek-v4.1-flash"]
 ```
 
+An OpenAI `cyber_policy` refusal ends the attempt. It is not a temporary outage:
+Borg does not retry it or forward the prompt to another route.
+
+Before choosing a fallback, the daemon re-reads the route list and named chains
+from the configured user and project files. An edit applies to an existing session
+without resetting the current model or retrying routes already used this turn.
+An invalid file does not authorize use of a previously saved route.
+
 A new session started without `--provider` or `--model` begins on the model the
 last interactive session used, or on the first route when there is none,
 provided its subscription is signed in (or the route allows API billing);

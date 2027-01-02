@@ -517,7 +517,7 @@ fn stream_failure(code: &[u8], message: &[u8]) -> prov_types::ProviderEvent {
             }
         );
     }
-    if (code == "insufficient_quota") || (code == "content_filter") {
+    if (code == "insufficient_quota") || (code == "content_filter") || (code == "cyber_policy") {
         return prov_types::failure(.Fatal, code, message);
     }
     if code.len() == 0 {

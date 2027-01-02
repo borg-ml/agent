@@ -269,15 +269,17 @@ fn journal(d: &rt_daemon::Daemon, raw: &[u8]) -> Journal {
 fn test_fallback_skips_unavailable_route(t: &mut Tally, mock: &str) {
     root := tmp_root("fallback");
     prov_auth::write_secret_file(&f"{root}/home/.claude/.credentials.json", &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-OLD\",\"refreshToken\":\"\",\"expiresAt\":{prov_auth::now_ms() - 60000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}},\"borgClaudeSubscription\":{{\"accountUuid\":\"acct-test-1\",\"organizationUuid\":\"org-test-1\"}}}}".bytes()) ?? ();
-    write_text(&f"{root}/cfg/agent.toml", "[models]\nfallback = [\"claude-opus-5-6@xhigh\", \"opencode-go/deepseek-v4.1-flash@high\"]\n");
     mut cfg := daemon_cfg(&root, mock);
     cfg.provider = "nonesuch".to_string();
     cfg.model = "none".to_string();
+    cfg.env.push(hdr("OPENAI_API_KEY", "mock"));
     cfg.env.push(hdr("OPENCODE_GO_API_KEY", "sk-go-flash"));
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     raw := rt_daemon::new_uuid();
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"fallback", b"nonesuch", b"none").expect("create_session succeeds");
     base := seen(mock).len();
+    // A user can edit the shared chain while this daemon is already running.
+    write_text(&f"{root}/cfg/agent.toml", "[models]\nfallback = [\"claude-opus-5-6@xhigh\", \"opencode-go/deepseek-v4.1-flash@high\"]\n");
     d.submit_prompt(si, b"FALLBACK_CHAIN_PROBE", false);
     check(t, spin_idle(&mut d, si, 15000), "fallback: turn completed past unavailable Opus");
     j := journal(&d, &raw);
@@ -293,6 +295,18 @@ fn test_fallback_skips_unavailable_route(t: &mut Tally, mock: &str) {
     check(t, called == "deepseek-v4.1-flash", f"fallback: provider received the stripped OpenCode Go model id ({called})");
     ctx := d.session_settings_json(si);
     check(t, (text_at(&ctx, b"provider") == "opencode-go") && (text_at(&ctx, b"model") == "opencode-go/deepseek-v4.1-flash"), "fallback: the session stays on the selected Go route");
+    // This refusal must terminate without retries or a request to any fallback provider.
+    policy := rt_daemon::new_uuid();
+    ps := d.create_session(&policy, f"{root}/ws".bytes(), b"policy", b"openai", b"gpt-5").expect("policy session");
+    before := seen(mock).len();
+    d.submit_prompt(ps, b"POLICY_STOP_PROBE", false);
+    check(t, spin_idle(&mut d, ps, 5000), "policy refusal: no retries");
+    calls := seen(mock);
+    mut sent := 0;
+    for k in before..calls.len() {
+        if contains(text_at(&calls[k], b"body").bytes(), b"POLICY_STOP_PROBE") { sent += 1; }
+    }
+    check(t, (sent == 1) && (text_at(&d.session_settings_json(ps), b"provider") == "openai"), "policy refusal: exactly one request, no fallback");
     d.shutdown();
     rm_rf(root.bytes());
 }
@@ -2997,6 +3011,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send_body(200, 'text/event-stream', sse(ev))
         if self.path.endswith('/v1/responses/compact'):
             return self.reply(200, {'id': 'resp_cmp_bg', 'output': [{'type': 'compaction', 'id': 'cmp_bg_1', 'encrypted_content': 'gAAAAAbgmock'}], 'usage': {'input_tokens': 500, 'output_tokens': 20}})
+        if self.path.endswith('/responses') and 'POLICY_STOP_PROBE' in raw:
+            ev = [('response.failed', {'response': {'error': {'code': 'cyber_policy', 'message': 'policy refusal'}}})]
+            return self.send_body(200, 'text/event-stream', sse(ev))
         if self.path.endswith('/responses') and 'BG_OAI_PROBE' in raw:
             body = json.loads(raw)
             inp = json.dumps(body.get('input') or [])

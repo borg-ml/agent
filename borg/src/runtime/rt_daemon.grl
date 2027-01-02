@@ -13083,6 +13083,11 @@ impl Daemon {
         if !self.sessions[si].turn.active {
             return;
         }
+        // A policy refusal is terminal even if a transport labeled it transient.
+        if code.ends_with(b"cyber_policy") {
+            self.fail_turn(si, why);
+            return;
+        }
         turn := self.sessions[si].turn.id;
         sp := self.sessions[si].turn.step_provider.bytes().to_text_lossy();
         sm := self.sessions[si].turn.step_model.bytes().to_text_lossy();
@@ -13618,6 +13623,12 @@ impl Daemon {
         if self.sessions[si].is_scout || self.sessions[si].named_model {
             return false;
         }
+        // A long-lived daemon can outlast an edit by the CLI or another client. Refresh
+        // route definitions only, without changing this turn's model or its tried set.
+        // Never use a stale, possibly revoked route when the file is invalid.
+        current := load_file_config(&self.cfg) ?? return false;
+        self.settings.models.fallback = current.borg.models.fallback;
+        self.settings.models.chains = current.borg.models.chains;
         routes := self.settings.resolve_fallback() ?? return false;
         cur := f"{self.provider_id(si)}|{self.sessions[si].model}";
         if !self.sessions[si].turn.tried_routes.contains(&cur) {

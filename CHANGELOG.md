@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.3)
 
+- Running daemons now pick up edits to fallback routes before switching providers. OpenAI `cyber_policy` refusals stop the turn without retries or failover. Restart once to pick up the daemon change.
+
 - Code Mode now returns large project board pages as complete records instead of cut-off text. Restart the daemon once to use the compiled fix.
 
 - Provider waits, automatic retries and failed turns now appear as expandable activity rows. Retry counts and delays stay visible without mixing technical errors into the reply.

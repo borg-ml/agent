@@ -16,7 +16,6 @@ use ffi_crypto;
 use ffi_client;
 use ffi_push;
 use ffi_media;
-use borg_config;
 use borg_proto;
 use borg_types;
 use net_http;
@@ -2663,7 +2662,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
 
     // 5. `[models] fallback` to an ACP route (`gemini-4-neon@high`) continues a failing HTTP turn
     //    on ACP with canonical replay instead of skipping ACP routes.
-    d.settings.models.fallback.push(borg_config::RouteEntry { spec: "gemini-4-neon@high".to_string(), allow_api_billing: false });
+    fs::write(f"{root}/cfg/agent.toml".bytes(), b"[models]\nfallback = [\"gemini-4-neon@high\"]\n") ?? panic("write ACP fallback");
     fb_sid := create_session(&mut c, &mut d, &f"{root}/ws", "glm", "glm-5.3");
     fb_si := d.session_index(&fb_sid) ?? 0;
     subscribe(&mut c, &mut d, &fb_sid);
