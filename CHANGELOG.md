@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.3)
 
+- Chat now leaves the usual spacing below wide screenshots instead of reserving extra blank space for the original image height.
+
 - On daemon restart, lost background watches are now reported as unconfirmed rather than failed. Check for surviving work before relaunching a build. Restart the daemon once to load the compiled recovery notice.
 
 - Pinned Grail `6aa2f835f40e`: write failures as `Err(...)` in Borg and its protocol generator, and use copied pattern values directly.

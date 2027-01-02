@@ -444,6 +444,7 @@ pub fn clone_image(img: &[u8], text: &[u8] = b"") -> bool {
     }
 }
 
+pub const THUMB_WIDTH: u32 = 1024;
 $copy pub struct Image { vk: u64 = 0, texture: u32 = 0, pub width: u32 = 0, pub height: u32 = 0 }
 
 impl Image {
@@ -2020,7 +2021,7 @@ impl Window {
         mut rows := ffi_media::U32Out { val: 0 };
         unsafe {
             if ffi_media::borg_img_decode(bytes, &mut src) != 0 { return Image { .. }; }
-            rc := ffi_media::borg_img_fit(src, if !large { 1024 } else if phone() { 3072 } else { 4096 }, if !large { 768 } else if phone() { 3072 } else { 4096 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
+            rc := ffi_media::borg_img_fit(src, if !large { THUMB_WIDTH } else if phone() { 3072 } else { 4096 }, if !large { 768 } else if phone() { 3072 } else { 4096 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
             ffi_media::borg_img_free(&mut src);
             if rc != 0 { return Image { .. }; }
             width := fit.width;

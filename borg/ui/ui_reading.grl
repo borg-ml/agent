@@ -650,6 +650,15 @@ pub fn group_should_auto_collapse(t: &ui_transcript::Transcript, grp_start: u64,
     true
 }
 
+// Match Window.picture's aspect fit without upscaling. Other preview types have fixed heights.
+fn picture_height(msg: &ui_transcript::Message, width: i64) -> i64 {
+    limit := msg.image_rows.i64() * 24;
+    (iw, ih) := msg.image_size;
+    if iw == 0 || ih == 0 { return limit; }
+    span := width.min(ui_window::THUMB_WIDTH.i64()).min(iw.i64());
+    (ih.f64() * span.f64() / iw.f64()).ceil().i64().min(limit).max(1)
+}
+
 fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], expanded: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
     msg := t.view(idx);
     if msg.language == "compaction" {
@@ -997,8 +1006,11 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 h: if i + 1 == lines.len() { 25 } else { 18 }, .. });
         }
         if msg.image_rows == 1 { return; }
-        for i in msg.image_rows {
-            rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".to_string(), heading: false, user: false, picture: true, .. });
+        // Keep 24 px scroll anchors, but don't reserve a full row for the last few pixels.
+        h := picture_height(msg, width);
+        for i in ((h + 23) / 24).u64() {
+            rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".to_string(), heading: false, user: false,
+                picture: true, h: (h - i.i64() * 24).min(24), .. });
         }
         return;
     }
@@ -4514,11 +4526,10 @@ impl Reader {
         if top >= bottom { return; }
         t_idx := app.transcript.locate(row.block);
         if t_idx >= app.transcript.len() { return; }
-        (image_rows, is_preview, blob, blob_bytes) := {
+        (h, is_preview, blob, blob_bytes) := {
             mv := app.transcript.view(t_idx);
-            (mv.image_rows, mv.language == "preview", mv.blob, mv.blob_bytes)
+            (picture_height(mv, width), mv.language == "preview", mv.blob, mv.blob_bytes)
         };
-        h := image_rows.i64() * 24;
         // Header refraction and layout overscan are not visible transcript content.
         shown := app.images.visible && bottom > TOP_Y && top + h > TOP_Y;
         if is_preview {
@@ -4530,6 +4541,7 @@ impl Reader {
         image := if shown { app.fetch_or_decode_image(w, blob, auto, blob_bytes) } else { app.images.cached_frame(blob) };
         if Some(img) := image {
             if w.drawable(img) {
+                if app.transcript.set_image_size(t_idx, img.width, img.height) { app.dirty = true; }
                 w.picture(img, left, top, width, h, 0, bottom);
                 return;
             }

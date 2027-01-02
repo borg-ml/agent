@@ -44,8 +44,9 @@ pub struct Message {
     pub text: string,
     pub streaming: bool,
     pub blob: [32]u8 = [0; 32],
-    // Zero for text, one for caption-only, otherwise reserved image lines.
+    // Zero for text, one for caption-only, otherwise the inline height limit in rows.
     pub image_rows: u64 = 0,
+    pub image_size: (u32, u32) = (0, 0),
     pub blob_bytes: u64 = 0,
     pub preview_kind: string = "".to_string(),
     // Byte starts after the first fragment. Common short messages need none.
@@ -1277,7 +1278,8 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         }
         row.blob_bytes = im.byte_len();
         for i in 32 { row.blob[i] = im.blob_id()[i]; }
-        row.image_rows = if im.height() == 0 { 12 } else { ((im.height().u64() + 23) / 24).min(12).max(2) };
+        row.image_rows = 12;
+        row.image_size = (im.width(), im.height());
         return Some(row);
     }
     if block.has_markdown() {
@@ -1555,7 +1557,7 @@ impl Transcript {
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
         m := &self.rows[index];
-        Some(Message { block_id: m.block_id, user: m.user, brief_from: m.brief_from.to_string(), language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, preview_kind: m.preview_kind.to_string(), blob_bytes: m.blob_bytes, .. })
+        Some(Message { block_id: m.block_id, user: m.user, brief_from: m.brief_from.to_string(), language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, image_size: m.image_size, preview_kind: m.preview_kind.to_string(), blob_bytes: m.blob_bytes, .. })
     }
 
     pub fn clear(&mut self) {
@@ -1698,6 +1700,15 @@ impl Transcript {
             j += 1;
         }
         if !has_prose { first_img } else { None }
+    }
+
+    // Pending uploads have no dimensions yet, and remote thumbnails can be smaller.
+    pub fn set_image_size(&mut self, index: u64, width: u32, height: u32) -> bool {
+        (w, h) := self.rows[index].image_size;
+        if w == width && h == height { return false; }
+        self.rows[index].image_size = (width, height);
+        self.revision += 1;
+        true
     }
 
     pub fn is_image_block(&self, id: u64) -> bool {
