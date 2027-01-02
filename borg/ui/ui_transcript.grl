@@ -123,8 +123,12 @@ impl Message {
         else { false }
     }
 
+    pub fn is_activity_notice(&self) -> bool {
+        self.language == "notice" && self.tool_summary.len() > 0
+    }
+
     pub fn last_part(&self) -> u64 {
-        if (self.language != "notice") && (self.language != "compaction") && (self.detail.len() > 0) && !self.expanded { 0 } else { self.cuts.len() }
+        if (self.language != "notice" || self.is_activity_notice()) && (self.language != "compaction") && (self.detail.len() > 0) && !self.expanded { 0 } else { self.cuts.len() }
     }
 
     pub fn is_codemode(&self) -> bool {
@@ -304,7 +308,7 @@ fn notice_label(code: &[u8]) -> string {
     if c == "goal_error" { return "Goal error".to_string(); }
     if c == "turn_failed" { return "Turn failed".to_string(); }
     if c == "turn_cancelled" { return "Turn cancelled".to_string(); }
-    if c == "turn_retry" { return "Retrying".to_string(); }
+    if c == "turn_retry" { return "Retry".to_string(); }
     if c == "model_fallback" { return "Model fallback".to_string(); }
     if c == "login_switch" { return "Login switch".to_string(); }
     if c == "usage_limit_scheduled" || c == "usage_limit_resumed" { return "Usage limit".to_string(); }
@@ -317,6 +321,61 @@ fn notice_label(code: &[u8]) -> string {
     if c == "provider_wait" { return "Provider wait".to_string(); }
     if c.len() > 0 { return c; }
     "Notice".to_string()
+}
+
+// The journal carries the daemon's sentence, not structured retry metadata.
+// Keep it verbatim for expansion and only shorten the formats we recognize.
+fn notice_digits(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 10 { return false; }
+    for c in s { if c < b'0' || c > b'9' { return false; } }
+    true
+}
+
+fn notice_cause(raw: &[u8]) -> string {
+    if raw.starts_with(b"connection_lost:") { return "Connection lost".to_string(); }
+    // Prefer the explanation over a leading machine code such as invalid_api_key.
+    if Some(sep) := raw.find(b": ") {
+        code := raw[..sep];
+        if code.find(b"_").is_some() && code.find(b" ").is_none() && sep < 64 {
+            reason := first_line_preview(&raw[sep + 2..].to_text_lossy(), 112);
+            if reason.len() > 0 { return reason; }
+        }
+    }
+    first_line_preview(&raw.to_text_lossy(), 112)
+}
+
+fn retry_info(raw: &[u8]) -> (string, string, string)? {
+    delay := b"; retrying in ";
+    attempt := b"s (attempt ";
+    cut := raw.find(delay)?;
+    if !raw.ends_with(b")") { return None; }
+    tail := raw[cut + delay.len()..raw.len() - 1];
+    pos := tail.find(attempt)?;
+    counts := tail[pos + attempt.len()..];
+    sep := counts.find(b" of ")?;
+    if !notice_digits(tail[..pos]) || !notice_digits(counts[..sep]) || !notice_digits(counts[sep + 4..]) { return None; }
+    Some((tail[..pos].to_text_lossy(), counts.to_text_lossy(), notice_cause(raw[..cut])))
+}
+
+fn activity_notice(id: u64, code: &[u8], text: string, level: u16) -> Message {
+    mut title := notice_label(code);
+    mut summary := "".to_string();
+    if code == "provider_wait" {
+        prefix := b"Waiting for the provider. No new text or reasoning summary for ";
+        b := text.bytes();
+        if b.starts_with(prefix) && b.ends_with(b"s.") && b.len() > prefix.len() + 2 {
+            seconds := b[prefix.len()..b.len() - 2];
+            if notice_digits(seconds) { summary = f"No output for {seconds.to_text_lossy()}s"; }
+        }
+    } else if code == "turn_retry" {
+        if Some((delay, counts, cause)) := retry_info(text.bytes()) {
+            title = f"Retry {counts}";
+            summary = f"{delay}s delay  ·  {cause}";
+        }
+    }
+    if summary.len() == 0 { summary = notice_cause(text.bytes()); }
+    Message { block_id: id, user: false, language: "notice", text, detail: title,
+        tool_summary: summary, level, streaming: false, .. }
 }
 
 fn to_lower_ascii(raw: &str) -> string {
@@ -1390,8 +1449,10 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
                 });
             }
         }
-        mut label := notice_label(code);
-        mut text := notice.text().to_string();
+        text := notice.text().to_string();
+        if code == "provider_wait" || code == "turn_retry" || code == "turn_failed" {
+            return Some(activity_notice(id, code, text, level));
+        }
         if (code == "team_message") || (code == "peer_message") || (code == "task_message") {
             (_, is_peer, sender, mbody) := parse_agent_or_peer_msg(text.bytes(), code);
             // A spawn brief starts the conversation; do not fold it into an action group.
@@ -1421,7 +1482,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
                 status: st, level, streaming: false, ..
             });
         }
-        return Some(Message { block_id: id, user: false, language: "notice", text, detail: label,
+        return Some(Message { block_id: id, user: false, language: "notice", text, detail: notice_label(code),
             level, streaming: false, .. });
     }
     None

@@ -15,6 +15,7 @@ use ui_images;
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
 const TOP_Y: i64 = 54;
+const ACTIVITY_INSET: i64 = 15;
 const TAIL_PAD: i64 = 18;
 const ACTION_VIEWPORT_MAX: u64 = 8;
 const PI_PREVIEW_LINES: u64 = 10;
@@ -59,6 +60,7 @@ struct Row {
     compact_hdr: bool = false,
     preview_header: bool = false,
     compact_body: bool = false,
+    activity: bool = false,
     plan_hdr: bool = false,
     plan_step: bool = false,
     plan_footer: bool = false,
@@ -155,7 +157,7 @@ fn bezier_ease_out(t_in: f64) -> f64 {
 fn before(a: Point, b: Point) -> bool { a.block < b.block || (a.block == b.block && a.byte < b.byte) }
 
 fn text_baseline(row: &Row) -> i64 {
-    if row.md_snippet { return row.h / 2 + 4; }
+    if row.md_snippet || row.activity { return row.h / 2 + 4; }
     if row.tool_row || row.group_row { return 15; }
     if row.compact_hdr { return 18; }
     17
@@ -661,9 +663,24 @@ fn picture_height(msg: &ui_transcript::Message, width: i64) -> i64 {
 
 fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], expanded: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
     msg := t.view(idx);
-    if msg.language == "compaction" {
+    activity := msg.is_activity_notice();
+    if activity || msg.language == "compaction" {
         if msg.level == 99 { return; }
-        if part == 0 {
+        if activity {
+            if part == 0 {
+                if idx > 0 && !t.view(idx - 1).is_activity_notice() && !is_tool_msg(t.view(idx - 1)) {
+                    rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 8, spacer: true, .. });
+                }
+                rows.push(Row {
+                    block: msg.block_id, start: 0, text: f"{msg.detail}  {msg.tool_summary}",
+                    heading: true, user: false, code: false, h: 22, activity: true, toggle: true,
+                    tool_expanded: msg.expanded, tool_name: msg.detail.to_string(), tool_summary: msg.tool_summary.to_string(),
+                    streaming_badge: idx + 1 == t.journal_len() && msg.level == borg_proto::NOTICE_LEVEL_WARNING,
+                    tint: if msg.level == borg_proto::NOTICE_LEVEL_ERROR { ui_palette::ERR_VERB } else { ui_palette::TEXT_SECONDARY }, ..
+                });
+            }
+            if !msg.expanded { return; }
+        } else if part == 0 {
             if idx > 0 {
                 rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
             }
@@ -682,7 +699,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
         if end_c > first_c {
             cstyle := ui_type::Style { px: 12.5 * w.scale, weight: 400.0, tabular: false };
             clines := w.layout(false, b_c[first_c..end_c], cstyle, (width - 24).max(80).f64() * w.scale);
-            ctint: u32 = if msg.status == ui_transcript::COMPACT_FAILED { 0xf08c96 } else { 0x8c8288 };
+            ctint: u32 = if activity { ui_palette::TEXT_SECONDARY } else if msg.status == ui_transcript::COMPACT_FAILED { 0xf08c96 } else { 0x8c8288 };
             for shaped in clines {
                 mut l := shaped;
                 s0 := first_c + l.start;
@@ -692,11 +709,11 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 rows.push(Row {
                     block: msg.block_id, start: s0 + 1, text: txt,
                     heading: false, user: false, code: false, h: 19,
-                    compact_body: true, tint: ctint, line: l, ..
+                    compact_body: !activity, activity, tint: ctint, line: l, ..
                 });
             }
         }
-        if part == msg.cuts.len() {
+        if !activity && part == msg.cuts.len() {
             rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
         }
         return;
@@ -1023,7 +1040,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
     if part == 0 && msg.detail.len() == 0 {
         if cont {
             // 10px breathing gap after a tool group or preceding prose paragraph
-            if prev_tool || prev_prose {
+            if prev_tool || prev_prose || (prev_exists && t.view(idx - 1).is_activity_notice()) {
                 rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 10, spacer: true, .. });
             }
         } else {
@@ -3460,7 +3477,7 @@ impl Reader {
         i := self.row_at_y(y) ?? (if y < TOP_Y { 0 } else { self.shown() - 1 });
         row := &self.rows[i];
         if row.heading || row.picture || row.spacer || row.text.len() != row.line.end { return false; }
-        dx := (x - left).f64() * self.scale;
+        dx := (x - left - (if row.activity { ACTIVITY_INSET } else { 0 })).f64() * self.scale;
         mut caret: u64 = 0;
         if Some(v) := &row.visual {
             for c in &v.clusters {
@@ -3499,7 +3516,7 @@ impl Reader {
         Some(i) := self.row_at_y(y) else { return false; };
         row := &self.rows[i];
         if row.heading || row.picture || row.spacer || row.text.len() != row.line.end { return false; }
-        dx := (x - left).f64() * self.scale;
+        dx := (x - left - (if row.activity { ACTIVITY_INSET } else { 0 })).f64() * self.scale;
         mut caret: u64 = 0;
         if Some(v) := &row.visual {
             for c in &v.clusters {
@@ -4105,6 +4122,23 @@ impl Reader {
             }
             w.label(cx + 14, y - 1, end_x - cx - 11, "responding", 0xa89ca1, 12.0, 480.0);
             if app.cfg.animations { w.clear_sweep(); }
+        }
+    }
+
+    fn draw_activity(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, running: bool, fade: f64) {
+        if !row.heading {
+            w.label(left + ACTIVITY_INSET, y, width - 24, &row.text, row.tint, 12.5, 400.0);
+            return;
+        }
+        color := if running && row.streaming_badge { ui_palette::WARN_AMBER } else { row.tint };
+        w.chevron(left, y - 9, ui_palette::TEXT_DIM, fade, if row.tool_expanded { 0.0 } else { CHEV_CLOSED_RAD });
+        tw := w.label_width(&row.tool_name, 12.5, 560.0) ?? 80;
+        w.label(left + ACTIVITY_INSET, y, tw + 2, &row.tool_name, color, 12.5, 560.0);
+        offset := ACTIVITY_INSET + tw + 10;
+        avail := width - offset;
+        if avail > 16 {
+            summary := clip_ellipsis(w, &row.tool_summary, avail, 12.5, 410.0);
+            w.label(left + offset, y, avail, &summary, ui_palette::TEXT_MUTED, 12.5, 410.0);
         }
     }
 
@@ -4885,6 +4919,8 @@ impl Reader {
                     Reader::draw_plan_footer(w, left, ay_top, width, ar, fade, false);
                 } else if ar.qa_kind != 0 {
                     Reader::draw_qa_row(w, left, ay_top, width, ar, fade);
+                } else if ar.activity {
+                    Reader::draw_activity(w, left, ay, width, ar, app.running, fade);
                 } else if ar.compact_hdr {
                     Reader::draw_compact_header(w, left, ay, width, ar, app.utc_offset_s, fade, app.cfg.animations);
                 } else if ar.compact_body {
@@ -4978,7 +5014,9 @@ impl Reader {
             action := if row.preview_header { "Preview" } else if row.inspect { "Inspect" } else if row.html { "Open isolated view" } else { "Edit cell" };
             if w.accessible && row.text.len() > 0 {
                 title := if show_action { f"{row.text} · {action}" } else { row.text.to_string() };
-                w.describe(if row.heading { .Heading } else { .Label }, &title, "",
+                disclosure := row.activity && row.heading;
+                state := if !disclosure { "" } else if row.tool_expanded { "Expanded" } else { "Collapsed" };
+                w.describe(if disclosure { .Button } else if row.heading { .Heading } else { .Label }, &title, state,
                     row.heading && self.target != 0 && row.block == self.target, left, row_top, width, row.h);
             }
             if row.block >= a.block && row.block <= b.block && (a.block != b.block || a.byte != b.byte) {
@@ -5006,8 +5044,9 @@ impl Reader {
                                     if send > sx { w.fill(ui_geometry::Rect { x: left + sx, y: y - 16, w: send - sx, h: 22 }, 0x432b38); }
                                 }
                             } else {
-                                sx := edge(&row.line, lo, w.scale);
-                                send := edge(&row.line, hi, w.scale).min(width);
+                                inset := if row.activity { ACTIVITY_INSET } else { 0 };
+                                sx := inset + edge(&row.line, lo, w.scale);
+                                send := (inset + edge(&row.line, hi, w.scale)).min(width);
                                 if send > sx { w.fill(ui_geometry::Rect { x: left + sx, y: y - 16, w: send - sx, h: 22 }, 0x432b38); }
                             }
                         }
@@ -5023,11 +5062,13 @@ impl Reader {
                     w.card(ui_geometry::Rect { x: left - 12, y: row_top, w: width + 24, h: row.h }, 6.0, 4.0, 1.0,
                         0x2a1e24, 0.96, 0x22181d, 0.96, 0xf27d24, 0.55);
                     w.fill(ui_geometry::Rect { x: left - 12, y: row_top + 1, w: 3, h: row.h - 2 }, 0xf27d24);
-                } else if row_hov && row.tool_row && self.focused_tool == 0 {
+                } else if row_hov && (row.tool_row || row.activity) && self.focused_tool == 0 {
                     w.card(ui_geometry::Rect { x: left - 8, y: row_top, w: width + 16, h: row.h }, 6.0, 4.0, 0.0,
                         0xffffff, 0.005 * fade, 0xffffff, 0.004 * fade, 0, 0.0);
                 }
-                if row.plan_hdr {
+                if row.activity {
+                    Reader::draw_activity(w, left, y, width, row, app.running, fade);
+                } else if row.plan_hdr {
                     Reader::draw_plan_header(w, left, row_top, width, row, fade, row_hov);
                 } else if row.plan_footer {
                     Reader::draw_plan_footer(w, left, row_top, width, row, fade, row_hov);
@@ -5161,6 +5202,8 @@ impl Reader {
                 Reader::draw_qa_row(w, left, row_top, width, row, fade);
             } else if row.plan_step {
                 Reader::draw_plan_step(w, left, row_top, width, row, app.running, fade, app.cfg.animations);
+            } else if row.activity {
+                Reader::draw_activity(w, left, y, width, row, app.running, fade);
             } else if row.compact_body {
                 cw := (w.label_width(&row.text, 12.5, 400.0) ?? 120).min(width - 24);
                 w.label(left + ((width - cw) / 2).max(12), y, width - 24, &row.text, if row.tint != 0 { row.tint } else { 0x8c8288 }, 12.5, 400.0);
