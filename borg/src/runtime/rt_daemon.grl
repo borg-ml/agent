@@ -16933,9 +16933,9 @@ impl Daemon {
         }
         content = self.close_tool(si, c, &args, &open, ok, content, exit);
         // Code Mode parses these already paginated replies as JSON. Applying
-        // the prompt's text cap here would splice through a hit or its cursor.
-        history_page := !attach_to_turn && ((name == "query_history") || (name == "history_index"));
-        out_content := if history_page || (name == "wait_agent") || (name == "inspect_agent") || (name == "list_agents") || (name == "get_message_status") || (name == "list_unread_team_messages") {
+        // the prompt's text cap here would splice through a record or its cursor.
+        structured_page := !attach_to_turn && ((name == "query_history") || (name == "history_index") || (name == "get_project_work"));
+        out_content := if structured_page || (name == "wait_agent") || (name == "inspect_agent") || (name == "list_agents") || (name == "get_message_status") || (name == "list_unread_team_messages") {
             content
         } else if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
             rt_context::truncate_tool_output(&content, 1048576).content

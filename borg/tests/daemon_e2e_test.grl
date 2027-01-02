@@ -3482,6 +3482,10 @@ fn test_acp_resume_and_history_tools(t: &mut Tally, mock: &str) {
         b"{\"code\":\"h = borg.history('UNIQUE_TURN_ONE_MARKER',expand_payloads=True,max_payload_bytes=100000)\\nassert 'x'*70000 in h['hits'][0]['content']\\nq = borg.query_history(text='UNIQUE_TURN_TWO_MARKER')\\nidx = borg.history_index(0, 10)\\nprint(h['returned'], q['returned'], len(idx['documents']))\"}"
     );
     check(t, cm_ok && contains(cm_out.bytes(), b"1 1 "), f"acp_resume_e2e: Code Mode borg.history/query_history/history_index returned hits ({cm_out})");
+    (page_ok, page_out) := d2.dispatch_tool(si2, b"runtime_exec",
+        b"{\"code\": \"for i in range(18): borg.project_work(action='add',title='Page '+str(i),acceptance='x'*4000)\\npage = borg.get_project_work(limit=17)\\nassert page['has_more'] and len(page['items']) == 17\\nassert all(row['acceptance'] == 'x'*4000 for row in page['items'])\\nprint('full page')\"}"
+    );
+    check(t, page_ok && contains(page_out.bytes(), b"full page"), f"project: Code Mode retains a full board page over 64 KiB ({page_out})");
     d2.shutdown();
 
     // Daemon 3: mock ACP rejects `session/resume`; daemon must fall back cleanly to `session/new` + canonical handoff.

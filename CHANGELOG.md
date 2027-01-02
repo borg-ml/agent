@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.3)
 
+- Code Mode now returns large project board pages as complete records instead of cut-off text. Restart the daemon once to use the compiled fix.
+
 - Provider waits, automatic retries and failed turns now appear as expandable activity rows. Retry counts and delays stay visible without mixing technical errors into the reply.
 
 - Chat now leaves the usual spacing below wide screenshots instead of reserving extra blank space for the original image height.
