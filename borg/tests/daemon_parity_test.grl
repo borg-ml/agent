@@ -2580,7 +2580,7 @@ fn test_restart_cancelled_bg_work_notes(t: &mut Tally, mock: &str) {
     d.shutdown();
     mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("restart 1 succeeds");
     j_boot := journal(&d2, &raw);
-    check(t, j_boot.text.contains("Daemon restarted while background job(s) were still running") && j_boot.text.contains("py-1") && j_boot.text.contains("long build"), "restart_bg: boot emits notice naming terminated bg job");
+    check(t, j_boot.text.contains("Daemon restarted while background job(s) were still running") && j_boot.text.contains("py-1") && j_boot.text.contains("long build"), "restart_bg: boot emits notice naming untracked bg job");
     // 3. Restart a SECOND time before the next turn to verify idempotence (note survives without duplicating).
     d2.shutdown();
     mut d3 := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("restart 2 succeeds");

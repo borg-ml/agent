@@ -4769,7 +4769,7 @@ impl Daemon {
                 }
                 if Some(abj) := v.get("active_bg_jobs") {
                     if Some(items) := abj.as_array() {
-                        mut killed_list := "".to_string();
+                        mut untracked_jobs := "".to_string();
                         for it in items {
                             jid := jget_str(it, b"id");
                             jkind := jget_str(it, b"kind");
@@ -4777,17 +4777,17 @@ impl Daemon {
                             if jid.len() == 0 {
                                 continue;
                             }
-                            if killed_list.len() > 0 {
-                                killed_list.append(", ");
+                            if untracked_jobs.len() > 0 {
+                                untracked_jobs.append(", ");
                             }
                             if jsum.len() > 0 {
-                                killed_list.append(&f"{jid} ({jkind}: {jsum})");
+                                untracked_jobs.append(&f"{jid} ({jkind}: {jsum})");
                             } else {
-                                killed_list.append(&f"{jid} ({jkind})");
+                                untracked_jobs.append(&f"{jid} ({jkind})");
                             }
                         }
-                        if killed_list.len() > 0 {
-                            restart_bg_notice = f"[restart] Daemon restarted while background job(s) were still running, so they were terminated and did not finish: {killed_list}. Do not assume they succeeded or wait on their old watch IDs; re-run them if still needed.";
+                        if untracked_jobs.len() > 0 {
+                            restart_bg_notice = f"[restart] Daemon restarted while background job(s) were still running: {untracked_jobs}. Their old watch IDs are no longer valid. Outcomes are unknown; child processes may still be running. Check processes and output before retrying to avoid duplicate work.";
                             saved_bg_notes.push(restart_bg_notice.bytes().to_text_lossy());
                         }
                     }
