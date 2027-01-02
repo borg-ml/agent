@@ -88,6 +88,24 @@ impl Store {
         self.files.remove(&self.path);
     }
 
+    pub fn write_other(&mut self, machine: &str, id: borg_types::Uuid, cwd: &str, text: &[u8]) {
+        if !self.enabled || text.len() == 0 { return; }
+        path := if !id.is_nil() {
+            key := if machine == "local" || machine.len() == 0 { id.format() } else { f"{machine}-{id.format()}" };
+            tui_select::draft_path(&tui_select::desktop_drafts(), key.bytes())
+        } else if cwd.len() > 0 {
+            tag := if machine == "local" || machine.len() == 0 { "new".to_string() } else { f"new-{machine}" };
+            key := tui_select::draft_key(cwd.bytes(), tag.bytes());
+            tui_select::draft_path(&tui_select::desktop_drafts(), &key)
+        } else { return; };
+        if path.len() == 0 { return; }
+        if path[..] == self.path[..] {
+            self.observe(text);
+            return;
+        }
+        self.files.write(&path, text);
+    }
+
     pub fn observe(&mut self, text: &[u8]) {
         if !self.enabled || self.path.len() == 0 { return; }
         now := ui_window::ticks();

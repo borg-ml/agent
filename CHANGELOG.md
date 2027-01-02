@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.34.3)
 
+- Voice dictation in `borg-ui` now always inserts transcripts into the chat draft where recording started, even if you navigate to another chat, switch hosts, or open the Sessions list before transcription finishes.
+
 - Running daemons now pick up edits to fallback routes before switching providers. OpenAI `cyber_policy` refusals stop the turn without retries or failover. Restart once to pick up the daemon change.
 
 - Code Mode now returns large project board pages as complete records instead of cut-off text. Restart the daemon once to use the compiled fix.

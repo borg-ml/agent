@@ -1101,6 +1101,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
     mut interrupt := ui_composer::InterruptTarget::new();
     mut drafts := []ui_composer::Composer();
     mut draft: u64 = 0;
+    mut phone_dict_draft := []u8();
     mut editing := false;
     mut selecting := false;
     mut paste: (u64, i64, i64)? = None; // draft and original finger position
@@ -1252,8 +1253,13 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             (dst, dmsg) := w.dictate_poll();
             if dst == 3 {
                 app.dict_state = 0;
-                if reading && !editing && drafts.len() > draft && dmsg.len() > 0 {
-                    drafts[draft].insert_text(&dmsg);
+                target_key := mem::replace(&mut phone_dict_draft, []u8());
+                if dmsg.len() > 0 {
+                    if Some(owner) := ui_composer::insert_dictation(&mut drafts[..], &target_key, &dmsg) {
+                        if owner == draft { store.observe(drafts[owner].text()); }
+                        else { store.write_other(&drafts[owner].machine_id, drafts[owner].session_id(), &drafts[owner].draft_cwd, drafts[owner].text()); }
+                        app.toast(if reading && !editing && owner == draft { "Dictation inserted" } else { "Dictation added to original draft" });
+                    }
                 }
                 if reading && !editing && !search.open && !settings.open && !file_view.open && !sheet_view.open && !w.is_typing() {
                     w.typing(true);
@@ -1261,6 +1267,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
             } else if dst == -1 {
                 app.dict_state = 0;
+                phone_dict_draft.clear();
                 if dmsg.len() > 0 { app.toast(&dmsg); }
                 if reading && !editing && !search.open && !settings.open && !file_view.open && !sheet_view.open && !w.is_typing() {
                     w.typing(true);
@@ -1268,6 +1275,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                 app.dirty = true;
             } else if dst >= 0 && dst <= 2 && dst.u8() != app.dict_state {
                 app.dict_state = dst.u8();
+                if dst == 0 { phone_dict_draft.clear(); }
                 if dst == 0 && reading && !editing && !search.open && !settings.open && !file_view.open && !sheet_view.open && !w.is_typing() {
                     w.typing(true);
                 }
@@ -1277,6 +1285,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
         while Some((key, transcript)) := network.take_dictation_text(app) {
             if Some(owner) := ui_composer::insert_dictation(&mut drafts[..], &key, &transcript) {
                 if owner == draft { store.observe(drafts[owner].text()); }
+                else { store.write_other(&drafts[owner].machine_id, drafts[owner].session_id(), &drafts[owner].draft_cwd, drafts[owner].text()); }
                 app.toast(if reading && !editing && owner == draft { "Dictation inserted" } else { "Dictation added to original draft" });
             }
         }
@@ -1323,10 +1332,14 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
             for i in drafts.len() {
                 if drafts[i].machine_id == owner && drafts[i].draft_cwd == cwd { saved = i; break; }
             }
+            draft_busy := draft < drafts.len() && (network.dictating_into(app, &drafts[draft].draft_key) ||
+                (phone_dict_draft.len() > 0 && phone_dict_draft[..] == drafts[draft].draft_key[..]));
             moving := new_chat.changing && reading && app.active.is_nil() && draft < drafts.len() &&
-                (drafts[draft].text().len() > 0 || drafts[draft].has_image() || network.dictating_into(app, &drafts[draft].draft_key));
+                (drafts[draft].text().len() > 0 || drafts[draft].has_image() || draft_busy);
+            saved_busy := saved < drafts.len() && (network.dictating_into(app, &drafts[saved].draft_key) ||
+                (phone_dict_draft.len() > 0 && phone_dict_draft[..] == drafts[saved].draft_key[..]));
             if moving && saved < drafts.len() && saved != draft &&
-                (drafts[saved].text().len() > 0 || drafts[saved].has_image() || network.dictating_into(app, &drafts[saved].draft_key)) {
+                (drafts[saved].text().len() > 0 || drafts[saved].has_image() || saved_busy) {
                 app.toast("That folder already has an unsent draft. Your draft hasn’t moved.");
                 w.typing(true);
                 continue;
@@ -3609,6 +3622,7 @@ fn browse_network(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, sto
                             if app.dict_state == 0 {
                                 w.dismiss_keyboard();
                                 if w.dictate_start() {
+                                    phone_dict_draft = drafts[draft].draft_key.clone();
                                     app.dict_state = 1;
                                     app.toast("Listening… tap Mic to stop");
                                 }

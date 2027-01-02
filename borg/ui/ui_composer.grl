@@ -1012,6 +1012,7 @@ impl Composer {
         self.editor.history(true);
     }
     pub fn matches(&self, id: &borg_types::Uuid) -> bool { self.id.eq(id) }
+    pub fn session_id(&self) -> borg_types::Uuid { self.id }
     pub fn cancel(&mut self) { self.editor.cancel(); }
     pub fn composing(&self) -> bool { self.editor.marked().len() > 0 }
 

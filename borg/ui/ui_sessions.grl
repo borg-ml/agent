@@ -894,6 +894,7 @@ impl Browser {
                 self.invoke_control("dictation.cancel", "{}", "dictation.cancel");
                 self.dict_state = 0;
                 self.dict_since_ms = 0;
+                self.dict_draft.clear();
                 self.toast("Dictation cancelled");
                 return;
             }
@@ -3174,6 +3175,7 @@ impl Browser {
                 self.dict_at = 0;
                 self.dict_rec_id = "".to_string();
                 self.dict_since_ms = 0;
+                self.dict_draft.clear();
             }
             if Some(ev) := doc.get("error") {
                 if Some(es) := ev.as_str() {
@@ -3294,6 +3296,7 @@ impl Browser {
                     }
                 }
             }
+            if self.dict_text.len() == 0 { self.dict_draft.clear(); }
             self.dirty = true;
         } else if kind == "dictation.cancel" {
             self.dict_state = 0;
@@ -3302,6 +3305,7 @@ impl Browser {
             self.dict_bands = 0;
             self.dict_at = 0;
             self.dict_since_ms = 0;
+            self.dict_draft.clear();
             self.dirty = true;
         } else if kind == "goal.control" {
             self.goal_busy = false;
@@ -4254,6 +4258,7 @@ impl Browser {
                         self.dict_state = 0;
                         self.dict_since_ms = 0;
                         self.dict_rec_id = "".to_string();
+                        self.dict_draft.clear();
                     }
                     self.abort_account_call("Connection lost. Waiting to reconnect…");
                     self.images.on_disconnect();
